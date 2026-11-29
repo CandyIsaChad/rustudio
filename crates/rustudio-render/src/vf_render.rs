@@ -209,6 +209,8 @@ impl Renderer {
     /// (for `ViewportFrame:CaptureSnapshotAsync`). Unpremultiplies alpha back
     /// to straight RGBA8 so PNG viewers and GUI decoding composite cleanly.
     pub fn readback_vf_png(&self, rs: &egui_wgpu::RenderState, vf: Ref) -> Option<Vec<u8>> {
+        // (the frame's draw is submitted on the render thread before the copy)
+        crate::render_thread::wait();
         let t = self.vf.targets.get(&vf)?;
         let [w, h] = t.size;
         if w == 0 || h == 0 {
@@ -372,7 +374,7 @@ impl Renderer {
         }
         if let Some(enc) = encoder {
             let _up = rustudio_core::bench::scope("vf_submit");
-            crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc.finish()]);
+            crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: viewport frames", [enc]);
         }
     }
 

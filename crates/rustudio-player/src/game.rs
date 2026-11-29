@@ -119,9 +119,11 @@ pub struct Game {
     /// Bumped whenever a downloaded asset arrives (parts waiting on one are redone).
     pub asset_gen: u64,
     pub draws_asset_gen: u64,
-    /// matpack::generation() and wrap::generation() last seen.
+    /// matpack::generation(), wrap::generation() and
+    /// skin::base_generation() last seen.
     pub material_gen: u64,
     pub wrap_gen: u64,
+    pub skin_gen: u64,
     /// Uploaded layered-clothing pieces: (fitting, piece) → (mesh, centre, extent).
     pub wrap_meshes: HashMap<(usize, usize), (u32, glam::Vec3, glam::Vec3)>,
     /// Fitting failures already reported.
@@ -310,6 +312,7 @@ impl Game {
             draws_asset_gen: 0,
             material_gen: 0,
             wrap_gen: 0,
+            skin_gen: 0,
             wrap_meshes: HashMap::new(),
             wrap_warned: Default::default(),
             terrain_tris: 0,
@@ -540,7 +543,9 @@ impl Game {
             self.assets.wait_pending(std::time::Duration::from_secs(60));
         }
         let done = self.assets.poll();
-        if self.textures.poll_decoded() {
+        // (finished decodes, composites and mesh parses from the workers:
+        // the parts waiting on them are redone)
+        if self.textures.poll_decoded() | self.meshes.poll() {
             self.asset_gen += 1;
         }
         if rustudio_core::load_trace::on() {

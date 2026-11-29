@@ -1974,6 +1974,9 @@ impl WorldGuiPass {
                         let (pipeline, bgl, sampler) = (this.mip_pipeline.clone(), this.mip_bgl.clone(), this.mip_sampler.clone());
                         let source = tex.clone();
                         let made = std::thread::Builder::new().name("gui-mips".into()).spawn(move || {
+                            // (GPU objects drop before the hold: render_thread::quiesce)
+                            let Some(_gpu) = crate::render_thread::gpu_work() else { return };
+                            let (device, queue, pipeline, bgl, sampler, source, tx) = (device, queue, pipeline, bgl, sampler, source, tx);
                             let size = source.size();
                             let key = mip_copy_key(size.width, size.height);
                             let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -2273,7 +2276,7 @@ impl WorldGuiPass {
                 &up,
             );
         }
-        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc.finish()]);
+        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui", [enc]);
     }
 
     fn try_alloc_fx_tex(device: &wgpu::Device, size: [u32; 2]) -> Option<([u32; 2], wgpu::TextureView)> {
@@ -2297,16 +2300,18 @@ impl WorldGuiPass {
     }
 
     /// Draws world GUIs and effects into the scene's HDR image `hdr`
-    /// (linear light, before postprocessing), blended in the
+    /// (linear light, before postprocessing), recorded into `enc` (the
+    /// frame's post encoder), blended in the
     /// square root of linear light as Studio blends them: the image is
     /// copied into that space, the effects drawn over it far to near, and
     /// squared back. If VRAM is too tight for the intermediate buffer, falls
     /// back to drawing directly into `hdr` so particles, beams, trails,
-    /// sparkles, and world GUIs keep rendering. False when there were none.
+    /// sparkles, and world GUIs keep rendering.
     #[allow(clippy::too_many_arguments)]
     pub fn effects(
         &mut self,
         rs: &egui_wgpu::RenderState,
+        enc: &mut wgpu::CommandEncoder,
         hdr: &wgpu::TextureView,
         size: [u32; 2],
         depth: &wgpu::TextureView,
@@ -2316,10 +2321,10 @@ impl WorldGuiPass {
         fog: [f32; 4],
         fog_rgb: [f32; 3],
         exposure: f32,
-    ) -> bool {
+    ) {
         let fx_any = fx.is_some_and(|f| !f.draws.is_empty());
         if !fx_any && batches.iter().all(|b| b.indices.is_empty()) {
-            return false;
+            return;
         }
         let device = &rs.device;
         self.sync_oom_pressure();
@@ -2343,12 +2348,11 @@ impl WorldGuiPass {
                 }
             }
         }
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("world gui effects") });
         let up = {
             let _b = rustudio_core::bench::scope("fx_upload");
-            self.upload(rs, &mut enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
+            self.upload(rs, enc, depth, batches, fx, tone_curve, fog, fog_rgb, exposure)
         };
-        let Some(up) = up else { return false };
+        let Some(up) = up else { return };
         let _b = rustudio_core::bench::scope("fx_encode");
         let mut step = |label: &str, view: &wgpu::TextureView, f: &mut dyn FnMut(&mut wgpu::RenderPass<'_>)| {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2412,13 +2416,7 @@ impl WorldGuiPass {
             });
         }
         drop(step);
-        let commands = {
-            let _b = rustudio_core::bench::scope("fx_finish");
-            enc.finish()
-        };
-        let _b = rustudio_core::bench::scope("fx_submit");
-        crate::gpu_timing::submit(&rs.device, &rs.queue, "gpu: world gui effects", [commands]);
-        true
+        crate::gpu_timing::mark(enc, "gpu: world gui effects");
     }
 }
 

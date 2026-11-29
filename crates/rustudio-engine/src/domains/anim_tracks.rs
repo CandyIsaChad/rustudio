@@ -158,6 +158,9 @@ pub struct Tracks {
     /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
     steps: u64,
+    /// The step `load_ms` is for, and the time spent loading clips in it.
+    load_step: u64,
+    load_ms: f64,
 }
 
 struct RigBindings {
@@ -177,6 +180,169 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
     }
     lua.set_app_data(Tracks::default());
     lua.app_data_mut::<Tracks>().expect("track state")
+}
+
+/// KeyframeSequence parsed directly on an asset worker thread (`Send`), so
+/// loading an animation clip never transfers thousands of Pose instances into
+/// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
+struct ParsedKfs {
+    keys: KeyframeJoints,
+    frames: Vec<Frame>,
+    length: f64,
+    looped: bool,
+    priority: Option<u32>,
+    rig: Option<super::anim_retarget::Rig>,
+}
+
+enum DecodedClip {
+    Kfs(ParsedKfs),
+    /// CurveAnimation (or non-KFS AnimationClip): falls back to the Lua loader.
+    Other(rbx_dom_weak::WeakDom),
+}
+
+thread_local! {
+    static PARSED_CLIPS: std::cell::RefCell<rustudio_core::asset_work::Jobs<Option<DecodedClip>>> =
+        std::cell::RefCell::new(Default::default());
+}
+
+fn numeric_asset_id(id: &str) -> Option<u64> {
+    if id.contains("rbxtemp") {
+        return None;
+    }
+    let s = id.trim_end();
+    let start = s.bytes().rposition(|b| !b.is_ascii_digit()).map_or(0, |i| i + 1);
+    if start >= s.len() {
+        return None;
+    }
+    s[start..].parse().ok()
+}
+
+fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
+    let enum_name = |v: Option<Variant>, e: &str, dflt: &str| match v {
+        Some(Variant::Enum(x)) => LEnumItem::from_value(e, x.to_u32())
+            .map(|i| i.name)
+            .unwrap_or_else(|| dflt.to_string()),
+        _ => dflt.to_string(),
+    };
+    let num = |v: Option<Variant>, dflt: f64| match v {
+        Some(Variant::Float32(f)) => f as f64,
+        Some(Variant::Float64(f)) => f,
+        Some(Variant::Int32(i)) => i as f64,
+        _ => dflt,
+    };
+    fn walk(
+        d: &Document,
+        parent: Ref,
+        parent_name: Ustr,
+        t: f64,
+        out: &mut KeyframeJoints,
+        enum_name: &dyn Fn(Option<Variant>, &str, &str) -> String,
+        num: &dyn Fn(Option<Variant>, f64) -> f64,
+    ) {
+        let Some(i) = d.dom.get_by_ref(parent) else { return };
+        for &c in i.children() {
+            let Some(ci) = d.dom.get_by_ref(c) else { continue };
+            if !doc::is_a(&ci.class, "Pose") {
+                continue;
+            }
+            let cname = ustr(&ci.name);
+            if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                let cf = match d.prop(c, "CFrame") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => super::anim_ik::ident(),
+                };
+                out.entry((parent_name, cname)).or_default().push(Key {
+                    t,
+                    cf,
+                    rotation: Quat::from_mat3(&cf.rot),
+                    style: enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear"),
+                    dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In"),
+                });
+            }
+            walk(d, c, cname, t, out, enum_name, num);
+        }
+    }
+    let mut keys = KeyframeJoints::default();
+    let mut frames = Vec::new();
+    let mut length = 0.0f64;
+    let empty = ustr("");
+    let mut rig_ref = None;
+    if let Some(ki) = d.dom.get_by_ref(kfs) {
+        for &k in ki.children() {
+            let Some(kk) = d.dom.get_by_ref(k) else { continue };
+            if rig_ref.is_none() && kk.class == "AnimationRigData" {
+                rig_ref = Some(k);
+            }
+            if !doc::is_a(&kk.class, "Keyframe") {
+                continue;
+            }
+            let t = num(d.prop(k, "Time"), 0.0);
+            if t > length {
+                length = t;
+            }
+            walk(d, k, empty, t, &mut keys, &enum_name, &num);
+            let markers = kk
+                .children()
+                .iter()
+                .filter_map(|m| d.dom.get_by_ref(*m))
+                .filter(|m| doc::is_a(&m.class, "KeyframeMarker"))
+                .map(|m| {
+                    let v = match d.prop(m.referent(), "Value") {
+                        Some(Variant::String(s)) => s,
+                        _ => String::new(),
+                    };
+                    (m.name.clone(), v)
+                })
+                .collect();
+            frames.push(Frame { t, name: kk.name.clone(), markers });
+        }
+    }
+    for list in keys.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
+    frames.sort_by(|a, b| a.t.total_cmp(&b.t));
+    let looped = matches!(d.prop(kfs, "Loop"), Some(Variant::Bool(true)));
+    let priority = match d.prop(kfs, "Priority") {
+        Some(Variant::Enum(e)) => Some(e.to_u32()),
+        _ => None,
+    };
+    let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
+    ParsedKfs { keys, frames, length, looped, priority, rig }
+}
+
+fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
+    let dom = rustudio_core::doc::Document::decode(bytes).ok()?;
+    let d = Document::from_weak_dom(dom);
+    let root = d.dom.root_ref();
+    // Match `model:FindFirstChildWhichIsA("KeyframeSequence", true)` (DFS order).
+    let kfs = d
+        .dom
+        .descendants_of(root)
+        .skip(1)
+        .find(|i| doc::is_a(&i.class, "KeyframeSequence"))
+        .map(|i| i.referent());
+    if let Some(kfs) = kfs {
+        return Some(DecodedClip::Kfs(parse_kfs_from_doc(&d, kfs)));
+    }
+    Some(DecodedClip::Other(d.dom))
+}
+
+fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
+    let priority = match p.priority.and_then(|v| LEnumItem::from_value("AnimationPriority", v)) {
+        Some(item) => Value::UserData(lua.create_userdata(item)?),
+        None => Value::Nil,
+    };
+    Ok(Seq {
+        keys: p.keys,
+        curves: Default::default(),
+        facs: Default::default(),
+        frames: p.frames,
+        length: p.length,
+        looped: p.looped,
+        priority,
+        curve: false,
+        rig: p.rig.map(Rc::new),
+    })
 }
 
 // ------------------------------------------------------------- sequences
@@ -269,13 +435,91 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
 }
 
 /// The sequence for an id: (Some, _) loaded, (None, true) still
-/// downloading, (None, false) unavailable.
+/// downloading, (None, false) unavailable. Clips loaded this Animator step
+/// past `mech::ANIM_LOAD_BUDGET_MS` wait for the next one, still loading
+/// as far as the track can tell (Roblox loads clips asynchronously: a
+/// track's Length is 0 until its clip is in). A character arriving with
+/// a dozen clips loaded them all in one frame.
 fn load(lua: &Lua, id: &str) -> mlua::Result<(Option<Rc<Seq>>, bool)> {
-    if let Some(s) = tracks(lua).seqs.get(id) {
-        return Ok((Some(s.clone()), false));
+    let budgeted = !rbx_dom_weak::deterministic() && !rustudio_core::assets::sync_decode();
+    {
+        let t = tracks(lua);
+        if let Some(s) = t.seqs.get(id) {
+            return Ok((Some(s.clone()), false));
+        }
+        if budgeted && t.load_step == t.steps && t.load_ms >= rustudio_core::mech::ANIM_LOAD_BUDGET_MS {
+            return Ok((None, true));
+        }
+    }
+    let _s = rustudio_core::bench::scope("anim_seq_load");
+    let started = std::time::Instant::now();
+    // Fast path for downloaded numeric animation assets: decode and parse
+    // KeyframeSequences completely on the asset worker thread without copying
+    // thousands of Pose instances into WeakDom or constructing Lua tables.
+    if let Some(n) = numeric_asset_id(id) {
+        let registered = lua
+            .globals()
+            .get::<Function>("__rs_anim_registered")
+            .and_then(|f| f.call::<Value>(id))
+            .is_ok_and(|v| !matches!(v, Value::Nil));
+        if !registered {
+            match rustudio_core::assets::public_prefetch(n) {
+                rustudio_core::assets::Fetch::Pending if !rbx_dom_weak::deterministic() => return Ok((None, true)),
+                rustudio_core::assets::Fetch::Pending => {}
+                rustudio_core::assets::Fetch::Ready(bytes) => {
+                    let parsed = if !budgeted {
+                        decode_and_parse_clip(&bytes)
+                    } else {
+                        let key = n.to_string();
+                        let taken = PARSED_CLIPS.with(|j| {
+                            let mut j = j.borrow_mut();
+                            j.poll();
+                            j.take(&key)
+                        });
+                        match taken {
+                            Some(res) => res,
+                            None => {
+                                if !PARSED_CLIPS.with(|j| j.borrow().running(&key)) {
+                                    PARSED_CLIPS.with(|j| {
+                                        j.borrow_mut().start(&key, move || decode_and_parse_clip(&bytes));
+                                    });
+                                }
+                                return Ok((None, true));
+                            }
+                        }
+                    };
+                    match parsed {
+                        Some(DecodedClip::Kfs(p)) => {
+                            let s = Rc::new(seq_from_parsed(lua, p)?);
+                            let mut t = tracks(lua);
+                            if t.load_step != t.steps {
+                                t.load_step = t.steps;
+                                t.load_ms = 0.0;
+                            }
+                            t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+                            t.seqs.insert(id.to_string(), s.clone());
+                            return Ok((Some(s), false));
+                        }
+                        Some(DecodedClip::Other(dom)) => {
+                            super::stash_decoded_dom(n, dom);
+                        }
+                        None => {}
+                    }
+                }
+                rustudio_core::assets::Fetch::Unavailable(_) => {}
+            }
+        }
     }
     let f: Function = lua.globals().get("__rs_anim_load")?;
     let (mut seq, mut still): (Value, bool) = f.call(id)?;
+    {
+        let mut t = tracks(lua);
+        if t.load_step != t.steps {
+            t.load_step = t.steps;
+            t.load_ms = 0.0;
+        }
+        t.load_ms += started.elapsed().as_secs_f64() * 1000.0;
+    }
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the asset (it arrives on a background
     // thread at wall-clock time), so a track starts on the same frame on every run.
     if rbx_dom_weak::deterministic() {
@@ -1819,5 +2063,81 @@ mod tests {
             );
             assert_eq!(reps.len(), tracks(&lua).order.len());
         }
+    }
+
+    #[test]
+    fn native_kfs_parse_extracts_poses_markers_and_metadata() {
+        use rbx_dom_weak::types::{CFrame, Enum, Matrix3, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let kfs = d.dom.insert(
+            root,
+            InstanceBuilder::new("KeyframeSequence")
+                .with_property("Loop", Variant::Bool(true))
+                .with_property("Priority", Variant::Enum(Enum::from_u32(2))),
+        );
+        let kf0 = d.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Start")
+                .with_property("Time", Variant::Float32(0.0)),
+        );
+        let p_root = d.dom.insert(
+            kf0,
+            InstanceBuilder::new("Pose")
+                .with_name("LowerTorso")
+                .with_property("Weight", Variant::Float32(1.0))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 1.0, 0.0), Matrix3::identity()))),
+        );
+        d.dom.insert(
+            p_root,
+            InstanceBuilder::new("Pose")
+                .with_name("UpperTorso")
+                .with_property("Weight", Variant::Float32(0.0)), // zero weight skipped
+        );
+        let kf1 = d.dom.insert(
+            kfs,
+            InstanceBuilder::new("Keyframe")
+                .with_name("Mid")
+                .with_property("Time", Variant::Float32(0.5)),
+        );
+        d.dom.insert(
+            kf1,
+            InstanceBuilder::new("KeyframeMarker")
+                .with_name("Footstep")
+                .with_property("Value", Variant::String("Left".into())),
+        );
+        let p1 = d.dom.insert(
+            kf1,
+            InstanceBuilder::new("Pose")
+                .with_name("LowerTorso")
+                .with_property("Weight", Variant::Float32(1.0))
+                .with_property("EasingStyle", Variant::Enum(Enum::from_u32(2)))
+                .with_property("EasingDirection", Variant::Enum(Enum::from_u32(1)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity()))),
+        );
+        d.dom.insert(
+            p1,
+            InstanceBuilder::new("Pose")
+                .with_name("UpperTorso")
+                .with_property("Weight", Variant::Float32(1.0))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(1.0, 0.0, 0.0), Matrix3::identity()))),
+        );
+
+        let parsed = parse_kfs_from_doc(&d, kfs);
+        assert!(parsed.looped);
+        assert_eq!(parsed.priority, Some(2));
+        assert!((parsed.length - 0.5).abs() < 1e-6);
+        assert_eq!(parsed.frames.len(), 2);
+        assert_eq!(parsed.frames[1].name, "Mid");
+        assert_eq!(parsed.frames[1].markers, vec![("Footstep".to_string(), "Left".to_string())]);
+        let lt = &parsed.keys[&(ustr(""), ustr("LowerTorso"))];
+        assert_eq!(lt.len(), 2);
+        assert!((lt[0].cf.pos.y - 1.0).abs() < 1e-6);
+        assert!((lt[1].cf.pos.y - 2.0).abs() < 1e-6);
+        let ut = &parsed.keys[&(ustr("LowerTorso"), ustr("UpperTorso"))];
+        assert_eq!(ut.len(), 1);
+        assert!((ut[0].cf.pos.x - 1.0).abs() < 1e-6);
     }
 }

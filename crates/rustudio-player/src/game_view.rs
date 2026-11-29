@@ -96,6 +96,24 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
     }
 }
 
+/// A SurfaceAppearance's composite, made on an asset worker
+/// (TextureCache::composite): its colour map `base`; NormalMap xy,
+/// RoughnessMap and MetalnessMap (`maps` 0..3, absent ones flat) packed
+/// into one `w` × `h` map (`pack_surface_maps`) with its data mip chain;
+/// the emissive mask (`maps` 3).
+fn surface_composite(
+    base: rustudio_core::texture::Rgba,
+    maps: &[Option<std::sync::Arc<rustudio_core::texture::Rgba>>],
+    w: u32,
+    h: u32,
+) -> rustudio_core::assets::Composite {
+    let packed = pack_surface_maps(w, h, maps);
+    let mut c = rustudio_core::assets::Composite::new(base);
+    c.mask = maps.get(3).cloned().flatten();
+    c.packed = Some((w, h, rustudio_core::texture::data_mip_chain(w, h, &packed)));
+    c
+}
+
 /// Terrain water is drawn in pieces of this many consecutive triangles,
 /// each frustum-culled (sync_terrain).
 const WATER_PIECE_TRIS: usize = 4096;
@@ -584,7 +602,7 @@ impl Game {
     /// `sync_draws` for one scene: the world's, or (`layered`) the parts
     /// in ViewportFrames, each in its frame's renderer layer.
     fn sync_draws_of(&mut self, layered: bool, live_redo: &[Ref]) {
-        use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer};
+        use rustudio_core::assets::{clothing_role, composite_over, template_box, ClothingLayer, Composed, Composite};
         use rustudio_render::render::{PartDraw, TexMode};
         let mut changes = self.scene.take_changes();
         changes.changed.extend(live_redo.iter().copied().filter(|r| self.scene.get(*r).is_some()));
@@ -608,7 +626,9 @@ impl Game {
             && changes.removed.is_empty()
             && changes.moved.is_empty()
             && changes.restyled.is_empty()
+            && changes.reposed.is_empty()
             && !regen
+            && self.draw_cache.deferred.is_empty()
         {
             return;
         }
@@ -685,11 +705,39 @@ impl Game {
                 }
             }
         }
-        let mut todo: Vec<Ref> = if changes.full {
-            scene.parts.iter().map(|p| p.r).collect()
-        } else {
-            changes.changed
+        // Parts skinned to something that moved: their skinned copies are
+        // posed again in the slots their draws already use, as nothing
+        // else about the part changed. A part with no record of its
+        // skinned copies, or whose copies can't stay where they are, is
+        // resolved again below.
+        let mut repose_full = Vec::new();
+        if !changes.full {
+            let _s = rustudio_core::bench::scope("sd_repose");
+            for r in &changes.reposed {
+                if !repose(&self.doc, *r, draw_cache.skin.get(r), renderer, &device, &queue) {
+                    repose_full.push(*r);
+                }
+            }
+            rustudio_core::bench::add("count: sd_reposed", changes.reposed.len() as f64, 1);
+        }
+        // What the last frame's budget left goes first. (Per cause, for
+        // --bench: why parts are resolved again.)
+        let redo = |name: &'static str, n: usize| {
+            if n > 0 {
+                rustudio_core::bench::add(name, n as f64, 1);
+            }
         };
+        let mut todo: Vec<Ref> = std::mem::take(&mut draw_cache.deferred);
+        redo("count: sd_redo_deferred", todo.len());
+        redo("count: sd_redo_repose", repose_full.len());
+        todo.extend(repose_full);
+        if changes.full {
+            todo.extend(scene.parts.iter().map(|p| p.r));
+        } else {
+            redo("count: sd_redo_changed", changes.changed.len());
+            todo.extend(changes.changed);
+        }
+        redo("count: sd_redo_restyle", restyle_full.len());
         todo.extend(restyle_full);
         if regen {
             // A part waiting only on textures is redone when one of them can
@@ -708,6 +756,7 @@ impl Game {
             for r in &ready {
                 draw_cache.waiting.remove(r);
             }
+            redo("count: sd_redo_ready", ready.len());
             todo.extend(ready);
         }
         // A layered garment is drawn by a body part: what redraws the
@@ -723,11 +772,27 @@ impl Game {
                 }
             })
             .collect();
+        redo("count: sd_redo_drawers", drawers.len());
         todo.extend(drawers);
         let mut seen = std::collections::HashSet::new();
         todo.retain(|r| seen.insert(*r));
         let mut refresh_skin_deps: Vec<Ref> = Vec::new();
-        for r in todo {
+        // A whole new scene resolves at once; otherwise at most a budget's
+        // worth a frame (characters and their meshes, textures and
+        // clothing arriving together took tens of ms of one frame), the
+        // rest next frame, as Roblox streams such parts in.
+        // Runs on the simulated clock (--fixed-dt captures) resolve all.
+        let budget = (!changes.full && !rustudio_core::sim_clock::on())
+            .then(|| std::time::Duration::from_secs_f32(rustudio_core::mech::DRAW_SYNC_BUDGET_MS / 1000.0));
+        let started = std::time::Instant::now();
+        let mut todo = todo.into_iter();
+        while let Some(r) = todo.next() {
+            if budget.is_some_and(|b| started.elapsed() >= b) {
+                draw_cache.deferred.push(r);
+                draw_cache.deferred.extend(todo);
+                rustudio_core::bench::add("count: sd_deferred", draw_cache.deferred.len() as f64, 1);
+                break;
+            }
             let Some(sp) = scene.get(r) else { continue };
             renderer.set_layer(r, sp.layer);
             // Layered garments are drawn with the body parts they fit.
@@ -777,6 +842,8 @@ impl Game {
             // inside: at rest), for its decals.
             let mut skin_base: Option<(String, std::sync::Arc<rustudio_render::skin::Base>)> = None;
             let mut skin_pose: Option<Option<(Vec<Xform>, Vec3, Vec3)>> = None;
+            // What a re-pose of this part redoes (DrawCache::skin).
+            let mut recipe = SkinRecipe::default();
             // The drawn mesh has UVs of its own (MeshCache::authored_uvs).
             let mut mesh_uvs = true;
             if let Some(asset) = &sp.mesh_asset {
@@ -830,9 +897,14 @@ impl Game {
                             || (meshes.has_skin(mesh_id)
                                 && rustudio_render::skin::part_in_jointed_model(&self.doc, sp.r)));
                     if try_skin {
-                        // (the parsed base once there is one: no fetch of the bytes per redo)
+                        // (the parsed base once there is one: no fetch of the
+                        // bytes per redo; parsed on the asset workers, the
+                        // part drawn at rest until then)
                         let base = rustudio_render::skin::cached_base(&asset.id).or_else(|| match assets.content(&asset.id, dir) {
-                            rustudio_core::assets::Fetch::Ready(bytes) => rustudio_render::skin::base(&asset.id, &bytes),
+                            rustudio_core::assets::Fetch::Ready(bytes) => rustudio_render::skin::base_async(&asset.id, bytes).unwrap_or_else(|| {
+                                waiting = true;
+                                None
+                            }),
                             _ => None,
                         });
                         {
@@ -841,6 +913,7 @@ impl Game {
                                     refresh_skin_deps.push(sp.r);
                                 }
                                 skin_base = Some((asset.id.clone(), base.clone()));
+                                recipe.base = Some(base.clone());
                                 if rustudio_render::skin::cpu_skinning() || !renderer.can_skin_gpu() {
                                     if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
                                         skin_pose = Some(Some((palette.clone(), scale, origin)));
@@ -848,6 +921,7 @@ impl Game {
                                         let have = rustudio_render::skin::slot_of(sp.r, p.len());
                                         let idx = renderer.set_mesh(&device, &queue, have, &p, &n, &base.uvs, &base.colors);
                                         rustudio_render::skin::set_slot(sp.r, idx, p.len());
+                                        recipe.job((sp.r, 0), &base, &asset.id, true, idx);
                                         d.custom_mesh = Some(idx);
                                     }
                                 } else if let Some((palette, scale, origin)) = rustudio_render::skin::pose(&self.doc, sp.r, &base) {
@@ -869,6 +943,7 @@ impl Game {
                                         }
                                     };
                                     rustudio_render::skin::set_slot(sp.r, idx, corners);
+                                    recipe.job((sp.r, 0), &base, &asset.id, true, idx);
                                     d.custom_mesh = Some(idx);
                                 }
                             }
@@ -890,6 +965,8 @@ impl Game {
             }
             let sd_tex = rustudio_core::bench::scope("sd_texture");
             let sa_maps = rustudio_render::scene::surface_maps(&self.doc, r);
+            // (the pack's composite being made: not made again from the loose maps)
+            let mut pack_composing = false;
             if let Some((color, pack)) = sp.texture_id.as_deref()
                 .filter(|_| d.surface_tint.is_some() && sp.emissive.is_none())
                 .and_then(|color| rustudio_render::scene::surface_appearance_pack(&self.doc, r)
@@ -908,37 +985,50 @@ impl Game {
                         Lookup::Ready(maps) if !maps.matches_surface_maps(sources) => {
                             maps.release_pixels();
                         }
-                        Lookup::Ready(_) if textures.over_upload_budget() => {
-                            textures.touch_decoded(color);
-                            textures.defer_upload();
-                            waiting = true;
-                        }
                         Lookup::Ready(maps) => {
                             textures.want_pixels(color);
                             let base = textures.fetch_pixels(color, dir, assets);
-                            if let (Some(base), Some(pixels)) = (&base, maps.pixels()) {
+                            if let (Some(base), Some(pixels)) = (base.clone(), maps.pixels()) {
                                 let size = pixels.size;
-                                let start = std::time::Instant::now();
-                                // The loose color keeps the original coverage and
-                                // tint mask when the pack uses opaque RGB.
-                                let (w, h, albedo) = if base.pixels.chunks_exact(4).all(|p| p[3] == 255) {
-                                    (size, size, pixels.albedo.as_slice())
-                                } else {
-                                    (base.width, base.height, base.pixels.as_slice())
-                                };
-                                d.texture = textures.composite(
+                                // (made on an asset worker, uploaded within the
+                                // frame's texture budget: TextureCache::composite)
+                                let composed = textures.composite(
                                     &key,
-                                    || Some(rustudio_core::texture::Rgba { width: w, height: h, pixels: Vec::new() }),
-                                    &mut |_, slot| {
+                                    &[color],
+                                    move || {
+                                        // The loose color keeps the original coverage and
+                                        // tint mask when the pack uses opaque RGB (the
+                                        // pack's albedo comes with its mip chain).
+                                        let mut c = if base.pixels.chunks_exact(4).all(|p| p[3] == 255) {
+                                            Composite {
+                                                image: rustudio_core::texture::Rgba { width: size, height: size, pixels: pixels.albedo.clone() },
+                                                mips: None,
+                                                mask: None,
+                                                packed: None,
+                                            }
+                                        } else {
+                                            Composite::new(std::sync::Arc::unwrap_or_clone(base))
+                                        };
+                                        c.packed = Some((size, size, pixels.surface.clone()));
+                                        Some(c)
+                                    },
+                                    &mut |c, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
-                                        renderer.add_texture_surface(&device, &queue, w, h, albedo,
-                                            None, Some((size, size, &pixels.surface)))
+                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                            None, c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
                                     },
                                 );
-                                d.tex_mode = sp.tex_kind;
-                                textures.record_upload(albedo.len() + pixels.surface.len(), start.elapsed().as_secs_f32() * 1000.0);
-                                maps.release_pixels();
-                                textures.release_pixels(std::iter::once(color));
+                                waiting |= composed.pending();
+                                pack_composing = composed.pending();
+                                if let Some(index) = composed.index() {
+                                    d.texture = Some(index);
+                                    d.tex_mode = sp.tex_kind;
+                                }
+                                // (held until it is made: a redo meanwhile finds it composing)
+                                if !composed.pending() {
+                                    maps.release_pixels();
+                                    textures.release_pixels(std::iter::once(color));
+                                }
                             } else if base.is_some() {
                                 rustudio_render::matpack::request_pixels(&maps);
                                 waiting = true;
@@ -953,7 +1043,7 @@ impl Game {
                     }
                 }
             }
-            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none()) {
+            if let Some(tid) = sp.texture_id.as_ref().filter(|_| d.texture.is_none() && !pack_composing) {
                 // A SurfaceAppearance's composite is made from its images'
                 // pixels: kept past their upload until it is made (other
                 // textures' pixels go once they are on the GPU).
@@ -997,33 +1087,38 @@ impl Game {
                         }
                         if let Some(base) = base {
                             if !maps_waiting {
-                                if textures.over_upload_budget() {
-                                    textures.defer_upload();
-                                    tex_wait.push(tid.clone());
+                                let (w, h) = if base.width >= 64 && base.height >= 64 {
+                                    (base.width, base.height)
                                 } else {
-                                    let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                        (base.width, base.height)
-                                    } else {
-                                        let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                        (mw.min(512), mh.min(512))
-                                    };
-                                    let t0 = std::time::Instant::now();
-                                    let est_bytes = (base.pixels.len() + (w as usize * h as usize * 4)) * 4 / 3
-                                        + px[3].as_ref().map_or(0, |m| m.pixels.len());
-                                    let index = textures.composite(&key, || Some((*base).clone()), &mut |im, slot| {
+                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
+                                    (mw.min(512), mh.min(512))
+                                };
+                                // The colour map with its packed normal /
+                                // roughness / metalness map and emissive mask,
+                                // made on an asset worker (`surface_composite`)
+                                // and uploaded within the frame's texture budget.
+                                let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
+                                let composed = textures.composite(
+                                    &key,
+                                    &inputs,
+                                    move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
+                                    &mut |c, slot| {
                                         rustudio_render::render::reuse_texture_slot(slot);
-                                        let packed = pack_surface_maps(w, h, &px[..3]);
-                                        renderer.add_texture_surface(&device, &queue, im.width, im.height, &im.pixels,
-                                            px[3].as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())), Some((w, h, &packed)))
-                                    });
-                                    textures.record_upload(est_bytes, t0.elapsed().as_secs_f32() * 1000.0);
-                                    textures.release_pixels(std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())));
-                                    if let Some(index) = index {
-                                        d.texture = Some(index);
-                                        d.tex_mode = sp.tex_kind;
-                                    }
-                                    if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
+                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                                    },
+                                );
+                                waiting |= composed.pending();
+                                // (held until it is made: a redo meanwhile finds it composing)
+                                if !composed.pending() {
+                                    textures.release_pixels(inputs);
                                 }
+                                if let Some(index) = composed.index() {
+                                    d.texture = Some(index);
+                                    d.tex_mode = sp.tex_kind;
+                                }
+                                if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                             }
                         }
                     }
@@ -1044,23 +1139,31 @@ impl Game {
                             tex_wait.push(mask_id.clone());
                         }
                         if let (Some(base), Some(mask)) = (base, mask) {
-                            let index = textures.composite(
+                            let composed = textures.composite(
                                 &key,
-                                || Some((*base).clone()),
-                                &mut |im, slot| {
+                                &[tid.as_str(), mask_id.as_str()],
+                                move || {
+                                    let mut c = Composite::new(std::sync::Arc::unwrap_or_clone(base));
+                                    c.mask = Some(mask);
+                                    Some(c)
+                                },
+                                &mut |c, slot| {
                                     rustudio_render::render::reuse_texture_slot(slot);
                                     renderer.add_texture_emissive(
                                         &device,
                                         &queue,
-                                        im.width,
-                                        im.height,
-                                        &im.pixels,
-                                        Some((mask.width, mask.height, &mask.pixels)),
+                                        c.image.width,
+                                        c.image.height,
+                                        &c.image.pixels,
+                                        c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
                                     )
                                 },
                             );
-                            textures.release_pixels([tid.as_str(), mask_id.as_str()]);
-                            if let Some(i) = index {
+                            waiting |= composed.pending();
+                            if !composed.pending() {
+                                textures.release_pixels([tid.as_str(), mask_id.as_str()]);
+                            }
+                            if let Some(i) = composed.index() {
                                 d.texture = Some(i);
                                 d.tex_mode = sp.tex_kind;
                                 d.emissive = *strength;
@@ -1115,33 +1218,33 @@ impl Game {
                         }
                     }
                     if !maps_waiting && px.iter().any(Option::is_some) {
-                        if textures.over_upload_budget() {
-                            textures.defer_upload();
-                            if let Some(id) = ids.iter().flatten().next() {
-                                tex_wait.push(id.clone());
-                            }
-                        } else {
-                            let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                            let (w, h) = (mw.min(512), mh.min(512));
-                            let t0 = std::time::Instant::now();
-                            let est_bytes = (w as usize * h as usize * 4) * 4 / 3
-                                + px[3].as_ref().map_or(0, |m| m.pixels.len());
-                            let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
-                            let index = textures.composite(&key, || Some(blank), &mut |im, slot| {
+                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
+                        let (w, h) = (mw.min(512), mh.min(512));
+                        let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
+                        let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
+                        // (made on an asset worker, uploaded within the
+                        // frame's texture budget: TextureCache::composite)
+                        let composed = textures.composite(
+                            &key,
+                            &inputs,
+                            move || Some(surface_composite(blank, &px, w, h)),
+                            &mut |c, slot| {
                                 rustudio_render::render::reuse_texture_slot(slot);
-                                let packed = pack_surface_maps(w, h, &px[..3]);
-                                renderer.add_texture_surface(&device, &queue, im.width, im.height, &im.pixels,
-                                    px[3].as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())), Some((w, h, &packed)))
-                            });
-                            textures.record_upload(est_bytes, t0.elapsed().as_secs_f32() * 1000.0);
-                            textures.release_pixels(ids.iter().flatten().map(|i| i.as_str()));
-                            if let Some(index) = index {
-                                d.texture = Some(index);
-                                d.tex_mode = TexMode::Over;
-                                d.surface_tint = Some([1.0, 1.0, 1.0]);
-                            }
-                            if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
+                                renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
+                                    c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                                    c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
+                            },
+                        );
+                        waiting |= composed.pending();
+                        if !composed.pending() {
+                            textures.release_pixels(inputs);
                         }
+                        if let Some(index) = composed.index() {
+                            d.texture = Some(index);
+                            d.tex_mode = TexMode::Over;
+                            d.surface_tint = Some([1.0, 1.0, 1.0]);
+                        }
+                        if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
                     }
                 }
             }
@@ -1153,6 +1256,7 @@ impl Game {
             let has_mesh = sp.mesh_asset.is_some() && d.custom_mesh.is_some();
             if let Some((name, shirt, pants)) = &sp.clothing {
                 if let Some(role) = clothing_role(name) {
+                    let _sc = rustudio_core::bench::scope("sd_clothing");
                     let box_mesh = *clothing_meshes.entry(name.clone()).or_insert_with(|| {
                         let (p, n, u) = template_box(&role);
                         renderer.add_mesh(&device, &p, &n, &u)
@@ -1161,47 +1265,27 @@ impl Game {
                     // R15 body MeshParts: their own UVs into their cell of
                     // the composited atlas (assets::r15_composite), as Studio.
                     let r15 = sp.r15_look.filter(|_| has_mesh);
+                    // (made on the asset workers: `waiting` until uploaded,
+                    // the part drawn without its clothing meanwhile)
                     if let (Some(_), Some(asset)) = (r15, &sp.mesh_asset) {
                         let key = format!("r15-clothing|{name}|{}", asset.id);
-                        mesh = match clothing_meshes.get(&key) {
-                            Some(i) => Some(*i),
-                            None => match assets.content(&asset.id, dir) {
-                                rustudio_core::assets::Fetch::Ready(bytes) => {
-                                    let made = rustudio_core::assets::mesh_for_upload(&bytes).and_then(|(p, n, uv)| {
-                                        let uv = rustudio_core::assets::r15_atlas_uvs(name, &uv)?;
-                                        Some(renderer.add_mesh(&device, &p, &n, &uv))
-                                    });
-                                    let i = made.unwrap_or(box_mesh);
-                                    clothing_meshes.insert(key, i);
-                                    Some(i)
-                                }
-                                _ => {
-                                    waiting = true;
-                                    None
-                                }
-                            },
-                        };
+                        let part = name.clone();
+                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
+                            let (p, n, uv) = rustudio_core::assets::mesh_for_upload(bytes)?;
+                            let uv = rustudio_core::assets::r15_atlas_uvs(&part, &uv)?;
+                            Some((p, n, uv))
+                        }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
+                        mesh = made.map(|m| m.unwrap_or(box_mesh));
                     } else if let (true, Some(asset)) = (has_mesh, &sp.mesh_asset) {
                         let key = format!("body-clothing|{name}|{}", asset.id);
-                        mesh = match clothing_meshes.get(&key) {
-                            Some(i) => Some(*i),
-                            None => match assets.content(&asset.id, dir) {
-                                rustudio_core::assets::Fetch::Ready(bytes) => {
-                                    let made = rustudio_core::assets::mesh_for_upload(&bytes).and_then(|(p, n, _)| {
-                                        let uv = rustudio_core::assets::body_template_uvs(name, &p)?;
-                                        Some(renderer.add_mesh(&device, &p, &n, &uv))
-                                    });
-                                    // Unreadable mesh: the template box.
-                                    let i = made.unwrap_or(box_mesh);
-                                    clothing_meshes.insert(key, i);
-                                    Some(i)
-                                }
-                                _ => {
-                                    waiting = true;
-                                    None
-                                }
-                            },
-                        };
+                        let part = name.clone();
+                        let made = meshes.derived(&key, &asset.id, dir, assets, move |bytes| {
+                            let (p, n, _) = rustudio_core::assets::mesh_for_upload(bytes)?;
+                            let uv = rustudio_core::assets::body_template_uvs(&part, &p)?;
+                            Some((p, n, uv))
+                        }, &mut |p, n, uv| renderer.add_mesh(&device, p, n, uv));
+                        // Unreadable mesh: the template box.
+                        mesh = made.map(|m| m.unwrap_or(box_mesh));
                     }
                     let mut img = |id: &Option<String>| {
                         id.as_ref().and_then(|id| {
@@ -1213,6 +1297,11 @@ impl Game {
                         })
                     };
                     let (s, p) = (img(shirt), img(pants));
+                    let inputs: Vec<&str> = shirt.iter().chain(pants.iter()).map(|i| i.as_str()).collect();
+                    let mut upload = |c: &rustudio_core::assets::Composite, slot: Option<u32>| {
+                        rustudio_render::render::reuse_texture_slot(slot);
+                        renderer.add_texture(&device, &queue, c.image.width, c.image.height, &c.image.pixels)
+                    };
                     let r15_tex = r15.and_then(|look| {
                         // Both images settled (loaded, or absent) first.
                         if (shirt.is_some() && s.is_none()) || (pants.is_some() && p.is_none()) {
@@ -1220,46 +1309,52 @@ impl Game {
                         }
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
-                            return Some(i);
+                            return Some(Composed::Ready(i));
                         }
-                        // (clothing images are small: decoded again here)
-                        let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixels(id, dir, assets));
-                        let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixels(id, dir, assets));
-                        textures.composite(
+                        let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                        let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                        Some(textures.composite(
                             &key,
-                            || rustudio_core::assets::r15_composite(&look, spx.as_deref(), ppx.as_deref()),
-                            &mut |im, slot| {
-                                rustudio_render::render::reuse_texture_slot(slot);
-                                renderer.add_texture(&device, &queue, im.width, im.height, &im.pixels)
+                            &inputs,
+                            move || {
+                                let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
+                                rustudio_core::assets::r15_composite(&look, s.as_deref(), p.as_deref()).map(Composite::new)
                             },
-                        )
+                            &mut upload,
+                        ))
                     });
                     let tex = if r15.is_some() { r15_tex } else { match role.layer {
-                        ClothingLayer::Shirt => s.as_ref().map(|t| t.index),
-                        ClothingLayer::Pants => p.as_ref().map(|t| t.index),
+                        ClothingLayer::Shirt => s.as_ref().map(|t| Composed::Ready(t.index)),
+                        ClothingLayer::Pants => p.as_ref().map(|t| Composed::Ready(t.index)),
                         ClothingLayer::Torso => {
                             let key = format!("torso|{shirt:?}|{pants:?}");
-                            let made = textures.composite_index(&key);
-                            let (sp, pp) = if made.is_some() { (None, None) } else {
-                                (s.and(shirt.as_ref()).and_then(|id| textures.pixels(id, dir, assets)),
-                                 p.and(pants.as_ref()).and_then(|id| textures.pixels(id, dir, assets)))
-                            };
-                            textures.composite(
-                                &key,
-                                || composite_over(pp.as_deref(), sp.as_deref()),
-                                &mut |im, slot| {
-                                    rustudio_render::render::reuse_texture_slot(slot);
-                                    renderer.add_texture(
-                                        &device, &queue, im.width, im.height, &im.pixels,
+                            Some(match textures.composite_index(&key) {
+                                Some(i) => Composed::Ready(i),
+                                None => {
+                                    let spx = s.and(shirt.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                                    let ppx = p.and(pants.as_ref()).and_then(|id| textures.pixel_source(id, dir, assets));
+                                    textures.composite(
+                                        &key,
+                                        &inputs,
+                                        move || {
+                                            let (s, p) = (spx.and_then(|x| x.get()), ppx.and_then(|x| x.get()));
+                                            composite_over(p.as_deref(), s.as_deref()).map(Composite::new)
+                                        },
+                                        &mut upload,
                                     )
-                                },
-                            )
+                                }
+                            })
                         }
                     } };
-                    if tex.is_none() {
+                    let tex = tex.and_then(|t| {
+                        waiting |= t.pending();
+                        t.index()
+                    });
+                    // (a mesh body part's clothing UVs come with its clothing mesh)
+                    if tex.is_none() || (mesh.is_none() && has_mesh) {
                         waiting = true;
                     }
-                    if let Some(tex) = tex {
+                    if let (Some(tex), true) = (tex, mesh.is_some() || !has_mesh) {
                         // A deformed skinned R15 body part (S15) wearing classic
                         // Shirt/Pants keeps its skinning deformation with the
                         // R15 clothing atlas UVs instead of reverting to the
@@ -1289,6 +1384,7 @@ impl Game {
                                     }
                                 };
                                 rustudio_render::skin::set_slot_tag(sp.r, tag, idx, corners);
+                                recipe.job((sp.r, tag), &cb, &format!("r15cloth|{name}|{sid}"), true, idx);
                                 Some(idx)
                             });
                         if let Some(mesh) = skinned_cloth.or(mesh) {
@@ -1352,6 +1448,7 @@ impl Game {
                 - scene::f32_of(self.doc.prop(sp.r, "LocalTransparencyModifier"))
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
+            let sd_decals = rustudio_core::bench::scope("sd_decals");
             for dec in &sp.decals {
                 if dec.base_surface && (variant_maps.is_some() || d.texture.is_some()) {
                     continue;
@@ -1435,6 +1532,8 @@ impl Game {
                                 renderer.skin_mesh(&device, &queue, have, &req)
                             };
                             rustudio_render::skin::set_slot_tag(sp.r, tag, idx, corners);
+                            let dkey = format!("{}|decal{}", skin_base.as_ref().map(|s| s.0.as_str()).unwrap_or(""), dec.face);
+                            recipe.job((sp.r, tag), &db, &dkey, false, idx);
                             idx
                         }
                         None => *clothing_meshes
@@ -1599,6 +1698,7 @@ impl Game {
                     cast_shadow: false,
                 });
             }
+            drop(sd_decals);
             // Layered clothing fitted onto this body part (wrap.rs).
             let is_target = self.doc.dom.get_by_ref(r).is_some_and(|i| {
                 i.children()
@@ -1606,6 +1706,7 @@ impl Game {
                     .any(|c| self.doc.class_of(*c).is_some_and(|k| k == "WrapTarget"))
             });
             if is_target {
+                let _sw = rustudio_core::bench::scope("sd_wrap");
                 let model = self
                     .doc
                     .dom
@@ -1615,7 +1716,7 @@ impl Game {
                 match rustudio_render::wrap::fitted(&self.doc, model) {
                     rustudio_render::wrap::Lookup::Ready(fit) => {
                         // Each garment skinned to the body parts (wrap.rs), drawn with its main part.
-                        for gm in fit.garments.iter().filter(|g| g.owner == r) {
+                        for (gi, gm) in fit.garments.iter().enumerate().filter(|(_, g)| g.owner == r) {
                             let Some(palette) = rustudio_render::wrap::garment_palette(&self.doc, gm) else { continue };
                             let corners = gm.base.positions.len();
                             let slot_key = gm.handle;
@@ -1628,6 +1729,14 @@ impl Game {
                                 renderer.skin_mesh(&device, &queue, have, &req)
                             };
                             rustudio_render::skin::set_slot(slot_key, mesh, corners);
+                            recipe.jobs.push(SkinJob {
+                                slot: (slot_key, 0),
+                                base: gm.base.clone(),
+                                key: gm.key.clone(),
+                                colors: false,
+                                garment: Some((fit.clone(), gi)),
+                                mesh,
+                            });
                             let (centre, extent) = (gm.base.center, gm.base.extent);
                             let Some(hsp) = scene.get(gm.handle) else {
                                 continue;
@@ -1790,6 +1899,13 @@ impl Game {
                 (sp.clothing.is_some() && d.texture.is_some()) as u32,
             ];
             waiting |= hsr_wait;
+            // (kept empty too: a part whose drawing follows a mover but has
+            // no skinned copy of its own, such as a body part a garment is
+            // fitted over and drawn by another, has nothing to pose again;
+            // without a record it was resolved again in full every frame its
+            // body moved: ~8 such parts a frame with a few dozen layered
+            // avatars about, 0.2–0.35 ms)
+            draw_cache.skin.insert(r, recipe);
             draw_cache.set(r, sp.xf, flags, waiting || !tex_wait.is_empty());
             let tex_only = !waiting && !tex_wait.is_empty();
             if tex_only {
@@ -1802,6 +1918,7 @@ impl Game {
             } else {
                 draw_cache.style.remove(&r);
             }
+            let _si = rustudio_core::bench::scope("sd_set_item");
             let mut all = Vec::with_capacity(1 + extra.len());
             all.push(d);
             all.extend(extra);
@@ -2207,6 +2324,10 @@ impl Game {
     /// The part (resolved to its top-level Model unless Alt is held) under a point.
 
     pub fn sync_view_draws(&mut self, ctx: &egui::Context) {
+        // (the last frame's commands are submitted before this one writes
+        // the buffers they read: egui's paint joined it already, unless
+        // nothing was painted)
+        rustudio_render::render_thread::wait();
         {
             let _s = rustudio_core::bench::scope("vp_sync_draws");
             self.sync_draws();
@@ -2560,6 +2681,9 @@ impl Game {
             // The same tone curve rule as the 3D view (lighting::tone_curve_on).
             let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE);
             r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, self.effects.drawn(), curve);
+            // The post chain over the scene and its effects, on to the
+            // render thread with the rest of the frame's commands.
+            r.finish_frame(rs);
             // 3D viewport adornments (Team Create collaborator camera gizmos, adorn.rs).
             r.draw_adorn(rs, &self.extra_adorn);
             // Highlights last, over the finished image (highlight.rs).
@@ -2648,7 +2772,7 @@ pub struct LightingState {
     lightgrid_inputs: Option<(Vec<u32>, Option<std::sync::Arc<Vec<u8>>>)>,
     lightgrid_lights: Vec<rustudio_render::render::LightRaw>,
     #[allow(clippy::type_complexity)]
-    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
+    lightgrid_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::GridBuild, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64, Vec<((String, u32), Vec<(Vec3, Vec3)>)>, bool)>>,
     /// The last full build's state (lightgrid::GridState): the next build
     /// redoes only what changed parts touch.
     lightgrid_state: Option<rustudio_render::lightgrid::GridState>,
@@ -2667,7 +2791,7 @@ pub struct LightingState {
     lightgrid_locals: Option<rustudio_render::lightgrid::LocalLights>,
     lightgrid_local_dirty: bool,
     #[allow(clippy::type_complexity)]
-    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::LocalLights, Vec<rustudio_render::lightgrid::LocalPatch>, f64)>>,
+    lightgrid_local_job: Option<std::sync::mpsc::Receiver<(rustudio_render::lightgrid::LocalLights, Option<rustudio_render::lightgrid_gpu::GridUpload>, f64)>>,
     /// Parts blocking local lights (lightocc.rs): the grid last asked for
     /// (first voxel, studs per voxel, document) and the one on the GPU,
     /// last rebuild, parts changed since, and the worker filling the next.
@@ -2873,16 +2997,14 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_local_job {
             match rx.try_recv() {
-                Ok((locals, patches, ms)) => {
+                Ok((locals, upload, ms)) => {
                     // (the worker's own time, in the bench as a call per job)
                     rustudio_core::bench::add("lightgrid_local_job", ms, 1);
                     // (no full build starts while this runs, so the grid it
                     // re-lit is still the one shown; if not, rebuild)
                     if st.lightgrid_shown == Some(locals.origin) {
-                        if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                            for p in &patches {
-                                renderer.set_localgrid_region(&rs.queue, p);
-                            }
+                        if let (Some(renderer), Some(up)) = (self.renderer.as_mut(), upload) {
+                            renderer.upload_lightgrid(up);
                         }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
@@ -2900,7 +3022,9 @@ impl Game {
         }
         if let Some(rx) = &st.lightgrid_job {
             match rustudio_core::sim_clock::job_recv(rx) {
-                Ok((build, ms, learnt, pending)) => {
+                Ok((build, upload, ms, learnt, pending)) => {
+                    // (the upload was made ready on the job's thread: taking
+                    // it here only queues copies for the next frame)
                     let _apply = rustudio_core::bench::scope("lt_grid_apply");
                     rustudio_core::bench::add("lightgrid_job", ms, 1);
                     // (hulls the job worked out; one still computing on the
@@ -2909,10 +3033,8 @@ impl Game {
                     if pending {
                         st.lightgrid_dirty = true;
                     }
-                    if build.incremental {
-                        rustudio_core::bench::add("lightgrid_job_incremental", 0.0, 1);
-                    }
-                    let rustudio_render::lightgrid::GridBuild { mut grid, patches, occ, locals, state, incremental, changed } = build;
+                    rustudio_core::bench::add(if build.incremental { "lightgrid_job_incremental" } else { "lightgrid_job_full" }, 0.0, 1);
+                    let rustudio_render::lightgrid::GridBuild { grid, occ, locals, state, .. } = build;
                     st.lightgrid_occ = Some(occ);
                     st.lightgrid_state = Some(state);
                     if let Ok(points) = std::env::var("RUSTUDIO_LIGHTGRID_DEBUG") {
@@ -2924,27 +3046,13 @@ impl Game {
                             eprintln!("LIGHTGRID camera={:?} origin={:?} pos={:?} sky={:?}", self.cam.pos, grid.origin, pos, grid.sky_at(v));
                         }
                     }
-                    if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                        if !incremental {
-                            renderer.set_lightgrid(&rs.queue, &grid.data);
-                        } else if let Some((lo, hi)) = changed {
-                            // (only the voxels this build changed: the rest
-                            // of the texture is the last build's already)
-                            renderer.set_lightgrid_region(&rs.queue, &grid.data, lo, hi);
-                        }
-                        if incremental {
-                            // (over the channel the last build left there:
-                            // the same grid, kept up by the local path since)
-                            for p in &patches {
-                                renderer.set_localgrid_region(&rs.queue, p);
-                            }
-                        } else {
-                            renderer.set_localgrid(&rs.queue, &grid.local);
-                        }
+                    if let (Some(renderer), Some(up)) = (self.renderer.as_mut(), upload) {
+                        renderer.upload_lightgrid(up);
                         st.lightgrid_shown = Some(grid.origin);
-                        // (the GPU has the channel; it's kept as `locals`)
-                        grid.local = Vec::new();
-                        st.fx.grid = Some(std::sync::Arc::new(grid));
+                        // (the last grid's bytes are let go on the drop thread)
+                        if let Some(old) = st.fx.grid.replace(std::sync::Arc::new(grid)) {
+                            egui_wgpu::prewarm::drop_later(old);
+                        }
                         st.lightgrid_local_dirty = !locals.matches_lights(&st.lightgrid_lights);
                         st.lightgrid_locals = Some(locals);
                     }
@@ -2970,6 +3078,10 @@ impl Game {
             st.lightgrid_sun = sun_key;
             st.lightgrid_dirty = true;
         }
+        // (the build takes the sun as the key holds it: a rebuild for parts
+        // alone then keeps the last build's sun channel instead of sweeping
+        // it again for a sun a hair away)
+        let sun = if shadows { (Vec3::from_array(sun_key.map(|v| v as f32)) / 512.0).normalize_or(sun) } else { sun };
         let key = (origin, self.doc.id);
         let moved = st.lightgrid_key != Some(key);
         let since = st.lightgrid_at.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32());
@@ -3050,7 +3162,7 @@ impl Game {
             let mut inputs: Vec<u32> = Vec::with_capacity(prims.len() * 18 + 8);
             inputs.extend(origin.map(|v| v as u32));
             inputs.push(u32::from(shadows));
-            inputs.extend(sun.to_array().map(f32::to_bits));
+            inputs.extend(sun_key.map(|v| v as u32));
             for (i, (p, boxes)) in prims.iter().enumerate() {
                 if unresolved.binary_search_by_key(&i, |u| u.0).is_ok() {
                     // (not known yet: never the same as a build that knew it)
@@ -3103,9 +3215,20 @@ impl Game {
                     None
                 }
             };
+            if kept.is_none() {
+                // (why a build starts from scratch: the grid moved on, or
+                // there is no last build; the job's own full builds less
+                // these changed terrain or GlobalShadows)
+                rustudio_core::bench::add(if st.lightgrid_shown.is_some_and(|o| o != origin) { "lightgrid_full_moved" } else { "lightgrid_full_first" }, 0.0, 1);
+            }
             let (tx, rx) = std::sync::mpsc::channel();
             let mut prims = prims;
+            // (the GPU-ready bytes are written on the job's thread too)
+            let device = self.render_state.as_ref().map(|rs| rs.device.clone());
             std::thread::spawn(move || {
+                // (no new GPU work once the process exits; render_thread::quiesce)
+                let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
+                let device = device;
                 let t0 = std::time::Instant::now();
                 // The hull boxes the gather didn't know, as it worked them out.
                 let mut pending = false;
@@ -3135,8 +3258,9 @@ impl Game {
                         prims[i].1 = Some(unit.iter().map(|(lo, hi)| (*lo * size, *hi * size)).collect());
                     }
                 }
-                let build = rustudio_render::lightgrid::build_grid(origin, &prims, terrain, shadows, sun, &local_lights, kept);
-                let _ = tx.send((build, t0.elapsed().as_secs_f64() * 1e3, learnt, pending));
+                let mut build = rustudio_render::lightgrid::build_grid(origin, &prims, terrain, shadows, sun, &local_lights, kept);
+                let upload = device.map(|d| rustudio_render::lightgrid_gpu::GridUpload::of_build(&d, &mut build));
+                let _ = tx.send((build, upload, t0.elapsed().as_secs_f64() * 1e3, learnt, pending));
             });
             st.lightgrid_job = Some(rx);
             st.lightgrid_key = Some(key);
@@ -3155,9 +3279,7 @@ impl Game {
                     match locals.update(&occ, &st.lightgrid_lights, mech::LIGHTGRID_LOCAL_PATCH_MAX) {
                         Ok(patches) => {
                             if let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                                for p in &patches {
-                                    renderer.set_localgrid_region(&rs.queue, p);
-                                }
+                                renderer.upload_lightgrid(rustudio_render::lightgrid_gpu::GridUpload::of_patches(&rs.device, &patches));
                             }
                             st.lightgrid_local_dirty = false;
                         }
@@ -3166,11 +3288,15 @@ impl Game {
                             // lights' fields), handed back with its patches.
                             let lights = st.lightgrid_lights.clone();
                             let mut locals = st.lightgrid_locals.take().expect("locals");
+                            let device = self.render_state.as_ref().map(|rs| rs.device.clone());
                             let (tx, rx) = std::sync::mpsc::channel();
                             std::thread::spawn(move || {
+                                let Some(_gpu) = rustudio_render::render_thread::gpu_work() else { return };
+                                let device = device;
                                 let t0 = std::time::Instant::now();
                                 let patches = locals.update(&occ, &lights, usize::MAX).unwrap_or_default();
-                                let _ = tx.send((locals, patches, t0.elapsed().as_secs_f64() * 1e3));
+                                let upload = device.map(|d| rustudio_render::lightgrid_gpu::GridUpload::of_patches(&d, &patches));
+                                let _ = tx.send((locals, upload, t0.elapsed().as_secs_f64() * 1e3));
                             });
                             st.lightgrid_local_job = Some(rx);
                             st.lightgrid_local_dirty = false;
@@ -3432,6 +3558,9 @@ pub struct DrawCache {
     pub xf: std::collections::HashMap<Ref, Xform>,
     /// Parts with a mesh or texture still loading.
     pub waiting: std::collections::HashSet<Ref>,
+    /// Parts to resolve that the last frame's budget (`DRAW_SYNC_BUDGET_MS`)
+    /// left for the next one, oldest first.
+    deferred: Vec<Ref>,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
     flags: std::collections::HashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
@@ -3440,7 +3569,109 @@ pub struct DrawCache {
     style: std::collections::HashMap<Ref, ([f32; 3], bool)>,
     /// Waiting parts held up only by these textures.
     wait_tex: std::collections::HashMap<Ref, Vec<String>>,
+    /// How each skinned part's skinned copies were made: what a re-pose
+    /// (`SceneChanges::reposed`) does again.
+    skin: std::collections::HashMap<Ref, SkinRecipe>,
     totals: [usize; 4],
+}
+
+/// A part's skinned copies (its mesh, its R15 clothing mesh, its skinned
+/// decals, the garments fitted over it) as last drawn.
+#[derive(Default)]
+struct SkinRecipe {
+    /// The part's skinned mesh base: its pose skins every job but the garments.
+    base: Option<std::sync::Arc<rustudio_render::skin::Base>>,
+    jobs: Vec<SkinJob>,
+}
+
+struct SkinJob {
+    /// The skin slot (skin.rs `slot_of_tag`): the part (a garment: its
+    /// Handle) and the tag.
+    slot: (Ref, u32),
+    base: std::sync::Arc<rustudio_render::skin::Base>,
+    /// The GPU skinning source's key.
+    key: String,
+    /// The base's vertex colours go up with it (CPU skinning).
+    colors: bool,
+    /// A fitted garment, posed by the body parts it is skinned to (wrap.rs);
+    /// else the part's pose.
+    garment: Option<(std::sync::Arc<rustudio_render::wrap::Fitted>, usize)>,
+    /// The mesh the part's draws use.
+    mesh: u32,
+}
+
+impl SkinRecipe {
+    fn job(&mut self, slot: (Ref, u32), base: &std::sync::Arc<rustudio_render::skin::Base>, key: &str, colors: bool, mesh: u32) {
+        self.jobs.push(SkinJob { slot, base: base.clone(), key: key.to_string(), colors, garment: None, mesh });
+    }
+}
+
+/// Poses a part's skinned copies again (`recipe`, as its last resolve made
+/// them) in the mesh slots its draws use. False when the part has to be
+/// resolved again instead: no record, its pose appeared or went, a garment
+/// lost its fitting, or a copy had to move to another slot.
+fn repose(
+    doc: &rustudio_core::doc::Document,
+    r: Ref,
+    recipe: Option<&SkinRecipe>,
+    renderer: &mut rustudio_render::render::Renderer,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+) -> bool {
+    use rustudio_render::skin;
+    let Some(recipe) = recipe else { return false };
+    // (a device without compute skinning draws the mesh skinned on the CPU
+    // and its other copies as `sync_draws_of` picks: resolved again there)
+    if !skin::cpu_skinning() && !renderer.can_skin_gpu() {
+        return false;
+    }
+    let pose = recipe.base.as_ref().and_then(|b| skin::pose(doc, r, b));
+    // (drawn at rest, or skinned, last time: the other now is a new draw)
+    let skinned_main = recipe.jobs.iter().any(|j| j.slot == (r, 0) && j.garment.is_none());
+    if recipe.base.is_some() && pose.is_some() != skinned_main {
+        return false;
+    }
+    for job in &recipe.jobs {
+        let garment;
+        let (palette, scale, origin) = match &job.garment {
+            Some((fit, i)) => {
+                let Some(p) = fit.garments.get(*i).and_then(|g| rustudio_render::wrap::garment_palette(doc, g)) else {
+                    return false;
+                };
+                garment = p;
+                (garment.as_slice(), Vec3::ONE, Vec3::ZERO)
+            }
+            None => match &pose {
+                Some((p, s, o)) => (p.as_slice(), *s, *o),
+                None => return false,
+            },
+        };
+        let (part, tag) = job.slot;
+        let corners = job.base.positions.len();
+        let have = skin::slot_of_tag(part, tag, corners);
+        if have != Some(job.mesh) {
+            return false;
+        }
+        // (the slots whose resolve records the pose it skinned with: the
+        // mesh and its R15 clothing, GPU skinned)
+        let recorded = !skin::cpu_skinning() && job.garment.is_none() && (tag == 0 || tag == skin::R15_CLOTHING_TAG);
+        if recorded && skin::same_pose(part, tag, &job.base, palette, scale, origin) {
+            continue;
+        }
+        let idx = if skin::cpu_skinning() {
+            let (p, n) = skin::deform(&job.base, palette, scale, origin);
+            let colors: &[glam::Vec4] = if job.colors { &job.base.colors } else { &[] };
+            renderer.set_mesh(device, queue, have, &p, &n, &job.base.uvs, colors)
+        } else {
+            let req = rustudio_render::skin_gpu::Request { key: &job.key, base: &job.base, palette, scale, origin };
+            renderer.skin_mesh(device, queue, have, &req)
+        };
+        skin::set_slot_tag(part, tag, idx, corners);
+        if idx != job.mesh {
+            return false;
+        }
+    }
+    true
 }
 
 impl DrawCache {
@@ -3471,6 +3702,7 @@ impl DrawCache {
         self.waiting.remove(&r);
         self.style.remove(&r);
         self.wait_tex.remove(&r);
+        self.skin.remove(&r);
     }
 
     pub fn totals(&self) -> [usize; 4] {
