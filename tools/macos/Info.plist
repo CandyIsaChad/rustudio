@@ -29,7 +29,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>MIT OR Apache-2.0. Not affiliated with Roblox Corporation.</string>
+	<string>GPL-3.0-only. Not affiliated with Roblox Corporation.</string>
 	<!-- Places and models open in rustudio from Finder ("Open With"); an
 	     installed Roblox Studio stays the default (Alternate rank). -->
 	<key>CFBundleDocumentTypes</key>

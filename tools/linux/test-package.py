@@ -4,7 +4,7 @@ root=pathlib.Path(temporary.name)
 home=root/'clean home'; home.mkdir(); bundle=root/'bundle'; bundle.mkdir()
 with tarfile.open(sys.argv[1]) as t: t.extractall(bundle)  # Trusted archive produced by package.sh (Python 3.10 compatible).
 bundle=bundle/'rustudio-linux-x86_64'
-assert (bundle/'LICENSE-MIT').is_file() and (bundle/'LICENSE-APACHE').is_file()
+assert (bundle/'LICENSE').is_file()
 env=dict(os.environ,HOME=str(home),PATH='/usr/bin:/bin',XDG_DATA_HOME=str(home/'.local/share'),XDG_CONFIG_HOME=str(home/'.config'),XDG_CACHE_HOME=str(home/'.cache'))
 def install(*args): subprocess.run(['sh',str(bundle/'install.sh'),*args],env=env,cwd='/tmp',check=True)
 install()

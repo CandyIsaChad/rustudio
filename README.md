@@ -12,6 +12,8 @@
 Roblox places, press Play and run them with real Luau, physics, characters
 and GUIs, without Wine.
 
+> **Official repository:** [github.com/rustudio-org/rustudio](https://github.com/rustudio-org/rustudio) is the only official source and release page for rustudio. Forks and redistributed builds must comply with the [GPL-3.0 license](LICENSE), preserve copyright attribution, and state any modifications.
+
 ![Editing a place in rustudio](docs/images/editor.png)
 
 ![Playing a test place in rustudio](docs/images/play-mode.png)
@@ -147,5 +149,9 @@ first launch.
 
 ## License
 
-MIT OR Apache-2.0, at your option. Vendored crates in `vendor/` keep their
-own licences.
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
+Forks and derivative works must remain under GPL-3.0, preserve copyright and
+license notices, and clearly state any changes made.
+
+Prior versions before this license change remain available under their original
+`MIT OR Apache-2.0` terms. Vendored crates in `vendor/` keep their own licences.

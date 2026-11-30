@@ -80,7 +80,7 @@ trap {
 }
 $Prefix = [IO.Path]::GetFullPath($Prefix)
 $shortcutPath = Join-Path $ProgramsDirectory 'rustudio.lnk'
-$files = @('rustudio.exe', 'api-dump.json', 'LICENSE-MIT', 'LICENSE-APACHE', 'README.md', 'install.ps1', 'uninstall.cmd')
+$files = @('rustudio.exe', 'api-dump.json', 'LICENSE', 'README.md', 'install.ps1', 'uninstall.cmd')
 $exe = Join-Path $Prefix 'rustudio.exe'
 # Fail before copying if the installed executable is still running.
 if (Test-Path $exe) {
@@ -94,7 +94,7 @@ if ($Uninstall) {
             Remove-Item -LiteralPath $shortcutPath
         }
     }
-    foreach ($file in $files) {
+    foreach ($file in $files + @('LICENSE-MIT', 'LICENSE-APACHE')) {
         $path = Join-Path $Prefix $file
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
     }
