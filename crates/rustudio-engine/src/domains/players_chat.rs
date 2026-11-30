@@ -1592,6 +1592,56 @@ mod tests {
         assert_eq!(res, "ok");
     }
 
+    /// A player's message comes with the default PrefixText the Roblox
+    /// client gives it: the sender's DisplayName and a colon in its name
+    /// colour as rich text, the colour its Name hashes to (Roblox's classic
+    /// palette) or, on a team, the team's colour. ExpChat draws it as it is.
+    #[test]
+    fn message_prefix_is_the_sender_name_in_its_colour() {
+        let mut doc = Document::new_place();
+        doc.ensure_services();
+        let root = doc.dom.root_ref();
+        let players = doc.find_child(root, "Players").unwrap();
+        let teams = doc.find_child(root, "Teams").unwrap();
+        let red = doc.dom.insert(
+            teams,
+            rbx_dom_weak::InstanceBuilder::new("Team")
+                .with_name("Red")
+                .with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let player = |name: &str, display: &str, id: i64| {
+            rbx_dom_weak::InstanceBuilder::new("Player")
+                .with_name(name)
+                .with_property("DisplayName", display.to_string())
+                .with_property("UserId", Variant::Int64(id))
+        };
+        doc.dom.insert(players, player("Builderman", "Builder", 156));
+        doc.dom.insert(
+            players,
+            player("Teamed", "OnRed", 157).with_property("Team", Variant::Ref(red)).with_property("TeamColor", Variant::BrickColor(rbx_dom_weak::types::BrickColor::ReallyRed)),
+        );
+        let rt = Runtime::new().expect("runtime");
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().expect("globals");
+        step(&rt.lua, 1.0 / 60.0).expect("step");
+        let res: String = rt
+            .lua
+            .load(
+                r#"
+                local T = game:GetService("TextChatService")
+                local general = T:FindFirstChild("TextChannels"):FindFirstChild("RBXGeneral")
+                local got = {}
+                T.MessageReceived:Connect(function(m) table.insert(got, m.PrefixText) end)
+                __rs_pc_client_receive(general, 156, "text", "hi", "hi", "", "m1")
+                __rs_pc_client_receive(general, 157, "text", "hi", "hi", "", "m2")
+                return table.concat(got, "|")
+                "#,
+            )
+            .eval()
+            .expect("messages");
+        assert_eq!(res, r##"<font color="#6b327c">Builder:</font>|<font color="#ff0000">OnRed:</font>"##);
+    }
+
     #[test]
     fn player_team_and_team_color_sync() {
         let mut doc = Document::new_place();

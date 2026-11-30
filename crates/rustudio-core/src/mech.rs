@@ -368,6 +368,8 @@ pub const PENDING_MAX: usize = 4096; // ...or as soon as this many are waiting
 pub const DYNAMIC_SETTLE_S: f32 = 5.0; // a per-frame part this long without changes rejoins the static batches
 pub const STATIC_REBUILD_MIN_S: f32 = 3.0; // static rebuilds (a full re-sort + upload) at most this often
 pub const DEPTH_BIAS_STEP: f32 = 4e-7; // per-part relative depth nudge (16 steps) against coplanar flicker
+pub const DRAW_SYNC_BUDGET_MS: f32 = 4.0; // the viewport resolves changed parts' draws (meshes, textures, clothing, decals, uploads) for at most this long a frame; the rest wait for the next (estimated; a whole new scene is resolved at once)
+pub const ANIM_LOAD_BUDGET_MS: f64 = 4.0; // an Animator step loads (parses) new clips until this much is spent; tracks of the rest load next step, Length 0 meanwhile, as Roblox's clips load asynchronously (estimated)
 pub const PHYSICS_SERIAL_MAX_AWAKE: usize = 512; // awake bodies up to which a world step runs on the stepping thread instead of rapier's rayon pool (fan-out costs more than it saves on small active sets). the NPC test place, 205 awake NPC bodies, release, load ~19: 2.5 ms of physics per frame on one thread against 4.6-7.7 ms on the pool
 pub const MAX_PHYSICS_STEPS: usize = 12;
 pub const THROTTLED_MAX_PHYSICS_STEPS: usize = 4;
@@ -1131,6 +1133,11 @@ pub const GRASS_NEAR_SAMPLE_POINTS: [[f32; 2]; 32] = [
 /// a row is docked back into the main window (app.rs panel_windows).
 pub const PANEL_WINDOW_MAX_FAILS: u32 = 30;
 
+// Asset work off the render path (crates/rustudio-core/src/asset_work.rs, assets.rs MeshCache).
+pub const ASSET_WORK_THREADS: usize = 4; // most asset worker threads (half the cores, at least one; estimated)
+pub const MESH_UPLOAD_BUDGET_BYTES: usize = 8 << 20; // parsed mesh bytes uploaded per frame before the rest wait a frame (estimated: an R15 body part is ~0.1 MB; Roblox's render thread allows 128 MiB / 500 ms per call, DFInt::RenderMeshBulkUpload*, but there it doesn't stall the frame's gameplay)
+pub const MESH_UPLOAD_BUDGET_MS: f32 = 3.0; // mesh upload time per frame before the rest wait a frame (estimated; textures keep their 6 ms, Roblox's FInt::RenderTextureProcessingBudgetMilliseconds is 4)
+pub const GPU_WORKER_EXIT_WAIT_S: f32 = 2.0; // most time an exit waits for worker threads still using the GPU device (light grid, pipelines, GUI mips) before going on anyway (estimated: a full light-grid build is ~0.1–0.5 s)
 pub const APP_THROTTLE_FPS: f32 = 30.0; // frame rate while RunService:setThrottleFramerateEnabled(true) (a CoreScript page out of focus) (estimated: the RobloxPlayer 0.747 binary names an "Is30FpsThrottleEnabled" setting)
 
 // --------------------------------------------------- physical properties

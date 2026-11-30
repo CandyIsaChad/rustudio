@@ -61,6 +61,10 @@ pub struct ScenePart {
     /// Children / siblings whose changes alter this part's look (meshes,
     /// decals, clothing).
     pub deps: Vec<Ref>,
+    /// The deps whose CFrame changes this part's drawing (Bones skinning
+    /// it, body parts its fitted garments are skinned to); a move of any
+    /// other dep leaves it alone.
+    pub motion_deps: Vec<Ref>,
     /// A MeshPart with Bones / FaceControls (deps from skin.rs): redone
     /// when the rig changes.
     pub skinned: bool,
@@ -394,7 +398,24 @@ pub struct SceneChanges {
     /// Color, Reflectance, CastShadow …): re-read here, and their draws
     /// patched in place by the viewport rather than rebuilt.
     pub restyled: Vec<Ref>,
+    /// Parts whose drawing follows something that moved (the Bones or
+    /// jointed body parts their mesh is skinned to, the body parts their
+    /// fitted garments are skinned to, their FaceControls): only their
+    /// skinned copies are posed again, by the viewport.
+    pub reposed: Vec<Ref>,
     pub removed: Vec<Ref>,
+}
+
+/// A property whose change only moves what is skinned to the instance
+/// (`ScenePart::motion_deps`): a CFrame, a Bone's or Attachment's frame,
+/// or a FaceControls pose.
+fn pose_prop(doc: &Document, r: Ref, name: &str) -> bool {
+    name == "CFrame"
+        || doc.class_any(r).is_some_and(|c| match c.as_str() {
+            "Bone" | "Attachment" => matches!(name, "Transform" | "Position" | "Orientation" | "Axis" | "SecondaryAxis"),
+            "FaceControls" => true,
+            _ => false,
+        })
 }
 
 /// Part properties that only change a part's colour, opacity, reflectance
@@ -404,6 +425,29 @@ fn style_prop(name: &str) -> bool {
     matches!(
         name,
         "Transparency" | "LocalTransparencyModifier" | "Color" | "Color3uint8" | "BrickColor" | "Reflectance" | "CastShadow"
+    )
+}
+
+/// Properties that never change how a part looks (physics and replication
+/// state the server streams for moving assemblies): a mark of one re-reads
+/// nothing. With many moving characters NetworkIsSleeping, Velocity,
+/// numExpectedDirectChildren and CanCollide marks were ~2% of the parts
+/// re-read per frame (a count of re-read reasons).
+fn inert_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "NetworkIsSleeping"
+            | "Velocity"
+            | "RotVelocity"
+            | "AssemblyLinearVelocity"
+            | "AssemblyAngularVelocity"
+            | "numExpectedDirectChildren"
+            | "CanCollide"
+            | "CanTouch"
+            | "CanQuery"
+            | "Massless"
+            | "CollisionGroup"
+            | "CollisionGroupId"
     )
 }
 
@@ -431,6 +475,10 @@ pub struct Scene {
     is_part: HashMap<Ustr, bool>,
     /// Instance → parts whose look depends on it.
     owners: HashMap<Ref, Vec<Ref>>,
+    /// Instance → parts whose drawing also follows its CFrame (a subset
+    /// of `owners`, `ScenePart::motion_deps`): only these are re-read when
+    /// it moves.
+    motion_owners: HashMap<Ref, Vec<Ref>>,
     changes: SceneChanges,
     /// The voxel terrain needs re-meshing.
     pub terrain_dirty: bool,
@@ -599,6 +647,7 @@ impl Scene {
         self.index.clear();
         self.bounds.clear();
         self.owners.clear();
+        self.motion_owners.clear();
         self.changes = SceneChanges {
             full: true,
             ..Default::default()
@@ -619,10 +668,12 @@ impl Scene {
     }
 
     fn insert(&mut self, p: ScenePart) {
-        for d in &p.deps {
-            let o = self.owners.entry(*d).or_default();
-            if !o.contains(&p.r) {
-                o.push(p.r);
+        for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
+            for d in deps {
+                let o = owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
             }
         }
         let b = bound_of(&p);
@@ -667,11 +718,21 @@ impl Scene {
         let mut restyled: std::collections::HashSet<Ref> = Default::default();
         // Parts whose SurfaceAppearance Color changed: only the tint is re-read.
         let mut retinted: std::collections::HashSet<Ref> = Default::default();
+        // Parts skinned to (or wearing garments fitted over) something that
+        // moved: only their skinned copies are posed again (`reposed`).
+        let mut reposed: std::collections::HashSet<Ref> = Default::default();
         let cframe = rbx_dom_weak::ustr("CFrame");
         // A Bone / joint / FaceControls added, removed, renamed or re-pointed
         // in a rigged model: skinned parts look their Bones up again and are
         // redrawn (`rigged`: models found rigged or not, this call).
         let mut rig = false;
+        // Models whose joints' C0 / C1 changed: their skinned parts' rest
+        // poses (skin.rs `assembly_rest_poses`) are worked out again and
+        // they are posed again, not re-read.
+        let mut rig_posed: std::collections::HashSet<Ref> = Default::default();
+        // Re-reads by cause (bench): the part's own property, an instance
+        // it depends on, an added / removed subtree, a new rig.
+        let mut why = [0u64; 4];
         let mut rigged = RiggedModels::default();
         let marks_scope = rustudio_core::bench::scope("ss_marks");
         for m in marks {
@@ -693,9 +754,16 @@ impl Scene {
                     if matches!(name.as_str(), "Name" | "Part0" | "Part1" | "Enabled" | "C0" | "C1" | "Attachment0" | "Attachment1")
                         && doc.class_of(r).is_some_and(|c| crate::skin::rig_class(&c))
                     {
-                        if !rig {
+                        if matches!(name.as_str(), "C0" | "C1") {
+                            if let Some(model) = doc.dom.get_by_ref(r).and_then(|j| doc.dom.get_by_ref(j.parent())).map(|p| p.parent()) {
+                                rig_posed.insert(model);
+                            }
+                        } else if !rig {
                             rig = self.rig_relevant(doc, r, &mut rigged);
                         }
+                    }
+                    if inert_prop(name.as_str()) {
+                        continue;
                     }
                     if self.index.contains_key(&r) {
                         if name == cframe {
@@ -703,18 +771,35 @@ impl Scene {
                         } else if style_prop(name.as_str()) {
                             restyled.insert(r);
                         } else {
+                            why[0] += 1;
                             full.insert(r);
                         }
                     } else if doc.class_of(r).is_some_and(|c| self.is_part_class(c)) {
+                        why[0] += 1;
                         full.insert(r);
                     }
-                    if let Some(o) = self.owners.get(&r) {
+                    // A move redraws only the parts that follow it (skinned
+                    // to its Bones, garments fitted over it): an R15 body
+                    // part's atlas colours come from its siblings, but not
+                    // their CFrames (every clothed R15 body part was
+                    // re-read whenever a sibling moved). And those that
+                    // follow it are posed again rather than re-read: their
+                    // skinned copies are all a move changes (every skinned
+                    // R15 body part was re-read, textures, clothing and
+                    // garments, each time a sibling moved).
+                    let posed = pose_prop(doc, r, name.as_str());
+                    let motion = posed.then(|| self.motion_owners.get(&r)).flatten();
+                    if let Some(o) = motion {
+                        reposed.extend(o.iter().copied());
+                    }
+                    if let Some(o) = self.owners.get(&r).filter(|_| name != cframe) {
                         // A SurfaceAppearance's Color is instance data in Studio
                         // (a per-frame tint re-reads no textures or meshes).
                         if name.as_str() == "Color" && doc.class_of(r).is_some_and(|c| c == "SurfaceAppearance") {
                             retinted.extend(o.iter().copied());
                         } else {
-                            full.extend(o.iter().copied());
+                            why[1] += o.len() as u64;
+                            full.extend(o.iter().copied().filter(|p| !motion.is_some_and(|m| m.contains(p))));
                         }
                     }
                 }
@@ -726,9 +811,11 @@ impl Scene {
                         if self.index.contains_key(&d)
                             || doc.class_of(d).is_some_and(|c| self.is_part_class(c))
                         {
+                            why[2] += 1;
                             full.insert(d);
                         }
                         if let Some(o) = self.owners.get(&d) {
+                            why[2] += o.len() as u64;
                             full.extend(o.iter().copied());
                         }
                     }
@@ -758,16 +845,27 @@ impl Scene {
             }
         }
         drop(marks_scope);
-        if rig {
+        if rig || !rig_posed.is_empty() {
             crate::skin::rig_changed();
             for p in &self.parts {
-                if p.skinned {
+                if !p.skinned {
+                    continue;
+                }
+                if rig {
+                    why[3] += 1;
                     full.insert(p.r);
+                } else if doc.dom.get_by_ref(p.r).is_some_and(|i| rig_posed.contains(&i.parent())) {
+                    reposed.insert(p.r);
                 }
             }
         }
         let _draws_scope = rustudio_core::bench::scope("ss_part_draw");
         rustudio_core::bench::add("ss_full_count", 0.0, full.len() as u64);
+        for (name, n) in ["count: ss_reread_own", "count: ss_reread_dep", "count: ss_reread_tree", "count: ss_reread_rig"].into_iter().zip(why) {
+            if n > 0 {
+                rustudio_core::bench::add(name, n as f64, 1);
+            }
+        }
         for r in full.iter().copied() {
             let layer = doc
                 .dom
@@ -840,6 +938,11 @@ impl Scene {
             self.bounds[i] = bound_of(p);
             self.changes.moved.push(r);
         }
+        for r in reposed {
+            if !full.contains(&r) && self.index.contains_key(&r) {
+                self.changes.reposed.push(r);
+            }
+        }
     }
 
     /// Whether a change to rig-class instance `x` can change any skinned
@@ -908,7 +1011,9 @@ impl Scene {
     }
 
     /// Recomputes a MeshPart's skinning dependencies after its skinned mesh
-    /// base has been parsed (so BasePart / Bone deps are registered in `owners`).
+    /// base has been parsed (so BasePart / Bone deps are registered in
+    /// `owners`, and in `motion_owners`: they move its drawing, as
+    /// `motion_deps` built with the part).
     pub fn refresh_skin_deps(&mut self, doc: &Document, r: Ref) {
         let Some(&i) = self.index.get(&r) else { return };
         let mesh_id = self.parts[i].mesh_asset.as_ref().map(|a| a.id.as_str());
@@ -919,12 +1024,14 @@ impl Scene {
         let p = &mut self.parts[i];
         p.skinned = true;
         for d in skin_deps {
-            if !p.deps.contains(&d) {
-                p.deps.push(d);
-            }
-            let o = self.owners.entry(d).or_default();
-            if !o.contains(&r) {
-                o.push(r);
+            for (deps, owners) in [(&mut p.deps, &mut self.owners), (&mut p.motion_deps, &mut self.motion_owners)] {
+                if !deps.contains(&d) {
+                    deps.push(d);
+                }
+                let o = owners.entry(d).or_default();
+                if !o.contains(&r) {
+                    o.push(r);
+                }
             }
         }
     }
@@ -1426,8 +1533,25 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     } else {
         0
     };
-    let skin_deps = (class == "MeshPart")
-        .then(|| crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str())));
+    // Instances whose CFrame moves this part's drawing: the Bones skinning
+    // it (skin.rs) and, for the body part that draws a fitted garment, the
+    // other body parts (the garment is skinned to them, wrap.rs).
+    let mut motion_deps = if class == "MeshPart" {
+        crate::skin::deps_of(doc, r, mesh_asset.as_ref().map(|a| a.id.as_str()))
+    } else {
+        Vec::new()
+    };
+    let skinned = !motion_deps.is_empty();
+    if class == "MeshPart" && crate::wrap::draws_garment(doc, inst.parent(), r) {
+        if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
+            for c in m.children() {
+                if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
+                    motion_deps.push(*c);
+                }
+            }
+        }
+    }
+    deps.extend(motion_deps.iter().copied());
     Some(ScenePart {
         layer: None,
         r,
@@ -1446,25 +1570,9 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         decal_size: if head_mesh || legacy_shape { draw_size } else { size },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
-        skinned: skin_deps.as_ref().is_some_and(|d| !d.is_empty()),
-        deps: if class == "MeshPart" {
-            let mut deps = deps;
-            deps.extend(skin_deps.unwrap_or_default());
-            // The body part that draws a fitted garment redraws when the
-            // other body parts move (the garment is skinned to them, wrap.rs).
-            if crate::wrap::draws_garment(doc, inst.parent(), r) {
-                if let Some(m) = doc.dom.get_by_ref(inst.parent()) {
-                    for c in m.children() {
-                        if *c != r && doc.dom.get_by_ref(*c).is_some_and(|i| i.children().iter().any(|k| doc.class_of(*k).is_some_and(|x| x == "WrapTarget"))) {
-                            deps.push(*c);
-                        }
-                    }
-                }
-            }
-            deps
-        } else {
-            deps
-        },
+        skinned,
+        deps,
+        motion_deps,
         draw_offset,
         draw_rot,
         light,
@@ -1758,6 +1866,101 @@ mod tests {
         assert_eq!(scene.parts.len(), 1);
         assert_eq!(scene.parts[0].r, part);
         assert_eq!(scene.parts[0].layer, Some(live));
+    }
+
+    /// An R15 body part's clothing atlas takes its cell colours from its
+    /// siblings, not their CFrames: a moving sibling is a transform write
+    /// (`moved`), its Color redraws the atlas, physics state nothing.
+    #[test]
+    fn a_moving_body_part_leaves_its_siblings_alone() {
+        use rbx_dom_weak::types::{CFrame, Color3uint8, Matrix3, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        doc.insert(model, InstanceBuilder::new("Humanoid"));
+        doc.insert(model, InstanceBuilder::new("Shirt").with_property("ShirtTemplate", Variant::String("rbxassetid://1".into())));
+        let part = |name: &str, mesh: &str, y: f32| {
+            InstanceBuilder::new("MeshPart")
+                .with_name(name)
+                .with_property("MeshId", Variant::String(mesh.into()))
+                .with_property("CFrame", at(y))
+        };
+        let upper = doc.insert(model, part("UpperTorso", "rbxassetid://2", 4.0));
+        let lower = doc.insert(model, part("LowerTorso", "rbxassetid://3", 3.0));
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        assert!(scene.get(upper).is_some_and(|p| p.deps.contains(&lower) && !p.motion_deps.contains(&lower)));
+
+        doc.set_prop_live(lower, rbx_dom_weak::ustr("CFrame"), at(2.0));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert_eq!(c.moved, vec![lower]);
+        assert!(c.changed.is_empty() && c.restyled.is_empty(), "a move re-read {:?} {:?}", c.changed, c.restyled);
+
+        doc.set_prop_live(lower, rbx_dom_weak::ustr("Color"), Variant::Color3uint8(Color3uint8::new(10, 20, 30)));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert_eq!(c.restyled, vec![lower]);
+        assert_eq!(c.changed, vec![upper]);
+
+        doc.set_prop_live(lower, rbx_dom_weak::ustr("NetworkIsSleeping"), Variant::Bool(true));
+        doc.set_prop_live(lower, rbx_dom_weak::ustr("AssemblyLinearVelocity"), Variant::Vector3(Vector3::new(1.0, 0.0, 0.0)));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.changed.is_empty() && c.moved.is_empty() && c.restyled.is_empty() && c.removed.is_empty());
+    }
+
+    #[test]
+    fn what_a_mesh_is_skinned_to_moving_reposes_it() {
+        use rbx_dom_weak::types::{CFrame, Matrix3, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let at = |y: f32| Variant::CFrame(CFrame::new(Vector3::new(0.0, y, 0.0), Matrix3::identity()));
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Avatar"));
+        let head = doc.insert(
+            model,
+            InstanceBuilder::new("MeshPart")
+                .with_name("Head")
+                .with_property("MeshId", Variant::String("rbxassetid://4".into()))
+                .with_property("CFrame", at(5.0)),
+        );
+        let torso = doc.insert(model, InstanceBuilder::new("Part").with_name("Torso").with_property("CFrame", at(3.0)));
+        let bone = doc.insert(head, InstanceBuilder::new("Bone").with_name("Jaw").with_property("CFrame", at(0.0)));
+        let neck = doc.insert(
+            head,
+            InstanceBuilder::new("Motor6D")
+                .with_name("Neck")
+                .with_property("Part0", Variant::Ref(torso))
+                .with_property("Part1", Variant::Ref(head)),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+        assert!(scene.get(head).is_some_and(|p| p.skinned && p.motion_deps.contains(&bone)));
+
+        // The Bone animating or moving: the mesh is posed again, not re-read.
+        for (name, v) in [("Transform", at(0.1)), ("CFrame", at(0.2))] {
+            doc.set_prop_live(bone, rbx_dom_weak::ustr(name), v);
+            scene.sync(&mut doc);
+            let c = scene.take_changes();
+            assert_eq!(c.reposed, vec![head], "{name}");
+            assert!(c.changed.is_empty() && c.restyled.is_empty(), "{name} re-read {:?}", c.changed);
+        }
+
+        // A joint's C0 moves the rest pose of its model's skinned parts:
+        // posed again too. Re-pointing it is a new rig: re-read.
+        doc.set_prop_live(neck, rbx_dom_weak::ustr("C0"), at(1.0));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert_eq!(c.reposed, vec![head]);
+        assert!(c.changed.is_empty());
+        doc.set_prop_live(neck, rbx_dom_weak::ustr("Part0"), Variant::Ref(Ref::none()));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert_eq!(c.changed, vec![head]);
+        assert!(c.reposed.is_empty());
     }
 
     /// A weld of a map breaking (removed, disabled) is no rig change for

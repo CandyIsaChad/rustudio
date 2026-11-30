@@ -988,6 +988,41 @@
    "estimated": true
   },
   {
+   "name": "draw sync budget",
+   "group": "performance",
+   "value": 4,
+   "unit": "ms per frame",
+   "estimated": true
+  },
+  {
+   "name": "animation clip load budget",
+   "group": "performance",
+   "value": 4,
+   "unit": "ms per Animator step",
+   "estimated": true
+  },
+  {
+   "name": "asset worker threads",
+   "group": "performance",
+   "value": 4,
+   "unit": "threads at most (half the cores, at least one)",
+   "estimated": true
+  },
+  {
+   "name": "mesh upload budget",
+   "group": "performance",
+   "value": [8388608, 3],
+   "unit": "bytes, ms per frame",
+   "estimated": true
+  },
+  {
+   "name": "GPU worker exit wait",
+   "group": "performance",
+   "value": 2,
+   "unit": "s",
+   "estimated": true
+  },
+  {
    "name": "script frame budget",
    "group": "scripts",
    "value": 6,

@@ -1356,6 +1356,19 @@ fn bad_assign(prop: &str, expected: &str, got: &Value) -> mlua::Error {
     ))
 }
 
+/// A Lua string as text for a property, attribute, name or string
+/// argument. Roblox takes any bytes there (a script's `string.sub` can cut a
+/// name mid-character); rustudio's properties hold UTF-8, so the bytes that
+/// aren't are left out (estimate: what is read back never grows past what
+/// was set, so a shorten-until-it-fits loop still ends).
+pub fn lua_text(s: &mlua::String) -> String {
+    let b = s.as_bytes();
+    match std::str::from_utf8(&b) {
+        Ok(t) => t.to_owned(),
+        Err(_) => b.utf8_chunks().map(|c| c.valid()).collect(),
+    }
+}
+
 /// Studio packs Color3uint8 using a truncating signed conversion, then keeps
 /// the low byte. Values outside the signed conversion range produce zero.
 fn pack_color3uint8(c: Color3) -> Color3uint8 {
@@ -1399,20 +1412,20 @@ fn lua_to_variant(
         VariantType::Float32 => Variant::Float32(number()? as f32),
         VariantType::Float64 => Variant::Float64(number()?),
         VariantType::String => match v {
-            Value::String(s) => Variant::String(s.to_str()?.to_string()),
+            Value::String(s) => Variant::String(lua_text(s)),
             Value::Number(n) => Variant::String(n.to_string()),
             Value::Integer(n) => Variant::String(n.to_string()),
             _ => return Err(bad_assign(prop, "string", v)),
         },
         VariantType::ContentId => match v {
-            Value::String(s) => Variant::ContentId(ContentId::from(s.to_str()?.to_string())),
+            Value::String(s) => Variant::ContentId(ContentId::from(lua_text(s))),
             Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => Variant::ContentId(ContentId::from(
                 opt_ud::<editable::LContent>(v).and_then(|c| c.0.as_uri().map(str::to_string)).unwrap_or_default(),
             )),
             _ => return Err(bad_assign(prop, "string", v)),
         },
         VariantType::Content => match v {
-            Value::String(s) => Variant::Content(Content::from(s.to_str()?.to_string())),
+            Value::String(s) => Variant::Content(Content::from(lua_text(s))),
             Value::Nil => Variant::Content(Content::none()),
             Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => {
                 opt_ud::<editable::LContent>(v).map(|c| c.variant()).unwrap_or(Variant::Content(Content::none()))
@@ -4023,7 +4036,7 @@ fn newindex_routed(
     match key {
         "Name" => {
             let s = match &value {
-                Value::String(s) => s.to_str()?.to_string(),
+                Value::String(s) => lua_text(s),
                 // Studio converts a number, as for any string property.
                 Value::Number(n) => n.to_string(),
                 Value::Integer(n) => n.to_string(),
@@ -4567,7 +4580,7 @@ fn arg_str(args: &MultiValue, i: usize, what: &str) -> mlua::Result<String> {
         // Studio's reflected string argument converts what it can
         // (GetService(true) is `'true' is not a valid Service name`,
         // GetService({}) `'{}' …`); only nil is missing.
-        Value::String(s) => Ok(s.to_str()?.to_string()),
+        Value::String(s) => Ok(lua_text(&s)),
         Value::Number(n) => Ok(n.to_string()),
         Value::Integer(n) => Ok(n.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
@@ -5380,7 +5393,7 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
         Value::Boolean(b) => Some(Variant::Bool(*b)),
         Value::Number(x) => Some(Variant::Float64(*x)),
         Value::Integer(i) => Some(Variant::Float64(*i as f64)),
-        Value::String(s) => Some(Variant::String(s.to_str()?.to_string())),
+        Value::String(s) => Some(Variant::String(lua_text(s))),
         _ => {
             if let Some(e) = opt_ud::<LEnumItem>(v) {
                 Some(Variant::EnumItem(rbx_dom_weak::types::EnumItem {
@@ -8944,6 +8957,63 @@ mod tests {
         rt.leave().output
     }
 
+    /// A class neither the reflection database nor the API dump lists (a
+    /// place saved by a newer Studio, an internal class) is still an
+    /// Instance [Roblox docs: Instance]: it has Instance's members.
+    #[test]
+    fn an_unlisted_class_has_instance_members() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let odd = d.dom.insert(ws, InstanceBuilder::new("NoSuchClassInTheDump").with_name("Odd"));
+        d.dom.insert(odd, InstanceBuilder::new("Folder").with_name("Inner"));
+        let out = run_in_place(d, r#"
+            local odd = workspace:WaitForChild("Odd")
+            print("unlisted", odd:IsA("BasePart"), odd:FindFirstChild("Inner") ~= nil, #odd:GetChildren(), odd:GetFullName())
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("unlisted false true 1 Workspace.Odd")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    /// Text cut mid-character by `string.sub` (a display name shortened to
+    /// fit) is taken where Roblox takes any bytes: the whole characters stay.
+    #[test]
+    fn properties_names_and_attributes_take_non_utf8_strings() {
+        let out = run(r#"
+            local bad = "abcdef\xE2\x80" .. "..."
+            local f = Instance.new("Folder", workspace)
+            local v = Instance.new("StringValue", f)
+            v.Value = bad
+            v.Name = bad
+            f:SetAttribute("a", bad)
+            print("utf8", v.Value, v.Name, f:GetAttribute("a"), f:FindFirstChild(bad) == v)
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("utf8 abcdef... abcdef... abcdef... true")), "{out:?}");
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+    }
+
+    /// TextFits before a label's first layout measures its text against its
+    /// box (Roblox answers at once; SettingsHub's version footer turns
+    /// TextScaled on for a label whose TextFits is false right after making
+    /// it).
+    #[test]
+    fn text_fits_before_the_first_layout() {
+        let out = run(r#"
+            local sg = Instance.new("ScreenGui", workspace)
+            local roomy = Instance.new("TextLabel")
+            roomy.Size = UDim2.fromOffset(300, 50)
+            roomy.TextSize = 14
+            roomy.Text = "Version 1"
+            roomy.Parent = sg
+            local tight = Instance.new("TextLabel")
+            tight.Size = UDim2.fromOffset(10, 5)
+            tight.TextSize = 14
+            tight.Text = "A line of text far wider than its box"
+            tight.Parent = sg
+            print("fits", roomy.TextFits, tight.TextFits)
+        "#);
+        assert!(out.iter().any(|(_, t)| t.starts_with("fits true false")), "{out:?}");
+    }
+
     #[test]
     fn camera_zoom_limits_clamp_the_property_being_set() {
         let mut doc = Document::new_place();
@@ -11234,6 +11304,52 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    /// Unparented instances a script keeps (templates in a table) don't hold
+    /// up the collector: each pass, cut at its budget, starts where the last
+    /// one stopped, so the unreachable ones behind them are freed in time.
+    /// (Every pass started over at the same held instances and never got
+    /// past them.)
+    #[test]
+    fn collector_passes_go_on_past_held_instances() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("S").with_property(
+                "Source",
+                r#"
+                _G.kept = {}
+                for i = 1, 50 do
+                    local f = Instance.new("Folder")
+                    f.Name = "Held"
+                    table.insert(_G.kept, f)
+                end
+                for i = 1, 5 do
+                    Instance.new("Folder").Name = "Free"
+                end
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.lua.gc_collect().unwrap();
+        rt.lua.gc_collect().unwrap();
+        for _ in 0..60 {
+            rt.collect(&|_| false, 3);
+        }
+        // (the 50 held Folders are still watched; the 5 others were freed)
+        let names: Vec<String> = {
+            let w = rt.world_mut().unwrap();
+            let d = w.d();
+            w.orphans.iter().filter_map(|r| d.dom.get_by_ref(*r)).map(|i| i.name.clone()).collect()
+        };
+        assert_eq!(names.len(), 50, "{names:?}");
+        assert!(names.iter().all(|n| n == "Held"), "{names:?}");
     }
 
     /// A destroyed map is freed over several collector passes: each pass

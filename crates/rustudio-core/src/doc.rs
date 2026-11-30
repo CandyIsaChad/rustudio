@@ -766,6 +766,12 @@ impl Document {
         }
     }
 
+    /// Wraps a decoded `WeakDom` (for example a standalone `.rbxm` asset on a
+    /// worker thread) without touching the editor's document list.
+    pub fn from_weak_dom(dom: WeakDom) -> Self {
+        Self::from_dom(dom, DocKind::Model, None, String::new())
+    }
+
     // -------------------------------------------------------------- journal
 
     /// Notes a property change (and bumps the revision).

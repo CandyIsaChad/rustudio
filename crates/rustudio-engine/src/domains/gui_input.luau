@@ -827,10 +827,17 @@ end
 for _, c in { "TextLabel", "TextButton", "TextBox" } do
     get[c .. ".ContentText"] = content
     get[c .. ".OpenTypeFeaturesError"] = function() return "" end
-    -- Fits when its full text layout fit inside its padded box last frame.
+    -- Fits when its full text layout fit inside its padded box last frame;
+    -- before its first layout, when its TextBounds measured now fit its box.
+    -- (SettingsHub's version footer reads TextFits right after making each
+    -- label and turns TextScaled on when it is false: the footer drew huge,
+    -- over itself.)
     get[c .. ".TextFits"] = function(o)
         local x, _, _, _, _, _, tw, _, _, _, fits = G.layout(o)
-        if x == nil or tw < 0 then return false end
+        if x == nil or tw < 0 then
+            local b, s = o.TextBounds, o.AbsoluteSize
+            return b.X <= s.X + 0.5 and b.Y <= s.Y + 0.5
+        end
         return fits == true
     end
 end

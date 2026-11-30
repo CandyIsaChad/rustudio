@@ -434,9 +434,36 @@ local function source_of(ch, uid)
 	end
 end
 
+-- The default PrefixText: the sender's DisplayName and a colon in its name
+-- colour, rich text, as the Roblox client formats it (`<font
+-- color="#%s">%s</font>`): its team's colour on a team, else the colour its
+-- Name hashes to (Roblox's classic GetNameValue and palette, as
+-- players_chat_ui.luau `name_color`). ExpChat draws PrefixText as it is.
+local NAME_COLORS = {
+	Color3.fromRGB(253, 41, 67),
+	Color3.fromRGB(1, 162, 255),
+	Color3.fromRGB(2, 184, 87),
+	Color3.fromRGB(107, 50, 124),
+	Color3.fromRGB(218, 133, 65),
+	Color3.fromRGB(245, 205, 48),
+	Color3.fromRGB(232, 186, 200),
+	Color3.fromRGB(215, 197, 154),
+}
+local function name_color(player)
+	if player.Team ~= nil then return player.TeamColor.Color end
+	local name, val = player.Name, 0
+	for i = 1, #name do
+		local rev = #name - i + 1
+		if #name % 2 == 1 then rev -= 1 end
+		local b = string.byte(name, i)
+		if rev % 4 >= 2 then val -= b else val += b end
+	end
+	return NAME_COLORS[val % 8 + 1]
+end
+
 local function prefix_for(channel, sender)
 	if not sender then return "" end
-	local base = sender.DisplayName .. ":"
+	local base = string.format('<font color="#%s">%s:</font>', name_color(sender):ToHex(), sender.DisplayName)
 	if channel then
 		local cn = channel.Name
 		if cn:sub(1, 7) == "RBXTeam" then

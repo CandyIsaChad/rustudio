@@ -2,8 +2,10 @@ name: CI
 
 on:
   push:
+    # Pushes run on main only: a pull request's branch is tested by its
+    # pull_request run, and a push run on it too would test it twice.
     # (branches as well as tags: a filter on one alone stops runs for the other)
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
