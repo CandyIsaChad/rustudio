@@ -3290,11 +3290,26 @@ impl Game {
         let result = self.play.as_mut().expect("playing").physics.finish_frame(
             &mut self.doc, pending.ready.expect("joined physics frame"),
         );
+        self.trace_step_motion();
         let phase = self.finish_server_phase(pending.input, result);
         if let Some(s) = self.play.as_mut() {
             s.server_phase = Some((phase, pending.deferred_dt));
         }
         self.shown_front();
+    }
+
+    /// RUSTUDIO_MOTION_TRACE: the world steps a published batch ran and
+    /// where the player's character root ended up (motion_trace.rs `S`).
+    fn trace_step_motion(&self) {
+        if !rustudio_core::motion_trace::on() {
+            return;
+        }
+        static LAST_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let Some(s) = self.play.as_ref() else { return };
+        let ticks = s.physics.steps.saturating_sub(LAST_STEPS.swap(s.physics.steps, std::sync::atomic::Ordering::Relaxed));
+        if let Some(p) = s.character.as_ref().and_then(|c| rustudio_core::motion_trace::root_of(&self.doc, c.model)) {
+            rustudio_core::motion_trace::record('S', format_args!("{:.6} {ticks} {:.4} {:.4} {:.4}", s.time, p.x, p.y, p.z));
+        }
     }
 
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {

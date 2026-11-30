@@ -997,6 +997,7 @@ impl Game {
         let input = Input::take(self, keyboard, edits);
         let mut source = threaded.source.take().expect("last snapshot was applied");
         let pending = threaded.worker.submit(move |game, worker_host| {
+            let started = std::time::Instant::now();
             let updated = {
                 let _tick = rustudio_core::bench::scope("gameplay_step");
                 game.poll_assets();
@@ -1006,6 +1007,9 @@ impl Game {
             let _capture = rustudio_core::bench::scope("gameplay_capture");
             let ui = updated.then(|| worker_host.hooks.capture_play_ui(game)).flatten();
             let frame = Publication::capture(game, &mut source, worker_host.end_test.take(), updated, ui);
+            if rustudio_core::motion_trace::on() {
+                rustudio_core::motion_trace::record('W', format_args!("{:.3} {dt:.6} {}", started.elapsed().as_secs_f64() * 1000.0, u8::from(updated)));
+            }
             drop(_capture);
             (frame, source)
         });

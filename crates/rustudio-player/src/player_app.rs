@@ -113,6 +113,14 @@ impl PlayerApp {
             }
             let _scope = rustudio_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
+            if rustudio_core::motion_trace::on() {
+                if let (Some(s), Some(p)) = (game.play.as_ref(), rustudio_core::motion_trace::own_root(&game.doc)) {
+                    let c = game.cam.pos;
+                    rustudio_core::motion_trace::record('D', format_args!(
+                        "{dt:.6} {:.6} {:.4} {:.4} {:.4} {:.4} {:.4} {:.4}", s.time, p.x, p.y, p.z, c.x, c.y, c.z
+                    ));
+                }
+            }
             // A play-testing teleport: this session ends, the destination's begins.
             if game.poll_teleport() {
                 game.stop_play(&mut self.host);
