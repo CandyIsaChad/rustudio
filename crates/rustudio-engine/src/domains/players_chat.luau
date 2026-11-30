@@ -1243,7 +1243,7 @@ local function server_sources()
 
 		for _, p in players do
 			if not sourced[p] then
-				sourced[p] = true
+				sourced[p] = p.UserId
 				for _, n in { "RBXSystem", "RBXGeneral" } do
 					local ch = folder:FindFirstChild(n)
 					if ch then make_text_source(ch, p, n == "RBXGeneral") end
@@ -1274,14 +1274,21 @@ local function server_sources()
 		end
 	end
 
-	-- 3. Remove TextSources for departed players
-	for p in sourced do
-		if p.Parent == nil then
+	-- 3. Remove TextSources for departed players. A player who left is told
+	-- by its id missing from GetPlayers, never through its Player:
+	-- replication's delete removes that Player from this DataModel outright
+	-- (no Destroy), and touching it would raise every frame.
+	local present = {}
+	for _, p in players do
+		present[p.UserId] = true
+	end
+	for p, uid in sourced do
+		if not present[uid] then
 			sourced[p] = nil
 			player_team_channel[p] = nil
 			for _, ch in T:GetDescendants() do
 				if ch:IsA("TextChannel") then
-					local s = source_of(ch, p.UserId)
+					local s = source_of(ch, uid)
 					if s then s:Destroy() end
 				end
 			end
