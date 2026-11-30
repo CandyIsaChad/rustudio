@@ -151,7 +151,5 @@ first launch.
 
 Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 Forks and derivative works must remain under GPL-3.0, preserve copyright and
-license notices, and clearly state any changes made.
-
-Prior versions before this license change remain available under their original
-`MIT OR Apache-2.0` terms. Vendored crates in `vendor/` keep their own licences.
+license notices, and clearly state any changes made. Vendored crates in
+`vendor/` keep their own licences.
