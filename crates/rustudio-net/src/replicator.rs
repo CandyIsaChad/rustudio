@@ -146,6 +146,12 @@ pub enum PropValue {
     /// A reference to another instance by server referent.
     Ref(Option<u64>),
     Enum(u32),
+    /// An enum value inside a tuple, array or dictionary with the enum type
+    /// its `u16` index names in the schema's enum table [verified: a
+    /// TextChatMessage dictionary, `status 07 09 02 02` =
+    /// Enum.TextChatMessageStatus]. The writer sends the index back; a bare
+    /// [`PropValue::Enum`] (index unknown) goes as `0xffff`.
+    EnumItem { enum_type: String, value: u32 },
     Vector2([f32; 2]),
     Vector3([f32; 3]),
     Color3([f32; 3]),
@@ -464,7 +470,12 @@ impl Schema {
             });
         }
         if ety == 0x07 {
-            c.u16()?;
+            let index = c.u16()?;
+            let value = c.varint()? as u32;
+            return Ok(match self.enums.get(usize::from(index)) {
+                Some(enum_type) => PropValue::EnumItem { enum_type: enum_type.clone(), value },
+                None => PropValue::Enum(value),
+            });
         }
         self.value_at_depth(ety, c, depth + 1, compress_content)
     }
@@ -596,7 +607,8 @@ impl Schema {
                     PropValue::Array(array)
                 }
             }
-            // 0x21 ContentId
+            // 0x21 ContentId: prefixed in NewObject items, property changes
+            // and event arguments; plain in join data's instance records.
             0x21 => PropValue::String(self.content_id(c, compress_content)?),
             // 0x22 SystemAddress
             0x22 => PropValue::Int(c.varint()? as i64),
@@ -1193,9 +1205,14 @@ fn terrain_packet(body: &[u8], streaming: bool) -> R<RepOp> {
     Ok(RepOp::Terrain { id, chunks })
 }
 
-/// SET_GLOBALS assigns the client's GUID namespace after seven bool flags
-/// (StreamingEnabled, filtering, three third-party permissions, on-demand
-/// ads, CharacterAutoLoads). Live joins can have filtering enabled.
+/// SET_GLOBALS (`0x81`) assigns the client's instance namespace (its peer
+/// id): seven flag bytes, then a varint. The flags are StreamingEnabled,
+/// network filtering, three third-party permissions, on-demand ads (sent
+/// to clients with that capability) and CharacterAutoLoads [verified:
+/// Studio 0.746 `ClientReplicator::processPacketV2`'s `0x81` branch:
+/// `readBool` × 7, then `deserializeUnsignedVarint` → `World::setLocalPeerId`].
+/// No flag adds a block: a server with filtering on sends the second flag
+/// set and the namespace right after the seventh.
 pub fn assigned_peer_scope(body: &[u8]) -> Result<u32, String> {
     let mut c = Cur::new(body);
     c.take(7).map_err(|e| format!("{e:?}"))?;
@@ -1214,11 +1231,7 @@ pub fn assigned_peer_scope(body: &[u8]) -> Result<u32, String> {
 pub fn top_services(schema: &Schema, body: &[u8]) -> Result<Vec<(u64, String)>, String> {
     let mut c = Cur::new(body);
     let e = |e: DecodeError| format!("{e:?}");
-    c.u8().map_err(e)?;
-    if c.u8().map_err(e)? != 0 {
-        return Err("terrain globals block".into());
-    }
-    c.take(5).map_err(e)?;
+    c.take(7).map_err(e)?;
     c.varint().map_err(e)?;
     c.take(4).map_err(e)?;
     let count = c.varint().map_err(e)?;
@@ -1261,15 +1274,29 @@ pub struct Decoder {
     pub ping_extra_float: bool,
     /// Streaming flag (set from `SET_GLOBALS` byte 0): gates the mode byte on `0x8d` terrain packets.
     pub terrain_streaming: bool,
+    /// This peer edits the place (Team Create) rather than plays it. Then
+    /// `ChangeAttributeItem` ends with a bool of attribute version info:
+    /// `ClientReplicator::readAttributeVersionInfo` reads it only when
+    /// `isCloudEdit()` and the common capability bit 1 (attribute
+    /// synchronization) are both set [verified: Studio 0.748 disassembly,
+    /// `0x106711410`; a game server's stream has the next item right after
+    /// the value].
+    pub cloud_edit: bool,
 }
 
 impl Decoder {
+    /// A decoder for a Team Create (cloud edit) session.
     pub fn new() -> Self {
         // Capability bit 51 is on in every Team Create session captured
         // (the f32 follows whenever flags & 0x10), and
         // nothing negotiates it here; off, every item after such a ping was
         // silently dropped (66 messages, whole instance batches among them).
-        Self { ping_extra_float: true, terrain_streaming: true, ..Self::default() }
+        Self { ping_extra_float: true, terrain_streaming: true, cloud_edit: true, ..Self::default() }
+    }
+
+    /// A decoder for a player's game session (not cloud edit).
+    pub fn player() -> Self {
+        Self { cloud_edit: false, ..Self::new() }
     }
 
     /// Decode one message (`packet_id` = its first byte, `body` = the rest).
@@ -1401,7 +1428,14 @@ impl Decoder {
     fn data_msg(&mut self, body: &[u8], ops: &mut Vec<RepOp>) -> R<()> {
         let mut c = Cur::new(body);
         while c.left() > 0 && c.peek()? != 0 {
-            self.item(&mut c, ops)?;
+            let at = c.o;
+            let kind = body[at];
+            // (which item, where, and the bytes it starts with: a decode
+            // error is otherwise unplaceable in a packet of many items)
+            self.item(&mut c, ops).map_err(|e| {
+                let head: String = body[at..body.len().min(at + 24)].iter().map(|b| format!("{b:02x}")).collect();
+                DecodeError::Bad(format!("item {kind:#04x} at {at}/{} ({head}): {e:?}", body.len()))
+            })?;
         }
         Ok(())
     }
@@ -1430,8 +1464,13 @@ impl Decoder {
                 // NewObject carries an early property group (e.g. LocalScript
                 // Source), then the ordinary properties. Player's early group
                 // is empty (ff); it is not a universal fixed marker.
-                let (_, mut early_props) = self.props(ci, c)?;
-                let (class, props) = self.props(ci, c)?;
+                // ContentId values here are prefixed [verified: a game
+                // server's WrapTarget HSRAssetId reads `08 1a
+                // "/asset/?id=…"`, prefix tag 0x08 then the suffix; read
+                // plain it desynced the item ("WrapTarget: prop 63")]. Join
+                // data's records carry them plain (they decode only so).
+                let (_, mut early_props) = self.props(ci, c, true)?;
+                let (class, props) = self.props(ci, c, true)?;
                 early_props.extend(props);
                 for (_, value) in &early_props {
                     if let PropValue::SharedHash(expected) = value {
@@ -1609,17 +1648,20 @@ impl Decoder {
             }
             // ChangeAttributeItem (Studio 0.748): ref,
             // varint-length name, varint-length value (one attribute body:
-            // type byte + value; the nil type 01 alone, or empty, removes it).
+            // type byte + value; the nil type 01 alone, or empty, removes it),
+            // then, in cloud edit only, the attribute version bool (see
+            // `cloud_edit`; 01 in every captured Team Create session; skipped
+            // there, the 01 read as a DeleteInstance whose "ref" was the next
+            // item). A player's stream has none: read, it took the next
+            // item's kind byte and desynced the message.
             0x15 => {
                 let id = c.reference()?;
                 let name = c.varstr()?;
                 let n = c.varint()? as usize;
                 let value = c.take(n)?.to_vec();
-                // A trailing u8 (01 in every captured session, like
-                // ChangeProperty's version byte). Without it the 01 was read
-                // as a DeleteInstance whose "ref" was the next item: a bogus
-                // delete per attribute change and the rest of the message lost.
-                c.u8()?;
+                if self.cloud_edit {
+                    c.u8()?;
+                }
                 if let Some(id) = id {
                     ops.push(RepOp::ChangeAttribute { id, name, value });
                 }
@@ -1886,8 +1928,10 @@ impl Decoder {
         Ok(())
     }
 
-    /// Class-local props until `ff`.
-    fn props(&self, ci: u16, c: &mut Cur) -> R<(String, Props)> {
+    /// Class-local props until `ff`; `prefixed`: ContentId (0x21) values
+    /// carry the schema's content prefix (NewObject items) or not (join data
+    /// records). A Content (0x3d) URI here is plain either way.
+    fn props(&self, ci: u16, c: &mut Cur, prefixed: bool) -> R<(String, Props)> {
         let s = self.schema()?;
         let cls = s
             .classes
@@ -1903,7 +1947,7 @@ impl Decoder {
                 .props
                 .get(usize::from(pi))
                 .ok_or(DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
-            let v = s.value_with(p.ty, c, false)?;
+            let v = s.value_with(p.ty, c, prefixed && p.ty == 0x21)?;
             props.push((p.name.clone(), v));
         }
         Ok((cls.name.clone(), props))
@@ -1922,7 +1966,7 @@ impl Decoder {
                     .reference()?
                     .ok_or_else(|| DecodeError::Bad("nil instance record".into()))?;
                 let ci = c.u16()?;
-                let (class, props) = self.props(ci, &mut c)?;
+                let (class, props) = self.props(ci, &mut c, false)?;
                 let parent = c.reference()?;
                 Ok(RepOp::NewInstance {
                     id,
@@ -2033,6 +2077,9 @@ mod tests {
             assigned_peer_scope(&[1, 0, 0, 0, 0, 0, 1, 0xac, 2, 0, 0, 0]).unwrap(),
             300
         );
+        // Filtering on (the second flag), as a server with it on sends: the
+        // namespace still follows the seventh flag.
+        assert_eq!(assigned_peer_scope(&[0, 1, 1, 0, 1, 0, 1, 5, 0xb3, 1]).unwrap(), 5);
         // Filtering on (every live game) still assigns the namespace.
         assert_eq!(assigned_peer_scope(&[1, 1, 0, 0, 0, 0, 1, 5]).unwrap(), 5);
         assert!(assigned_peer_scope(&[1, 0, 0, 0, 0, 0, 1, 1]).is_err());
@@ -2080,6 +2127,23 @@ mod tests {
         assert!(dec.skipped.is_empty(), "{:?}", dec.skipped);
         assert_eq!(ops.len(), 1, "{ops:?}");
         assert!(matches!(&ops[0], RepOp::ChangeAttribute { id: 0x30aa, name, value } if name == "Hp" && value.len() == 9));
+    }
+
+    /// A game server's ChangeAttribute ends at its value: the next item
+    /// follows at once (here a DeleteInstance, then a marker).
+    #[test]
+    fn player_change_attribute_has_no_version_byte() {
+        let mut dec = decoder();
+        dec.cloud_edit = false;
+        let mut body = vec![0x15, 1, 0xaa, 0x30, 0, 0, 2, b'H', b'p', 9, 0x06];
+        body.extend_from_slice(&50f64.to_le_bytes());
+        body.extend_from_slice(&[0x01, 1, 0x6e, 0, 0, 0, 0x04, 123, 0, 0, 0, 0]);
+        let ops = dec.decode_frame(0x83, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(
+            ops.as_slice(),
+            [RepOp::ChangeAttribute { id: 0x30aa, .. }, RepOp::DeleteInstance { id: 0x6e }]
+        ), "{ops:?}");
     }
 
     #[test]
