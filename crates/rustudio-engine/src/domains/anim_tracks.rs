@@ -1186,33 +1186,40 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     let t = tracks(lua);
     if t.animated.is_empty() {
         // Establish a journal position before recording the first bindings.
-        w.dm().marks_for(Reader::AnimatorBindings);
+        w.dm().discard_marks_for(Reader::AnimatorBindings);
         return Ok(FxHashSet::default());
     }
-    let Marks::Some(marks) = w.dm().marks_for(Reader::AnimatorBindings) else {
+    let mut tree_marks: Vec<Ref> = Vec::new();
+    let mut prop_marks: Vec<Ref> = Vec::new();
+    thread_local!(static JOINT_KEYS: [Ustr; 4] =
+        ["Part0", "Part1", "Attachment0", "Attachment1"].map(ustr));
+    let [k_p0, k_p1, k_a0, k_a1] = JOINT_KEYS.with(|k| *k);
+    if !w.dm().visit_marks_for(Reader::AnimatorBindings, |mark| match *mark {
+        Mark::Tree(r) => tree_marks.push(r),
+        Mark::Prop(r, key) if key == k_p0 || key == k_p1 || key == k_a0 || key == k_a1 => {
+            prop_marks.push(r);
+        }
+        _ => {}
+    }) {
         return Ok(t.animated.keys().copied().collect());
-    };
+    }
+    if tree_marks.is_empty() && prop_marks.is_empty() {
+        return Ok(FxHashSet::default());
+    }
     let d = w.d();
     let mut changed = FxHashSet::default();
     let mut dirty = FxHashSet::default();
-    for mark in marks {
-        match mark {
-            Mark::Tree(r) => {
-                changed.insert(r);
-                let mut node = r;
-                while let Some(i) = d.dom.get_by_ref(node) {
-                    if t.animated.contains_key(&node) {
-                        dirty.insert(node);
-                    }
-                    node = i.parent();
-                }
+    for r in tree_marks {
+        changed.insert(r);
+        let mut node = r;
+        while let Some(i) = d.dom.get_by_ref(node) {
+            if t.animated.contains_key(&node) {
+                dirty.insert(node);
             }
-            Mark::Prop(r, key) if matches!(key.as_str(), "Part0" | "Part1" | "Attachment0" | "Attachment1") => {
-                changed.insert(r);
-            }
-            _ => {}
+            node = i.parent();
         }
     }
+    changed.extend(prop_marks);
     if !changed.is_empty() {
         dirty.extend(t.animated.iter().filter_map(|(rig, bindings)| {
             bindings.dependencies.iter().any(|r| changed.contains(r)).then_some(*rig)
