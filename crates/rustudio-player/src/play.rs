@@ -4737,11 +4737,14 @@ fn load_core_scripts(cdoc: &mut Document) -> Result<(rustudio_core::core_scripts
     let path = rustudio_core::core_scripts::patch_path().ok_or_else(|| {
         format!("CoreScripts: no {} in the Studio install", rustudio_core::core_scripts::PATCH)
     })?;
+    // Roblox's served client flags pick the CoreScripts' UI variants
+    // (client_flags.rs).
+    let flags = rustudio_core::client_flags::load();
     let t0 = std::time::Instant::now();
     let (installed, cached) =
         rustudio_core::core_scripts::install_cached(cdoc, &path).map_err(|e| format!("CoreScripts: {e}"))?;
     let note = format!(
-        "CoreScripts: {} modules and {} CoreScripts from {} ({} ms, {})",
+        "CoreScripts: {} modules and {} CoreScripts from {} ({} ms, {}); {flags}",
         installed.modules.len(),
         installed.scripts.len(),
         path.display(),

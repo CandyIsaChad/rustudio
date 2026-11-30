@@ -322,8 +322,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             return Ok(None);
         }
         // (FFlagHumanoidApplyDescriptionErrorMessage, off in the player's
-        // compiled-in defaults)
-        let newer = rustudio_core::engine_flags::engine_variable("HumanoidApplyDescriptionErrorMessage") == Some("true");
+        // compiled-in defaults; Roblox's served client flags decide first)
+        let newer = rustudio_core::client_flags::current()
+            .and_then(|f| f.flag("HumanoidApplyDescriptionErrorMessage", 0))
+            .unwrap_or_else(|| rustudio_core::engine_flags::engine_variable("HumanoidApplyDescriptionErrorMessage") == Some("true"));
         Ok(Some(if newer {
             "Humanoid::ApplyDescription() on a server-created Humanoid can only be called on the server"
         } else {

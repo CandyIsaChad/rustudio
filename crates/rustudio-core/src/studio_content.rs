@@ -137,7 +137,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
+pub(crate) fn get(agent: &ureq::Agent, url: &str, range: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
     let mut req = agent.get(url);
     if let Some((a, b)) = range {
         req = req.header("Range", &format!("bytes={a}-{b}"));

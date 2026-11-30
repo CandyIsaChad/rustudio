@@ -7,12 +7,14 @@
 //! GetEngineFeature); the runtime's security check refuses game scripts
 //! before these run.
 //!
-//! Flag values: rustudio has none of Roblox's served flag settings, so a
-//! defined flag keeps the default its CoreScript gives (`DefineFastFlag(name,
-//! default)`), and a flag nothing defined reads false / 0 / "" (estimate:
-//! the engine's own C++ flags are unknown here). Engine features answer
-//! false: they gate engine API newer than what rustudio has, and the
-//! CoreScripts take their older path without them (estimate).
+//! Flag values: the values measured in Studio (`studio_fast_flag` /
+//! `studio_fast_int`) first, then Roblox's served client flags when Play
+//! loaded them (rustudio_core::client_flags), else the default a CoreScript
+//! gives (`DefineFastFlag(name, default)`), and a flag nothing defined reads
+//! false / 0 / "" (estimate: the engine's own C++ flags are unknown here).
+//! Engine features answer false: they gate engine API newer than what
+//! rustudio has, and the CoreScripts take their older path without them
+//! (estimate).
 
 use std::collections::HashMap;
 
@@ -236,12 +238,48 @@ fn studio_engine_feature(feature: &str) -> bool {
     )
 }
 
+/// The DataModel's PlaceId (a `_PlaceFilter` flag's test).
+fn place_id(lua: &Lua) -> mlua::Result<i64> {
+    let w = world(lua)?;
+    let d = w.d();
+    Ok(match d.prop(d.dom.root_ref(), "PlaceId") {
+        Some(rbx_dom_weak::types::Variant::Int64(i)) => i,
+        _ => 0,
+    })
+}
+
+/// Roblox's served value of fast flag `name`, of `like`'s kind
+/// (rustudio_core::client_flags, loaded when the CoreScripts start).
+fn served_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> {
+    let Some(f) = rustudio_core::client_flags::current() else { return Ok(None) };
+    let place = place_id(lua)?;
+    Ok(match like {
+        Fast::Flag(_) => f.flag(name, place).map(Fast::Flag),
+        Fast::Int(_) => f.int(name, place).map(Fast::Int),
+        Fast::Str(_) => f.string(name, place).map(Fast::Str),
+    })
+}
+
+/// A flag's value when nothing defined it: Studio's measured value, else
+/// Roblox's served one.
+fn known_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> {
+    let studio = match like {
+        Fast::Flag(_) => studio_fast_flag(name).map(Fast::Flag),
+        Fast::Int(_) => studio_fast_int(name).map(Fast::Int),
+        Fast::Str(_) => None,
+    };
+    match studio {
+        Some(v) => Ok(Some(v)),
+        None => served_flag(lua, name, like),
+    }
+}
+
 pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Result<MultiValue> {
     let defined = super::state(lua)?.fast_flags.0.get(flag).cloned();
     if method == "GetFFlag" {
         let b = match defined {
             Some(Fast::Flag(b)) => b,
-            _ => studio_fast_flag(flag).unwrap_or(false),
+            _ => matches!(known_flag(lua, flag, &Fast::Flag(false))?, Some(Fast::Flag(true))),
         };
         return Ok(MultiValue::from_iter([Value::Boolean(b)]));
     }
@@ -251,6 +289,12 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
         Some(Fast::Flag(b)) => b.to_string(),
         None => if let Some(i) = studio_fast_int(flag) {
             i.to_string()
+        } else if let Some(s) = rustudio_core::client_flags::current().and_then(|f| {
+            use rustudio_core::client_flags::Kind;
+            let place = place_id(lua).unwrap_or(0);
+            [Kind::Str, Kind::Int, Kind::Flag].iter().find_map(|k| f.raw(*k, flag, place)).map(|s| s.to_string())
+        }) {
+            s
         } else {
             match flag {
                 "InGameGlobalGuiInset" => "36".to_string(),
@@ -452,25 +496,33 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
         "DefineFastFlag" | "DefineFastInt" | "DefineFastString" => {
             let flag = name_arg(args, name)?;
             let default = match (name, arg(args, 2)) {
-                ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(b)),
-                ("DefineFastInt", Value::Integer(i)) => Fast::Int(studio_fast_int(&flag).unwrap_or(i)),
-                ("DefineFastInt", Value::Number(n)) => Fast::Int(studio_fast_int(&flag).unwrap_or(n as i64)),
+                ("DefineFastFlag", Value::Boolean(b)) => Fast::Flag(b),
+                ("DefineFastInt", Value::Integer(i)) => Fast::Int(i),
+                ("DefineFastInt", Value::Number(n)) => Fast::Int(n as i64),
                 ("DefineFastString", Value::String(s)) => Fast::Str(s.to_str()?.to_string()),
                 _ => return Err(rt_err(format!("{name}: Argument 2 missing or nil"))),
             };
-            let v = super::state(lua)?.fast_flags.0.entry(flag).or_insert(default).clone();
+            let known = known_flag(lua, &flag, &default)?;
+            let v = super::state(lua)?.fast_flags.0.entry(flag).or_insert(known.unwrap_or(default)).clone();
             one(lua, v)
         }
         "GetFastFlag" | "GetFastInt" | "GetFastString" => {
             let flag = name_arg(args, name)?;
             let defined = super::state(lua)?.fast_flags.0.get(&flag).cloned();
+            let kind = match name {
+                "GetFastFlag" => Fast::Flag(false),
+                "GetFastInt" => Fast::Int(0),
+                _ => Fast::Str(String::new()),
+            };
+            let defined = match defined {
+                Some(v) => Some(v),
+                None => known_flag(lua, &flag, &kind)?,
+            };
             let v = match (name, defined) {
                 ("GetFastFlag", Some(v @ Fast::Flag(_)))
                 | ("GetFastInt", Some(v @ Fast::Int(_)))
                 | ("GetFastString", Some(v @ Fast::Str(_))) => v,
-                ("GetFastFlag", _) => Fast::Flag(studio_fast_flag(&flag).unwrap_or(false)),
-                ("GetFastInt", _) => Fast::Int(studio_fast_int(&flag).unwrap_or(0)),
-                _ => Fast::Str(String::new()),
+                (_, _) => kind,
             };
             one(lua, v)
         }

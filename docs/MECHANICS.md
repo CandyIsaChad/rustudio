@@ -78,6 +78,7 @@
 | Output | every script line is tagged [Server] or [Client] while Play runs | person's request |
 | Explorer | Server / Client toggle at the top while Play runs; the viewport shows the side you pick | person's request |
 | Display pacing | with the gameplay step on its worker thread, each display frame waits for the step in flight, at most 66.7 ms (`PLAY_STEP_WAIT_MS`), so a frame shows a new state instead of the last one again | Studio draws the state its DataModel step left; the bound is estimated |
+| CoreScript flags | with Roblox's CoreScripts on, Play reads Roblox's served client flags (`clientsettingscdn.roblox.com`, PCDesktopClient, no sign-in), kept on disk and fetched again once a day old (`client_flags::MAX_AGE`); a flag reads Studio's measured value first, then the served one, then the CoreScript's own default | Roblox's clients read the same document at every launch; the day is estimated |
 | Networked client | a client whose server simulates the place in another process (`Physics::make_all_external`) simulates its own character and the parts the server gave it (`set_owned`, network ownership) and reports their states (`owned_assemblies`); every other part is a fixed collider moved by its CFrame writes. Its frame's world steps as a job beside the gameplay thread, and a constraint or mover on fixed parts alone makes no connector | Roblox's network ownership (Roblox docs "Network ownership": the owner simulates a part and sends its state); Studio's `PhysicsJob` is a DataModel job of its own |
 
 ## Character (Play)
