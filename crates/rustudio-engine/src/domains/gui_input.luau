@@ -42,10 +42,9 @@ end
 local function argerr(n, fn, want, got)
     error(string.format("invalid argument #%d to '%s' (%s expected, got %s)", n, fn, want, typeof(got)), 0)
 end
-local function local_player()
-    local ok, p = pcall(function() return svc("Players").LocalPlayer end)
-    return ok and p or nil
-end
+-- Players.LocalPlayer (gui_input.rs local_player: read natively, as it is
+-- asked every frame; svc + pcall cost ~1-1.8 ms a step in a large place).
+local local_player = G.local_player
 local KEY_NONE
 for _, k in Enum.KeyCode:GetEnumItems() do
     if k.Value == 0 then KEY_NONE = k break end
@@ -3204,37 +3203,18 @@ function M.remote_in(p, player, kind, ...)
 end
 
 ---------------------------------------------------------------------- step
--- Drops tracked instances that were destroyed (no Parent read possible).
+-- Drops tracked instances that were destroyed: natively (G.drop_gone), not
+-- a Lua call and pcall closure per key (a tree that changes every frame
+-- runs this every frame).
+local drop_gone = G.drop_gone
 local function prune()
-    for _, set_ in tracked do
-        for i in set_ do
-            if not pcall(function() return i.Parent end) then set_[i] = nil end
-        end
-    end
-    for i in shown_prompts do
-        if not pcall(function() return i.Parent end) then shown_prompts[i] = nil holds[i] = nil end
-    end
-    for d in dialog_set do
-        if not pcall(function() return d.Parent end) then dialog_set[d] = nil end
-    end
+    for _, set_ in tracked do drop_gone(set_) end
+    drop_gone(shown_prompts, holds, dialog_set, playing_fx, tweening)
     if hover_a and not pcall(function() return hover_a.Parent end) then hover_a = nil end
     if press and not pcall(function() return press.a.Parent end) then press = nil end
     if focused and not pcall(function() return focused.Parent end) then focused = nil G.set_focus(nil) end
     if equipped_tool and not pcall(function() return equipped_tool.Parent end) then equipped_tool = nil end
-    for fx in playing_fx do
-        if not pcall(function() return fx.Parent end) then playing_fx[fx] = nil end
-    end
-    for pl in tweening do
-        if not pcall(function() return pl.Parent end) then tweening[pl] = nil end
-    end
-    for inst in styled do
-        if not pcall(function() return inst.Parent end) then styled[inst] = nil style_targets[inst] = nil end
-    end
-    for _, tbl in { rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids } do
-        for k in tbl do
-            if not pcall(function() return k.Parent end) then tbl[k] = nil end
-        end
-    end
+    drop_gone(styled, style_targets, rule_props, rule_trans, sheet_derives, query_conds, pseudo_kids)
 end
 
 local last_prune_rev = -1

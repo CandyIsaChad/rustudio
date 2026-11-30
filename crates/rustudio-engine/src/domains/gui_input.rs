@@ -741,6 +741,57 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "class_signals",
         lua.create_function(|lua, classes: Vec<String>| crate::runtime::class_signals(lua, classes))?,
     )?;
+    // drop_gone(t, …): removes from each table the entries keyed by an
+    // Instance that no longer exists (gui_input.luau prune), without a Lua
+    // call and pcall closure per key.
+    g.set(
+        "drop_gone",
+        lua.create_function(|lua, tables: mlua::Variadic<Table>| {
+            let mut dead = Vec::new();
+            for t in tables.iter() {
+                {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    for pair in t.pairs::<Value, Value>() {
+                        let (k, _) = pair?;
+                        if opt_inst(&k).is_some_and(|r| d.dom.get_by_ref(r).is_none()) {
+                            dead.push(k);
+                        }
+                    }
+                }
+                for k in dead.drain(..) {
+                    t.raw_set(k, Value::Nil)?;
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    // local_player(): Players.LocalPlayer, read here (step_tools asks every
+    // frame; svc("Players").LocalPlayer under pcall was 1 ms of each frame in
+    // a large place). The Players in the tree, not a destroyed copy
+    // GetService can hand back.
+    g.set(
+        "local_player",
+        lua.create_function(|lua, ()| {
+            let lp = {
+                let w = world(lua)?;
+                let d = w.d();
+                d.dom.root().children().iter().copied().find_map(|p| {
+                    if !d.dom.get_by_ref(p).is_some_and(|i| i.class == "Players") {
+                        return None;
+                    }
+                    match d.prop(p, "LocalPlayer") {
+                        Some(Variant::Ref(lp)) if d.exists(lp) => Some(lp),
+                        _ => None,
+                    }
+                })
+            };
+            match lp {
+                Some(r) => inst_value(lua, r),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
     g.set(
         "is_client",
         // (the edit DataModel's plugins see the edit viewport as a client
