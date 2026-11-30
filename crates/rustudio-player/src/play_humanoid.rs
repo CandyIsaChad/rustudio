@@ -848,10 +848,12 @@ impl Game {
 
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
+        let mut seen = 0usize;
         let mut parts: Vec<(Ref, Xform)> = self
             .doc
             .dom
             .descendants_of(model)
+            .inspect(|_| seen += 1)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .filter_map(|i| rustudio_render::scene::xform_of(&self.doc, i.referent()).map(|x| (i.referent(), x)))
             .collect();
@@ -876,17 +878,32 @@ impl Game {
         if let Some(ch) = s.character.as_mut().filter(|c| !c.dead && c.rig_key != rig_key) {
             ch.rig_key = rig_key;
             ch.rig = Rig::read(&self.doc, model);
+            ch.accessories_seen = seen;
         }
         // Claim late descendants before the physics sync. Otherwise the
-        // character body can collide with a duplicate in the loose world.
+        // character body can collide with a duplicate in the loose world: an
+        // avatar's CollisionPart (Massless, colliding, welded to the root)
+        // that arrives in a later batch than the root. The body's copy of it
+        // pressed on its own fixed copy every tick, pushing the standing
+        // character back and forth along its facing by 10+ studs.
         let late: Vec<Ref> = parts.iter().map(|(r, _)| *r).filter(|r| !s.physics.skip.contains(r)).collect();
-        if !late.is_empty() {
+        let any_late = !late.is_empty();
+        if any_late {
             s.physics.skip.extend(late.iter().copied());
             if let Some(ch) = s.character.as_mut() {
                 ch.carried.extend(late.iter().copied());
-                ch.rig.refresh_attached(&self.doc, model);
             }
             s.physics.refresh(late);
+        }
+        // And the rig carries it from the body part its joint holds it to (an
+        // accessory's AccessoryRigidConstraint, that CollisionPart's Weld), from
+        // the frame it and its joint are in the model (a joint can arrive after
+        // its part): the journal's redo (play_npc.rs `npc_journal`) missed
+        // such a CollisionPart, which then stood where it arrived, a stud off
+        // the moving root.
+        if let Some(ch) = s.character.as_mut().filter(|c| any_late || c.accessories_seen != seen) {
+            ch.accessories_seen = seen;
+            ch.rig.refresh_attached(&self.doc, model);
         }
         if s.physics.has_humanoid(model) {
             s.physics.refresh_humanoid(&self.doc, model, root, &parts);
