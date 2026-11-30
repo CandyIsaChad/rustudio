@@ -8,7 +8,7 @@
 
 use crate::replicator::{NetAssetId, PropValue, RefMap, RepOp};
 use rbx_dom_weak::types::{Ref, Variant};
-use rbx_dom_weak::{InstanceBuilder, Ustr, WeakDom};
+use rbx_dom_weak::{ustr, InstanceBuilder, Ustr, WeakDom};
 use std::collections::HashMap;
 
 pub struct LiveModel {
@@ -18,13 +18,13 @@ pub struct LiveModel {
     pending: HashMap<u64, Vec<PendingInstance>>,
     /// Server referent of the DataModel root, once known.
     root_server_id: Option<u64>,
-    pending_refs: HashMap<u64, Vec<(Ref, String)>>,
-    pending_ref_targets: HashMap<(Ref, String), u64>,
+    pending_refs: HashMap<u64, Vec<(Ref, Ustr)>>,
+    pending_ref_targets: HashMap<(Ref, Ustr), u64>,
     /// Union geometry from the 0xa5 channel, by net asset id.
     net_assets: HashMap<NetAssetId, rbx_types::NetAssetRef>,
     /// Holder properties whose net asset hasn't arrived yet.
-    waiting_assets: HashMap<NetAssetId, Vec<(Ref, String)>>,
-    waiting_asset_targets: HashMap<(Ref, String), NetAssetId>,
+    waiting_assets: HashMap<NetAssetId, Vec<(Ref, Ustr)>>,
+    waiting_asset_targets: HashMap<(Ref, Ustr), NetAssetId>,
     /// Unions given their geometry since the last `take_resolved`.
     resolved: Vec<Ref>,
     /// (instance, property) whose reference named an instance that has
@@ -40,7 +40,140 @@ pub struct LiveModel {
 struct PendingInstance {
     id: u64,
     class: String,
-    props: Vec<(String, PropValue)>,
+    props: Vec<PreparedProp>,
+}
+
+/// One replicated property converted for the DataModel ([`prepare`]): its
+/// DataModel name and what to store.
+#[derive(Debug, Clone)]
+pub struct PreparedProp {
+    pub name: Ustr,
+    pub value: Prepared,
+}
+
+#[derive(Debug, Clone)]
+pub enum Prepared {
+    /// Stored as it is.
+    Value(Variant),
+    /// The instance's Name.
+    Name(String),
+    /// Another instance, by server referent (resolved as it is applied).
+    Ref(Option<u64>),
+    /// A union's geometry, by net asset id (filled once it has arrived).
+    NetAsset(Option<NetAssetId>),
+    /// A wire value with no DataModel type: nothing is stored.
+    Unstored,
+}
+
+/// One attribute change, parsed from its ChangeAttributeItem body.
+#[derive(Debug, Clone)]
+pub enum AttributeChange {
+    Set(Variant),
+    Remove,
+    /// A body that could not be read: the attribute is left as it was.
+    Unreadable,
+}
+
+/// A [`RepOp`] converted for the DataModel: every value in its DataModel
+/// type and under its DataModel name. What needs the DataModel (referents
+/// to instances, the tree) is left for [`LiveModel::apply_prepared`], so
+/// the conversion can run off the thread that owns the DataModel, as
+/// Roblox deserializes replication off the DataModel lock
+/// (`Network::DeserializePacketsJob`, on its own arbiter) and applies the
+/// deserialized items in a DataModel job.
+#[derive(Debug)]
+pub enum PreparedOp {
+    NewInstance { id: u64, class: String, parent: Option<u64>, props: Vec<PreparedProp> },
+    ChangeProperty { id: u64, prop: PreparedProp },
+    ChangeAttribute { id: u64, name: String, change: AttributeChange },
+    DeleteInstance { id: u64 },
+    Reparent { id: u64, parent: u64 },
+    NetAsset { key: NetAssetId, asset: rbx_types::NetAssetRef },
+    Services(Vec<(u64, String)>),
+    /// A remote event fired on an instance (`Class.Event` and its args).
+    Event { id: u64, name: String, args: Vec<PropValue> },
+    /// Nothing for the DataModel (the join's start, presence, terrain,
+    /// undecoded items).
+    Other,
+}
+
+/// `op` converted for the DataModel (see [`PreparedOp`]).
+pub fn prepare(op: RepOp) -> PreparedOp {
+    match op {
+        RepOp::NewInstance { id, class, parent, props } => PreparedOp::NewInstance {
+            id,
+            class,
+            parent,
+            props: props.into_iter().map(|(name, value)| prepare_prop(&name, value)).collect(),
+        },
+        RepOp::ChangeProperty { id, name, value } => PreparedOp::ChangeProperty { id, prop: prepare_prop(&name, value) },
+        RepOp::ChangeAttribute { id, name, value } => {
+            let change = parse_attribute(&name, &value);
+            PreparedOp::ChangeAttribute { id, name, change }
+        }
+        RepOp::DeleteInstance { id } => PreparedOp::DeleteInstance { id },
+        RepOp::Reparent { id, parent } => PreparedOp::Reparent { id, parent },
+        RepOp::NetAsset { key, data } => PreparedOp::NetAsset { key, asset: rbx_types::NetAssetRef::new(data) },
+        RepOp::Services(list) => PreparedOp::Services(list),
+        RepOp::Event { id, name, args } => PreparedOp::Event { id, name, args },
+        RepOp::JoinDataBegin | RepOp::Presence { .. } | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => PreparedOp::Other,
+    }
+}
+
+fn prepare_prop(wire: &str, value: PropValue) -> PreparedProp {
+    let name = local_name(wire);
+    let value = match value {
+        PropValue::Ref(id) => Prepared::Ref(id),
+        PropValue::String(text) if name == "Name" => Prepared::Name(text),
+        PropValue::NetAssetHandle(handle) => Prepared::NetAsset(handle),
+        value => to_variant(&value, name).map_or(Prepared::Unstored, Prepared::Value),
+    };
+    PreparedProp { name: ustr(name), value }
+}
+
+/// A ChangeAttributeItem body (type byte + value), read by wrapping it as
+/// a one-entry `Attributes` blob (u32 count, u32 name length, name, body).
+/// Removed: an empty body, or the nil type alone (Studio's
+/// SetAttribute(name, nil) sends `01`).
+fn parse_attribute(name: &str, value: &[u8]) -> AttributeChange {
+    if value.is_empty() || value == [0x01] {
+        return AttributeChange::Remove;
+    }
+    let mut blob = Vec::with_capacity(value.len() + name.len() + 8);
+    blob.extend_from_slice(&1u32.to_le_bytes());
+    blob.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    blob.extend_from_slice(name.as_bytes());
+    blob.extend_from_slice(value);
+    match rbx_types::Attributes::from_reader(blob.as_slice()) {
+        Ok(one) => match one.into_iter().next() {
+            Some((_, v)) => AttributeChange::Set(v),
+            None => AttributeChange::Unreadable,
+        },
+        Err(error) => {
+            log::warn!("Team Create: attribute {name:?} not read: {error}");
+            AttributeChange::Unreadable
+        }
+    }
+}
+
+/// The DataModel name of wire property `wire` (the replicator's renames:
+/// `size` → `Size`, `Color3uint8` → `Color`, …; content properties keep
+/// their own name).
+fn local_name(wire: &str) -> &str {
+    match wire {
+        "size" => "Size",
+        "shape" => "Shape",
+        "formFactorRaw" => "FormFactor",
+        "Color3uint8" => "Color",
+        "MaterialVariantSerialized" => "MaterialVariant",
+        "CollisionGroupReplicate" => "CollisionGroup",
+        "AttributesReplicate" => "Attributes",
+        "RenderFidelityReplicate" => "RenderFidelity",
+        // TextSource.UserId is NotReplicated (api-dump.json); the
+        // server's schema sends it as UserIdReplicated (int64).
+        "UserIdReplicated" => "UserId",
+        _ => wire,
+    }
 }
 
 impl Default for LiveModel {
@@ -143,8 +276,8 @@ impl LiveModel {
                 let name = c
                     .props
                     .iter()
-                    .find_map(|(k, v)| match (k.as_str(), v) {
-                        ("Name", PropValue::String(s)) => Some(s.clone()),
+                    .find_map(|p| match &p.value {
+                        Prepared::Name(s) => Some(s.clone()),
                         _ => None,
                     })
                     .unwrap_or_else(|| c.class.clone());
@@ -154,68 +287,55 @@ impl LiveModel {
         out
     }
 
-    /// Sets one attribute from a ChangeAttributeItem body (type byte +
-    /// value); an empty body removes it. Parsed by wrapping it as a
-    /// one-entry `Attributes` blob (u32 count, u32 name length, name, body).
-    fn change_attribute(&mut self, r: Ref, name: &str, value: &[u8]) {
-        let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
-        let mut attributes = match inst.properties.get(&rbx_dom_weak::ustr("Attributes")) {
-            Some(Variant::Attributes(a)) => a.clone(),
-            _ => rbx_types::Attributes::new(),
-        };
-        // Removed: an empty body, or the nil type alone (Studio's
-        // SetAttribute(name, nil) sends `01`).
-        if value.is_empty() || value == [0x01] {
-            attributes.remove(name);
-        } else {
-            let mut blob = Vec::with_capacity(value.len() + name.len() + 8);
-            blob.extend_from_slice(&1u32.to_le_bytes());
-            blob.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            blob.extend_from_slice(name.as_bytes());
-            blob.extend_from_slice(value);
-            match rbx_types::Attributes::from_reader(blob.as_slice()) {
-                Ok(one) => {
-                    for (key, v) in one {
-                        attributes.insert(key, v);
-                    }
-                }
-                Err(error) => {
-                    log::warn!("Team Create: attribute {name:?} not read: {error}");
-                    return;
-                }
-            }
+    /// Sets (or removes) one attribute.
+    fn change_attribute(&mut self, r: Ref, name: &str, change: AttributeChange) {
+        if matches!(change, AttributeChange::Unreadable) {
+            return;
         }
-        inst.properties.insert("Attributes".into(), Variant::Attributes(attributes));
+        let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+        let key = ustr("Attributes");
+        if !matches!(inst.properties.get(&key), Some(Variant::Attributes(_))) {
+            inst.properties.insert(key, Variant::Attributes(rbx_types::Attributes::new()));
+        }
+        let Some(Variant::Attributes(attributes)) = inst.properties.get_mut(&key) else { return };
+        match change {
+            AttributeChange::Set(value) => {
+                attributes.insert(name.to_owned(), value);
+            }
+            AttributeChange::Remove => {
+                attributes.remove(name);
+            }
+            AttributeChange::Unreadable => {}
+        }
     }
 
     /// Apply one op. Unknown/undecoded ops are ignored safely.
     pub fn apply(&mut self, op: RepOp) {
+        self.apply_prepared(prepare(op));
+    }
+
+    /// Apply one op converted by [`prepare`]: the tree and the referents.
+    pub fn apply_prepared(&mut self, op: PreparedOp) {
         match op {
-            RepOp::JoinDataBegin => {}
-            RepOp::NewInstance {
-                id,
-                class,
-                parent,
-                props,
-            } => self.new_instance(id, class, parent, props),
-            RepOp::ChangeProperty { id, name, value } => {
+            PreparedOp::NewInstance { id, class, parent, props } => self.new_instance(id, class, parent, props),
+            PreparedOp::ChangeProperty { id, prop } => {
                 if let Some(r) = self.refs.get(id) {
-                    self.apply_props(r, &[(name, value)]);
+                    self.apply_prop(r, prop);
                 }
             }
-            RepOp::ChangeAttribute { id, name, value } => {
+            PreparedOp::ChangeAttribute { id, name, change } => {
                 if let Some(r) = self.refs.get(id) {
-                    self.change_attribute(r, &name, &value);
+                    self.change_attribute(r, &name, change);
                 }
             }
-            RepOp::DeleteInstance { id } => {
+            PreparedOp::DeleteInstance { id } => {
                 if let Some(r) = self.refs.get(id) {
                     if r != self.dom.root_ref() && self.dom.get_by_ref(r).is_some() {
                         self.dom.destroy(r);
                     }
                 }
             }
-            RepOp::Reparent { id, parent } => {
+            PreparedOp::Reparent { id, parent } => {
                 if let (Some(r), Some(p)) = (
                     self.refs.get(id),
                     if parent == 0 {
@@ -229,20 +349,19 @@ impl LiveModel {
                     }
                 }
             }
-            RepOp::NetAsset { key, data } => {
-                let asset = rbx_types::NetAssetRef::new(data);
+            PreparedOp::NetAsset { key, asset } => {
                 for target in self.waiting_assets.remove(&key).unwrap_or_default() {
                     if self.waiting_asset_targets.get(&target) != Some(&key) { continue; }
                     self.waiting_asset_targets.remove(&target);
                     let (r, name) = target;
                     if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                        inst.properties.insert(name.into(), Variant::NetAssetRef(asset.clone()));
+                        inst.properties.insert(name, Variant::NetAssetRef(asset.clone()));
                         self.resolved.push(r);
                     }
                 }
                 self.net_assets.insert(key, asset);
             }
-            RepOp::Services(list) => {
+            PreparedOp::Services(list) => {
                 for (id, class) in &list {
                     self.services.insert(*id, class.clone());
                 }
@@ -254,7 +373,7 @@ impl LiveModel {
                     self.service_instance(id);
                 }
             }
-            RepOp::Presence { .. } | RepOp::Event { .. } | RepOp::Unhandled { .. } | RepOp::Terrain { .. } => {}
+            PreparedOp::Event { .. } | PreparedOp::Other => {}
         }
     }
 
@@ -263,7 +382,7 @@ impl LiveModel {
         id: u64,
         class: String,
         parent: Option<u64>,
-        props: Vec<(String, PropValue)>,
+        props: Vec<PreparedProp>,
     ) {
         if let Some(reference) = self
             .refs
@@ -277,7 +396,7 @@ impl LiveModel {
             let known = self.dom.get_by_ref(reference).map(|i| i.class.to_string());
             if known.as_deref().is_some_and(|c| c != class) {
                 let parent_ref = parent.and_then(|p| self.refs.get(p)).filter(|p| self.dom.get_by_ref(*p).is_some()).unwrap_or(self.dom.root_ref());
-                let second = self.insert_child(parent_ref, id, &class, &props);
+                let second = self.insert_child(parent_ref, id, &class, props);
                 self.refs.mark_lost(second);
                 self.refs.mark_lost(reference);
                 self.conflicts.push((id, reference, second));
@@ -290,7 +409,7 @@ impl LiveModel {
                 self.refs.insert(pid, self.dom.root_ref());
                 self.drain_pending(pid);
             }
-            self.apply_props(reference, &props);
+            self.apply_props(reference, props);
             if let Some(parent) = parent
                 .and_then(|p| self.refs.get(p))
                 .filter(|p| self.dom.get_by_ref(*p).is_some())
@@ -308,7 +427,7 @@ impl LiveModel {
                     self.root_server_id = Some(id);
                     self.refs.insert(id, self.dom.root_ref());
                     self.resolve_pending_refs(id, self.dom.root_ref());
-                    self.apply_props(self.dom.root_ref(), &props);
+                    self.apply_props(self.dom.root_ref(), props);
                     self.drain_pending(id);
                     return;
                 }
@@ -342,7 +461,7 @@ impl LiveModel {
                 }
             },
         };
-        let r = self.insert_child(parent_ref, id, &class, &props);
+        let r = self.insert_child(parent_ref, id, &class, props);
         self.drain_pending_into(id, r);
     }
 
@@ -351,14 +470,17 @@ impl LiveModel {
         parent: Ref,
         id: u64,
         class: &str,
-        props: &[(String, PropValue)],
+        props: Vec<PreparedProp>,
     ) -> Ref {
         // Replication omits Name when it matches the native constructor default.
         // Native defaults can differ from the class name used by InstanceBuilder.
         let default_name = default_instance_name(class);
         let mut builder = InstanceBuilder::new(class).with_name(default_name);
         // An explicit wire Name always wins, including an empty name.
-        if let Some((_, PropValue::String(name))) = props.iter().find(|(k, _)| k == "Name") {
+        if let Some(name) = props.iter().find_map(|p| match &p.value {
+            Prepared::Name(name) => Some(name),
+            _ => None,
+        }) {
             builder = builder.with_name(name.clone());
         }
         let r = self.dom.insert(parent, builder);
@@ -368,102 +490,86 @@ impl LiveModel {
         r
     }
 
-    fn apply_props(&mut self, r: Ref, props: &[(String, PropValue)]) {
-        for (wire_name, value) in props {
-            // Content properties (MeshContent, TextureContent …) keep their
-            // own name for every class, MeshPart's too: Document::prop gives
-            // the legacy name (TextureID) the twin's id as a string, as
-            // Studio reads it. (Stored under TextureID, MeshPart.TextureID
-            // read a Content and TextureContent the empty default: captured
-            // run r1.) A legacy value kept beside it would win in readers.
-            if wire_name.ends_with("Content") {
-                if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                    for legacy in content_legacy_names(wire_name) {
-                        inst.properties.remove(&rbx_dom_weak::ustr(legacy));
+    fn apply_props(&mut self, r: Ref, props: Vec<PreparedProp>) {
+        for prop in props {
+            self.apply_prop(r, prop);
+        }
+    }
+
+    fn apply_prop(&mut self, r: Ref, prop: PreparedProp) {
+        let PreparedProp { name, value } = prop;
+        // Content properties (MeshContent, TextureContent …) keep their
+        // own name for every class, MeshPart's too: Document::prop gives
+        // the legacy name (TextureID) the twin's id as a string, as
+        // Studio reads it. (Stored under TextureID, MeshPart.TextureID
+        // read a Content and TextureContent the empty default: captured
+        // run r1.) A legacy value kept beside it would win in readers.
+        if name.as_str().ends_with("Content") {
+            if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                for legacy in content_legacy_names(name.as_str()) {
+                    inst.properties.remove(&ustr(legacy));
+                }
+            }
+        }
+        if let Prepared::Ref(id) = value {
+            // A later update supersedes any unresolved earlier reference.
+            self.pending_ref_targets.remove(&(r, name));
+            let resolved = id.and_then(|id| self.refs.get(id));
+            if let Some(id) = id.filter(|_| resolved.is_none()) {
+                self.pending_refs.entry(id).or_default().push((r, name));
+                self.pending_ref_targets.insert((r, name), id);
+            }
+            if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                inst.properties.insert(name, Variant::Ref(resolved.unwrap_or_else(Ref::none)));
+            }
+            return;
+        }
+        let Some(inst) = self.dom.get_by_ref_mut(r) else { return };
+        match value {
+            Prepared::Name(text) => inst.name = text,
+            // A union's geometry handle: its contents if they've arrived
+            // on the 0xa5 channel, else wait for them. A later value
+            // supersedes an earlier unresolved one.
+            Prepared::NetAsset(handle) => {
+                let target = (r, name);
+                self.waiting_asset_targets.remove(&target);
+                match handle.map(|id| (id, self.net_assets.get(&id))) {
+                    Some((_, Some(asset))) => {
+                        inst.properties.insert(name, Variant::NetAssetRef(asset.clone()));
+                    }
+                    Some((id, None)) => {
+                        inst.properties.remove(&name);
+                        self.waiting_asset_targets.insert(target, id);
+                        self.waiting_assets.entry(id).or_default().push(target);
+                    }
+                    None => {
+                        inst.properties.remove(&name);
                     }
                 }
             }
-            let name = match wire_name.as_str() {
-                "size" => "Size",
-                "shape" => "Shape",
-                "formFactorRaw" => "FormFactor",
-                "Color3uint8" => "Color",
-                "MaterialVariantSerialized" => "MaterialVariant",
-                "CollisionGroupReplicate" => "CollisionGroup",
-                "AttributesReplicate" => "Attributes",
-                "RenderFidelityReplicate" => "RenderFidelity",
-                _ => wire_name.as_str(),
-            };
-            let name = &name.to_owned();
-            if let PropValue::Ref(id) = value {
-                // A later update supersedes any unresolved earlier reference.
-                self.pending_ref_targets.remove(&(r, name.clone()));
-                let resolved = id.and_then(|id| self.refs.get(id));
-                if let Some(id) = id.filter(|_| resolved.is_none()) {
-                    self.pending_refs
-                        .entry(id)
-                        .or_default()
-                        .push((r, name.clone()));
-                    self.pending_ref_targets.insert((r, name.clone()), id);
+            Prepared::Value(value) => {
+                // Studio keeps one time of day and the wire carries only
+                // TimeOfDay: a ClockTime kept beside it locally would
+                // win over the server's new value in every reader.
+                if name == "TimeOfDay" && inst.class.as_str() == "Lighting" {
+                    inst.properties.remove(&ustr("ClockTime"));
                 }
-                if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                    inst.properties.insert(
-                        name.clone().into(),
-                        Variant::Ref(resolved.unwrap_or_else(Ref::none)),
-                    );
-                }
-            } else if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                if name == "Name" {
-                    if let PropValue::String(value) = value {
-                        inst.name = value.clone();
-                        continue;
-                    }
-                }
-                // A union's geometry handle: its contents if they've arrived
-                // on the 0xa5 channel, else wait for them. A later value
-                // supersedes an earlier unresolved one.
-                if let PropValue::NetAssetHandle(handle) = value {
-                    let target = (r, name.clone());
-                    self.waiting_asset_targets.remove(&target);
-                    match handle.map(|id| (id, self.net_assets.get(&id))) {
-                        Some((_, Some(asset))) => {
-                            inst.properties.insert(name.clone().into(), Variant::NetAssetRef(asset.clone()));
-                        }
-                        Some((id, None)) => {
-                            inst.properties.remove(&rbx_dom_weak::ustr(name));
-                            self.waiting_asset_targets.insert(target.clone(), id);
-                            self.waiting_assets.entry(id).or_default().push(target);
-                        }
-                        None => {
-                            inst.properties.remove(&rbx_dom_weak::ustr(name));
-                        }
-                    }
-                    continue;
-                }
-                if let Some(value) = to_variant(value, name) {
-                    // Studio keeps one time of day and the wire carries only
-                    // TimeOfDay: a ClockTime kept beside it locally would
-                    // win over the server's new value in every reader.
-                    if name == "TimeOfDay" && inst.class.as_str() == "Lighting" {
-                        inst.properties.remove(&rbx_dom_weak::ustr("ClockTime"));
-                    }
-                    inst.properties.insert(name.clone().into(), value);
-                }
+                inst.properties.insert(name, value);
             }
+            Prepared::Ref(_) | Prepared::Unstored => {}
         }
     }
 
     fn resolve_pending_refs(&mut self, id: u64, referent: Ref) {
         if let Some(waiting) = self.pending_refs.remove(&id) {
-            for (target, name) in waiting {
-                if self.pending_ref_targets.get(&(target, name.clone())) != Some(&id) {
+            for target in waiting {
+                if self.pending_ref_targets.get(&target) != Some(&id) {
                     continue;
                 }
-                self.pending_ref_targets.remove(&(target, name.clone()));
-                if let Some(inst) = self.dom.get_by_ref_mut(target) {
-                    let key = rbx_dom_weak::ustr(&name);
-                    inst.properties.insert(key, Variant::Ref(referent));
-                    self.resolved_refs.push((target, key));
+                self.pending_ref_targets.remove(&target);
+                if let Some(inst) = self.dom.get_by_ref_mut(target.0) {
+                    inst.properties.insert(target.1, Variant::Ref(referent));
+                    self.resolved_refs.push(target);
                 }
             }
         }
@@ -481,13 +587,13 @@ impl LiveModel {
                 let existing = self.refs.get(c.id).filter(|r| self.dom.get_by_ref(*r).is_some_and(|i| i.class == c.class.as_str()));
                 let r = match existing {
                     Some(r) => {
-                        self.apply_props(r, &c.props);
+                        self.apply_props(r, c.props);
                         if r != self.dom.root_ref() && r != parent_ref {
                             self.dom.transfer_within(r, parent_ref);
                         }
                         r
                     }
-                    None => self.insert_child(parent_ref, c.id, &c.class, &c.props),
+                    None => self.insert_child(parent_ref, c.id, &c.class, c.props),
                 };
                 self.drain_pending_into(c.id, r);
             }
@@ -509,7 +615,10 @@ impl LiveModel {
                 self.refs.insert(id, r);
                 r
             }
-            None => self.insert_child(root, id, &class, &[("Name".into(), PropValue::String(class.clone()))]),
+            None => {
+                let name = PreparedProp { name: ustr("Name"), value: Prepared::Name(class.clone()) };
+                self.insert_child(root, id, &class, vec![name])
+            }
         };
         self.drain_pending_into(id, r);
         r
@@ -1000,9 +1109,9 @@ mod tests {
     fn omitted_names_use_constructor_defaults_and_explicit_names_win() {
         let mut m = LiveModel::new();
         for (class, expected) in [("BindableEvent", "Event"), ("BindableFunction", "Function"), ("WedgePart", "Wedge"), ("CornerWedgePart", "CornerWedge"), ("UnionOperation", "Union"), ("Part", "Part"), ("LocalScript", "LocalScript"), ("IntValue", "Value"), ("SpecialMesh", "Mesh"), ("BodyColors", "Body Colors"), ("TrussPart", "Truss"), ("TeleportOptions", "Instance")] {
-            let r = m.insert_child(m.dom.root_ref(), 1, class, &[]);
+            let r = m.insert_child(m.dom.root_ref(), 1, class, Vec::new());
             assert_eq!(m.dom.get_by_ref(r).unwrap().name, expected);
-            let r = m.insert_child(m.dom.root_ref(), 2, class, &[("Name".into(), PropValue::String("".into()))]);
+            let r = m.insert_child(m.dom.root_ref(), 2, class, vec![prepare_prop("Name", PropValue::String("".into()))]);
             assert_eq!(m.dom.get_by_ref(r).unwrap().name, "");
         }
     }
