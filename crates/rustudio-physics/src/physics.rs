@@ -1353,12 +1353,24 @@ pub struct Physics {
     pub skip: HashSet<Ref>,
     /// Parts of a dead character (play.rs `kill_character`): loose bodies, their
     /// HumanoidRootPart free to turn like every other part (lane DEATH: Studio's
-    /// root tips with the torso it rests on, probe T14srv_parts).
+    /// root tips with the torso it rests on, probe T14srv_parts). A
+    /// networked client (`all_external`) simulates its own dead character's
+    /// parts, as their network owner, and sends their state to the server
+    /// (`owned_assemblies`).
     pub dead_parts: HashSet<Ref>,
     /// Parts another simulation moves (the client's copies of what the
     /// server simulates): fixed colliders here, moved by their CFrame
     /// writes (see physics_client.rs).
     external: HashSet<Ref>,
+    /// Every part but `skip`'s is external: a networked client, whose
+    /// server simulates the place in another process, simulates only its
+    /// own character; the server and the other owners move the rest,
+    /// except `owned`.
+    pub all_external: bool,
+    /// Parts the server gave this client to simulate (network ownership:
+    /// `BasePart.NetworkOwnerV3` = its peer id): dynamic here even when
+    /// `all_external`, and their state goes back to the server.
+    owned: HashSet<Ref>,
     /// Bumped whenever a dynamic body is added or removed.
     dyn_version: u64,
     /// RUSTUDIO_SOLVER=studio: the connector descriptions of the last frame and what
@@ -1617,6 +1629,8 @@ impl Physics {
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
             external: HashSet::default(),
+            all_external: false,
+            owned: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
             follower_eps: (1e-5, 1e-9),
@@ -1666,6 +1680,49 @@ impl Physics {
         let _ = p.journal.take_main(doc);
         p.reconcile(doc);
         p
+    }
+
+    /// Makes every part but the skipped ones a fixed collider moved by its
+    /// CFrame writes (`all_external`), for a networked client.
+    pub fn make_all_external(&mut self, doc: &mut Document) {
+        self.all_external = true;
+        self.reconcile(doc);
+    }
+
+    /// The parts this client owns now; the ones that changed are
+    /// rebuilt (dynamic, or back to following their CFrame) on the next sync.
+    pub fn set_owned(&mut self, owned: HashSet<Ref>) {
+        let changed: Vec<Ref> = self.owned.symmetric_difference(&owned).copied().collect();
+        self.owned = owned;
+        self.refresh(changed);
+    }
+
+    /// Whether this client simulates `r` though `all_external`: a part the
+    /// server gave it, or a part of its own dead character (the server
+    /// leaves the body's network ownership with the player; with nothing
+    /// simulating it, the client's dead character stood frozen).
+    fn simulates(&self, r: &Ref) -> bool {
+        self.owned.contains(r) || (self.all_external && self.dead_parts.contains(r))
+    }
+
+    /// The moving assemblies holding an owned part: (root part, linear
+    /// velocity, angular velocity). The root is the assembly's largest part
+    /// (Roblox's rule for parts without RootPriority, Roblox docs
+    /// "Assemblies"; RootPriority isn't read).
+    pub fn owned_assemblies(&self, doc: &Document) -> Vec<(Ref, Vec3, Vec3)> {
+        let volume = |r: Ref| match doc.prop(r, "Size") {
+            Some(Variant::Vector3(s)) => s.x * s.y * s.z,
+            _ => 0.0,
+        };
+        self.asms
+            .values()
+            .filter(|a| a.parts.iter().any(|r| self.simulates(r)))
+            .filter_map(|a| {
+                let b = self.world.bodies.get(a.body).filter(|b| b.is_dynamic())?;
+                let root = a.parts.iter().copied().max_by(|x, y| volume(*x).total_cmp(&volume(*y)))?;
+                Some((root, gv(b.linvel()), gv(b.angvel())))
+            })
+            .collect()
     }
 
     /// A standalone simulation for `WorldRoot:StepPhysics(dt, parts)` on `root`
@@ -1738,6 +1795,8 @@ impl Physics {
             accum: 0.0,
             skip: HashSet::default(),
             dead_parts: HashSet::default(),
+            all_external: false,
+            owned: HashSet::default(),
             external: HashSet::default(),
             dyn_version: 0,
             sj_cache: None,
@@ -1867,8 +1926,16 @@ impl Physics {
     /// Full rebuild from the document.
     pub fn reconcile(&mut self, doc: &Document) {
         self.world = new_world(self.gravity);
-        // The new arenas can reuse old handle values. Preserve solver
-        // configuration and clock phase while discarding per-world records.
+        // A new world numbers its bodies and colliders from (0, 0) again, so
+        // whatever is kept by handle belonged to the old one and starts over:
+        // the Studio solver's records (one-part mass records, boxes, sleep and
+        // level state, contacts), the characters' and the client link's. Kept,
+        // a networked client's character body, the first body of the world
+        // `make_all_external` builds, took the old world's first loose part's
+        // mass record: a 19.1 character was integrated as 1.68 or 89.7 under
+        // a Humanoid force sized for 19.1, and flung (|ω| 4000 rad/s within
+        // half a second of spawning). The solver's configuration and
+        // clock phase are kept.
         if let Some(solver) = self.studio.as_mut() {
             let mut fresh = crate::solver::StudioSolver::new(solver.path);
             fresh.cfg = solver.cfg.clone();
@@ -2054,18 +2121,24 @@ impl Physics {
                     stack.extend(a.parts.iter().copied());
                 }
             }
-            // Keep the existing fixed part as support in the rebuilt
-            // group without walking its other welds.
+            // Keep the existing fixed part as support in the rebuilt group
+            // without walking its other welds (a part anchored itself, or one
+            // another simulation moves: a networked client's `all_external`
+            // parts it doesn't own). A classic place's map is one web of
+            // Snaps and Welds through its Baseplate; MakeJoints on a
+            // regenerated model joins it to that web.
             if !seeds.contains(&r)
                 && self.parts.get(&r).is_some_and(|p| p.asm.is_none())
                 && self.wanted(doc, ws, r)
-                && (self.external.contains(&r) || matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))))
+                && (((self.external.contains(&r) || self.all_external) && !self.simulates(&r))
+                    || matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true))))
             {
                 continue;
             }
             stack.extend(self.neighbours(r));
         }
         drop(b1);
+        rustudio_core::bench::add("pb_parts", 0.0, all.len() as u64);
         let b2 = rustudio_core::bench::scope("pb_drop");
         // 2. Drop what's there now (remembering dynamic bodies' velocity so
         //    rebuilding an assembly, e.g. adding a Weld, preserves motion).
@@ -2093,7 +2166,7 @@ impl Physics {
         for r in &all {
             if self.wanted(doc, ws, *r) {
                 if let Some(mut v) = part_sig(doc, *r) {
-                    if self.external.contains(r) {
+                    if (self.external.contains(r) || self.all_external) && !self.simulates(r) {
                         v.1.anchored = true;
                     }
                     // A part the client moved or resized collides as the client has it.
@@ -2433,6 +2506,11 @@ impl Physics {
                 }
             }
         }
+        rustudio_core::bench::add("count: pfc_changed", changed.len() as f64, 1);
+        rustudio_core::bench::add("count: pfc_trees", trees.len() as f64, 1);
+        if all {
+            rustudio_core::bench::add("count: pfc_all", 1.0, 1);
+        }
         let mut seen: HashSet<Ref> = HashSet::default();
         let mut resized: HashSet<Ref> = HashSet::default();
         for c in changed {
@@ -2466,8 +2544,11 @@ impl Physics {
             if !self.parts.get(&s).is_some_and(|pb| pb.asm.is_none()) {
                 continue;
             }
-            // Most eligible copies already match. An active override still
-            // needs the normal transition when the server catches up.
+            // Most eligible copies already match: the server's own moves
+            // arriving in the client's copy, the same CFrame and Size values bit
+            // for bit, compared in place before reading both parts' whole
+            // signatures (`part_sig`). An active override still needs the
+            // normal transition when the server catches up.
             if override_size.is_none() {
                 if let Some((client_part, server_part)) = client.dom.get_by_ref(c).zip(server.dom.get_by_ref(s)) {
                     if client_part.properties.get(&cframe) == server_part.properties.get(&cframe)
@@ -4004,7 +4085,11 @@ impl Physics {
     fn register_collider(&mut self, handle: rp::ColliderHandle, part: Ref) {
         self.by_collider.insert(handle, part);
         // Studio's ContactManager::onAssemblyAdded inserts into the query
-        // broad phase before the next world step (including floor rays).
+        // broad phase before the next world step (including floor rays):
+        // Studio 0.747 `ContactManager::onAssemblyAdded` (0x100275f5e), the
+        // Humanoid's floor rays (`ControllerPartSensor::findFloorRaycast`,
+        // 0x100cb233c, through `ContactManager::raycastBatched`). A map regen's
+        // fresh ground unseen for a frame let the character fall.
         if self.query_live {
             let world = &mut self.world;
             if let Some(collider) = world.colliders.get(handle) {
@@ -4081,7 +4166,14 @@ impl Physics {
         if !enabled || self.studio.is_none() || !self.hums.foreign.is_empty() || tick_dump_on() {
             return Err(self);
         }
-        let Some(pool) = self.step_pool() else { return Err(self) };
+        // A networked client (`all_external`: it simulates its character and what
+        // the server gave it) steps every frame's world as a job, small or not, so a
+        // long batch (a building's falling parts, a map regen) runs beside the
+        // gameplay thread's scripts, replication and RenderStepped instead of in
+        // their way. Studio's PhysicsJob is one of the DataModel's jobs, here it is
+        // one frame behind (docs/MECHANICS.md "Frame budgets").
+        let pool = self.step_pool().or_else(|| if self.all_external { step_thread() } else { None });
+        let Some(pool) = pool else { return Err(self) };
         let _solve = rustudio_core::bench::scope("physics_solve");
         let frame = self.prepare_frame(doc, dt);
         self.hurry.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -4368,6 +4460,7 @@ impl Physics {
         // The environmental throttle decides per 60 Hz frame (a group of
         // maxLevel ticks); an unthrottled frame's wall time feeds its level
         // (its ticks may span two batches).
+        let ticks_before = self.steps;
         for _ in 0..max_steps {
             if self.accum <= due {
                 break;
@@ -4452,6 +4545,7 @@ impl Physics {
                 self.dump_tick(doc);
             }
         }
+        rustudio_core::bench::add("count: ph_ticks", (self.steps - ticks_before) as f64, 1);
         if studio {
             // Studio publishes moved poses after the frame's world steps.
             self.humanoid_solved();
@@ -6069,6 +6163,10 @@ mod tests {
         assert_eq!(p.env_owed, ENV_OWED_MAX);
     }
 
+    /// A model welded to an anchored map (a regen's MakeJoints)
+    /// rebuilds the new parts and the anchored part they join, not the
+    /// whole web of anchored parts welded to it; a loose part welded to the
+    /// map stays fixed and one welded to the new part is fixed by it.
     #[test]
     fn welding_to_an_anchored_web_rebuilds_only_its_edge() {
         let mut doc = Document::new_place();
@@ -6114,6 +6212,12 @@ mod tests {
 
     #[test]
     fn part_added_under_a_standing_humanoid_holds_it_at_once() {
+        // A map regen parents fresh ground under the character.
+        // Roblox's spatial queries see a part the frame it is parented, so the
+        // floor rays find it before the world steps again. (A new collider's
+        // slot is not in rapier's query tree until a step: the rays looked
+        // through it to whatever was below, or at nothing, and the character
+        // fell for a frame.)
         for steps in [0, 3] {
             let (mut doc, mut p) = hum_world(vec![]);
             run(&mut p, &mut doc, steps);
@@ -6258,6 +6362,9 @@ mod tests {
         assert!(!physics.client_over.contains_key(&r));
     }
 
+    /// A hitch runs at most MAX_PHYSICS_STEPS and keeps at most
+    /// PHYSICS_CARRY_MAX_STEPS of the rest for the next frame (Studio 0.746
+    /// `World::updateStepsRequiredForCyclicExecutive`); the rest is dropped.
     #[test]
     fn physics_hitch_caps_ticks_and_retains_only_four_steps_of_debt() {
         for (mode, cap) in [(1, 12), (4, 4)] {
@@ -6387,6 +6494,191 @@ mod tests {
             run_hum(&doc, &mut p, &mut c, &mut yaw, Vec3::new(0.0, 0.0, -16.0), 1.5);
             assert_eq!(c.pos.y > 3.19 + h - 0.1, climbs, "step {h}: {:?}", c.pos);
         }
+    }
+
+    /// A rebuilt world (`reconcile`; a networked client's `make_all_external`)
+    /// hands out body handles from (0, 0) again, and the Studio solver's records
+    /// by handle start over with it. Before, the character's body, the first of
+    /// its new world, took the old world's first loose part's one-part mass record
+    /// (the solver integrated 1.68 or 89.7 where rapier and the Humanoid had 19.1),
+    /// and the Humanoid's force, sized for 19.1, swung it further every tick (vx
+    /// ±3.4 alternating, |ω| 4000 rad/s) until it fell through the floor. Here
+    /// an R15 build with Massless limbs on a heavy HumanoidRootPart stands,
+    /// with accessory Handles (Massless, CanCollide false) joined after its body
+    /// was built: its root stays put and upright.
+    #[test]
+    fn networked_character_in_its_rebuilt_world_stands_still() {
+        use crate::humanoid::{Humanoid, StepIn};
+        if crate::solver::kind() == crate::solver::SolverKind::Rapier {
+            return;
+        }
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        for name in ["SpawnLocation", "Baseplate"] {
+            if let Some(r) = doc.find_named(ws, name) {
+                doc.dom.destroy(r);
+            }
+        }
+        // The old world: one loose 2×1.2×1 part, body (0, 0), mass record 1.68.
+        doc.dom.insert(ws, part("Crate", Vec3::new(40.0, 20.0, 40.0), false).with_property("Size", Vector3::new(2.0, 1.2, 1.0)));
+        let mut p = Physics::new(&mut doc);
+        run(&mut p, &mut doc, 1);
+        doc.dom.insert(ws, part("Floor", Vec3::new(0.0, -1.0, 0.0), true).with_property("Size", Vector3::new(400.0, 2.0, 400.0)));
+        let sh = hum_shape_r15();
+        let full_hip = sh.root_size.y * 0.5 + sh.hip;
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let at = |x: f32, y: f32| Vec3::new(x, y, 0.0);
+        // 2×2×1 at density 3.5: the whole character's 14.
+        let heavy = rbx_dom_weak::types::PhysicalProperties::Custom(rbx_dom_weak::types::CustomPhysicalProperties::new(3.5, 0.3, 0.5, 1.0, 1.0, 1.0));
+        let root = doc.dom.insert(
+            model,
+            part("HumanoidRootPart", at(0.0, full_hip), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)).with_property("CustomPhysicalProperties", heavy),
+        );
+        let limb = |name: &str, pos: Vec3, size: Vector3, collide: bool| {
+            part(name, pos, false).with_property("Size", size).with_property("Massless", true).with_property("CanCollide", collide)
+        };
+        for (name, pos, size, collide) in [
+            ("LowerTorso", at(0.0, full_hip - 0.8), Vector3::new(2.0, 0.4, 1.0), true),
+            ("UpperTorso", at(0.0, full_hip + 0.2), Vector3::new(2.0, 1.6, 1.0), true),
+            ("Head", at(0.0, full_hip + 1.6), Vector3::new(1.2, 1.2, 1.2), true),
+            ("LeftUpperLeg", at(-0.5, 1.0), Vector3::new(1.0, 2.0, 1.0), false),
+            ("RightUpperLeg", at(0.5, 1.0), Vector3::new(1.0, 2.0, 1.0), false),
+        ] {
+            doc.dom.insert(model, limb(name, pos, size, collide));
+        }
+        let parts_of = |doc: &Document| -> Vec<(Ref, Xform)> {
+            doc.dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .filter_map(|i| Some((i.referent(), xform_of(doc, i.referent())?)))
+                .collect()
+        };
+        // A networked client's character: its parts are the Humanoid's, the rest of the
+        // world follows the server (`make_all_external` rebuilds the world).
+        p.skip.extend(parts_of(&doc).iter().map(|(r, _)| *r));
+        p.make_all_external(&mut doc);
+        p.add_humanoid(&doc, model, root, &parts_of(&doc));
+        let root_at = xform_of(&doc, root).unwrap();
+        let mut hum = Humanoid::default();
+        let (mut worst_v, mut worst_w, mut lowest_up) = (0.0f32, 0.0f32, 1.0f32);
+        for frame in 0..180 {
+            if frame == 30 {
+                // The server's accessories arrive after the character was taken.
+                for (name, y) in [("Hat", full_hip + 2.4), ("Hair", full_hip + 1.8)] {
+                    let acc = doc.dom.insert(model, InstanceBuilder::new("Accessory").with_name(name));
+                    let handle = doc.dom.insert(acc, limb("Handle", at(0.0, y), Vector3::new(2.0, 1.0, 2.0), false));
+                    doc.mark_tree(acc);
+                    p.skip.insert(handle);
+                }
+                p.refresh_humanoid(&doc, model, root, &parts_of(&doc));
+            }
+            // Each part where the rig holds it, relative to the root (no animation).
+            let local: std::collections::HashMap<Ref, Xform> =
+                parts_of(&doc).into_iter().map(|(r, xf)| (r, Xform { pos: xf.pos - root_at.pos, rot: Mat3::IDENTITY })).collect();
+            p.set_humanoid_pose(model, &local, &local);
+            let (xf, _, _) = p.humanoid_root(model).unwrap();
+            let own: HashSet<Ref> = local.keys().copied().collect();
+            let floor = p.humanoid_floor(&doc, model, xf.pos, Quat::from_mat3(&xf.rot), &sh, true, &own);
+            hum.floor_target_y = floor.map_or(f32::INFINITY, |f| f.0.y + full_hip);
+            let step = StepIn {
+                floor: floor.map(|f| f.0),
+                full_hip,
+                cos_max_slope: 89f32.to_radians().cos(),
+                ladder: false,
+                jump_velocity: 50.0,
+                accel_scale: 1.0,
+                ceiling: false,
+            };
+            let ctl = hum_body::HumCtl { hum: hum.clone(), step, floor_part: floor.and_then(|f| f.1), hrp: root, last: Default::default(), level: 1 };
+            p.set_humanoid_ctl(model, Some(ctl));
+            p.sync(&mut doc);
+            p.step(&mut doc, DT);
+            hum = p.humanoid_ctl(model).unwrap().hum.clone();
+            let (xf, v, w) = p.humanoid_root(model).unwrap();
+            worst_v = worst_v.max(v.length());
+            worst_w = worst_w.max(w.length());
+            lowest_up = lowest_up.min(xf.rot.y_axis.y);
+        }
+        let (xf, _, _) = p.humanoid_root(model).unwrap();
+        assert!(worst_v < 1.0 && worst_w < 0.5 && lowest_up > 0.99, "standing: |v| up to {worst_v}, |ω| up to {worst_w}, up.y down to {lowest_up}");
+        assert!((xf.pos - root_at.pos).length() < 0.2, "stays where it stood: {:?} from {:?}", xf.pos, root_at.pos);
+    }
+
+    /// A networked client's dead character (play.rs `kill_character`): its parts
+    /// fall loose on this client, their owner, though every other part
+    /// follows the server, and their states are the ones it sends back.
+    /// Before, they stayed anchored where the character stood.
+    #[test]
+    fn owned_dead_character_falls_loose() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+        doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+        let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 20.0, 0.0), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+        let head = doc.dom.insert(model, part("Head", Vec3::new(0.0, 22.0, 0.0), false).with_property("Size", Vector3::new(1.2, 1.2, 1.2)));
+        let arm = doc.dom.insert(model, part("LeftUpperArm", Vec3::new(-1.5, 20.5, 0.0), false).with_property("Size", Vector3::new(1.0, 1.0, 1.0)));
+        let parts: Vec<(Ref, Xform)> = [root, head, arm].iter().map(|r| (*r, xform_of(&doc, *r).unwrap())).collect();
+        let mut p = Physics::new(&mut doc);
+        p.skip.extend(parts.iter().map(|(r, _)| *r));
+        p.make_all_external(&mut doc);
+        p.add_humanoid(&doc, model, root, &parts);
+        // Death, as kill_character does it on a networked client.
+        p.remove_humanoid(model);
+        p.skip.retain(|r| !parts.iter().any(|(x, _)| x == r));
+        p.dead_parts.extend(parts.iter().map(|(r, _)| *r));
+        p.refresh(parts.iter().map(|(r, _)| *r));
+        run(&mut p, &mut doc, 30);
+        for (r, start) in &parts {
+            let y = xform_of(&doc, *r).unwrap().pos.y;
+            assert!(y < start.pos.y - 2.0, "{r:?} fell from {} to {y}", start.pos.y);
+        }
+        let sent: HashSet<Ref> = p.owned_assemblies(&doc).into_iter().map(|(r, _, _)| r).collect();
+        assert!(parts.iter().all(|(r, _)| sent.contains(r)), "each loose part's state goes to the server: {sent:?}");
+    }
+
+    /// A networked client's character holding a balloon gear: the server's
+    /// BodyForce in the Tool's Handle (the server
+    /// sizes it from the character's mass) lifts the whole character, whose
+    /// body the equipped Handle is part of, in a world where every other part
+    /// follows the server (`make_all_external`). 0.8 of the weight leaves it
+    /// falling at 0.2 g.
+    #[test]
+    fn owned_character_holding_a_balloon_falls_slowly() {
+        // The vertical speed after 0.5 s, with `lift` of the weight on the
+        // Handle, and g × 0.5 s.
+        let fall = |lift: f32| {
+            let mut doc = Document::new_place();
+            let ws = doc.workspace().unwrap();
+            for name in ["SpawnLocation", "Baseplate"] {
+                if let Some(r) = doc.find_named(ws, name) {
+                    doc.dom.destroy(r);
+                }
+            }
+            let model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Character"));
+            doc.dom.insert(model, InstanceBuilder::new("Humanoid"));
+            let root = doc.dom.insert(model, part("HumanoidRootPart", Vec3::new(0.0, 200.0, 0.0), false).with_property("Size", Vector3::new(2.0, 2.0, 1.0)));
+            doc.dom.insert(model, part("UpperTorso", Vec3::new(0.0, 201.0, 0.0), false).with_property("Size", Vector3::new(2.0, 1.6, 1.0)));
+            let tool = doc.dom.insert(model, InstanceBuilder::new("Tool").with_name("GreenBalloon"));
+            let handle = doc.dom.insert(tool, part("Handle", Vec3::new(1.5, 203.0, 0.0), false).with_property("Size", Vector3::new(1.0, 3.0, 1.0)));
+            let force = doc.dom.insert(handle, InstanceBuilder::new("BodyForce"));
+            let parts: Vec<(Ref, Xform)> =
+                doc.dom.descendants_of(model).filter(|i| doc::is_a(&i.class, "BasePart")).filter_map(|i| Some((i.referent(), xform_of(&doc, i.referent())?))).collect();
+            let mut p = Physics::new(&mut doc);
+            p.skip.extend(parts.iter().map(|(r, _)| *r));
+            p.make_all_external(&mut doc);
+            p.add_humanoid(&doc, model, root, &parts);
+            let mass = p.world.bodies.get(p.humanoid_body_handle(model).unwrap()).unwrap().mass();
+            let g = p.gravity;
+            doc.dom.get_by_ref_mut(force).unwrap().properties.insert(ustr("Force"), Variant::Vector3(Vector3::new(0.0, lift * mass * g, 0.0)));
+            doc.mark_prop(force, ustr("Force"));
+            run(&mut p, &mut doc, 30);
+            (p.humanoid_root(model).unwrap().1.y, g * 0.5)
+        };
+        let (free, g_t) = fall(0.0);
+        let (held, _) = fall(0.8);
+        assert!((free + g_t).abs() < 0.05 * g_t, "falls freely without lift: {free} vs {}", -g_t);
+        assert!((held + 0.2 * g_t).abs() < 0.05 * g_t, "the balloon holds 0.8 of the weight: {held} vs {}", -0.2 * g_t);
     }
 
     /// A Plane LinearVelocity's walk (Place A's pmove) goes up a ramp at exactly
@@ -7789,6 +8081,15 @@ fn par_pool() -> Option<&'static rapier3d::rayon::ThreadPool> {
             .build()
             .ok()
     }).as_ref()
+}
+
+/// One thread a world's frame steps on beside the gameplay thread when the
+/// world is too small for `par_pool` (a networked client, `Physics::start_frame`).
+fn step_thread() -> Option<&'static rapier3d::rayon::ThreadPool> {
+    static POOL: std::sync::LazyLock<Option<rapier3d::rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+        rapier3d::rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "physics-step".into()).build().ok()
+    });
+    POOL.as_ref()
 }
 
 /// The same twelve floats, bit for bit (-0.0 and 0.0 differ, as a script

@@ -523,6 +523,17 @@ impl Physics {
         let Some(ws) = self.root_of(doc) else { return };
         let mut seen: HashSet<Ref> = HashSet::default();
         let mut refs: Vec<Ref> = self.joint_cons.iter().chain(self.ropes.iter()).chain(self.movers.keys()).copied().filter(|r| seen.insert(*r)).collect();
+        // A networked client simulates only its character and what its server gave it;
+        // every other part is a fixed collider here (`all_external`). A constraint or
+        // mover on fixed parts alone makes no connector, and thousands of them coming
+        // and going (a map falling apart: ~11 ms a step, 40 ms at worst) re-read every
+        // description and walked the Workspace each step. They stay listed: one whose
+        // part turns simulated (ownership) is picked up then.
+        let listed = seen.len();
+        if self.all_external {
+            refs.retain(|r| self.acts_on_simulated(doc, *r));
+            seen = refs.iter().copied().collect();
+        }
         // Connectors are allocated (and keyed: the batch's sort key, DUAL §1 step 5) in
         // document order, standing in for Studio's creation order: new Instances are
         // upserted in the order the Workspace lists them.
@@ -534,6 +545,7 @@ impl Physics {
             None => true,
         };
         if new {
+            let _w = rustudio_core::bench::scope("sj_walk");
             refs = doc.dom.descendants_of(ws).map(|i| i.referent()).filter(|r| seen.contains(r)).collect();
             // Constraints outside Workspace (a character's ragdoll sockets kept in a
             // Model, a destroyed original) are no connectors: forgotten here, or every
@@ -542,8 +554,9 @@ impl Physics {
             // mark brings one back if it is ever parented in (`note_other`).
             if refs.len() < seen.len() {
                 let inside: HashSet<Ref> = refs.iter().copied().collect();
-                self.joint_cons.retain(|r| inside.contains(r));
-                self.ropes.retain(|r| inside.contains(r));
+                let outside = |r: &Ref| seen.contains(r) && !inside.contains(r);
+                self.joint_cons.retain(|r| !outside(r));
+                self.ropes.retain(|r| !outside(r));
             }
         } else if let Some(c) = &self.sj_cache {
             refs = c.refs.iter().copied().filter(|r| seen.contains(r)).collect();
@@ -583,6 +596,12 @@ impl Physics {
             }
             _ => true,
         };
+        rustudio_core::bench::add("count: sj_refs", refs.len() as f64, 1);
+        rustudio_core::bench::add("count: sj_listed", listed as f64, 1);
+        if full {
+            rustudio_core::bench::add("count: sj_full", 1.0, 1);
+        }
+        let _descs = rustudio_core::bench::scope("sj_descs");
         let mut cache = if full { None } else { self.sj_cache.take() };
         let dirty: Vec<usize> = match (&cache, &marks) {
             (Some(c), doc::Marks::Some(ms)) => {
@@ -666,6 +685,7 @@ impl Physics {
                 Some((model, solver_joints::Desc { class: SClass::Fixed, a, b, in_world: true }))
             })
             .collect();
+        drop(_descs);
         let Some(sv) = self.studio.as_mut() else { return };
         sv.joints.begin_sync();
         let changed: HashSet<usize> = if full { (0..c.refs.len()).collect() } else { dirty.iter().copied().collect() };
@@ -692,6 +712,38 @@ impl Physics {
         sv.joints.end_sync();
         c.sig = sig;
         self.sj_cache = Some(c);
+    }
+
+    /// Whether a constraint or mover can act on something this world simulates:
+    /// a part it names (its attachments' parts, a legacy mover's parent part) has
+    /// a body here, is a character's, or is one this function cannot place (kept,
+    /// to be safe). False only when every part it names is a known fixed collider.
+    fn acts_on_simulated(&self, doc: &Document, r: Ref) -> bool {
+        if self.hums.owned_movers.contains(&r) {
+            return true;
+        }
+        let Some(inst) = doc.dom.get_by_ref(r) else { return true };
+        let simulated = |p: Ref| {
+            !self.parts.contains_key(&p)
+                || self.body_of(p).is_some()
+                || self.hums.desc_remap.contains_key(&p)
+                || self.humanoid_body_of(p).is_some()
+        };
+        let mut named = 0;
+        for a in [ref_prop(doc, r, "Attachment0"), ref_prop(doc, r, "Attachment1")].into_iter().flatten() {
+            let Some(p) = attachment_part(doc, a) else { return true };
+            if simulated(p) {
+                return true;
+            }
+            named += 1;
+        }
+        if inst.class.starts_with("Body") || inst.class == "RocketPropulsion" {
+            if simulated(inst.parent()) {
+                return true;
+            }
+            named += 1;
+        }
+        named == 0
     }
 
     /// One constraint's description (a client-owned mover: as the client's DataModel has
