@@ -20,7 +20,7 @@ static JOBS: std::sync::LazyLock<Mutex<Jobs>> =
     std::sync::LazyLock::new(|| Mutex::new(Jobs { next: 1, done: HashMap::new() }));
 
 /// The signed-in session, waiting briefly for a check still under way.
-fn session() -> Option<rustudio_account::session::Session> {
+pub(crate) fn session() -> Option<rustudio_account::session::Session> {
     if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
         return None;
     }

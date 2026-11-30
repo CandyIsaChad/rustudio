@@ -1440,7 +1440,16 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                             // MeshId at all (OBJ) keeps them, for a port that uses
                             // local OBJ scenery with light baked into the colours;
                             // remove it once that port has moved to MeshParts.
-                            vertex_colors: false, origin: false,
+                            vertex_colors: false,
+                            // Placed by the mesh file's own origin, not its
+                            // bounds' centre: Studio converting hair 16627529
+                            // to an R15 MeshPart moves its HairAttachment by
+                            // exactly the mesh's bounds centre × Scale 1.05 ×
+                            // HeadScale 0.95, (-0.157, -0.018, 0.021), so the
+                            // SpecialMesh drew it off-centre; centred, the
+                            // "Black and Red" hair 13070796 (bounds centre
+                            // (0, 0.173, 0.149)) sat low and forward.
+                            origin: true,
                         });
                 }
                 // Prism, Pyramid, ramps: no shape of their own yet.
@@ -1738,6 +1747,21 @@ mod tint_tests {
             assert!(!a.fit_to_part && a.origin);
             assert!((a.scale - scale).length() < 1e-5, "{:?}", a.scale);
         }
+    }
+
+    /// A SpecialMesh file mesh is placed by its own origin, as Studio does.
+    #[test]
+    fn file_mesh_is_placed_by_its_origin() {
+        let sm = InstanceBuilder::new("SpecialMesh")
+            .with_property("MeshType", rbx_dom_weak::types::Enum::from_u32(5))
+            .with_property("MeshId", rbx_dom_weak::types::ContentId::from("rbxassetid://13070796"));
+        let part = InstanceBuilder::new("Part").with_name("Handle").with_child(sm);
+        let r = part.referent();
+        let doc = Document::from_play_dom(WeakDom::new(InstanceBuilder::new("DataModel").with_child(part)), "filemesh".into());
+        let p = part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap();
+        let a = p.mesh_asset.expect("the file mesh");
+        assert_eq!(a.id, "rbxassetid://13070796");
+        assert!(a.origin && !a.fit_to_part);
     }
 
     #[test]

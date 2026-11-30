@@ -199,11 +199,16 @@ pub struct World {
     /// by the server and client runtimes and the physics (replicated in Roblox).
     pub groups: rustudio_core::collision_groups::Shared,
     /// The signed-in person's avatar (Players:GetHumanoidDescriptionFromUserId
-    /// for their user id, as a signed-in Studio answers), and the
-    /// HumanoidDescriptions made from it (CreateHumanoidModelFromDescription
-    /// dresses those models with its clothing, face and accessories).
+    /// for their user id, as a signed-in Studio answers).
     pub avatar: Option<crate::avatar::AvatarLook>,
-    pub avatar_descs: HashSet<Ref>,
+    /// The avatar type of each HumanoidDescription made by
+    /// GetHumanoidDescriptionFromUserId (true R15): the rig
+    /// CreateHumanoidModelFromUserId builds.
+    pub desc_rig: HashMap<Ref, bool>,
+    /// Humanoids the server made and replicated to this client
+    /// (replicate::note_server_humanoids): their ApplyDescription is the
+    /// server's (Studio's `Humanoid::setupApplyDescription`).
+    pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
     /// Instances something ever connected to (or waited on) for a touch event
@@ -779,7 +784,8 @@ impl World {
             states_disabled: HashMap::new(),
             groups: rustudio_core::collision_groups::shared(),
             avatar: None,
-            avatar_descs: HashSet::new(),
+            desc_rig: HashMap::new(),
+            server_humanoids: Default::default(),
             listening: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,
@@ -2410,6 +2416,8 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal)
         || route.special != routes::Special::None
         || route.set_attachment
         || info.read_only
+        // (sets all four corner radii too: newindex_routed)
+        || class_u == "UICorner"
     {
         return None;
     }
@@ -2625,6 +2633,18 @@ fn index_routed(
     let api_alias = |c: &str| rustudio_core::api::get().map_or(true, |a| a.lookup(c, key).is_some());
     if let Some(cap) = capitalized(key).filter(|c| real_member(&class, c) && api_alias(&class)) {
         return index(lua, r, &cap);
+    }
+    // UICorner's per-corner radii (in the API dump; the reflection database
+    // predates them): a corner nothing set reads the corner radius.
+    if class == "UICorner" && UICORNER_RADII.contains(&key) {
+        let v = {
+            let w = world(lua)?;
+            w.d().prop(r, key).or_else(|| w.d().prop(r, "CornerRadius"))
+        };
+        return match v {
+            Some(v) => variant_to_lua(lua, &v, None),
+            None => Ok(Value::Nil),
+        };
     }
     // A member rustudio has no behaviour for yet still exists (crates/rustudio-engine/src/stubs.rs);
     // members come before children, as in Roblox.
@@ -3568,6 +3588,10 @@ pub fn fire_parent_signals_opts(
     Ok(())
 }
 
+/// UICorner's per-corner radii (API dump): top left, top right, bottom
+/// left, bottom right.
+pub const UICORNER_RADII: [&str; 4] = ["TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"];
+
 pub(crate) fn store_prop(lua: &Lua, r: Ref, name: &str, v: Variant) -> mlua::Result<()> {
     store_prop_key(lua, r, ustr(name), v)
 }
@@ -3966,6 +3990,20 @@ fn newindex_routed(
 ) -> mlua::Result<()> {
     let class: &str = class_u.as_str();
     rustudio_core::telemetry::touch(class, key);
+    // UICorner's per-corner radii are stored like any property (Foundation's
+    // StyleSheets round with them: `.radius-circle ::UICorner` sets all four
+    // to $RadiusCircle); CornerRadius sets all four (estimate: the API dump
+    // has it NotReplicated beside them, an alias).
+    if class == "UICorner" && (UICORNER_RADII.contains(&key) || key == "CornerRadius") {
+        let x = opt_ud::<LUDim>(&value).ok_or_else(|| bad_assign(key, "UDim", &value))?;
+        let u = Variant::UDim(UDim::new(x.scale, x.offset));
+        let keys: &[&str] = if key == "CornerRadius" { &["CornerRadius", "TopLeftRadius", "TopRightRadius", "BottomLeftRadius", "BottomRightRadius"] } else { std::slice::from_ref(&key) };
+        for k in keys {
+            store_prop(lua, r, k, u.clone())?;
+            fire_changed(lua, r, k)?;
+        }
+        return Ok(());
+    }
     if (rt.ni_domains != 0 || domains::route_check_on())
         && domains::newindex_masked(lua, r, class, key, &value, rt.ni_domains)?
     {
@@ -4860,6 +4898,11 @@ fn get_service(lua: &Lua, class: &str, create: bool) -> mlua::Result<Option<Ref>
     w.structure_changed = true;
     Ok(Some(r))
 }
+
+/// RunService:setThrottleFramerateEnabled: a CoreScript asked for a lower
+/// frame rate (its page lost focus); the host paces frames at
+/// `mech::APP_THROTTLE_FPS` while it is set.
+pub static THROTTLE_FRAMERATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A model's pivot: its PrimaryPart, else the centre of its parts.
 /// When this process started (os.clock's origin, as in Studio).
@@ -7614,7 +7657,7 @@ impl Runtime {
                 w.velocities.remove(x);
                 w.humanoid_states.remove(x);
                 w.states_disabled.remove(x);
-                w.avatar_descs.remove(x);
+                w.desc_rig.remove(x);
                 w.listening.remove(x);
                 w.forget_layout_listener(*x);
                 w.abs_seen.remove(x);
@@ -7967,7 +8010,9 @@ fn function_label(f: &Function) -> String {
 }
 
 /// "Chunk:line" where a suspended thread is waiting (bench labels): the
-/// first frame outside rustudio's own chunks (wait / task.wait).
+/// first frame outside rustudio's own chunks (wait / task.wait). A thread
+/// not started yet (a signal's handler, a spawned function) has no frames:
+/// it is named by the function waiting on its stack, where it is defined.
 fn thread_label(lua: &Lua, th: &Thread) -> String {
     let Ok(info) = lua
         .globals()
@@ -7987,13 +8032,38 @@ fn thread_label(lua: &Lua, th: &Thread) -> String {
             _ => break,
         }
     }
-    "(resume) ?".to_string()
+    unstarted_label(th).unwrap_or_else(|| "(resume) ?".to_string())
 }
 
-/// `resume`, timed per thread while a bench runs.
+/// The function at the bottom of a thread's stack, "chunk:line defined",
+/// when it is Lua outside rustudio's chunks.
+fn unstarted_label(th: &Thread) -> Option<String> {
+    // SAFETY: a Thread's pointer is its lua_State, alive while `th` is; the
+    // index stays within its stack and getinfo only reads.
+    unsafe {
+        let l = th.to_pointer() as *mut mlua::ffi::lua_State;
+        let n = mlua::ffi::lua_gettop(l);
+        if n < 1 {
+            return None;
+        }
+        let mut ar: mlua::ffi::lua_Debug = std::mem::zeroed();
+        if mlua::ffi::lua_getinfo(l, -n, c"sl".as_ptr(), &mut ar) == 0 || ar.source.is_null() {
+            return None;
+        }
+        let src = std::ffi::CStr::from_ptr(ar.source).to_string_lossy();
+        let src = src.trim_start_matches(['=', '@']);
+        (!src.starts_with('[') && !src.starts_with("rustudio.")).then(|| format!("(resume) {src}:{}", ar.linedefined))
+    }
+}
+
+/// `resume`, timed per thread while a bench runs. A new thread is labelled
+/// before it runs: once resumed it may have finished, and a finished
+/// thread's stack names nothing ("(resume) ?").
 fn resume_thread_timed(lua: &Lua, th: &Thread, args: Vec<Value>) {
     if rustudio_core::bench::lua_prof_on() && th.status() == ThreadStatus::Resumable {
-        rustudio_core::bench::lua_timed(th.to_pointer() as usize, || thread_label(lua, th), || resume(lua, th, args))
+        let key = th.to_pointer() as usize;
+        let pre = (!rustudio_core::bench::lua_seen(key)).then(|| thread_label(lua, th));
+        rustudio_core::bench::lua_timed(key, || pre.filter(|l| l != "(resume) ?").unwrap_or_else(|| thread_label(lua, th)), || resume(lua, th, args))
     } else {
         resume(lua, th, args)
     }
@@ -10374,6 +10444,148 @@ mod weld_offset_tests {
         "#);
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "LEGACY_SVC"), "ContentProvider", "{out:?}");
+    }
+
+    /// UICorner's per-corner radii are real properties: a corner nothing set
+    /// reads the corner radius, a set one keeps its value, and CornerRadius
+    /// sets all four (Foundation's `.radius-circle ::UICorner` sets them).
+    #[test]
+    fn ui_corner_radii_per_corner() {
+        let out = run(|_| {}, r#"
+            local c = Instance.new("UICorner")
+            local a = tostring(c.TopLeftRadius)
+            c.TopLeftRadius = UDim.new(0.5, 0)
+            local b = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            c.CornerRadius = UDim.new(0, 4)
+            local d = tostring(c.TopLeftRadius) .. "/" .. tostring(c.BottomRightRadius)
+            print("CORNERS", a, b, d)
+        "#);
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "CORNERS"), "0, 8 0.5, 0/0, 8 0, 4/0, 4", "{out:?}");
+    }
+
+    /// A RobloxScript member rustudio doesn't implement yet is a typed stub
+    /// for a CoreScript (CoreScripts call
+    /// `SystemThemeService:isSystemThemeAvailable` while they start) and
+    /// still a capability error for a game script.
+    #[test]
+    fn core_script_members_are_stubs_for_core_scripts_only() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let run_as = |ident: u8, src: &str| -> mlua::Result<String> {
+            let f = rt.lua.load(src).into_function()?;
+            let th = rt.lua.create_thread(f)?;
+            crate::runtime::security::set(&th, ident);
+            th.resume::<String>(())
+        };
+        let src = r#"
+            local ok, v = pcall(function()
+                return game:GetService("SystemThemeService"):isSystemThemeAvailable()
+            end)
+            return tostring(ok) .. " " .. tostring(v)
+        "#;
+        assert_eq!(run_as(crate::runtime::security::CORE, src).unwrap(), "true false");
+        let game = run_as(crate::runtime::security::GAME, src).unwrap();
+        assert!(game.starts_with("false ") && game.contains("lacking capability"), "{game}");
+    }
+
+    /// MemStorageService's `GUAC:<UserId>:<bundle>` keys answer the GUAC
+    /// bundle (the app-policy bundle), "" for one that can't be read.
+    #[test]
+    fn guac_policy_key_reads_the_bundle() {
+        let policy = r#"{"EligibleForCapturesFeature":true,"EnableCapturesBulkManagement":true,"EnableShareCaptureCTA":true,"CatalogShow3dView":true,"SearchBar":true}"#;
+        crate::runtime::domains::services::core_members::set_guac_for_test("app-policy", policy);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local ms = game:GetService("MemStorageService")
+            return ms:GetItem("GUAC:7:app-policy"), ms:GetItem("GUAC:7:other")
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        let (got, other) = th.resume::<(String, String)>(()).unwrap();
+        assert_eq!(got, policy);
+        assert_eq!(other, "");
+    }
+
+    /// Studio's R6 model from a description: PrimaryPart Head, with the
+    /// Animate LocalScript (when a Studio install gives the script).
+    #[test]
+    fn created_r6_model_is_studio_shaped() {
+        let out = run(|_| {}, r#"
+            local m = game:GetService("Players"):CreateHumanoidModelFromDescription(Instance.new("HumanoidDescription"), Enum.HumanoidRigType.R6)
+            print("PRIMARY", m.PrimaryPart and m.PrimaryPart.Name)
+            print("ANIMATE", m:FindFirstChild("Animate") ~= nil)
+        "#);
+        assert_eq!(line(&out, "PRIMARY"), "Head", "{out:?}");
+        if rustudio_core::default_scripts::studio_dir().is_some() {
+            assert_eq!(line(&out, "ANIMATE"), "true", "{out:?}");
+        }
+    }
+
+    /// A HumanoidDescription's body part properties live in its
+    /// BodyPartDescription children: writing one makes (or updates) that
+    /// part's child, and the property reads the child's AssetId (the avatar
+    /// editor sets a dynamic head on the Head child only).
+    #[test]
+    fn body_part_properties_live_in_body_part_descriptions() {
+        let out = run(|_| {}, r#"
+            local d = Instance.new("HumanoidDescription")
+            print("FRESH", #d:GetChildren())
+            d.Head = 0
+            d.Torso = "48474356"
+            local head
+            for _, c in d:GetChildren() do
+                if c.BodyPart == Enum.BodyPart.Head then head = c end
+            end
+            head.AssetId = 15093053680
+            print("KIDS", #d:GetChildren())
+            print("HEAD", d.Head)
+            print("TORSO", d.Torso)
+        "#);
+        assert_eq!(line(&out, "FRESH"), "0", "{out:?}");
+        assert_eq!(line(&out, "KIDS"), "2", "{out:?}");
+        assert_eq!(line(&out, "HEAD"), "15093053680", "{out:?}");
+        assert_eq!(line(&out, "TORSO"), "48474356", "{out:?}");
+    }
+
+    /// `game.Workspace` is the Workspace service even when it is renamed (a
+    /// game's server can name it a GUID); a child lookup by that name isn't.
+    #[test]
+    fn game_workspace_survives_a_renamed_workspace() {
+        let out = run(
+            |d| {
+                let ws = d.workspace().unwrap();
+                d.dom.get_by_ref_mut(ws).unwrap().name = "30391938d1ce4599".into();
+            },
+            r#"
+            print("SAME", game.Workspace == workspace, game:FindFirstChild("Workspace") == nil)
+        "#,
+        );
+        assert_eq!(line(&out, "SAME"), "true true", "{out:?}");
+    }
+
+    /// RunService:setThrottleFramerateEnabled sets what the host paces by,
+    /// and getThrottleFramerateEnabled reads it back.
+    #[test]
+    fn throttle_framerate_round_trips() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(Document::new_place(), RunMode::Play));
+        rt.bind_globals().unwrap();
+        let f = rt.lua.load(r#"
+            local rs = game:GetService("RunService")
+            rs:setThrottleFramerateEnabled(true)
+            local on = rs:getThrottleFramerateEnabled()
+            rs:setThrottleFramerateEnabled(false)
+            return on, rs:getThrottleFramerateEnabled()
+        "#).into_function().unwrap();
+        let th = rt.lua.create_thread(f).unwrap();
+        crate::runtime::security::set(&th, crate::runtime::security::CORE);
+        let got = th.resume::<(bool, bool)>(());
+        THROTTLE_FRAMERATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(got.unwrap(), (true, false));
     }
 
     #[test]

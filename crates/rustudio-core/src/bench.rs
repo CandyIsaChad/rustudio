@@ -139,6 +139,11 @@ pub fn set_lua_profiling(on: bool) {
     LUA_ON.with(|c| c.set(on));
 }
 
+/// Whether `key` was timed already (its label is taken).
+pub fn lua_seen(key: usize) -> bool {
+    LUA.with(|m| m.borrow().contains_key(&key))
+}
+
 /// Times one resume of Lua code under `key`, labelled by `label` the first
 /// time the key is seen. Nested resumes count in the outermost only.
 pub fn lua_timed<R>(key: usize, label: impl FnOnce() -> String, f: impl FnOnce() -> R) -> R {

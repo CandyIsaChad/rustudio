@@ -1,7 +1,7 @@
 //! Worker-backed asset reads. A script yields on the scheduler during HTTP.
 use super::*;
 #[path = "assets_cloud_load.rs"]
-mod load;
+pub(crate) mod load;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use rustudio_account::assets_cloud::Read;
 enum Reply { Json(String), Asset(Vec<u8>,u64) }
@@ -41,9 +41,11 @@ fn studio_asset_error(id: u64, e: &str) -> String {
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.set_app_data(Jobs::default());
-    lua.globals().set("__ac_web_begin",lua.create_function(|lua,(name,a):(String,mlua::Table)| {
+    // Raised as strings, as Roblox's are: a script's pcall gets the message
+    // (CoreScripts' avatar code warns with `"…: " .. err`).
+    let begin = lua.create_function(|lua,(name,a):(String,mlua::Table)| {
         let asset = matches!(name.as_str(), "LoadAsset"|"LoadAssetAsync"|"LoadAssetVersion");
-        if asset && world(lua)?.side == Side::Client { return Err(rt_err(if name=="LoadAssetAsync" {"LoadAssetAsync cannot be used to load assets from the client"} else {"InsertService cannot be used to load assets from the client"})); }
+        if asset && world(lua).is_ok_and(|w| w.side == Side::Client) { return Err(rt_err(if name=="LoadAssetAsync" {"LoadAssetAsync cannot be used to load assets from the client"} else {"InsertService cannot be used to load assets from the client"})); }
         let id = if asset { Some(a.get::<u64>(1)?) } else { None };
         let place = if asset { a.get::<u64>(2)? } else { 0 };
         let read=match name.as_str() {
@@ -94,8 +96,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let _=tx.send(response);
         });
         Ok(token)
-    })?)?;
-    lua.globals().set("__ac_web_poll",lua.create_function(|lua,id:u64| {
+    })?;
+    lua.globals().set("__ac_web_begin",crate::cmeta::wrap(lua,begin,false)?)?;
+    let poll = lua.create_function(|lua,id:u64| {
         let mut jobs=lua.app_data_mut::<Jobs>().unwrap();
         let rx=jobs.pending.get(&id).ok_or_else(||rt_err("Unknown asset request"))?;
         let result=match rx.try_recv(){Err(TryRecvError::Empty)=>return Ok((false,Value::Nil,None)),Err(_)=>Err("Asset worker disconnected".into()),Ok(v)=>v};
@@ -123,7 +126,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 None=>(true,Value::Nil,Some(e)),
             },
         })
-    })?)?;
+    })?;
+    lua.globals().set("__ac_web_poll",crate::cmeta::wrap(lua,poll,false)?)?;
     lua.globals().set("__ac_pages",lua.create_function(|lua,(class,pages):(String,mlua::Table)| {
         let r=crate::runtime::ext::create_any(lua,&class)?;
         super::super::pages::register_list(lua,r,pages.sequence_values::<mlua::Table>().collect::<mlua::Result<Vec<_>>>()?,None)?;

@@ -1302,11 +1302,11 @@ impl Game {
                         rustudio_render::render::reuse_texture_slot(slot);
                         renderer.add_texture(&device, &queue, c.image.width, c.image.height, &c.image.pixels)
                     };
-                    let r15_tex = r15.and_then(|look| {
-                        // Both images settled (loaded, or absent) first.
-                        if (shirt.is_some() && s.is_none()) || (pants.is_some() && p.is_none()) {
-                            return None;
-                        }
+                    // Composites start once both images settled (loaded, or
+                    // absent): one started before has no inputs, fails, and
+                    // stays failed (an R6 Torso drew grey under its shirt).
+                    let settled = !(shirt.is_some() && s.is_none()) && !(pants.is_some() && p.is_none());
+                    let r15_tex = r15.filter(|_| settled).and_then(|look| {
                         let key = format!("r15|{shirt:?}|{pants:?}|{}", look.key());
                         if let Some(i) = textures.composite_index(&key) {
                             return Some(Composed::Ready(i));
@@ -1326,6 +1326,7 @@ impl Game {
                     let tex = if r15.is_some() { r15_tex } else { match role.layer {
                         ClothingLayer::Shirt => s.as_ref().map(|t| Composed::Ready(t.index)),
                         ClothingLayer::Pants => p.as_ref().map(|t| Composed::Ready(t.index)),
+                        ClothingLayer::Torso if !settled => None,
                         ClothingLayer::Torso => {
                             let key = format!("torso|{shirt:?}|{pants:?}");
                             Some(match textures.composite_index(&key) {

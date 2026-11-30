@@ -238,8 +238,9 @@ for _, n in { "LogUserLayerExposure", "LogBrowserTrackerLayerExposure", "LogCrea
 end
 
 ------------------------------------------------------------ MemStorageService
--- Default GUAC app policy JSON so CapturesPolicy enables the Gallery tab in
--- SettingsHub (fromMemStorageService reads "GUAC:<UserId>:app-policy").
+-- The offline fallback for the GUAC app policy (fromMemStorageService reads
+-- "GUAC:<UserId>:app-policy"; rs.guac_policy fetches the real bundle): it
+-- lets CapturesPolicy enable the Gallery tab in SettingsHub.
 local DEFAULT_APP_POLICY = '{"EligibleForCapturesFeature":true,"EnableCapturesBulkManagement":true,"EnableShareCaptureCTA":true}'
 local mem_items = {
 	["app-policy"] = DEFAULT_APP_POLICY,
@@ -247,8 +248,9 @@ local mem_items = {
 local function mem_get(key)
 	local v = mem_items[key]
 	if v ~= nil then return v end
-	if key:match("^GUAC:.*:app%-policy$") then
-		return DEFAULT_APP_POLICY
+	local bundle = key:match("^GUAC:[^:]*:(.+)$")
+	if bundle then
+		return rs.guac_policy(bundle) or (bundle == "app-policy" and DEFAULT_APP_POLICY or nil)
 	end
 	return nil
 end
@@ -393,6 +395,17 @@ M["ExperienceService.StartCrossExperience"] = function() end
 M["ExperienceService.StopCrossExperience"] = function() end
 M["ExperienceService.RegisterForExperienceJoin"] = function() return dummy_conn() end
 M["ExperienceService.RegisterForExperienceLeave"] = function() return dummy_conn() end
+
+------------------------------------------------------------ AppUpdateService
+-- CoreScripts ask before launching a game and launch when the handler
+-- hears there's no update (a handler never called left Play doing
+-- nothing). This build is the one in use: NotAvailable.
+M["AppUpdateService.CheckForUpdate"] = function(_, handler)
+	if type(handler) == "function" then
+		task.spawn(handler, Enum.AppUpdateStatus.NotAvailable)
+	end
+end
+M["AppUpdateService.CanPerformBinaryUpdate"] = function() return false end
 
 ------------------------------------------------------------ PolicyService / SafetyService / PermissionsService / UserGameSettings
 M["PolicyService.GetPolicyInfoForServerRobloxOnlyAsync"] = function()
@@ -551,6 +564,7 @@ M["HttpRequest.Start"] = function(self, cb)
 		end)
 		return
 	end
+	local started = os.clock()
 	task.spawn(function()
 		while true do
 			task.wait()
@@ -580,6 +594,10 @@ M["HttpRequest.Start"] = function(self, cb)
 							DurationSSLHandshake = 0,
 							DurationMakeRequest = 0,
 							DurationReceiveResponse = 0,
+							-- (seconds from Start to the response; CoreScripts'
+							-- request layer reports RoundTripTime * 1000 as its
+							-- responseTimeMs)
+							RoundTripTime = os.clock() - started,
 						},
 					})
 				else

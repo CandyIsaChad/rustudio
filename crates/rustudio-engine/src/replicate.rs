@@ -631,7 +631,19 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
     }
     map.frame_used += start.elapsed();
     crate::anim_replicate::sync(&client.lua, std::mem::take(&mut map.anim_dirty));
+    note_server_humanoids(client, &created);
     created
+}
+
+/// Humanoids the server made (replicated here), for the client's
+/// ApplyDescription check (`World::server_humanoids`).
+pub fn note_server_humanoids(client: &Runtime, created: &[Ref]) {
+    if created.is_empty() {
+        return;
+    }
+    let Some(mut w) = client.world_mut() else { return };
+    let found: Vec<Ref> = created.iter().copied().filter(|&c| w.d().class_of(c).is_some_and(|k| k == "Humanoid")).collect();
+    w.server_humanoids.extend(found);
 }
 
 /// Copies a server subtree to the client and parents it there, whole when

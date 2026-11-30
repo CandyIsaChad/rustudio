@@ -555,16 +555,25 @@ pub fn insert_character_scripts(
     {
         added.push("Health");
     }
+    if insert_animate(doc, character, rig) {
+        added.push("Animate");
+    }
+    added
+}
+
+/// Adds the Animate LocalScript for `rig` to a character that has none
+/// (Studio's CreateHumanoidModelFromDescription models carry it, without
+/// Health). True when it was added.
+pub fn insert_animate(doc: &mut Document, character: Ref, rig: RigType) -> bool {
+    let Some(root_dir) = studio_dir() else {
+        return false;
+    };
     let animate = match rig {
         RigType::R15 => "humanoidAnimateR15_DEPRECATED_20260813.rbxm",
         RigType::R6 => "humanoidAnimatePlayEmote.rbxm",
     };
-    if child_named(doc, character, "Animate").is_none()
-        && insert_model(doc, &avatar.join(animate), "Animate", character).is_some()
-    {
-        added.push("Animate");
-    }
-    added
+    child_named(doc, character, "Animate").is_none()
+        && insert_model(doc, &root_dir.join("content/avatar/scripts").join(animate), "Animate", character).is_some()
 }
 
 #[cfg(test)]

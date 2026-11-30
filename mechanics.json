@@ -2471,6 +2471,13 @@
    "value": 46,
    "unit": "points",
    "source": "Roblox Studio's Device Simulator, measured: about 46 points across"
+  },
+  {
+   "name": "throttled frame rate",
+   "group": "performance",
+   "value": 30,
+   "unit": "frames/s",
+   "estimated": true
   }
  ]
 }

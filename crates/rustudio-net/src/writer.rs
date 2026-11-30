@@ -71,6 +71,16 @@ pub fn event(schema: &Schema, id: u64, class: &str, name: &str, args: &[PropValu
 }
 
 fn encode_tagged(out: &mut Vec<u8>, schema: &Schema, value: &PropValue, compress_content: bool) -> Result<(), String> {
+    // nil in a tuple, array or dictionary is the bare tag 0x00, as the
+    // decoder reads a server's (tagged_value). Tagged 0x03 instead, a server
+    // couldn't read it: a RemoteFunction:InvokeServer(nil) closed the session
+    // with ConnectionError.DisconnectReceivePacketStreamError (261,
+    // "RBX1:00000100") [verified: against game servers; with nil sent as
+    // 0x00 the session stays up].
+    if matches!(value, PropValue::Typed { ty: 0x03, .. }) {
+        out.push(0x00);
+        return Ok(());
+    }
     let ty=match value {
         PropValue::Bool(_)=>0x09,PropValue::Int(_) | PropValue::Int64(_)=>0x2c,PropValue::Float(_)=>0x0c,PropValue::Float32(_)=>0x0b,
         PropValue::String(_)=>0x02,PropValue::BinaryString(_)=>0x08,PropValue::Array(_)=>0x1e,PropValue::Dictionary(_)=>0x1f,
@@ -1050,10 +1060,13 @@ mod tests {
             check_roundtrip(&schema, 0x1e, &arr_bytes, true),
             PropValue::Array(vec![PropValue::Bool(true), PropValue::Enum(5)])
         );
-        assert_eq!(
-            check_raw(&schema, 0x1e, &[1, 0x00], true),
-            PropValue::Array(vec![PropValue::Typed { ty: 0x03, bytes: vec![] }])
-        );
+        // nil goes back out as it came in: the bare tag 0x00.
+        for ty in [0x1d, 0x1e] {
+            assert_eq!(
+                check_roundtrip(&schema, ty, &[2, 0x00, 0x09, 1], true),
+                PropValue::Array(vec![PropValue::Typed { ty: 0x03, bytes: vec![] }, PropValue::Bool(true)])
+            );
+        }
         // 0x1f Dictionary, 0x20 Map
         let dict_bytes = [1u8, 1, b'k', 0x09, 0];
         assert_eq!(

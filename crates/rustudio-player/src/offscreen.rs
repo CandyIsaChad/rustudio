@@ -255,11 +255,17 @@ pub fn run<A: eframe::App>(
             return 0;
         }
         if opts.paced {
-            next += period;
+            // RunService:setThrottleFramerateEnabled(true): at most APP_THROTTLE_FPS.
+            let step = if rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed) {
+                period.max(Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS))
+            } else {
+                period
+            };
+            next += step;
             let now = Instant::now();
             if next > now {
                 std::thread::sleep(next - now);
-            } else if now - next > period * 4 {
+            } else if now - next > step * 4 {
                 // (fell behind: don't run a burst of catch-up frames)
                 next = now;
             }

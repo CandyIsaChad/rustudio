@@ -212,7 +212,7 @@ by id.
 | Formats | Roblox mesh 1.00–5.00, 6.00 and 7.00 (plain COREMESH), OBJ; Draco-compressed 7.00 meshes are skipped with an Output warning | community-documented mesh format |
 | Sources | `rbxasset://` → the content folder you choose (RUSTUDIO_CONTENT_DIR, else ~/.local/share/rustudio/content); `file://`, absolute and relative paths (for a place's own properties in Edit only: while scripts run (Play/Run) place content — images, meshes, sounds — loads only `rbxasset://` inside the content folder, cloud ids and engine-generated `rbxtemp://` ids, checked before every cache, since what renders or plays can be read back; RUSTUDIO_ALLOW_LOCAL_CONTENT=1 lifts that for local development. A place folder holding a `.rustudio-local-content` marker keeps its own files loadable in Play too. A script loading content itself (CreateEditableMeshAsync / CreateEditableImageAsync) never gets local files, except files inside such a marked folder, named as a MeshId would name them); `rbxassetid://`, `?id=` and plain ids download (below) | clean room: no Roblox program files, no private endpoints |
 | MeshPart | mesh stretched to the part's Size | Roblox docs |
-| SpecialMesh (FileMesh) | mesh at its own size × Scale, shifted by Offset | Roblox docs |
+| SpecialMesh (FileMesh) | mesh at its own size × Scale, placed by the mesh's own origin, shifted by Offset | Roblox docs; origin: Studio 0.747's MeshPart conversion of hair 16627529 moves its attachment by exactly the mesh's bounds centre |
 
 ## Asset download
 
@@ -353,6 +353,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Moves | a part's CFrame change is a transform write; the parts skinned to it or wearing garments fitted over it are posed again in the mesh slots they already use, not re-read. Physics / replication state (NetworkIsSleeping, Velocity, CanCollide, …) re-reads nothing | measured: a count of re-read reasons (every clothed R15 body part was re-read when a sibling moved) |
 | Sun shadow casters | moving parts are culled to each cascade's caster box | estimated (no visible change) |
 | GPU workers at exit | the player's exit refuses new GPU work on worker threads and waits at most 2 s (`GPU_WORKER_EXIT_WAIT_S`) for the ones running (light-grid uploads, pipeline builds, world-GUI mips) | measured: an exit crashed in the GPU driver under the light grid's `create_buffer` while exit tore the device down; the 2 s bound is estimated |
+| Throttled frame rate | while a CoreScript has `RunService:setThrottleFramerateEnabled(true)` (a CoreScript page out of focus), the player draws at most `APP_THROTTLE_FPS` 30 frames a second | estimated: the RobloxPlayer 0.747 binary names an `Is30FpsThrottleEnabled` setting |
 
 ## Shapes and meshes on parts
 
@@ -427,6 +428,7 @@ now sit where Place A puts them (Attachment.WorldCFrame was missing).
 | Selection | GuiService.SelectedObject gets a 2 px outline; arrow keys move it to NextSelectionUp/Down/Left/Right or the nearest Selectable button / TextBox that way; Enter activates it | Roblox docs; outline colour estimated |
 | While editing | clicking a GUI object in the view selects it in the Explorer, as Studio does | Roblox Studio |
 | AbsolutePosition / AbsoluteSize / AbsoluteRotation | where the object was drawn last frame (before that: from its UDim2s) | Roblox docs |
+| Clipped-away objects | an unturned object whose box, grown by `GUI_CULL_MARGIN` 64 px, lies wholly outside its clip (a ScrollingFrame's rows out of view) draws nothing of its own; its box, AbsoluteSize, TextBounds, input hits and children are still worked out | estimated: room for text overflow and shadows outside the box |
 | Cost | Place A's lobby (17 GUIs, several thousand objects) takes ~2.6 ms a frame | measured (`--bench`, load average ~10) |
 
 ## Device Simulator

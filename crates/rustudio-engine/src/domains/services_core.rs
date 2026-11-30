@@ -38,8 +38,46 @@ pub(super) fn install(lua: &Lua, rs: &Table) -> mlua::Result<()> {
             inst_value(lua, r)
         })?,
     )?;
+    rs.set("guac_policy", lua.create_function(|lua, bundle: String| Ok(guac_policy(lua, &bundle)))?)?;
     let m: Table = lua.load(include_str!("services_core.luau")).set_name("=rustudio.services.core").call(rs.clone())?;
     lua.set_named_registry_value("svc_core_impl", m)
+}
+
+/// GUAC bundles fetched this process (bundle name → its JSON object, None
+/// when the fetch failed).
+static GUAC: std::sync::Mutex<Option<HashMap<String, Option<String>>>> = std::sync::Mutex::new(None);
+
+/// The GUAC bundle `bundle` (`app-policy`: the policy CoreScripts read through
+/// MemStorageService as `GUAC:<UserId>:<bundle>`), as the player fetches it
+/// [verified: RobloxPlayer 0.747 strings "guac-v2/v1/bundles/",
+/// "rbxasset://guac/defaultConfigs/GuacDefaultPolicy-"]. Answered
+/// anonymously (272 keys for app-policy). None when it can't be read; the
+/// caller falls back to its offline default.
+fn guac_policy(lua: &Lua, bundle: &str) -> Option<String> {
+    if let Some(v) = GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(bundle) {
+        return v.clone();
+    }
+    // Tests stay off the network: a bundle not set with set_guac_for_test is unreadable.
+    let fetched = if cfg!(test) { None } else { crate::runtime::outside_budget(lua, || fetch_guac(bundle)) };
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), fetched.clone());
+    fetched
+}
+
+fn fetch_guac(bundle: &str) -> Option<String> {
+    if !bundle.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let mut r = rustudio_account::api::agent().get(&format!("https://apis.roblox.com/guac-v2/v1/bundles/{bundle}")).call().ok()?;
+    if r.status() != 200 {
+        return None;
+    }
+    let text = r.body_mut().read_to_string().ok()?;
+    serde_json::from_str::<serde_json::Value>(&text).ok()?.is_object().then_some(text)
+}
+
+#[cfg(test)]
+pub fn set_guac_for_test(bundle: &str, json: &str) {
+    GUAC.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(bundle.to_string(), Some(json.to_string()));
 }
 
 /// The fast flags defined in this DataModel (DefineFastFlag / Int / String).
@@ -221,7 +259,8 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
                 "NewDevConsoleMaxLogCount" | "NewDevConsoleMaxHttpCount" => "500".to_string(),
                 "StudioSearchWithoutInsertionTimeSeconds" => "60".to_string(),
                 "FileMaxSizeBytes" => "20971520".to_string(),
-                _ => String::new(),
+                // The player's compiled-in default (engine_flags.rs `engine_variable`).
+                _ => rustudio_core::engine_flags::engine_variable(flag).unwrap_or_default().to_string(),
             }
         },
     };
@@ -229,6 +268,21 @@ pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Resu
 }
 
 pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
+    // RunService:setThrottleFramerateEnabled / getThrottleFramerateEnabled:
+    // CoreScripts throttle the frame rate while their page isn't focused;
+    // the host paces frames by the flag (runtime::THROTTLE_FRAMERATE).
+    match (owner, name) {
+        ("RunService", "setThrottleFramerateEnabled") => {
+            let on = matches!(arg(args, 1), Value::Boolean(true));
+            crate::runtime::THROTTLE_FRAMERATE.store(on, std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::new());
+        }
+        ("RunService", "getThrottleFramerateEnabled") => {
+            let on = crate::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed);
+            return Ok(MultiValue::from_iter([Value::Boolean(on)]));
+        }
+        _ => {}
+    }
     if matches!(
         owner,
         "MessageBusService"
@@ -242,6 +296,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             | "RbxAnalyticsService"
             | "SessionService"
             | "ExperienceService"
+            | "AppUpdateService"
             | "PolicyService"
             | "SafetyService"
             | "PermissionsService"

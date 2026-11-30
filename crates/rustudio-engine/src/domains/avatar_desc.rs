@@ -91,6 +91,87 @@ pub fn parse_ids(s: &str) -> Vec<i64> {
         .collect()
 }
 
+/// Body part properties in Enum.BodyPart order (Head 0 … RightLeg 5).
+pub const BODY_PARTS: [&str; 6] = ["Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg"];
+
+/// A body part's asset id on description `desc`: the AssetId of its
+/// BodyPartDescription child (how the avatar editor sets them, the
+/// property left 0; Studio's description models carry all six), else the
+/// `prop` property (avatar_apply.luau's `body_part_id`).
+pub fn body_part_id(dom: &rbx_dom_weak::WeakDom, desc: Ref, prop: &str) -> i64 {
+    let int = |v: Option<&Variant>| match v {
+        Some(Variant::Int64(n)) => *n,
+        Some(Variant::Int32(n)) => *n as i64,
+        Some(Variant::Float64(n)) => *n as i64,
+        Some(Variant::Float32(n)) => *n as i64,
+        _ => 0,
+    };
+    let Some(inst) = dom.get_by_ref(desc) else { return 0 };
+    let want = BODY_PARTS.iter().position(|p| *p == prop).map(|i| i as u32);
+    let from_child = inst.children().iter().filter_map(|c| dom.get_by_ref(*c)).find_map(|c| {
+        let part = match c.properties.get(&rbx_dom_weak::ustr("BodyPart")) {
+            Some(Variant::Enum(e)) => e.to_u32(),
+            _ => 0,
+        };
+        let id = int(c.properties.get(&rbx_dom_weak::ustr("AssetId")));
+        (c.class == "BodyPartDescription" && Some(part) == want && id != 0).then_some(id)
+    });
+    from_child.unwrap_or_else(|| int(inst.properties.get(&rbx_dom_weak::ustr(prop))))
+}
+
+/// Writing one of a HumanoidDescription's body part properties (Head …
+/// RightLeg) keeps the id in that part's BodyPartDescription child too,
+/// made when the description has none for the part; the property itself is
+/// written as usual. Roblox's engine keeps them so: the avatar editor's
+/// CharacterManager zeroes the six properties of a new description, then
+/// sets a dynamic head on the Head BodyPartDescription it expects to find
+/// (applyHeadShapeFromAssetMetadata, without setting Head), and Studio's
+/// description from a user id carries all six children while an untouched
+/// Instance.new description has none (inferred from both).
+pub fn note_body_part_write(lua: &Lua, desc: Ref, key: &str, value: &Value) -> mlua::Result<()> {
+    use rbx_dom_weak::{types::Enum, ustr, InstanceBuilder};
+    let Some(n) = BODY_PARTS.iter().position(|p| *p == key) else { return Ok(()) };
+    let id = match value {
+        Value::Integer(i) => *i,
+        Value::Number(f) if f.is_finite() => *f as i64,
+        Value::String(s) => match s.to_str()?.trim().parse::<i64>() {
+            Ok(v) => v,
+            Err(_) => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    let mut w = world(lua)?;
+    let d = w.dm();
+    let part_of = |i: &rbx_dom_weak::Instance| match i.properties.get(&ustr("BodyPart")) {
+        Some(Variant::Enum(e)) => e.to_u32(),
+        _ => 0,
+    };
+    let kids = d.dom.get_by_ref(desc).map(|i| i.children().to_vec()).unwrap_or_default();
+    let existing = kids.into_iter().find(|c| {
+        d.dom.get_by_ref(*c).is_some_and(|i| i.class == "BodyPartDescription" && part_of(i) == n as u32)
+    });
+    match existing {
+        Some(b) => {
+            if let Some(i) = d.dom.get_by_ref_mut(b) {
+                i.properties.insert(ustr("AssetId"), Variant::Int64(id));
+            }
+            d.mark_prop(b, ustr("AssetId"));
+        }
+        None => {
+            let mut b = InstanceBuilder::new("BodyPartDescription")
+                .with_name("BodyPartDescription")
+                .with_property("BodyPart", Enum::from_u32(n as u32))
+                .with_property("AssetId", Variant::Int64(id));
+            if let Some(c @ Variant::Color3(_)) = d.prop(desc, &format!("{key}Color")) {
+                b = b.with_property("Color", c);
+            }
+            let b = d.dom.insert(desc, b);
+            d.mark_tree(b);
+        }
+    }
+    Ok(())
+}
+
 fn str_prop(lua: &Lua, r: Ref, name: &str) -> mlua::Result<String> {
     Ok(match world(lua)?.d().prop(r, name) {
         Some(Variant::String(s)) => s,

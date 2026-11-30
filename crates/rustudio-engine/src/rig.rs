@@ -796,9 +796,34 @@ pub fn insert_character(
     scales: &Scales,
     humanoid: InstanceBuilder,
 ) -> Ref {
-    match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
+    let model = match studio_character(dom, parent, name, rig, colors, scales, humanoid) {
         Ok(m) => m,
         Err(humanoid) => dom.insert(parent, build_default(name, rig, colors, scales, humanoid)),
+    };
+    if rig == RigType::R15 {
+        turn_r15_grips(dom, model);
+    }
+    model
+}
+
+/// R15 hands' grips are turned -90° about X (Studio 0.747's
+/// CreateHumanoidModelFromDescription, empty description R15:
+/// LeftGripAttachment / RightGripAttachment r(-90, 0, 0); the default body
+/// file and the blocky stand-in have them unturned). tool_grip keeps a
+/// turned grip as it is, so a held tool sits as before.
+fn turn_r15_grips(dom: &mut rbx_dom_weak::WeakDom, model: Ref) {
+    let child = |dom: &rbx_dom_weak::WeakDom, of: Ref, n: &str| {
+        dom.get_by_ref(of)?.children().iter().copied().find(|c| dom.get_by_ref(*c).is_some_and(|i| i.name == n))
+    };
+    for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
+        let Some(att) = child(dom, model, hand).and_then(|h| child(dom, h, grip)) else { continue };
+        let Some(inst) = dom.get_by_ref_mut(att) else { continue };
+        let pos = match inst.properties.get(&ustr("CFrame")) {
+            Some(Variant::CFrame(cf)) => Vec3::new(cf.position.x, cf.position.y, cf.position.z),
+            _ => Vec3::ZERO,
+        };
+        let cf = Xform { pos, rot: Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2) }.to_cframe();
+        inst.properties.insert(ustr("CFrame"), Variant::CFrame(cf));
     }
 }
 
@@ -1516,6 +1541,18 @@ pub fn write_pose(doc: &mut Document, pose: &[(Ref, Xform)], map: Option<&rustud
     }
 }
 
+/// Moves `model`'s parts to where its joints put them from its
+/// HumanoidRootPart, at rest. Studio's CreateHumanoidModelFromDescription
+/// R15 parts sit there (empty description, relative to the root: Head y
+/// 1.674, UpperTorso 0.250, feet -3.036, hands x ±1.472, all where the
+/// joints' attachments solve to; the file's own part CFrames are off).
+pub fn place_by_joints(doc: &mut Document, model: Ref) {
+    let Some(hrp) = doc.find_named(model, "HumanoidRootPart") else { return };
+    let root = cf_prop(doc, hrp, "CFrame");
+    let pose = Rig::read(doc, model).solve(root, &HashMap::new());
+    write_pose(doc, &pose, None);
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1734,6 +1771,39 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    fn inserted_r15() -> (Document, Ref) {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let m = insert_character(&mut d.dom, ws, "P", RigType::R15, &BodyColors::default(), &Scales::default(),
+            InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+        (d, m)
+    }
+
+    #[test]
+    fn place_by_joints_moves_parts_to_their_joints() {
+        let (mut d, m) = inserted_r15();
+        let head = d.find_named(m, "Head").unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let want = Rig::read(&d, m).solve(cf_prop(&d, hrp, "CFrame"), &HashMap::new())
+            .into_iter().find(|(r, _)| *r == head).unwrap().1;
+        let mut moved = cf_prop(&d, head, "CFrame");
+        moved.pos += Vec3::new(0.0, 5.0, 0.0);
+        d.dom.get_by_ref_mut(head).unwrap().properties.insert(ustr("CFrame"), Variant::CFrame(moved.to_cframe()));
+        place_by_joints(&mut d, m);
+        let got = cf_prop(&d, head, "CFrame");
+        assert!((got.pos - want.pos).length() < 1e-4, "{:?} vs {:?}", got.pos, want.pos);
+    }
+
+    #[test]
+    fn r15_grip_attachments_turn_like_studio() {
+        let (d, m) = inserted_r15();
+        for (hand, grip) in [("LeftHand", "LeftGripAttachment"), ("RightHand", "RightGripAttachment")] {
+            let att = d.find_named(d.find_named(m, hand).unwrap(), grip).unwrap();
+            let rot = cf_prop(&d, att, "CFrame").rot;
+            assert!(rot.abs_diff_eq(Mat3::from_rotation_x(-std::f32::consts::FRAC_PI_2), 1e-4), "{grip}: {rot:?}");
+        }
     }
 }
 

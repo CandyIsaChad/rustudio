@@ -3654,29 +3654,207 @@ fn load_asset(lua: &Lua, id: u64) -> mlua::Result<Ref> {
     Ok(model)
 }
 
+/// The rigid accessory property of a HumanoidDescription an Enum.AssetType
+/// name's ids go in (Hat → HatAccessory, ShoulderAccessory → ShouldersAccessory).
+fn accessory_prop(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "Hat" => "HatAccessory",
+        "HairAccessory" => "HairAccessory",
+        "FaceAccessory" => "FaceAccessory",
+        "NeckAccessory" => "NeckAccessory",
+        "ShoulderAccessory" => "ShouldersAccessory",
+        "FrontAccessory" => "FrontAccessory",
+        "BackAccessory" => "BackAccessory",
+        "WaistAccessory" => "WaistAccessory",
+        _ => return None,
+    })
+}
+
+/// The HumanoidDescription property an Enum.AssetType name's id goes in
+/// (TShirt → GraphicTShirt, DynamicHead → Head, body parts and animation
+/// packages under their own names).
+fn description_prop(kind: &str) -> Option<&str> {
+    match kind {
+        "TShirt" => Some("GraphicTShirt"),
+        "Head" | "DynamicHead" => Some("Head"),
+        "Shirt" | "Pants" | "Face" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" => Some(kind),
+        k if crate::avatar::is_animation_pack(k) => Some(kind),
+        _ => None,
+    }
+}
+
+/// What GetHumanoidDescriptionFromUserId fills a description with.
+struct WornDescription {
+    r15: bool,
+    /// head, torso, left arm, right arm, left leg, right leg.
+    colors: [[u8; 3]; 6],
+    scales: [(&'static str, f32); 6],
+    /// (Enum.AssetType name, asset id).
+    items: Vec<(String, u64)>,
+}
+
+impl WornDescription {
+    fn from_look(look: &crate::avatar::AvatarLook) -> Self {
+        let (c, s) = (look.colors, look.scales);
+        let ids = [("Shirt", look.shirt_id), ("Pants", look.pants_id), ("TShirt", look.tshirt_id), ("Face", look.face_id), ("Head", look.head_id)];
+        let items = ids.into_iter().filter_map(|(k, id)| Some((k.to_string(), id?)))
+            .chain(look.body_part_ids.iter().cloned())
+            .chain(look.animations.iter().map(|(k, id, _)| (k.clone(), *id)))
+            .chain(look.accessory_ids.iter().cloned())
+            .collect();
+        WornDescription {
+            r15: look.r15,
+            colors: [c.head, c.torso, c.left_arm, c.right_arm, c.left_leg, c.right_leg],
+            scales: [("HeightScale", s.height), ("WidthScale", s.width), ("DepthScale", s.depth), ("HeadScale", s.head),
+                ("BodyTypeScale", s.body_type), ("ProportionScale", s.proportion)],
+            items,
+        }
+    }
+
+    fn from_info(info: &rustudio_account::avatar::AvatarInfo) -> Self {
+        WornDescription {
+            r15: info.r15,
+            colors: info.colors,
+            scales: [("HeightScale", info.height), ("WidthScale", info.width), ("DepthScale", info.depth), ("HeadScale", info.head),
+                ("BodyTypeScale", info.body_type), ("ProportionScale", info.proportion)],
+            items: info.assets.iter().map(|a| (crate::avatar::asset_type_name(&a.type_name, a.type_id), a.id)).collect(),
+        }
+    }
+}
+
+/// Players:GetHumanoidDescriptionFromUserId. The signed-in person's own
+/// avatar comes from the avatar Play fetched; anyone else's from
+/// avatar.roblox.com/v1/users/{id}/avatar, read with the session. Offline,
+/// or when it can't be read: a blank description (black body), as the
+/// offline Studio answers. A filled one carries a BodyPartDescription per
+/// body part (BodyPart, AssetId, Color), as Studio's does, and its avatar
+/// type is kept for CreateHumanoidModelFromUserId (`World::desc_rig`).
+fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
+    use crate::runtime::domains::avatar::desc::{body_part_id, BODY_PARTS};
+    let r = create_any(lua, "HumanoidDescription")?;
+    let own = world(lua)?.avatar.clone().filter(|l| l.user_id as f64 == uid);
+    let worn = match own {
+        Some(look) => Some(WornDescription::from_look(&look)),
+        None if uid >= 1.0 => {
+            let uid = uid as u64;
+            crate::runtime::outside_budget(lua, || {
+                let s = crate::runtime::domains::avatar::web::session()?;
+                let json = rustudio_account::characters::user_avatar(&s, uid).ok()?;
+                Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)))
+            })
+        }
+        None => None,
+    };
+    let Some(worn) = worn else { return Ok(r) };
+    let mut w = world(lua)?;
+    w.desc_rig.insert(r, worn.r15);
+    let d = w.dm();
+    let col = |v: [u8; 3]| Variant::Color3(rbx_types::Color3::new(v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0));
+    if let Some(i) = d.dom.get_by_ref_mut(r) {
+        for (k, v) in ["HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor"].into_iter().zip(worn.colors) {
+            i.properties.insert(ustr(k), col(v));
+        }
+        for (k, v) in worn.scales {
+            i.properties.insert(ustr(k), Variant::Float32(v));
+        }
+        let mut lists: Vec<(&'static str, Vec<String>)> = Vec::new();
+        for (kind, id) in &worn.items {
+            if let Some(p) = description_prop(kind) {
+                i.properties.insert(ustr(p), Variant::Int64(*id as i64));
+            } else if let Some(p) = accessory_prop(kind) {
+                match lists.iter_mut().find(|(q, _)| *q == p) {
+                    Some((_, ids)) => ids.push(id.to_string()),
+                    None => lists.push((p, vec![id.to_string()])),
+                }
+            }
+        }
+        for (p, ids) in lists {
+            i.properties.insert(ustr(p), Variant::String(ids.join(",")));
+        }
+    }
+    for (n, part) in BODY_PARTS.into_iter().enumerate() {
+        let id = body_part_id(&d.dom, r, part);
+        d.dom.insert(r, InstanceBuilder::new("BodyPartDescription")
+            .with_name("BodyPartDescription")
+            .with_property("BodyPart", rbx_dom_weak::types::Enum::from_u32(n as u32))
+            .with_property("AssetId", Variant::Int64(id))
+            .with_property("Color", col(worn.colors[n])));
+    }
+    d.mark_tree(r);
+    Ok(r)
+}
+
+/// Puts a description's body parts (Head / Torso / limbs, as
+/// BodyPartDescription children or properties) on a new character, as
+/// Studio's CreateHumanoidModelFromDescription does: R6 wears each
+/// package's CharacterMeshes and the head's SpecialMesh, R15 their MeshParts
+/// (a head in its `avatar_meshpart_head` form), the way a spawned
+/// character's are put on (avatar::put_on_body_packages); a NoFace head
+/// loses its face. `fit` gives R15 parts their scales.
+fn dress_body_from_description(lua: &Lua, model: Ref, desc: Ref, fit: &crate::avatar::AvatarLook) -> mlua::Result<()> {
+    use crate::runtime::domains::avatar::desc::{body_part_id, BODY_PARTS};
+    let (ids, r15) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let ids: Vec<(&str, u64)> = BODY_PARTS.iter()
+            .map(|p| (*p, body_part_id(&d.dom, desc, p)))
+            .filter(|(_, id)| *id > 0)
+            .map(|(p, id)| (p, id as u64))
+            .collect();
+        (ids, d.find_named(model, "UpperTorso").is_some())
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let packages: Vec<Vec<u8>> = crate::runtime::outside_budget(lua, || {
+        let mut out = Vec::new();
+        for (part, id) in &ids {
+            if *part == "Head" && r15 {
+                out.extend(crate::avatar::asset_in_format(*id, "avatar_meshpart_head"));
+            }
+            out.extend(crate::runtime::domains::assets_cloud::web::load::asset_bytes(*id).ok());
+        }
+        out
+    });
+    let mut w = world(lua)?;
+    let d = w.dm();
+    if crate::avatar::put_on_body_packages(d, model, packages.iter().map(Vec::as_slice), fit) {
+        if let Some(face) = d.find_named(model, "Head").and_then(|h| d.find_named(h, "face")) {
+            d.dom.destroy(face);
+        }
+    }
+    d.mark_tree(model);
+    Ok(())
+}
+
 /// Puts a HumanoidDescription's accessories on a character, as Studio's
 /// CreateHumanoidModelFromDescription / ApplyDescription do (read from a
 /// running Studio with a jacket, pants, shoes and a hat, Order and
 /// Puffiness set, checks/mesh-deform/AUDIT.md (d)): each accessory is the
 /// asset's own Accessory, AccessoryType set from the entry; a layered one's
 /// WrapLayer takes the entry's Order and Puffiness (1 when the entry has
-/// none); the Handle carries an OriginalSize Vector3Value (a rigid one also
-/// OriginalPosition) and is held by a RigidConstraint named
+/// none); the Handle carries an OriginalSize Vector3Value. On R15 the
+/// accessory is the asset's MeshPart form, a rigid one's handle also keeps
+/// OriginalPosition, and it is held by a RigidConstraint named
 /// AccessoryRigidConstraint from its attachment to the body's of the same
-/// name. An accessory whose asset can't be loaded is left off with a warning.
+/// name. On R6 it is the plain asset (Part + SpecialMesh handle) welded by
+/// an AccessoryWeld Weld (Studio 0.747's R6 model from a description:
+/// Part handles, AccessoryWeld, OriginalSize, no OriginalPosition). An
+/// accessory whose asset can't be loaded is left off with a warning.
 pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<()> {
     use rbx_dom_weak::types::{Enum as DEnum, Vector3 as DV3};
     const TYPES: &[&str] = &[
         "Unknown", "Hat", "Hair", "Face", "Neck", "Shoulder", "Front", "Back", "Waist", "TShirt", "Shirt", "Pants",
         "Jacket", "Sweater", "Shorts", "LeftShoe", "RightShoe", "DressSkirt", "Eyebrow", "Eyelash",
     ];
+    let r15 = world(lua)?.d().find_named(model, "UpperTorso").is_some();
     let list = crate::runtime::domains::avatar::desc::accessories(lua, desc)?;
     for a in list {
         if a.asset_id <= 0 {
             continue;
         }
-        // Studio's loader asks for the MeshPart form of the accessory.
-        let meshpart = crate::runtime::outside_budget(lua, || crate::avatar::meshpart_accessory(a.asset_id as u64));
+        // Studio's loader asks for the MeshPart form of the accessory (R15).
+        let meshpart = if r15 { crate::runtime::outside_budget(lua, || crate::avatar::meshpart_accessory(a.asset_id as u64)) } else { None };
         let holder = match meshpart.and_then(|b| Document::decode(&b).ok()) {
             Some(mut tmp) => {
                 let mut w = world(lua)?;
@@ -3748,20 +3926,25 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
                 i.properties.insert(ustr("Anchored"), Variant::Bool(false));
                 i.properties.insert(ustr("CanCollide"), Variant::Bool(false));
             }
-            if let Some(Variant::Vector3(v)) = size {
+            // (the MeshPart form carries its own: Studio's handles have one)
+            if let (Some(Variant::Vector3(v)), None) = (size, d.find_named(handle, "OriginalSize")) {
                 d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalSize").with_property("Value", Variant::Vector3(v)));
             }
-            if !a.layered {
+            if r15 && !a.layered {
                 if let Some(p) = pos {
                     d.dom.insert(handle, InstanceBuilder::new("Vector3Value").with_name("OriginalPosition").with_property("Value", Variant::Vector3(DV3::new(p.x, p.y, p.z))));
                 }
             }
-            crate::avatar::hold_accessory(&mut d.dom, model, acc);
+            if r15 {
+                crate::avatar::hold_accessory(&mut d.dom, model, acc);
+            } else {
+                crate::avatar::weld_accessory(&mut d.dom, model, acc);
+            }
             d.mark_tree(acc);
         }
         d.dom.destroy(holder);
     }
-    dress_clothing_from_description(lua, model, desc, None)?;
+    dress_clothing_from_description(lua, model, desc)?;
     // The Humanoid keeps a copy of the description, as in Studio.
     let mut w = world(lua)?;
     let d = w.dm();
@@ -3776,14 +3959,7 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
 }
 
 /// Applies Shirt, Pants, GraphicTShirt, and Face from a HumanoidDescription to `model`.
-/// When `only_changed_from` is `Some(look)`, only slots whose id differs from `look` are
-/// replaced (preserving the pre-dressed account clothing for unchanged slots).
-fn dress_clothing_from_description(
-    lua: &Lua,
-    model: Ref,
-    desc: Ref,
-    only_changed_from: Option<&crate::avatar::AvatarLook>,
-) -> mlua::Result<()> {
+fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<()> {
     let read_id = |d: &Document, prop: &str| -> i64 {
         match d.prop(desc, prop) {
             Some(Variant::Int64(v)) => v,
@@ -3816,33 +3992,7 @@ fn dress_clothing_from_description(
     ];
     for &(prop, class, inst_name, field) in SLOTS {
         let id = read_id(world(lua)?.d(), prop);
-        if let Some(look) = only_changed_from {
-            let orig = match prop {
-                "Shirt" => look.shirt_id.unwrap_or(0) as i64,
-                "Pants" => look.pants_id.unwrap_or(0) as i64,
-                "GraphicTShirt" => look.tshirt_id.unwrap_or(0) as i64,
-                _ => 0,
-            };
-            if id == orig {
-                continue;
-            }
-        } else if id <= 0 {
-            continue;
-        }
         if id <= 0 {
-            let mut w = world(lua)?;
-            let d = w.dm();
-            let old: Vec<Ref> = d
-                .dom
-                .get_by_ref(model)
-                .map(|m| m.children().to_vec())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|c| d.class_of(*c).is_some_and(|k| k == class))
-                .collect();
-            for c in old {
-                d.dom.destroy(c);
-            }
             continue;
         }
         let Ok(holder) = load_asset(lua, id as u64) else {
@@ -3878,11 +4028,7 @@ fn dress_clothing_from_description(
         }
     }
     let face_id = read_id(world(lua)?.d(), "Face");
-    let apply_face = match only_changed_from {
-        Some(look) => face_id > 0 && face_id != look.face_id.unwrap_or(0) as i64,
-        None => face_id > 0,
-    };
-    if apply_face {
+    if face_id > 0 {
         if let Ok(holder) = load_asset(lua, face_id as u64) {
             let mut w = world(lua)?;
             let d = w.dm();
@@ -5327,6 +5473,15 @@ fn device_prop(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option
         // universe or creator ids (0) and version 0.
         ("DataModel", "PlaceId" | "GameId" | "CreatorId" | "PlaceVersion") => {
             stored_or(lua, r, key, |_| Ok(Value::Number(0.0)))
+        }
+        // DataModel.Workspace (API dump: a read-only property) is the
+        // Workspace service whatever its Name. A game whose server renames
+        // its Workspace (a GUID) left `game.Workspace` nil, and the chat's
+        // ChatBoxContextMenu (`game.Workspace.CurrentCamera` as it loads)
+        // failed with every chat module requiring it.
+        ("DataModel", "Workspace") => {
+            let ws = world(lua)?.d().workspace();
+            ws.map(|ws| inst_value(lua, ws)).transpose()
         }
         ("Humanoid", "CameraOffset") => stored_or(lua, r, key, |l| {
             Ok(LVector3(Vec3::ZERO).into_value())
@@ -6994,79 +7149,26 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             }
             one(inst_value(lua, r)?)
         }
-        "GetHumanoidDescriptionFromUserId" | "GetHumanoidDescriptionFromOutfitId" => {
-            let r = create_any(lua, "HumanoidDescription")?;
-            // The signed-in person's own user id: their avatar, as a
-            // signed-in Studio fetches it (body colours, scales; the model
-            // made from it is dressed). Others / offline: a blank description
-            // (black body), as the offline Studio answers.
+        "GetHumanoidDescriptionFromUserId" => {
             let uid = num(&arg(args, 1)).unwrap_or(-1.0);
-            if name == "GetHumanoidDescriptionFromUserId" {
-                let mut w = world(lua)?;
-                if let Some(look) = w.avatar.clone().filter(|l| l.user_id as f64 == uid) {
-                    let c = look.colors;
-                    let d = w.dm();
-                    if let Some(i) = d.dom.get_by_ref_mut(r) {
-                        let col = |v: [u8; 3]| Variant::Color3(rbx_types::Color3::new(v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0));
-                        for (k, v) in [("HeadColor", c.head), ("TorsoColor", c.torso), ("LeftArmColor", c.left_arm),
-                            ("RightArmColor", c.right_arm), ("LeftLegColor", c.left_leg), ("RightLegColor", c.right_leg)] {
-                            i.properties.insert(ustr(k), col(v));
-                        }
-                        let sc = look.scales;
-                        for (k, v) in [("HeightScale", sc.height), ("WidthScale", sc.width), ("DepthScale", sc.depth), ("HeadScale", sc.head),
-                            ("BodyTypeScale", sc.body_type), ("ProportionScale", sc.proportion)] {
-                            i.properties.insert(ustr(k), Variant::Float32(v));
-                        }
-                        // Worn animation packages (IdleAnimation … MoodAnimation).
-                        for (kind, id, _) in &look.animations {
-                            i.properties.insert(ustr(kind), Variant::Int64(*id as i64));
-                        }
-                        // Clothing, face, head, and body part asset ids.
-                        for (k, id) in [
-                            ("Shirt", look.shirt_id),
-                            ("Pants", look.pants_id),
-                            ("GraphicTShirt", look.tshirt_id),
-                            ("Face", look.face_id),
-                            ("Head", look.head_id),
-                        ] {
-                            if let Some(id) = id {
-                                i.properties.insert(ustr(k), Variant::Int64(id as i64));
-                            }
-                        }
-                        for (kind, id) in &look.body_part_ids {
-                            i.properties.insert(ustr(kind), Variant::Int64(*id as i64));
-                        }
-                        // Rigid accessory comma-separated id strings (HatAccessory, BackAccessory, ...).
-                        let mut acc_by_prop: std::collections::HashMap<&'static str, Vec<String>> =
-                            std::collections::HashMap::new();
-                        for (kind, id) in &look.accessory_ids {
-                            let prop = match kind.as_str() {
-                                "Hat" => Some("HatAccessory"),
-                                "HairAccessory" => Some("HairAccessory"),
-                                "FaceAccessory" => Some("FaceAccessory"),
-                                "NeckAccessory" => Some("NeckAccessory"),
-                                "ShoulderAccessory" => Some("ShouldersAccessory"),
-                                "FrontAccessory" => Some("FrontAccessory"),
-                                "BackAccessory" => Some("BackAccessory"),
-                                "WaistAccessory" => Some("WaistAccessory"),
-                                _ => None,
-                            };
-                            if let Some(p) = prop {
-                                acc_by_prop.entry(p).or_default().push(id.to_string());
-                            }
-                        }
-                        for (prop, ids) in acc_by_prop {
-                            i.properties.insert(ustr(prop), Variant::String(ids.join(",")));
-                        }
-                    }
-                    w.avatar_descs.insert(r);
-                }
-            }
-            one(inst_value(lua, r)?)
+            one(inst_value(lua, description_from_user_id(lua, uid)?)?)
         }
+        // A blank description (black body), as the offline Studio answers.
+        "GetHumanoidDescriptionFromOutfitId" => one(inst_value(lua, create_any(lua, "HumanoidDescription")?)?),
         "CreateHumanoidModelFromDescription" | "CreateHumanoidModelFromUserId" => {
+            // FromUserId is the model of the user's description, rigged as
+            // their avatar is (Studio: CreateHumanoidModelFromUserId of an R6
+            // account is byte for byte its R6 FromDescription model).
+            let desc = if name == "CreateHumanoidModelFromDescription" {
+                opt_inst(&arg(args, 1))
+            } else {
+                Some(description_from_user_id(lua, num(&arg(args, 1)).unwrap_or(-1.0))?)
+            };
             let r15 = match arg(args, 2) {
                 v @ Value::UserData(_) => opt_ud::<LEnumItem>(&v).is_none_or(|e| e.name != "R6"),
+                _ if name == "CreateHumanoidModelFromUserId" => {
+                    desc.and_then(|d| world(lua).ok()?.desc_rig.get(&d).copied()).unwrap_or(true)
+                }
                 _ => true,
             };
             let rig = if r15 {
@@ -7078,11 +7180,6 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             // HumanoidDescription's colours are black: Studio's offline
             // lobby avatar (Place A, from Instance.new("HumanoidDescription")) has
             // every body part Color (0, 0, 0) (tools/fidelity place_a capture).
-            let desc = if name == "CreateHumanoidModelFromDescription" {
-                opt_inst(&arg(args, 1))
-            } else {
-                None
-            };
             let (colors, scales) = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -7159,15 +7256,12 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 &scales,
                 humanoid,
             );
-            let account_look = {
+            if let Some(d) = desc {
+                let fit = crate::avatar::AvatarLook { scales, proportion: scales.proportion, body_type: scales.body_type, ..Default::default() };
+                dress_body_from_description(lua, r, d, &fit)?;
+            }
+            {
                 let mut w = world(lua)?;
-                let dressed = match desc.filter(|d| w.avatar_descs.contains(d)).and(w.avatar.clone()) {
-                    Some(look) => {
-                        crate::avatar::dress(w.dm(), r, &look);
-                        true
-                    }
-                    None => false,
-                };
                 // Which body parts collide, as on a spawned player (play.rs; Studio
                 // builds both the same way). insert_character leaves every part
                 // CanCollide false, so a rig made here (an NPC, the solver
@@ -7207,19 +7301,25 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 if rig == crate::rig::RigType::R15 {
                     crate::rig::upgrade_rig(dom, r);
                 }
-                dressed
-            };
-            // Any other description: its accessories and clothing by asset id.
-            // Even for an account description, apply any clothing/face fields that
-            // the script changed after GetHumanoidDescriptionFromUserId.
+            }
+            // Its accessories, clothing and face by asset id.
             if let Some(d) = desc {
-                if account_look {
-                    let look = world(lua)?.avatar.clone();
-                    if let Some(ref look) = look {
-                        dress_clothing_from_description(lua, r, d, Some(look))?;
+                dress_from_description(lua, r, d)?;
+            }
+            {
+                let mut w = world(lua)?;
+                let doc = w.dm();
+                // Studio's models carry the Animate LocalScript (not Health).
+                rustudio_core::default_scripts::insert_animate(doc, r, rig);
+                if rig == crate::rig::RigType::R6 {
+                    // Studio's R6 model from a description: PrimaryPart Head.
+                    if let Some(head) = doc.find_named(r, "Head") {
+                        if let Some(m) = doc.dom.get_by_ref_mut(r) {
+                            m.properties.insert(ustr("PrimaryPart"), Variant::Ref(head));
+                        }
                     }
                 } else {
-                    dress_from_description(lua, r, d)?;
+                    crate::rig::place_by_joints(doc, r);
                 }
             }
             one(inst_value(lua, r)?)

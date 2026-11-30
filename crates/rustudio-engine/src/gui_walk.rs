@@ -1605,8 +1605,16 @@ impl<M: AutoText> Sizer<'_, M> {
         // Growing on X, its children may take the room its parent leaves
         // it, not its width before growing: a wrapped label sized by Scale
         // in a frame of no width otherwise wrapped a character per line
-        // (ExpChat's translation notice).
-        let kid_room = if auto & 1 != 0 && room.is_finite() { (room - pl - pr).max(inner.width()) } else { inner.width() };
+        // (ExpChat's translation notice). With no bound on that room (the
+        // frame measured for its natural size: a flex item before it
+        // fills), they take their own: a game details page's title, in
+        // an AutomaticSize XY row in a Fill column, wrapped a character per
+        // line at the row's 0 width.
+        let kid_room = if auto & 1 != 0 {
+            if room.is_finite() { (room - pl - pr).max(inner.width()) } else { f32::INFINITY }
+        } else {
+            inner.width()
+        };
         if let Some(lay) = child_of_class(d, r, "UIListLayout") {
             let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
@@ -1777,7 +1785,10 @@ impl<M: AutoText> Sizer<'_, M> {
     /// `UDim2.new(1, 0, 1, -20)` frame: Studio shows the whole panel,
     /// checks/plugins/ref/corpus/screens/archimedes-click-main.jpg).
     pub(super) fn auto_child_size(&mut self, k: Ref, inner: Rect, room: f32, scale: f32, auto: u32, depth: usize) -> egui::Vec2 {
-        let mut s = self.own_size_in_auto(k, inner, scale, depth, auto).max(egui::Vec2::ZERO);
+        // A parent growing on X leaves its children the room it may grow
+        // into, not its width before growing.
+        let room_x = if auto & 1 != 0 { room.max(inner.width()) } else { inner.width() };
+        let mut s = self.own_size_in_auto(k, inner, scale, depth, auto, room_x).max(egui::Vec2::ZERO);
         if depth >= 24 {
             return s;
         }
@@ -1866,10 +1877,11 @@ impl<M: AutoText> Sizer<'_, M> {
     /// (AbsoluteSize -1, -1 for a Size of -1 px offset, the box placed with
     /// it; Emitter2D's jitter fix makes them for particles near their end).
     pub(super) fn own_size_signed(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize) -> egui::Vec2 {
-        self.own_size_in_auto(r, parent, scale, depth, 0)
+        self.own_size_in_auto(r, parent, scale, depth, 0, parent.width())
     }
 
-    fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32) -> egui::Vec2 {
+    /// `parent_room`: the width the parent may be, for what grows on X in it.
+    fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32, parent_room: f32) -> egui::Vec2 {
         let d = self.d;
         let s = udim2(d, r, "Size");
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2): the
@@ -1933,12 +1945,15 @@ impl<M: AutoText> Sizer<'_, M> {
             let px = udim2(d, r, "Position");
             let anchor = vec2(d, r, "AnchorPoint", [0.0, 0.0]);
             let pos_x = px[0] * parent.width() + px[1] * scale;
+            // In a parent growing on X, the room is what it may grow to (a
+            // game details page's title: an AutomaticSize XY label in an
+            // AutomaticSize XY row of no width wrapped a character per line).
             let room = if anchor[0] > 0.5 {
                 pos_x / anchor[0]
             } else {
-                (parent.width() - pos_x) / (1.0 - anchor[0]).max(1e-3)
+                (parent_room - pos_x) / (1.0 - anchor[0]).max(1e-3)
             }
-            .min(parent.width())
+            .min(parent_room)
             .max(0.0);
             // A UISizeConstraint's MaxSize is as wide as wrapped content
             // grows (what doesn't wrap still grows past it, as above):
@@ -2125,6 +2140,13 @@ impl Walk<'_, '_> {
             let c = color(d, r, "GroupColor3", [1.0, 1.0, 1.0]);
             me.tint = [me.tint[0] * c[0], me.tint[1] * c[1], me.tint[2] * c[2]];
         }
+        // Wholly outside its clip (and unturned): nothing of its own shows,
+        // so its own drawing is skipped; its box, hits, text bounds and
+        // children are still worked out (mech::GUI_CULL_MARGIN leaves room
+        // for what draws past the box: text overflow, shadows).
+        let culled = me.aff.is_id()
+            && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
+            && child_of_class(d, r, "UIStroke").is_none();
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
@@ -2152,11 +2174,23 @@ impl Walk<'_, '_> {
 
         let items_before = self.items.len();
         // UIBlur: what's behind, blurred, under the object's own background.
-        self.blur(r, rect, &me);
+        if !culled {
+            self.blur(r, rect, &me);
+        }
         // Background (buttons darken while hovered / pressed: AutoButtonColor).
+        // (each corner's radius when set, else CornerRadius: Foundation's
+        // StyleSheets set the four; drawn with one radius, the corners'
+        // largest, as the rounded paths here take one)
         let mut corner = child_of_class(d, r, "UICorner").map(|c| {
-            let u = udim(d, c, "CornerRadius");
-            u[0] * rect.width().min(rect.height()) + u[1] * me.scale
+            let base = udim(d, c, "CornerRadius");
+            crate::runtime::UICORNER_RADII
+                .iter()
+                .map(|k| match d.prop(c, k) {
+                    Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                    _ => base,
+                })
+                .map(|u| u[0] * rect.width().min(rect.height()) + u[1] * me.scale)
+                .fold(0.0f32, f32::max)
         });
         // Frame.Style RobloxSquare (2) / RobloxRound (3): Studio's
         // blackBkg_square/_round.png, black at 179/255 with an 8 px
@@ -2171,7 +2205,9 @@ impl Walk<'_, '_> {
             corner = Some(8.0 * me.scale);
         }
         // UIShadow: the box's drop shadow, under its background.
-        self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        if !culled {
+            self.shadow(r, rect, corner.unwrap_or(0.0), &me);
+        }
         let gradient = child_of_class(d, r, "UIGradient");
         let is_button = doc::is_a(&class, "GuiButton");
         let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
@@ -2194,7 +2230,9 @@ impl Walk<'_, '_> {
         // dialog_*.png 9-sliced over the box (gui_fx.rs), not the colour.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
         if chat_style {
-            self.chat_frame(frame_style, rect, &me);
+            if !culled {
+                self.chat_frame(frame_style, rect, &me);
+            }
             bg_t = 1.0;
         }
         // A ViewportFrame's background is inside its image (vf_render.rs).
@@ -2214,7 +2252,7 @@ impl Walk<'_, '_> {
         });
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let has_corner = corner.is_some_and(|c| c >= 0.5);
-        if bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
+        if !culled && bg_t < 1.0 && rect.width() > 0.0 && rect.height() > 0.0 {
             let a = (1.0 - bg_t) * me.alpha;
             let tint = me.tint;
             // When an opaque outer UIStroke borders the fill, extend the fill under the stroke's
@@ -2345,14 +2383,14 @@ impl Walk<'_, '_> {
             };
             self.push(Shape::Mesh(mesh.into()), &me);
         }
-        if matches!(class.as_str(), "ImageLabel" | "ImageButton") {
+        if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
             self.image(r, rect, &me, gradient, corner);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
-        if matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
+        if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
             self.image(r, rect, &me, gradient, corner);
         }
-        if class == "ViewportFrame" {
+        if !culled && class == "ViewportFrame" {
             self.viewport_frame(r, rect, &me);
         }
         if text_class {
@@ -2363,7 +2401,12 @@ impl Walk<'_, '_> {
             // object's box (its Contextual UIStroke keeps its own colour,
             // or its own UIGradient's).
             let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
+            let drawn_before = self.items.len();
             let (tb, fits) = self.text(r, &class, text_rect, &me, stroke.filter(|_| stroke_on_text), fill_grad, rect);
+            // (laid out for its TextBounds, not drawn)
+            if culled {
+                self.items.truncate(drawn_before);
+            }
             gb.text = tb;
             gb.text_fits = fits;
         }
@@ -4009,6 +4052,82 @@ mod layout_tests {
             assert!((t[0] - (b[0] - 20.0)).abs() < 0.5 && (m[0] - (b[0] - 20.0)).abs() < 0.5, "labels take its width: {t:?} {m:?}");
             assert!(t[1] < 80.0 && m[1] < 120.0, "wrapped at that width, not a character per line: {t:?} {m:?}");
             assert!((b[1] - (t[1] + m[1] + 10.0 + 20.0)).abs() < 0.5, "as tall as they are: {b:?} {t:?} {m:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A wrapped AutomaticSize XY label in an AutomaticSize XY row of no
+    /// size, in a column that fills a horizontal list (UIFlexItem Fill):
+    /// the label is one line as wide as its text, not a character per line
+    /// (a game details page's title).
+    #[test]
+    fn wrapped_label_in_auto_row_of_a_fill_column() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let item = doc.dom.insert(holder, InstanceBuilder::new("Frame")
+            .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(2)));
+        doc.dom.insert(item, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(0)));
+        let auto_xy = |name: &str| InstanceBuilder::new("Frame").with_name(name)
+            .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+            .with_property("AutomaticSize", Enum::from_u32(3));
+        let column = doc.dom.insert(item, auto_xy("ContentColumn"));
+        doc.dom.insert(column, InstanceBuilder::new("UIListLayout"));
+        doc.dom.insert(column, InstanceBuilder::new("UIFlexItem").with_property("FlexMode", Enum::from_u32(3)));
+        let row = doc.dom.insert(column, auto_xy("Row"));
+        doc.dom.insert(row, InstanceBuilder::new("UIListLayout").with_property("FillDirection", Enum::from_u32(0)));
+        let label = doc.dom.insert(row, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "A game with a title")
+            .with_property("TextSize", 30.0f32)
+            .with_property("TextWrapped", true)
+            .with_property("AutomaticSize", Enum::from_u32(3)));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
+            let (c, l) = (size(column), size(label));
+            assert!((c[0] - 900.0).abs() < 0.5, "the column fills the row: {c:?}");
+            assert!(l[0] > 150.0 && l[1] < 50.0, "one line as wide as its text: {l:?}");
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A label scrolled far out of its ScrollingFrame draws nothing, yet is
+    /// laid out: its box (AbsolutePosition / AbsoluteSize) is where it is.
+    #[test]
+    fn fully_clipped_label_still_reports_its_box() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let holder = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let scroll = doc.dom.insert(holder, InstanceBuilder::new("ScrollingFrame")
+            .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+            .with_property("CanvasSize", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 1000))));
+        let label = doc.dom.insert(scroll, InstanceBuilder::new("TextLabel")
+            .with_property("Text", "far down")
+            .with_property("Position", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 500)))
+            .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 20))));
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let ctx = ui.ctx();
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let b = walk.boxes.iter().find(|(k, _)| *k == label).expect("the label's box").1;
+            assert!((b.pos[1] - 500.0).abs() < 0.5 && (b.size[0] - 80.0).abs() < 0.5, "{b:?}");
+            assert!(walk.items.iter().all(|i| i.by != label), "drew the clipped label");
+            assert!(walk.items.iter().any(|i| i.by == scroll), "the frame itself draws");
         });
         out.textures_delta.clear();
     }

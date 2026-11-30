@@ -12,7 +12,7 @@ use rustudio_core::doc;
 use crate::rig::{BodyColors, Scales};
 
 /// What a character should look like.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AvatarLook {
     pub user_id: u64,
     pub r15: bool,
@@ -76,7 +76,7 @@ fn decode_model(bytes: &[u8]) -> Result<WeakDom, String> {
 }
 
 /// Enum.AssetType name for an id (from the bundled reflection database).
-fn asset_type_name(info_name: &str, id: u32) -> String {
+pub(crate) fn asset_type_name(info_name: &str, id: u32) -> String {
     if !info_name.is_empty() {
         return info_name.to_string();
     }
@@ -688,15 +688,22 @@ fn child_named(doc: &doc::Document, parent: Ref, name: &str) -> Option<Ref> {
 /// back as a MeshPart handle, as in Studio's CreateHumanoidModelFromDescription),
 /// asked anonymously and cached; None when that form isn't served.
 pub fn meshpart_accessory(id: u64) -> Option<Vec<u8>> {
+    asset_in_format(id, "avatar_meshpart_accessory")
+}
+
+/// An asset in one of asset delivery's `assetFormat`s
+/// (`avatar_meshpart_accessory`, `avatar_meshpart_head`), asked anonymously
+/// and cached as `assets/{id}_{format}.bin`; None when that form isn't served.
+pub fn asset_in_format(id: u64, format: &str) -> Option<Vec<u8>> {
     use std::io::Read;
-    let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_avatar_meshpart_accessory.bin"));
+    let cache = rustudio_core::assets::cache_dir().join(format!("assets/{id}_{format}.bin"));
     if let Ok(b) = std::fs::read(&cache) {
         if !b.is_empty() {
             return Some(b);
         }
     }
     let agent = rustudio_account::api::agent();
-    let body = format!("[{{\"assetId\":{id},\"requestId\":\"0\",\"assetFormat\":\"avatar_meshpart_accessory\"}}]");
+    let body = serde_json::json!([{ "assetId": id, "requestId": "0", "assetFormat": format }]).to_string();
     let mut r = agent
         .post("https://assetdelivery.roblox.com/v1/assets/batch")
         .header("Content-Type", "application/json")
@@ -810,11 +817,17 @@ fn put_on_r15_head(
 /// attachments and cage, then the joints are re-seated. True when the head
 /// carries no face of its own (a dynamic head's "NoFace" tag).
 fn put_on_body(doc: &mut doc::Document, model: Ref, look: &AvatarLook) -> bool {
+    put_on_body_packages(doc, model, look.body_parts.iter().chain(look.head.iter()).map(Vec::as_slice), look)
+}
+
+/// `put_on_body` for any packages (.rbxm bytes: body part packages, a head
+/// asset in its plain and `avatar_meshpart_head` forms); `look` gives the R15
+/// parts their scales and proportions.
+pub fn put_on_body_packages<'a>(doc: &mut doc::Document, model: Ref, packages: impl Iterator<Item = &'a [u8]>, look: &AvatarLook) -> bool {
     let r6 = child_named(doc, model, "Torso").is_some();
     let r15 = child_named(doc, model, "UpperTorso").is_some();
     let mut no_face = false;
     let mut changed_r15 = false;
-    let packages = look.body_parts.iter().chain(look.head.iter());
     for bytes in packages {
         let Ok(mut pkg) = decode_model(bytes) else {
             continue;

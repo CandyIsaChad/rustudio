@@ -28,7 +28,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 use crate::runtime::*;
 
 #[path = "services_core.rs"]
-mod core_members;
+pub(crate) mod core_members;
 #[path = "services_encoding.rs"]
 pub(crate) mod encoding;
 #[path = "services_http.rs"]
@@ -67,6 +67,8 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetCoreScriptVersion", "RunService"),
     ("SetRobloxGuiFocused", "RunService"),
     ("GetRobloxGuiFocused", "RunService"),
+    ("setThrottleFramerateEnabled", "RunService"),
+    ("getThrottleFramerateEnabled", "RunService"),
     // IXPService
     ("ClearCreatorLayers", "IXPService"),
     ("ClearUserLayers", "IXPService"),
@@ -156,6 +158,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("RegisterForExperienceLeave", "ExperienceService"),
     ("StartCrossExperience", "ExperienceService"),
     ("StopCrossExperience", "ExperienceService"),
+    // AppUpdateService
+    ("CheckForUpdate", "AppUpdateService"),
+    ("CanPerformBinaryUpdate", "AppUpdateService"),
     // PolicyService / SafetyService / PermissionsService / UserGameSettings
     ("GetPolicyInfoForServerRobloxOnlyAsync", "PolicyService"),
     ("DecodeAvatarMovementProto", "SafetyService"),
@@ -908,10 +913,11 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         | ("UserInputService", "GetPlatform")
         | ("GuiService", "GetNotificationTypeList")
         | ("StarterGui", "RegisterSetCore" | "RegisterGetCore")
-        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused")
+        | ("RunService", "GetRobloxVersion" | "GetCoreScriptVersion" | "SetRobloxGuiFocused" | "GetRobloxGuiFocused"
+            | "setThrottleFramerateEnabled" | "getThrottleFramerateEnabled")
         | ("MessageBusService" | "MessageBusConnection" | "LocalStorageService"
             | "IXPService" | "MemStorageService" | "MemStorageConnection"
-            | "RbxAnalyticsService" | "SessionService" | "ExperienceService"
+            | "RbxAnalyticsService" | "SessionService" | "ExperienceService" | "AppUpdateService"
             | "PolicyService" | "SafetyService" | "PermissionsService"
             | "ThirdPartyUserService" | "NotificationService" | "AdService"
             | "AchievementService" | "Animator" | "CaptureService" | "HttpRequest"

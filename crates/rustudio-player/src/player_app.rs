@@ -195,7 +195,12 @@ impl PlayerApp {
         {
             self.run.finish_run(game, &ctx, "leave", []);
         }
-        ctx.request_repaint();
+        // RunService:setThrottleFramerateEnabled(true): the next frame waits.
+        if rustudio_engine::runtime::THROTTLE_FRAMERATE.load(std::sync::atomic::Ordering::Relaxed) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / rustudio_core::mech::APP_THROTTLE_FPS));
+        } else {
+            ctx.request_repaint();
+        }
     }
 }
 

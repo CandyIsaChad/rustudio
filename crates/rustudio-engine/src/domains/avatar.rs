@@ -156,6 +156,12 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if let Some(v) = props::prop_get(lua, r, class, key)? {
         return Ok(Some(v));
     }
+    // A body part's id: its BodyPartDescription's, where it has one
+    // (desc::note_body_part_write).
+    if class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg") {
+        let id = desc::body_part_id(&world(lua)?.d().dom, r, key);
+        return Ok(Some(Value::Number(id as f64)));
+    }
     if class == "FaceControls" {
         if let Some(v) = face::prop_get(lua, r, key)? {
             return Ok(Some(v));
@@ -168,6 +174,10 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     if props::newindex(lua, r, class, key, value)? {
         return Ok(true);
     }
+    // (the property itself is then written as usual)
+    if class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg") {
+        desc::note_body_part_write(lua, r, key, value)?;
+    }
     if class == "FaceControls" && face::newindex(lua, r, key, value)? {
         return Ok(true);
     }
@@ -175,7 +185,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 }
 
 pub fn write_acts(class: &str, key: &str) -> bool {
-    props::write_acts(class, key) || (class == "FaceControls" && face::is_control(key))
+    (class == "HumanoidDescription" && matches!(key, "Head" | "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg"))
+        || props::write_acts(class, key)
+        || (class == "FaceControls" && face::is_control(key))
 }
 
 /// AvatarEditorService:GetAccessoryType: the AccessoryType an accessory
@@ -248,7 +260,6 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.load(include_str!("avatar_aes.luau"))
         .set_name("=rustudio.avatar")
         .call::<()>((web_fn, poll_fn, httperr, uid, is_client, fire, create, rules_fn, warnf))?;
-    let is_client = lua.create_function(|lua, ()| Ok(world(lua)?.side == Side::Client))?;
     let fire = lua.create_function(|lua, args: MultiValue| {
         let mut it = args.into_iter();
         let inst = it.next().and_then(|v| opt_inst(&v)).ok_or_else(|| rt_err("fire: Instance expected"))?;
@@ -301,9 +312,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         let c = opt_ud::<crate::runtime::LVector3>(&centre).map(|v| v.0).unwrap_or(glam::Vec3::ZERO);
         crate::runtime::editable::show_mesh(lua, part, opt_inst(&em), c)
     })?;
+    // A client's ApplyDescription on a Humanoid the server made: the error
+    // Studio's Humanoid::setupApplyDescription raises (a network client,
+    // server-created Humanoid), else nil.
+    let server_made = lua.create_function(|lua, h: Value| {
+        let w = world(lua)?;
+        let made = opt_inst(&h).is_some_and(|r| w.side == Side::Client && w.server_humanoids.contains(&r));
+        if !made {
+            return Ok(None);
+        }
+        // (FFlagHumanoidApplyDescriptionErrorMessage, off in the player's
+        // compiled-in defaults)
+        let newer = rustudio_core::engine_flags::engine_variable("HumanoidApplyDescriptionErrorMessage") == Some("true");
+        Ok(Some(if newer {
+            "Humanoid::ApplyDescription() on a server-created Humanoid can only be called on the server"
+        } else {
+            "Humanoid::ApplyDescription() can only be called by the backend server"
+        }))
+    })?;
     lua.load(include_str!("avatar_apply.luau"))
         .set_name("=rustudio.avatar.apply")
-        .call::<()>((is_client, fire, load_start, load_poll, wrap_rbf, wrap_show))?;
+        .call::<()>((server_made, fire, load_start, load_poll, wrap_rbf, wrap_show))?;
     Ok(())
 }
 

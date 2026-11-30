@@ -4,7 +4,7 @@ use crate::runtime::*;
 use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::Ref;
 #[path = "assets_cloud_web.rs"]
-mod web;
+pub(crate) mod web;
 #[path = "assets_cloud_capture.rs"]
 pub mod capture;
 #[path = "assets_cloud_scene.rs"]
