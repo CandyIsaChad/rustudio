@@ -607,6 +607,11 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
             PendingKind::Op(_) => "rep_prop",
             PendingKind::Attach { .. } => "rep_attach",
         });
+        let traced = rustudio_core::load_trace::on().then(|| (Instant::now(), match &p.kind {
+            PendingKind::Op(RepOp::Parent(r) | RepOp::Destroy(r)) => *r,
+            PendingKind::Attach { s, .. } => *s,
+            _ => Ref::none(),
+        }));
         match p.kind {
             PendingKind::Op(op) => {
                 match &op {
@@ -626,6 +631,16 @@ fn drain(server: &Document, client: &Runtime, map: &mut RepMap, budgeted: bool) 
             PendingKind::Attach { s, next } => {
                 attach(server, client, map, s, next, p.seq, &over, &mut created);
             }
+        }
+        // RUSTUDIO_LOAD_TRACE: which instance a slow structural op was.
+        if let Some((t0, r)) = traced.filter(|(t0, _)| t0.elapsed().as_secs_f64() > 0.02) {
+            let (class, name) = server.dom.get_by_ref(r).map(|i| (i.class.to_string(), i.name.clone())).unwrap_or_default();
+            rustudio_core::load_trace::mark(&format!(
+                "slow rep op {:.1} ms: {class} {name:?} under {:?}, {} below",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                server.dom.get_by_ref(r).and_then(|i| server.dom.get_by_ref(i.parent())).map(|p| p.name.clone()),
+                server.dom.descendants_of(r).count().saturating_sub(1),
+            ));
         }
         flush_refs(client, map);
     }
@@ -664,6 +679,7 @@ fn arrive(
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
     let first_created = created.len();
     let (copy, attached) = {
+        let _s = rustudio_core::bench::scope("rp_copy");
         let Some(mut w) = client.world_mut() else {
             return false;
         };

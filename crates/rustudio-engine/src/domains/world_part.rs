@@ -411,6 +411,7 @@ impl Graph {
     fn update(&mut self, d: &Document, marks: &[doc::Mark]) {
         let mut dj: HashSet<Ref> = HashSet::new();
         let mut dp: HashSet<Ref> = HashSet::new();
+        let touching = rustudio_core::bench::scope("jg_touch");
         for m in marks {
             match *m {
                 doc::Mark::Prop(r, name) => {
@@ -430,10 +431,15 @@ impl Graph {
                 }
             }
         }
+        drop(touching);
         if dj.is_empty() && dp.is_empty() {
             return;
         }
         let _b = rustudio_core::bench::scope("joint_graph_update");
+        rustudio_core::bench::add("count: jg_marks", marks.len() as f64, 1);
+        rustudio_core::bench::add("count: jg_joints", dj.len() as f64, 1);
+        rustudio_core::bench::add("count: jg_parts", dp.len() as f64, 1);
+        let recs = rustudio_core::bench::scope("jg_recs");
         let ws = d.workspace();
         // Rigid edges that went away (assemblies may split: redone whole)
         // and edges new to the graph (assemblies only merge: `merge_in`).
@@ -468,7 +474,10 @@ impl Graph {
                 added.extend(new);
             }
         }
+        drop(recs);
+        let _r = rustudio_core::bench::scope("jg_regroup");
         if removed {
+            rustudio_core::bench::add("count: jg_removed", 1.0, 1);
             self.regroup(d, dp, &dj);
         } else {
             self.merge_in(d, dp, &dj, &added);
@@ -511,7 +520,10 @@ impl Graph {
                     }
                 }
             }
+            rustudio_core::bench::add("count: jg_regrouped", comp.len() as f64, 1);
+            let sorting = rustudio_core::bench::scope("jg_sort");
             let comp = self.order_split(d, comp, &dp, dj, &was, &mut keys);
+            drop(sorting);
             let gi = match self.free.pop() {
                 Some(gi) => gi,
                 None => {
@@ -715,6 +727,7 @@ impl Graph {
             for p in inserts {
                 keyed.push((keys.cached(self, d, p, dj), p));
             }
+            rustudio_core::bench::add("count: jg_regrouped", keyed.len() as f64, 1);
             let members = if keyed.len() * 8 > base.len() {
                 // (much of it new: one sort)
                 base.extend(keyed.into_iter().map(|(_, p)| p));
