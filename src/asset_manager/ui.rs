@@ -1801,18 +1801,18 @@ impl AssetManager {
                             self.actions.push(Action::OpenAccount);
                         }
                     }
-                    let is_local_model = |p: &std::path::Path| {
+                    let is_local_importable = |p: &std::path::Path| {
                         p.extension()
                             .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("rbxm") || e.eq_ignore_ascii_case("rbxmx"))
+                            .is_some_and(rustudio_core::asset_import::is_supported_import_ext)
                     };
-                    let has_local_models = modal
+                    let has_local_items = modal
                         .items
                         .iter()
-                        .any(|i| matches!(i.status, ImportStatus::Pending) && is_local_model(&i.path));
-                    if has_local_models && ui.button("Insert .rbxm/.rbxmx Locally").clicked() {
+                        .any(|i| matches!(i.status, ImportStatus::Pending) && is_local_importable(&i.path));
+                    if has_local_items && ui.button("Insert Locally").clicked() {
                         for (idx, item) in modal.items.iter().enumerate() {
-                            if matches!(item.status, ImportStatus::Pending) && is_local_model(&item.path) {
+                            if matches!(item.status, ImportStatus::Pending) && is_local_importable(&item.path) {
                                 local_imports.push((idx, item.path.clone(), item.bytes.clone()));
                             }
                         }

@@ -55,6 +55,14 @@ impl StreamBudget {
                 per_frame_batch: 4,
                 eager_small_limit: 32,
             }
+        } else if cfg!(target_os = "ios") {
+            Self {
+                max_chunks: 384,
+                max_bytes: 80 * 1024 * 1024,
+                first_frame_batch: 32,
+                per_frame_batch: 16,
+                eager_small_limit: 48,
+            }
         } else {
             Self {
                 max_chunks: 1024,
@@ -75,6 +83,14 @@ impl StreamBudget {
                 first_frame_batch: 8,
                 per_frame_batch: 4,
                 eager_small_limit: 16,
+            }
+        } else if cfg!(target_os = "ios") {
+            Self {
+                max_chunks: 192,
+                max_bytes: 40 * 1024 * 1024,
+                first_frame_batch: 16,
+                per_frame_batch: 8,
+                eager_small_limit: 24,
             }
         } else {
             Self {

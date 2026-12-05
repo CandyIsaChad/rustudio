@@ -230,6 +230,11 @@ fn parse(text: &str) -> Option<Rules> {
                 Some(l) => (sandbox_of(Some(l)), 0),
                 None => (0, 0),
             };
+            // Game scripts read Workspace.AuthorityMode in Studio 0.749
+            // (`workspace.AuthorityMode` is Enum.AuthorityMode.Server on
+            // both sides; the reference page says None). This dump still tags
+            // the read RobloxScriptSecurity; writing stays refused.
+            let rs = if class == "Workspace" && name == "AuthorityMode" { 0 } else { rs };
             let rule = Rule {
                 class,
                 kind,
@@ -448,7 +453,7 @@ fn caller_is_internal(l: *mut ffi::lua_State) -> Option<bool> {
 
 /// Whether the running code may do something `id` lacks a capability for:
 /// rustudio's own Lua, or Rust driving the engine on the main thread.
-fn internal(lua: &Lua) -> bool {
+pub(crate) fn internal(lua: &Lua) -> bool {
     let th = lua.current_thread();
     let l = state_of(&th);
     match caller_is_internal(l) {

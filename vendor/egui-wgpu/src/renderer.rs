@@ -808,7 +808,7 @@ impl Renderer {
                 {
                     // (the shorter atlas is freed on another thread; this frame's
                     // earlier passes using it are submitted, and wgpu waits for them)
-                    if id == epaint::TextureId::default() {
+                    if id == epaint::TextureId::default() && !cfg!(target_os = "ios") {
                         // A font reset returns to the smaller atlas. Retain one
                         // allocation so that full replacement can reuse it.
                         let previous = std::mem::replace(&mut self.short_font_atlas, old);

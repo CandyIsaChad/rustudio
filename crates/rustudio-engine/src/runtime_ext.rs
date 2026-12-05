@@ -424,6 +424,10 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetButton", "ContextActionService"),
     ("Emit", "ParticleEmitter"),
     ("Clear", "ParticleEmitter"),
+    ("FastForward", "ParticleEmitter"),
+    ("FastForward", "Fire"),
+    ("FastForward", "Smoke"),
+    ("FastForward", "Sparkles"),
     ("SetTitle", "ContextActionService"),
     ("SetDescription", "ContextActionService"),
     ("SetImage", "ContextActionService"),
@@ -6398,7 +6402,10 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         };
         return Ok(Some(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(t[0], t[1])))?)));
     }
-    if key == "LocalTransparencyModifier" && doc::is_a(class, "BasePart") {
+    if key == "LocalTransparencyModifier"
+        && (doc::is_a(class, "BasePart")
+            || matches!(class, "Fire" | "Smoke" | "Sparkles" | "ParticleEmitter" | "Beam" | "Trail"))
+    {
         // Client-only (never saved): 0 until a script sets it.
         let v = rustudio_render::scene::f32_of(
             world(lua)?

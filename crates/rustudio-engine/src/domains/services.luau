@@ -353,16 +353,23 @@ function M.QueryDescendants(self, selector)
 end
 
 ---------------------------------------------------------------- RunService binds
--- BindToSimulation / BindToAnimation: run inside the physics step, between
+-- BindToSimulation / BindToAnimation.
+-- Classic places (no fixed simulation): run inside the physics step, between
 -- PreSimulation and PostSimulation (animation binds first, then simulation
--- binds, each by priority, lowest first), at a fixed StepFrequency; the
--- callback gets the step's nominal period (Hz30 → 1/30).
+-- binds, each by priority, lowest first), at most once a rendered frame; the
+-- callback gets the step's nominal period (Hz30 → 1/30). Studio 0.749 runs
+-- them there too, about once per rendered frame (measured in Studio 0.749).
+-- Fixed simulation (UseFixedSimulation, AuthorityMode Server): Play calls
+-- run_binds once per 60 Hz simulation frame and kind (Runtime::sim_binds).
 local HZ = { [0] = 60, [1] = 30, [2] = 15, [3] = 10, [4] = 5, [5] = 1 }
 local binds = { anim = {}, sim = {} }
 local bind_seq = 0
 local bind_hooked = false
+-- The last simulation frame run_binds ran (a binding made during or after
+-- it is due from the next one).
+local last_frame = -1
 
-local function run_binds(list, dt_frame)
+local function run_binds_classic(list, dt_frame)
 	-- Snapshot, so a bind that unbinds itself doesn't skip the next one.
 	for _, b in table.clone(list) do
 		if not b.conn.Connected then
@@ -387,15 +394,50 @@ local function sort_binds(list)
 end
 
 function M.on_sim_step(dt)
-	run_binds(binds.anim, dt)
-	run_binds(binds.sim, dt)
+	run_binds_classic(binds.anim, dt)
+	run_binds_classic(binds.sim, dt)
+end
+
+-- One simulation frame's callbacks of one kind ("anim" / "sim"): each whose
+-- StepFrequency period divides the frame number, lowest priority first; at
+-- equal priority the faster frequency first (Hz60 before Hz30 …) and, at the
+-- same frequency, the binding made later first (Studio 0.749: six
+-- frequencies bound Hz60 to Hz1 ran Hz60 to Hz1; two Hz60 bindings ran the
+-- second first; the two rules together are inferred from those runs), with
+-- deltaTime = period / 60. Each runs in its own thread like
+-- task.spawn: an error is reported like a script's and the binding stays
+-- (measured), a yield lets the others run, a Disconnect inside stops the next
+-- call (measured).
+function M.run_binds(kind, frame)
+	last_frame = frame
+	local list = binds[kind]
+	if #list == 0 then return end
+	local due = {}
+	for i = #list, 1, -1 do
+		local b = list[i]
+		if not b.conn.Connected then
+			table.remove(list, i)
+		elseif frame >= b.from and frame % b.every == 0 then
+			table.insert(due, b)
+		end
+	end
+	table.sort(due, function(x, y)
+		if x.priority ~= y.priority then return x.priority < y.priority end
+		if x.every ~= y.every then return x.every < y.every end
+		return x.seq > y.seq
+	end)
+	for _, b in due do
+		if b.conn.Connected then
+			task.spawn(b.fn, b.every / 60)
+		end
+	end
 end
 
 local function bind(self, kind, fname, fn, freq, priority)
 	if type(fn) ~= "function" then
 		fail(string.format("Unable to cast %s to Function", if fn == nil then "nil" elseif type(fn) == "number" then "double" else type(fn)))
 	end
-	local hz = 30
+	local hz, fv = 30, 1
 	if freq ~= nil then
 		local v
 		if typeof(freq) == "EnumItem" then
@@ -411,6 +453,7 @@ local function bind(self, kind, fname, fn, freq, priority)
 			fail("Unable to cast " .. typeof(freq) .. " to StepFrequency")
 		end
 		hz = HZ[v] or fail("Unable to cast double to StepFrequency")
+		fv = v
 	end
 	local p = 2000
 	if priority ~= nil then
@@ -426,7 +469,10 @@ local function bind(self, kind, fname, fn, freq, priority)
 	-- The returned connection is a real one (on a private signal): its
 	-- Disconnect / Connected are the bind's.
 	local conn = __rs_new_signal(self, "__svc_bind" .. bind_seq):Connect(fn)
-	local b = { fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn }
+	local b = {
+		fn = fn, hz = hz, priority = p, seq = bind_seq, acc = 1 / hz, conn = conn,
+		every = rs.sim_period(fv), from = last_frame + 1,
+	}
 	local list = binds[kind]
 	table.insert(list, b)
 	sort_binds(list)

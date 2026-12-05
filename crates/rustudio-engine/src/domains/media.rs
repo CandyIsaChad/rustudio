@@ -351,6 +351,13 @@ enum Load {
     Vfs(bool),
 }
 
+enum SoundLoad {
+    Fetch(u64, bool),
+    Probe(std::sync::mpsc::Receiver<Result<f64, String>>),
+    #[cfg(target_arch = "wasm32")]
+    Vfs(bool),
+}
+
 #[derive(Default)]
 struct PlayerState {
     asset: String,
@@ -418,8 +425,10 @@ pub struct Media {
     next_action: i64,
     /// Last SoundId seen for each Sound, including failed and empty ids.
     sound_assets: HashMap<Ref, String>,
-    /// Sounds whose SoundId is loading for Sound.Loaded / TimeLength.
-    sound_loads: HashMap<Ref, (String, Option<Load>)>,
+    /// Sounds whose SoundId is probing duration for Sound.Loaded / TimeLength.
+    sound_loads: HashMap<Ref, (String, Option<SoundLoad>)>,
+    /// Playing sounds whose scripts explicitly read `Sound.PlaybackLoudness`.
+    loudness_loads: HashMap<String, Option<Load>>,
     pub misc: misc::MiscState,
 }
 
@@ -449,6 +458,7 @@ impl Default for Media {
             next_action: 1,
             sound_assets: HashMap::new(),
             sound_loads: HashMap::new(),
+            loudness_loads: HashMap::new(),
             misc: Default::default(),
         }
     }
@@ -461,6 +471,41 @@ fn media(lua: &Lua) -> mlua::Result<mlua::AppDataRefMut<'_, Media>> {
 // ------------------------------------------------------------ decoded audio
 
 static PCM: Mutex<Option<HashMap<String, Arc<Pcm>>>> = Mutex::new(None);
+/// Duration-only cache (8 bytes/entry) for legacy `Sound.TimeLength` / `Loaded`,
+/// avoiding decoding every place `Sound` into hundreds of MiB of uncompressed f32 PCM.
+static SOUND_LEN: Mutex<Option<HashMap<String, f64>>> = Mutex::new(None);
+
+pub fn pcm_cache_stats() -> (usize, usize) {
+    let Ok(g) = PCM.lock() else { return (0, 0) };
+    let Some(map) = g.as_ref() else { return (0, 0) };
+    let bytes: usize = map.values().map(|p| p.bytes()).sum();
+    (bytes, map.len())
+}
+
+pub fn clear_pcm_cache() {
+    if let Ok(mut g) = PCM.lock() {
+        if let Some(map) = g.as_mut() {
+            map.clear();
+            map.shrink_to_fit();
+        }
+    }
+}
+
+fn sound_len_cached(id: &str) -> Option<f64> {
+    if !audio_allowed(id) {
+        return None;
+    }
+    if let Some(secs) = SOUND_LEN.lock().ok()?.as_ref().and_then(|m| m.get(id).copied()) {
+        return Some(secs);
+    }
+    pcm_cached(id).map(|p| p.len_secs())
+}
+
+fn sound_len_store(id: &str, secs: f64) {
+    if let Ok(mut g) = SOUND_LEN.lock() {
+        g.get_or_insert_with(HashMap::new).insert(id.to_string(), secs);
+    }
+}
 
 fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
     if !audio_allowed(id) {
@@ -471,7 +516,21 @@ fn pcm_cached(id: &str) -> Option<Arc<Pcm>> {
 
 fn pcm_store(id: &str, p: Arc<Pcm>) {
     if let Ok(mut g) = PCM.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), p);
+        let map = g.get_or_insert_with(HashMap::new);
+        #[cfg(target_os = "ios")]
+        {
+            const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+            const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+            let entry_bytes = p.bytes();
+            if entry_bytes > MAX_ENTRY_BYTES {
+                return;
+            }
+            let cur_bytes: usize = map.values().map(|v| v.bytes()).sum();
+            if cur_bytes.saturating_add(entry_bytes) > MAX_TOTAL_BYTES {
+                map.clear();
+            }
+        }
+        map.insert(id.to_string(), p);
     }
 }
 
@@ -481,10 +540,22 @@ enum Got {
     Failed(String),
 }
 
+enum GotLen {
+    Ready(f64),
+    Pending(SoundLoad),
+    Failed,
+}
+
 struct DecodeJob {
     id: String,
     bytes: Arc<Vec<u8>>,
     result: std::sync::mpsc::Sender<Result<Arc<Pcm>, String>>,
+}
+
+struct ProbeJob {
+    id: String,
+    bytes: Arc<Vec<u8>>,
+    result: std::sync::mpsc::Sender<Result<f64, String>>,
 }
 
 fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
@@ -492,9 +563,10 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
     JOBS.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<DecodeJob>();
         let rx = Arc::new(Mutex::new(rx));
+        let workers = if cfg!(target_os = "ios") { 1 } else { 2 };
         // A place can load many SoundIds in one step. Bound the decoding
         // concurrency so a burst cannot spawn a worker per Sound.
-        for _ in 0..2 {
+        for _ in 0..workers {
             let rx = rx.clone();
             std::thread::spawn(move || loop {
                 let job = { rx.lock().unwrap().recv() };
@@ -508,6 +580,31 @@ fn decode_jobs() -> &'static std::sync::mpsc::Sender<DecodeJob> {
                     }),
                 };
                 let _ = job.result.send(decoded);
+            });
+        }
+        tx
+    })
+}
+
+fn probe_jobs() -> &'static std::sync::mpsc::Sender<ProbeJob> {
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::Sender<ProbeJob>> = std::sync::OnceLock::new();
+    JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<ProbeJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let workers = if cfg!(target_os = "ios") { 1 } else { 2 };
+        for _ in 0..workers {
+            let rx = rx.clone();
+            std::thread::spawn(move || loop {
+                let job = { rx.lock().unwrap().recv() };
+                let Ok(job) = job else { break };
+                let probed = match sound_len_cached(&job.id) {
+                    Some(secs) => Ok(secs),
+                    None => crate::audio::probe_duration_secs(&job.bytes).map(|secs| {
+                        sound_len_store(&job.id, secs);
+                        secs
+                    }),
+                };
+                let _ = job.result.send(probed);
             });
         }
         tx
@@ -609,6 +706,100 @@ fn poll_load(id: &str, l: Load) -> Got {
                 Got::Pending(Load::Vfs(eager))
             } else {
                 Got::Failed(format!("{id}: not in loaded web Studio bundle"))
+            }
+        }
+    }
+}
+
+fn probe_len(id: &str, bytes: Arc<Vec<u8>>, eager: bool) -> GotLen {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = eager;
+        return match crate::audio::probe_duration_secs(&bytes) {
+            Ok(secs) => {
+                sound_len_store(id, secs);
+                GotLen::Ready(secs)
+            }
+            Err(_) => GotLen::Failed,
+        };
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if (eager || rustudio_core::sim_clock::on()) && bytes.len() < 1 << 21 {
+            return match crate::audio::probe_duration_secs(&bytes) {
+                Ok(secs) => {
+                    sound_len_store(id, secs);
+                    GotLen::Ready(secs)
+                }
+                Err(_) => GotLen::Failed,
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = ProbeJob { id: id.to_owned(), bytes, result: tx };
+        match probe_jobs().send(job) {
+            Ok(()) => GotLen::Pending(SoundLoad::Probe(rx)),
+            Err(_) => GotLen::Failed,
+        }
+    }
+}
+
+fn start_sound_len(id: &str, eager: bool) -> GotLen {
+    if !audio_allowed(id) {
+        return GotLen::Failed;
+    }
+    if let Some(secs) = sound_len_cached(id) {
+        return GotLen::Ready(secs);
+    }
+    if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+        return probe_len(id, b, eager);
+    }
+    if let Some(a) = rustudio_core::assets::asset_ref(id) {
+        return poll_sound_fetch(id, a.id, eager);
+    }
+    #[cfg(target_arch = "wasm32")]
+    if id.starts_with("rbxasset://") || id.starts_with("rbxlocaltheme://") {
+        if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+            return GotLen::Pending(SoundLoad::Vfs(eager));
+        }
+        if id.starts_with("rbxasset://sounds/") && rustudio_core::studio_vfs::ensure_sounds_loading() {
+            return GotLen::Pending(SoundLoad::Vfs(eager));
+        }
+        return GotLen::Failed;
+    }
+    if let Some(path) = rustudio_core::assets::resolve(id, None) {
+        return match std::fs::read(&path) {
+            Ok(b) => probe_len(id, Arc::new(b), eager),
+            Err(_) => GotLen::Failed,
+        };
+    }
+    GotLen::Failed
+}
+
+fn poll_sound_fetch(id: &str, asset: u64, eager: bool) -> GotLen {
+    match rustudio_core::assets::public_prefetch(asset) {
+        rustudio_core::assets::Fetch::Ready(b) => probe_len(id, b, eager),
+        rustudio_core::assets::Fetch::Pending => GotLen::Pending(SoundLoad::Fetch(asset, eager)),
+        rustudio_core::assets::Fetch::Unavailable(_) => GotLen::Failed,
+    }
+}
+
+fn poll_sound_len(id: &str, l: SoundLoad) -> GotLen {
+    match l {
+        SoundLoad::Fetch(a, eager) => poll_sound_fetch(id, a, eager),
+        SoundLoad::Probe(rx) => match rx.try_recv() {
+            Ok(Ok(secs)) => GotLen::Ready(secs),
+            Ok(Err(_)) => GotLen::Failed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => GotLen::Pending(SoundLoad::Probe(rx)),
+            Err(_) => GotLen::Failed,
+        },
+        #[cfg(target_arch = "wasm32")]
+        SoundLoad::Vfs(eager) => {
+            if let Some(b) = rustudio_core::studio_vfs::read_uri(id) {
+                probe_len(id, b, eager)
+            } else if rustudio_core::studio_vfs::is_bg_loading() || !rustudio_core::studio_vfs::is_loaded() {
+                GotLen::Pending(SoundLoad::Vfs(eager))
+            } else {
+                GotLen::Failed
             }
         }
     }
@@ -887,9 +1078,9 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     clear_sound_asset(lua, r)?;
                 } else {
                     let got = if id.starts_with("rbxasset://") {
-                        Some(start_load(&id, true))
+                        Some(start_sound_len(&id, true))
                     } else {
-                        pcm_cached(&id).map(Got::Ready)
+                        sound_len_cached(&id).map(GotLen::Ready)
                     };
                     update_sound_asset(lua, r, id, got)?;
                 }
@@ -1620,7 +1811,9 @@ fn sound_loudness(lua: &Lua, r: Ref) -> mlua::Result<f64> {
     let pcm = match pcm_cached(&id) {
         Some(p) => p,
         None => {
-            media(lua)?.sound_loads.entry(r).or_insert((id, None));
+            if !id.trim().is_empty() {
+                media(lua)?.loudness_loads.entry(id).or_insert(None);
+            }
             return Ok(0.0);
         }
     };
@@ -1919,6 +2112,7 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
                 && m.wire_order.is_empty()
                 && m.players.is_empty()
                 && m.sound_loads.is_empty()
+                && m.loudness_loads.is_empty()
                 && m.nodes.is_empty()
                 && m.sounds.is_empty()
         };
@@ -2115,20 +2309,20 @@ pub fn touch_sound(lua: &Lua, r: Ref) -> mlua::Result<()> {
         return Ok(());
     }
     if same && queued {
-        // Queued by a scan (or still fetching / decoding) while another
-        // Sound already has the asset decoded: ready now.
-        if let Some(p) = pcm_cached(&id) {
+        // Queued by a scan (or still fetching / probing) while another
+        // Sound already has the asset duration cached: ready now.
+        if let Some(secs) = sound_len_cached(&id) {
             media(lua)?.sound_loads.remove(&r);
-            return finish_sound_load(lua, r, id, Got::Ready(p));
+            return finish_sound_load(lua, r, id, GotLen::Ready(secs));
         }
         return Ok(());
     }
     let got = if id.trim().is_empty() {
         None
     } else if id.starts_with("rbxasset://") {
-        Some(start_load(&id, true))
+        Some(start_sound_len(&id, true))
     } else {
-        pcm_cached(&id).map(Got::Ready)
+        sound_len_cached(&id).map(GotLen::Ready)
     };
     update_sound_asset(lua, r, id, got)
 }
@@ -2143,7 +2337,7 @@ pub fn clear_sound_asset(lua: &Lua, r: Ref) -> mlua::Result<()> {
     Ok(())
 }
 
-fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::Result<()> {
+fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<GotLen>) -> mlua::Result<()> {
     {
         let mut m = media(lua)?;
         if m.sound_assets.get(&r) == Some(&id) {
@@ -2164,7 +2358,7 @@ fn update_sound_asset(lua: &Lua, r: Ref, id: String, got: Option<Got>) -> mlua::
 }
 
 fn sound_loads(lua: &Lua) -> mlua::Result<()> {
-    let items: Vec<(Ref, String, Option<Load>)> = {
+    let items: Vec<(Ref, String, Option<SoundLoad>)> = {
         let mut m = media(lua)?;
         m.sound_loads.drain().map(|(r, (id, l))| (r, id, l)).collect()
     };
@@ -2173,26 +2367,39 @@ fn sound_loads(lua: &Lua) -> mlua::Result<()> {
             continue;
         }
         let got = match l {
+            Some(l) => poll_sound_len(&id, l),
+            None => start_sound_len(&id, false),
+        };
+        finish_sound_load(lua, r, id, got)?;
+    }
+    let loud_items: Vec<(String, Option<Load>)> = {
+        let mut m = media(lua)?;
+        m.loudness_loads.drain().collect()
+    };
+    for (id, l) in loud_items {
+        let got = match l {
             Some(l) => poll_load(&id, l),
             None => start_load(&id, false),
         };
-        finish_sound_load(lua, r, id, got)?;
+        if let Got::Pending(load) = got {
+            media(lua)?.loudness_loads.insert(id, Some(load));
+        }
     }
     Ok(())
 }
 
-fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: Got) -> mlua::Result<()> {
+fn finish_sound_load(lua: &Lua, r: Ref, id: String, got: GotLen) -> mlua::Result<()> {
     match got {
-        Got::Ready(pcm) => {
+        GotLen::Ready(secs) => {
             let v = Value::String(lua.create_string(&id)?);
             let mut w = world(lua)?;
-            w.input.sound_len.insert(r, pcm.len_secs());
+            w.input.sound_len.insert(r, secs);
             w.fire(r, "Loaded", vec![v]);
         }
-        Got::Pending(load) => {
+        GotLen::Pending(load) => {
             media(lua)?.sound_loads.insert(r, (id, Some(load)));
         }
-        Got::Failed(_) => {
+        GotLen::Failed => {
             world(lua)?.input.sound_len.remove(&r);
         }
     }

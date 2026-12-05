@@ -106,7 +106,7 @@ impl Editor {
         }
     }
 
-    fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
+    pub(crate) fn world_boxes(&self) -> Vec<(Vec3, Vec3)> {
         let Some(ws) = self.game.doc.workspace() else { return Vec::new() };
         insert_boxes(&self.game.doc, ws)
     }
@@ -236,6 +236,38 @@ impl Editor {
                 self.toolbox_insert_built(vec![(b, parent)], &label)
             }
             Prepared::Model { mut dom, .. } => {
+                // If a freshly uploaded model/texture previously failed while
+                // moderating, re-inserting it should retry those asset IDs.
+                let mut retry_ids = Vec::new();
+                let mut retry_packs = Vec::new();
+                for inst in dom.descendants() {
+                    for (k, v) in &inst.properties {
+                        let uri = match v {
+                            Variant::ContentId(c) => Some(c.as_str()),
+                            Variant::Content(c) => c.as_uri(),
+                            Variant::String(s) => Some(s.as_str()),
+                            _ => None,
+                        };
+                        let Some(uri) = uri else { continue };
+                        let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
+                        if a.id != 0 {
+                            retry_ids.push(a.id);
+                            if matches!(k.as_str(), "TexturePack" | "TexturePackContent") {
+                                retry_packs.push(a.id);
+                            }
+                        }
+                    }
+                }
+                if !retry_ids.is_empty() {
+                    let mut cleared = self.game.assets.retry_ids(&retry_ids);
+                    cleared |= self.game.textures.retry_ids(&retry_ids);
+                    for pack in retry_packs {
+                        cleared |= rustudio_render::matpack::retry_surface_appearance_pack(pack);
+                    }
+                    if cleared {
+                        self.game.asset_gen += 1;
+                    }
+                }
                 let roots = dom.root().children().to_vec();
                 for r in &roots {
                     if let Some(i) = dom.get_by_ref_mut(*r) {
@@ -822,7 +854,7 @@ impl Editor {
             .is_none_or(|l| l == ui.layer_id() || l.order == egui::Order::Tooltip)
     }
 
-    fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
+    pub(crate) fn toolbox_drop_target(&self, rect: egui::Rect, p: egui::Pos2) -> Target {
         let ray = self.game.cam.ray(rect, p);
         let hit = self.ray_distance(&ray).filter(|t| *t <= 2048.0).map(|t| ray.origin + ray.dir * t);
         let part = self.pick(rect, p, true);

@@ -109,6 +109,47 @@ pub fn low_memory() -> bool {
     }
 }
 
+/// Returns `(phys_footprint_mib, available_mib)` on iOS for Jetsam diagnostics.
+pub fn memory_stats_mb() -> Option<(u64, u64)> {
+    #[cfg(target_os = "ios")]
+    {
+        Some(crate::ios_ffi::memory_stats_mb())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// Returns `(heap_used_mib, heap_allocated_mib, metal_allocated_mib)` on iOS.
+pub fn memory_breakdown_mb() -> Option<(u64, u64, u64)> {
+    #[cfg(target_os = "ios")]
+    {
+        Some(crate::ios_ffi::memory_breakdown_mb())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// Logs current iOS Jetsam footprint + remaining headroom at `stage` (no-op on other OSes).
+pub fn log_memory(stage: &str) {
+    if let Some((used, avail)) = memory_stats_mb() {
+        if let Some((h_used, h_alloc, metal)) = memory_breakdown_mb() {
+            log::info!(
+                target: "rustudio::mem",
+                "[mem] {stage}: footprint={used} MiB, avail={avail} MiB, heap={h_used}/{h_alloc} MiB, metal={metal} MiB"
+            );
+        } else {
+            log::info!(
+                target: "rustudio::mem",
+                "[mem] {stage}: footprint={used} MiB, avail={avail} MiB"
+            );
+        }
+    }
+}
+
 /// The 1-minute load average as text, "?" where unknown.
 pub fn load_average() -> String {
     #[cfg(unix)]

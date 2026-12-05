@@ -149,8 +149,9 @@ pub fn enabled(d: &Document) -> bool {
     if *OFF.get_or_init(|| std::env::var_os("RUSTUDIO_NO_STREAMING").is_some_and(|v| v == "1")) {
         return false;
     }
-    d.workspace()
-        .is_some_and(|w| d.prop(w, "StreamingEnabled") == Some(Variant::Bool(true)))
+    // (StreamingEnabled, or AuthorityMode Server, which streams whatever
+    // the file says: rustudio_core::authority.)
+    rustudio_core::authority::effective(d).streaming
 }
 
 fn enum_property(d: &Document, r: Ref, name: &str) -> u32 {

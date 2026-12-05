@@ -767,6 +767,12 @@ end
 function M.Clear(self)
     __rs_particles(self, -1)
 end
+function M.FastForward(self, numFrames)
+    local n = math.floor(tonumber(numFrames) or 0)
+    if n > 0 then
+        __rs_particles_ff(self, n)
+    end
+end
 
 ----------------------------------------------------- LocalizationService
 -- (Translators and LocalizationTables: src/domains/players_chat*.)

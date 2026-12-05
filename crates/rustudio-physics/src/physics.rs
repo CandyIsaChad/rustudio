@@ -433,6 +433,14 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
                     piece_scale = crate::physics_mesh::scale(initial, size);
                 }
             }
+        } else {
+            // On iOS, honor Box/Hull fidelity encoded in PhysicalConfigData's
+            // 15-byte CSGPHS header even for anchored MeshParts so decorative
+            // Box-fidelity meshes never allocate trimesh BVHs.
+            #[cfg(target_os = "ios")]
+            if let Some(f) = crate::physics_mesh::fidelity_fast(doc, r) {
+                fid = f;
+            }
         }
         (
             (!id.is_empty()).then(|| std::sync::Arc::from(id.as_str())),
@@ -487,13 +495,35 @@ fn part_sig(doc: &Document, r: Ref) -> Option<(Xform, Sig)> {
     ))
 }
 
+type MeshShapeKey = (String, u32, [u32; 3], bool);
+thread_local! {
+    static MESH_SHAPES: std::cell::RefCell<HashMap<MeshShapeKey, (rp::SharedShape, bool)>> = Default::default();
+}
+
+/// Drops cached Rapier mesh shapes, collision decompositions, and `PhysicalConfigData`
+/// collider caches on the current thread + global stores (used under iOS memory pressure
+/// and on Play stop).
+pub fn clear_caches() {
+    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    crate::collision::clear_cache();
+    crate::physics_mesh::clear_shape_caches();
+}
+
+/// Drops all physics/collision caches including decoded `PhysicalConfigData` pieces
+/// once no live `Physics` world exists (on Play stop).
+pub fn clear_all_caches() {
+    MESH_SHAPES.with(|m| m.borrow_mut().clear());
+    crate::collision::clear_cache();
+    crate::physics_mesh::clear_all_caches();
+}
+
 /// A MeshPart's collider by its CollisionFidelity (collision.rs): Box → its
 /// box; Hull → the mesh's convex hull; Default / PreciseConvexDecomposition →
 /// the convex decomposition. While a decomposition is still being computed
 /// an anchored part collides with the mesh's own triangles and a moving one
 /// with the hull; `pending` asks for a rebuild once it is ready.
 fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
-    use crate::collision::{self as col, Lookup};
+    use crate::collision as col;
     let id = sig.mesh.as_deref()?;
     if sig.fidelity == col::FIDELITY_BOX {
         return None;
@@ -502,23 +532,18 @@ fn mesh_shape(sig: &Sig) -> Option<(rp::SharedShape, bool)> {
     // of one asset share their collider shape (SharedShape is an Arc).
     // Building each one (convex hulls / a trimesh BVH) was ~2.7 s when the live place's
     // Giant map (48k parts) was cloned in.
-    type Key = (String, u32, [u32; 3], bool);
-    // An interim shape (decomposition still running) is reused until the
-    // decomposition is ready.
-    thread_local! {
-        static SHAPES: std::cell::RefCell<HashMap<Key, (rp::SharedShape, bool)>> = Default::default();
-    }
-    let key: Key = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
-    if let Some((s, pending)) = SHAPES.with(|m| m.borrow().get(&key).cloned()) {
+    let key: MeshShapeKey = (id.to_string(), sig.fidelity, sig.size.to_array().map(f32::to_bits), sig.anchored);
+    if let Some((s, pending)) = MESH_SHAPES.with(|m| m.borrow().get(&key).cloned()) {
         if !pending || col::is_pending(id, sig.fidelity) {
             return Some((s, pending));
         }
     }
     let built = mesh_shape_uncached(sig, id);
     if let Some(b) = &built {
-        SHAPES.with(|m| {
+        MESH_SHAPES.with(|m| {
             let mut m = m.borrow_mut();
-            if m.len() > 50_000 {
+            let cap = if cfg!(target_os = "ios") { 256 } else { 50_000 };
+            if m.len() > cap {
                 m.clear();
             }
             m.insert(key, b.clone());
@@ -553,7 +578,21 @@ fn mesh_shape_uncached(sig: &Sig, id: &str) -> Option<(rp::SharedShape, bool)> {
             Lookup::Unavailable => None,
         };
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "ios")]
+    {
+        // On iOS (3 GiB Jetsam cap), never run V-HACD on top of interim
+        // trimeshes: anchored Default/Precise MeshParts keep exact concave
+        // trimesh collision directly, while Hull or unanchored MeshParts use a
+        // single convex hull.
+        if sig.anchored && sig.fidelity != col::FIDELITY_HULL {
+            return col::trimesh(id, sig.size).map(|s| (s, false));
+        }
+        return match col::hulls(id, col::FIDELITY_HULL) {
+            Lookup::Ready(h) => col::shape_from_hulls(&h, sig.size).map(|s| (s, false)),
+            Lookup::Pending | Lookup::Unavailable => None,
+        };
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
     // RUSTUDIO_DETERMINISTIC=1 (test runs): wait for the decomposition, so the part has
     // its final shape from its first tick on every run (the workers finish on wall time).
@@ -606,21 +645,28 @@ fn collider(sig: &Sig) -> (rp::ColliderBuilder, rp::Pose, bool) {
     // tumbleweeds (an 11-hull non-colliding mesh each) cost ~10 ms a step
     // that way, 0.6 ms as hulls.
     // (A Box fidelity, or a mesh the caller dropped, keeps the box.)
-    let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
-        .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
-        .flatten();
-    let mesh = if let Some(s) = stored {
-        Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
-    } else if !sig.collide
-        && !sig.anchored
-        && sig.mesh.is_some()
-        && sig.fidelity != crate::collision::FIDELITY_BOX
-    {
-        let mut hull = sig.clone();
-        hull.fidelity = crate::collision::FIDELITY_HULL;
-        mesh_shape(&hull).map(|(s, p)| (crate::collision::touch_hull(&s), p))
+    // On iOS, CanCollide=false decorative MeshParts (foliage, props, fog
+    // planes) stay plain cuboid sensors so cloning tens of thousands of
+    // non-colliding meshes into Workspace never builds trimeshes or convex hulls.
+    let mesh = if cfg!(target_os = "ios") && !sig.collide {
+        None
     } else {
-        mesh_shape(sig)
+        let stored = (sig.pieces != 0 && sig.mesh.is_some() && sig.fidelity != crate::collision::FIDELITY_BOX)
+            .then(|| crate::physics_mesh::collider_shape(sig.pieces, sig.piece_scale, !sig.collide, sig.anchored))
+            .flatten();
+        if let Some(s) = stored {
+            Some((if sig.collide { s } else { crate::collision::touch_hull(&s) }, false))
+        } else if !sig.collide
+            && !sig.anchored
+            && sig.mesh.is_some()
+            && sig.fidelity != crate::collision::FIDELITY_BOX
+        {
+            let mut hull = sig.clone();
+            hull.fidelity = crate::collision::FIDELITY_HULL;
+            mesh_shape(&hull).map(|(s, p)| (crate::collision::touch_hull(&s), p))
+        } else {
+            mesh_shape(sig)
+        }
     };
     let b = match sig.kind {
         _ if mesh.is_some() => {
@@ -1559,6 +1605,10 @@ pub struct Physics {
     throttle: crate::throttle::Throttle,
     /// Play steps by wall time (not --fixed-dt): the throttle may adapt.
     realtime: bool,
+    /// Fixed simulation (UseFixedSimulation, AuthorityMode Server): each
+    /// step is one 1/60 s simulation frame of exactly its whole world ticks,
+    /// with nothing carried over or run early (`prepare_frame`).
+    fixed_step: bool,
     /// Set by `PhysicsJob::hurry` while this world runs as a job.
     hurry: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The running job's own ticks done (`PhysicsJob::should_hurry`).
@@ -1795,6 +1845,7 @@ impl Physics {
             census: std::env::var_os("RUSTUDIO_SOLVER_STATS").is_some().then(Default::default),
             throttle: Default::default(),
             realtime: false,
+            fixed_step: false,
             hurry: Default::default(),
             progress: Default::default(),
             tick_full_ms: 0.0,
@@ -1980,6 +2031,7 @@ impl Physics {
             census: std::env::var_os("RUSTUDIO_SOLVER_STATS").is_some().then(Default::default),
             throttle: Default::default(),
             realtime: false,
+            fixed_step: false,
             hurry: Default::default(),
             progress: Default::default(),
             tick_full_ms: 0.0,
@@ -4748,6 +4800,12 @@ impl Physics {
         self.realtime = on;
     }
 
+    /// Fixed simulation: every `step` / `start_frame` is a whole simulation
+    /// frame of exactly dt × PHYSICS_HZ world ticks (4 at 1/60 s).
+    pub fn set_fixed_step(&mut self, on: bool) {
+        self.fixed_step = on;
+    }
+
     pub fn sync_gravity(&mut self, doc: &Document) {
         let g = doc
             .workspace()
@@ -4949,10 +5007,20 @@ impl Physics {
         // Studio's cyclic executive caps this frame and remembers less
         // than four steps for the next. The worker and inline paths use
         // the same frame budget, including the opening fractional tick.
-        let max_steps = self.throttle.max_world_steps();
+        let mut max_steps = self.throttle.max_world_steps();
         let wanted = self.accum + dt.max(0.0);
         self.accum = wanted.min(h * (max_steps as f32 + mech::PHYSICS_CARRY_MAX_STEPS));
-        let owed = ((wanted - self.accum) * 60.0) as u32;
+        let mut owed = ((wanted - self.accum) * 60.0) as u32;
+        if self.fixed_step {
+            // A simulation frame is its whole ticks, no more and no fewer:
+            // nothing carried in from the last frame, no partly covered
+            // tick run early (fixed simulation; Rustudio keeps 240 Hz ticks,
+            // so a 1/60 s frame is four).
+            let ticks = (dt.max(0.0) / h).round() as usize;
+            self.accum = ticks as f32 * h;
+            max_steps = max_steps.max(ticks);
+            owed = 0;
+        }
         let jsc = rustudio_core::bench::scope("ph_joints");
         // (Taken before apply_joints: what they name drops its kept reads.)
         let joint_marks = self.studio.is_some().then(|| self.journal.take_joints(doc));
@@ -6901,6 +6969,21 @@ mod tests {
         assert!((rest - 1.0).abs() < 0.05 && (rest4 - 1.0).abs() < 0.05, "resting block held: {rest} {rest4}");
         let (always, _, _) = fall(2);
         assert_eq!(always, 0.0, "Always: the environment never steps");
+    }
+
+    /// Fixed simulation: a 1/60 s step is exactly four 240 Hz ticks, whatever
+    /// the frames before it left over (a plain frame runs a partly covered
+    /// tick early and the next one fewer).
+    #[test]
+    fn fixed_step_runs_whole_simulation_frames() {
+        let (mut doc, mut physics) = hum_world(vec![part("Block", Vec3::Y * 100.0, false)]);
+        physics.step(&mut doc, 0.007); // leaves a part of a tick behind
+        physics.set_fixed_step(true);
+        for _ in 0..10 {
+            let before = physics.steps;
+            physics.step(&mut doc, 1.0 / 60.0);
+            assert_eq!(physics.steps - before, 4);
+        }
     }
 
     /// A hurried job (`PhysicsJob::hurry`) holds the environment still for the rest of its

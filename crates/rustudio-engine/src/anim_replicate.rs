@@ -355,7 +355,13 @@ fn sync_slot(lua: &Lua, helper: &Function, animator: Ref, slot: usize) -> mlua::
     let call = |op: &str, track: &Value, s: &Snap| -> mlua::Result<Value> {
         helper.call((op, me.clone(), track.clone(), s.id.clone(), s.looped, s.priority, s.fade, s.target, s.speed, time))
     };
-    if snap.id.is_empty() {
+    // Server Authority: an Animator this client predicts (the
+    // server-authority Animate sets it On) plays its own tracks; the
+    // server's slots aren't mirrored onto it too (Studio 0.749,
+    // the same 9 tracks on each side, not 18). A track mirrored
+    // before the client turned prediction on ends.
+    let predicted = crate::runtime::world(lua).is_ok_and(|w| w.authority.server && w.predicted.on.contains(&animator));
+    if snap.id.is_empty() || predicted {
         // The track ended on the server (faded out): end ours.
         if let Some((track, s)) = old {
             if s.playing {

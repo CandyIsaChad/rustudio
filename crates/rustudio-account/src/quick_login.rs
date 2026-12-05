@@ -169,11 +169,32 @@ impl QuickLogin {
     /// (the reason went to `on_status`).
     pub fn wait(&self, stop: &dyn Fn() -> bool, on_status: &mut dyn FnMut(&QuickStatus)) -> Result<Option<String>> {
         let mut last = QuickStatus::Created;
+        let mut consecutive_errs = 0u32;
         loop {
             if stop() {
                 return Ok(None);
             }
-            let now = self.status()?;
+            let now = match self.status() {
+                Ok(s) => {
+                    consecutive_errs = 0;
+                    s
+                }
+                Err(e) => {
+                    // Switching to Safari / Roblox app on iOS suspends sockets and can
+                    // trigger a transient I/O error upon resume. Retry before failing.
+                    consecutive_errs += 1;
+                    if consecutive_errs >= 5 {
+                        return Err(e);
+                    }
+                    for _ in 0..8 {
+                        if stop() {
+                            return Ok(None);
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    continue;
+                }
+            };
             if now != last {
                 on_status(&now);
                 last = now.clone();

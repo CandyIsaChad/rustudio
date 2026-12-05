@@ -747,7 +747,9 @@ impl Editor {
         p: Pos2,
         exclude: Option<Handle>,
     ) -> Option<Handle> {
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
         let hit_px = if touch {
             mech::GIZMO_HIT_PX.max(36.0)
         } else {
@@ -1995,7 +1997,9 @@ impl Editor {
         // nor on touchscreens where fingers don't hover and dragging the camera
         // would otherwise flash hover highlights over every part under the thumb.)
         let in_play = driving;
-        let touch_ui = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch_ui = cfg!(target_os = "android")
+            || rustudio_core::rustudio_settings::mobile_ui()
+            || rustudio_core::rustudio_settings::touch_device();
         let roblox_dragger_idle = !self.native_tool_loaded(crate::plugin_host::builtin_suite::DRAGGERS_ID)
             && self.tool == Tool::None;
         self.hover = if hover_handle.is_none()
@@ -2046,6 +2050,7 @@ impl Editor {
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started);
         }
         self.hud.viewport_drawn |= self.game.viewport_drawn;
+        self.hud.viewport_layer = Some(resp.layer_id);
 
         let playing = self.game.is_playing();
         let show_gui = self.ui.show_gui;
@@ -2168,9 +2173,17 @@ impl Editor {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
 
-        let touch_look_mode =
-            cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
-        let plugin_on_pad = touch_look_mode
+        let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
+        let touch_dev = rustudio_core::rustudio_settings::touch_device();
+        let desktop_fly_pad = !mobile_on && rustudio_core::rustudio_settings::desktop_fly_pad();
+        let has_raw_touch = ctx.input(|i| {
+            i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
+        });
+        let touch_look_mode = cfg!(target_os = "android")
+            || mobile_on
+            || touch_dev
+            || (desktop_fly_pad && has_raw_touch);
+        let plugin_on_pad = (touch_look_mode || desktop_fly_pad)
             && (self.mobile_ui.joystick_active
                 || self.mobile_ui.altitude_touch.is_some()
                 || ptr_press_origin.or(pointer).is_some_and(|p| {
@@ -2376,7 +2389,7 @@ impl Editor {
                     || self.mobile_ui.altitude_zone_rect.contains(p);
                 // A handle takes the press even with Alt held (Alt = scale all axes),
                 // and even during Client Play view when a part is selected.
-                if on_pad && touch_look_mode && !in_game {
+                if on_pad && (touch_look_mode || desktop_fly_pad) && !in_game {
                     // Yield to the Edit fly joystick / altitude buttons.
                 } else if let Some(h) = self.handle_at(rect, &handles, p) {
                     self.mobile_ui.context_popover = None;
@@ -2466,7 +2479,8 @@ impl Editor {
             // the fly joystick, it stays Cancelled until lifted so pausing mid-camera-move
             // never opens the menu.
             use crate::mobile_ui::LongPressPhase;
-            if self.mobile_ui.layout.long_press_menu
+            if mobile_on
+                && self.mobile_ui.layout.long_press_menu
                 && !box_select_active
                 && !self.mobile_ui.hud_hidden
                 && !plugin_owns_viewport
@@ -2867,9 +2881,9 @@ impl Editor {
             }
         }
 
-        // In touch / Mobile UI mode, long-press opens our touch Quick Context Popover
+        // In Mobile UI mode, long-press opens our touch Quick Context Popover
         // instead of egui's desktop right-click context_menu (which also triggers on touch long-press).
-        if !touch_look_mode {
+        if !mobile_on {
             self.viewport_context_menu(ui, &resp);
         }
 
@@ -4575,7 +4589,13 @@ impl Editor {
                 (Vec2::new(0.0,40.0), -self.game.cam.up())] {
                 let c=center+offset;
                 let d=offset.normalized(); let t=Vec2::new(-d.y,d.x);
-                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui() { 24.0 } else { 15.0 };
+                let hit_sz = if rustudio_core::rustudio_settings::mobile_ui()
+                    || rustudio_core::rustudio_settings::touch_device()
+                {
+                    24.0
+                } else {
+                    15.0
+                };
                 let r=Rect::from_center_size(c, Vec2::splat(hit_sz));
                 let response=ui.interact(r, egui::Id::new(("view-turn",offset.x as i32,offset.y as i32)),Sense::click());
                 p.add(egui::Shape::convex_polygon(vec![c+d*5.0,c-d*4.0+t*4.0,c-d*4.0-t*4.0],

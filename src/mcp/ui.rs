@@ -206,7 +206,7 @@ impl Editor {
                 );
                 return 26.0 + g.size().x + 4.0;
             }
-            return 28.0;
+            return 24.0;
         }
         let label = if clients > 0 { format!("MCP {clients}") } else { "MCP".into() };
         let galley = ui
@@ -227,7 +227,7 @@ impl Editor {
                     theme::text(),
                 )
             });
-            let w = count_galley.as_ref().map_or(28.0, |g| 26.0 + g.size().x + 4.0);
+            let w = count_galley.as_ref().map_or(24.0, |g| 26.0 + g.size().x + 4.0);
             let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
             let bg = if self.mcp.panel_open {
                 theme::active_tab()

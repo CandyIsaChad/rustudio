@@ -174,6 +174,17 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
             v.clamp(0.0, ENV_SCALE_MAX)
         }
         ("Lighting", "ShadowSoftness") => v.clamp(0.0, SHADOW_SOFTNESS_MAX),
+        // Fire / Smoke / legacy particle clamps (        // Fire::setSize, Fire::setHeat, Fire::setLTM,
+        // Smoke::setSize, Smoke::setRiseVelocity,
+        // Smoke::setOpacity, Smoke::setLTM).
+        ("Fire", "Size" | "size") => v.clamp(FIRE_SIZE_MIN, FIRE_SIZE_MAX),
+        ("Fire", "Heat") => v.clamp(FIRE_HEAT_MIN, FIRE_HEAT_MAX),
+        ("Smoke", "Size") => v.clamp(SMOKE_SIZE_MIN, SMOKE_SIZE_MAX),
+        ("Smoke", "RiseVelocity") => v.clamp(SMOKE_RISE_MIN, SMOKE_RISE_MAX),
+        ("Smoke", "Opacity") => v.clamp(0.0, 1.0),
+        ("Fire" | "Smoke" | "Sparkles" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
+            v.clamp(0.0, 1.0)
+        }
         _ => return None,
     })
 }
@@ -209,10 +220,10 @@ pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8
 pub const LIGHT_TEST_TOLERANCE: u8 = 8; // self-test: lit colours within this many levels (0-255) of Studio's
 // Light grid skylight (lightgrid.rs; Studio measurements "Light grid
 // (skylight)"): read from Studio and a running Studio.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const LIGHTGRID_CHUNKS: [usize; 3] = [8, 4, 8]; // chunks (32×16×32 voxels of 4 studs) in Studio's grid: 1024×256×1024 studs
-#[cfg(target_arch = "wasm32")]
-pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32 (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+pub const LIGHTGRID_CHUNKS: [usize; 3] = [4, 2, 4]; // 128×32×128 voxels on wasm32/iOS (8× less CPU+GPU RAM: ~14 MB vs ~134 MB)
 pub const LIGHTGRID_NORMAL_OFFSET: f32 = 6.0; // studs out along the normal the shaders read the grid (DefaultUnified*VS, SmoothClusterVS: pos + normal × 6)
 pub const LIGHTGRID_BORDER: f32 = 0.4921875; // the shaders take the grid only within this share of its size from its centre, per axis, and open sky beyond (CB0 LightConfig3, read from memory: 0.5 − 1/128)
 pub const LIGHTGRID_MOVES_REFRESH_S: f32 = 1.5; // ...and after parts only moved (characters, enemies) at most this often
@@ -223,13 +234,13 @@ pub const LIGHTGRID_LOCAL_PATCH_MAX: usize = 16_384; // bound synchronous light 
 // (Future: shadow maps, hard; Soft: its 4-stud lighting voxels, which a
 // closed room keeps the light in but an open wall lets it round); Shadows
 // off goes through everything.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const LIGHTOCC_CELLS_XZ: usize = 128; // voxels per side
-#[cfg(target_arch = "wasm32")]
-pub const LIGHTOCC_CELLS_XZ: usize = 64; // 6× fewer voxels on single-threaded wasm32
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+pub const LIGHTOCC_CELLS_XZ: usize = 64; // 6× fewer voxels on wasm32/iOS
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 pub const LIGHTOCC_CELLS_Y: usize = 48; // voxels tall
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", target_os = "ios"))]
 pub const LIGHTOCC_CELLS_Y: usize = 32;
 pub const LIGHTOCC_VOXEL_SOFT: f32 = 4.0; // studs per voxel, LightingStyle Soft (Studio's lighting voxels)
 pub const LIGHTOCC_VOXEL_REAL: f32 = 2.0; // studs per voxel, Realistic (finer for its shadow-mapped lights; estimated)
@@ -345,6 +356,57 @@ pub const JUMP_POWER: f32 = 50.0; // Humanoid.JumpPower default (used when UseJu
 #[allow(dead_code)] // used by library.luau __rs_seat (same number)
 pub const SEAT_WELD_MIN_ROOT_HEIGHT: f32 = 0.05; // R6 SeatWeld C1.Y = -(max(root.Size.Y, 0.05) × 0.5 + 0.5); R15 from the rig attachments (library.luau __rs_seat)
 pub const PLAYER_SCRIPTS_DEFAULT_IAS: bool = false; // Workspace.PlayerScriptsUseInputActionSystem Default means the classic PlayerScripts (Roblox's rollout phase 1, 2026; phase 2 — Default = Enabled — not before early 2027; devforum "Input Action System: PlayerScripts rollout" t/4678416). Flip when Roblox does.
+// Server Authority (crates/rustudio-core/src/authority.rs)
+pub const USE_FIXED_SIMULATION_DEFAULT: bool = false; // Workspace.UseFixedSimulation Default: off. RolloutState Default tracks the engine's rollout phase and fixed simulation is opt-in today (Roblox's RolloutState docs; the Server Authority "Full Release" post). Flip when Roblox does
+pub const NEXT_GEN_REPLICATION_DEFAULT: bool = false; // Workspace.NextGenerationReplication Default: off, for the same reason (opt-in today)
+pub const SIM_HZ: f64 = 60.0; // fixed simulation (UseFixedSimulation, AuthorityMode Server): simulation frames per second. Roblox's docs, Enum.StepFrequency: "the Roblox simulation pipeline runs at 60 Hz"; Studio 0.749: 1/60 s frames, time() = frame / 60
+pub const SIM_MAX_FRAMES_PER_TICK: u32 = 4; // fixed simulation: most simulation frames one rendered frame runs; the time past them is dropped, not owed (measured, Studio 0.749: frames of 0.9-1.0 s ran 4 on the server; equals MAX_FRAME_DT of 1/15 s)
+pub const SIM_STEP_FRAMES: [u32; 6] = [1, 2, 4, 6, 12, 60]; // Enum.StepFrequency Hz60, Hz30, Hz15, Hz10, Hz5, Hz1: simulation frames between BindToSimulation / BindToAnimation calls, due when the frame number is a multiple (Roblox's docs: each "divides that base rate"; Studio 0.749: deltaTime = this / 60, Hz30 at frames 0, 2, 4…)
+pub const SA_PREDICTION_RADIUS_GROWTH: f32 = 5.3; // Server Authority: the automatic prediction radius grows this many studs a second from 0 when the character spawns (measured, Studio 0.749: ~10 studs at 8 s, ~39 at 14 s, ~202 at 46 s)
+pub const SA_PREDICTION_RADIUS_MAX: f32 = 1024.0; // Server Authority: the prediction radius stops growing here (estimate: the default StreamingTargetRadius; the measurement never reached a cap)
+// Server Authority's attribute limits (NextGenerationReplication, the server's SetAttribute;
+// verified 1:1 from Studio,):
+pub const SA_ATTR_MAX: usize = 64; // attributes an instance may hold: "Attribute count exceeds 64 attributes"
+pub const SA_ATTR_NAME_MAX: usize = 50; // UTF-8 bytes (0x32) in a name: "Attribute name exceeds 50 character limit (\"name\")"
+pub const SA_ATTR_STRING_MAX: usize = 50; // UTF-8 bytes (0x32) in a string value: "Attribute string value exceeds 50 character limit (\"name\")"
+pub const SA_ATTR_PAYLOAD_MAX: usize = 1024; // bytes of Σ (name byte length + SA_ATTR_ENTRY_OVERHEAD + value bytes): "Attribute total payload exceeds 1024 bytes"
+pub const SA_ATTR_ENTRY_OVERHEAD: usize = 6; // bytes per attribute besides its name and value
+/// Exact value bytes per attribute type for SA_ATTR_PAYLOAD_MAX:
+/// Bool 1, Vector2int16 2, Color3uint8 3, Int32/Float32/BrickColor/EnumItem 4,
+/// Vector3int16 6, Float64/Int64/Vector2/UDim/NumberRange 8, Vector3/Color3 12,
+/// UDim2/Rect 16, Font 21 (0x15), CFrame 49 (0x31). Strings are `4 + len`,
+/// ColorSequence is `4 + 20 * keypoints`, NumberSequence is `4 + 12 * keypoints`.
+pub const SA_ATTR_VALUE_BYTES: &[(&str, usize)] = &[
+    ("bool", 1),
+    ("Vector2int16", 2),
+    ("Color3uint8", 3),
+    ("Int32", 4),
+    ("Float32", 4),
+    ("BrickColor", 4),
+    ("EnumItem", 4),
+    ("Vector3int16", 6),
+    ("number", 8),
+    ("Vector2", 8),
+    ("UDim", 8),
+    ("NumberRange", 8),
+    ("Vector3", 12),
+    ("Color3", 12),
+    ("UDim2", 16),
+    ("Rect", 16),
+    ("Font", 21),
+    ("CFrame", 49),
+    ("other", 16),
+];
+pub const SA_ATTR_STRING_OVERHEAD: usize = 4;
+pub const SA_ATTR_COLOR_SEQ_KEYPOINT_BYTES: usize = 20; // 0x14
+pub const SA_ATTR_NUMBER_SEQ_KEYPOINT_BYTES: usize = 12; // 0x0c
+// AuroraService client prediction, misprediction & rollback constants (Studio,)
+pub const SA_WORLD_STEPS_PER_SIM_FRAME: u32 = 4; // 240 Hz world steps per 60 Hz sim frame
+pub const SA_MISPREDICT_TOLERANCE: f32 = 0.1; // 100 * 0.001f (iRam_14cafa840 * DAT_148aa58c8)
+pub const SA_MISPREDICT_STEP_WINDOW: u32 = 4; // iRam_14cafa858 (1) * 4 world steps = 1/60 s
+pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // DAT_148a6d730 = 0.5f in |a-b| > (|a|+1)*tol*0.5
+pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
+pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
 pub const SEAT_COOLDOWN_S: f32 = 1.0; // after leaving a seat the humanoid doesn't sit again for this long (estimated; Roblox debounces re-sitting)
 
@@ -356,7 +418,7 @@ pub const CLIMB_SCAN_DIVISOR: f32 = 3.0; // Studio, .rdata Studio
 pub const CLIMB_SCAN_EXTRA_SAMPLES: usize = 10; // Studio: floor((height - 0.3)/step) + 10 loop bound; float Studio.
 pub const CLIMB_SCAN_STEP_FACTOR: f32 = 1.0 / 7.0; // Studio, .rdata Studio
 pub const CLIMB_BOTTOM_MARGIN: f32 = 0.3; // Studio, .rdata Studio
-pub const CLIMB_GAP_FACTOR: f32 = 2.45; // 0x140ace7xx, .rdata Studio
+pub const CLIMB_GAP_FACTOR: f32 = 2.45; // xx,.rdata Studio
 pub const CLIMB_SINGLE_RUNG_DIVISOR: f32 = 5.0; // .rdata Studio
 pub const SWIM_FORCE_MAX: f32 = 10000.0; // Swimming Studio: the swim force's per-axis limit (X, Z both ways, Y down; .data Studio 10000 / 0 / 10000, Studio −10000 ×3), × the Humanoid's scale³ ()
 pub const SWIM_FORCE_UP_MAX: f32 = 1000.0; // the same, upward (.data Studio = 1000)
@@ -521,6 +583,16 @@ pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per 
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
 pub const FX_TRAIL_MAX_POINTS: usize = 2000; // trail points kept per Trail (estimated cap; MinLength 0.1 at 60 fps needs ~60 / s of Lifetime)
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
+pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)
+pub const FX_FAST_FORWARD_MAX_FRAMES: u32 = 10_000; // safety guard on FastForward(numFrames)
+pub const FIRE_SIZE_MIN: f32 = 2.0; // Studio Fire::getSize / setSize
+pub const FIRE_SIZE_MAX: f32 = 30.0; // Studio Fire::getSize / setSize
+pub const FIRE_HEAT_MIN: f32 = -25.0; // Studio Fire::getHeat / setHeat
+pub const FIRE_HEAT_MAX: f32 = 25.0; // Studio Fire::getHeat / setHeat
+pub const SMOKE_SIZE_MIN: f32 = 0.1; // Studio Smoke::getSize / setSize
+pub const SMOKE_SIZE_MAX: f32 = 100.0; // Studio Smoke::getSize / setSize
+pub const SMOKE_RISE_MIN: f32 = -25.0; // Studio Smoke::getRiseVelocity / setRiseVelocity
+pub const SMOKE_RISE_MAX: f32 = 25.0; // Studio Smoke::getRiseVelocity / setRiseVelocity
 pub const FX_MOON_PER_BRIGHTNESS: f32 = 0.115; // night: the moon lights a LightInfluence 1 particle at this × Lighting.Brightness, no N·L (measured: calibration o/n, offline Studio at ClockTime 0, Ambient 0.2, OutdoorAmbient 0.3: a white particle's light reads 0.308 at Brightness 2 and 0.07 at Brightness 0, inverting the tone curve; parts take MOON_IRRADIANCE_PER_BRIGHTNESS)
 pub const FX_LOCAL_SLOPE: f32 = 0.055; // a local light's light on effects falls this much per stud per unit of Brightness × Color², straight down to 0 at Range + FX_LOCAL_REACH, no N·L (measured: calibration q, offline Studio, PointLights Range 8 / 16 / 30 at Brightness 1 and 4: a white LightInfluence 1 particle reads 0.050–0.055 per stud at Range 8, 0.05–0.07 at 16, 0.04–0.056 at 30; Studio lights effects from its voxel light grid)
 pub const FX_LOCAL_REACH: f32 = 4.0; // studs past Range a local light still reaches effects (measured: calibration q, the light reaches 0 at Range + 4 for Range 8 and 16, + 2.5 for Range 30)
@@ -814,8 +886,14 @@ pub const EVSM_SHADOW_BIAS: f32 = 0.0075; // Globals.shadowBias: minimum varianc
 pub const EVSM_BLEED_CUT: f32 = 0.2; // light-bleed reduction: clamp((p − 0.2) × 1.25) (the shader's constants)
 pub const LSHADOW_TAN_HALF_FOV: f32 = 1.053_774; // each cube face's projection scale 0.94896 = 1/tan(46.5°): 93° faces
 pub const LSHADOW_NEAR: f32 = 0.1; // face near plane (far = Range)
+#[cfg(not(target_os = "ios"))]
 pub const LSHADOW_ATLAS: u32 = 2048; // rustudio's atlas side (Studio packs faces at 3/32 × 1/20 of its atlas; its size isn't read yet)
+#[cfg(target_os = "ios")]
+pub const LSHADOW_ATLAS: u32 = 1024; // 4× smaller VRAM (~12 MB vs ~48 MB) on iOS while keeping 32×32 = 1024 faces (160 blocks)
+#[cfg(not(target_os = "ios"))]
 pub const LSHADOW_FACE: u32 = 64; // pixels per small face; a light whose Studio chart is 256 px or more gets faces twice this (lshadow.rs big_faces). Studio's charts are 128-384 px; half of that here (estimate: a 2048 atlas holds a lobby's ~80 shadowed lights at 64 px; at 128 px only 42 fit)
+#[cfg(target_os = "ios")]
+pub const LSHADOW_FACE: u32 = 32;
 pub const LSHADOW_MAX_LIGHTS: usize = 128; // shadowed lights at once: Studio's 128 slots; a 2048 atlas has 10 × 16 = 160 blocks of six 64 px faces
 pub const LSHADOW_UPDATES_MIN: usize = 2; // lights whose shadow faces are brought up to date per frame at quality level 1: Studio's FInt RenderLocalLightUpdatesMin (lshadow.rs)
 pub const LSHADOW_UPDATES_MAX: usize = 8; // ... at level 21 (linear between): FInt RenderLocalLightUpdatesMax

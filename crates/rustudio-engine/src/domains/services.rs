@@ -831,6 +831,12 @@ fn impl_fn(lua: &Lua, name: &str) -> mlua::Result<Function> {
     t.get(name)
 }
 
+/// The fixed simulation's callbacks of one kind ("anim" / "sim") due at
+/// `frame` (services.luau `run_binds`; Runtime::sim_binds).
+pub fn run_sim_binds(lua: &Lua, kind: &str, frame: u64) -> mlua::Result<()> {
+    impl_fn(lua, "run_binds")?.call::<()>((kind, frame))
+}
+
 fn lcall(lua: &Lua, name: &str, args: impl mlua::IntoLuaMulti) -> mlua::Result<MultiValue> {
     impl_fn(lua, name)?.call(args)
 }
@@ -961,18 +967,22 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
         // ---------------------------------------------------- RunService
         ("RunService", "BindToSimulation" | "BindToAnimation") => lcall(lua, name, args.clone()),
         ("RunService", "GetPredictionStatus") => {
-            // Nothing is predicted: the server is authoritative over all of
-            // its instances; a client predicts nothing either (Studio's edit
-            // DataModel answers None).
-            let v = if world(lua)?.side == Side::Server { 0 } else { 2 };
+            // The server is authoritative over all of its instances; a
+            // client predicts under Server Authority only (prediction.rs).
+            let r = opt_inst(&arg(args, 1)).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
+            let v = crate::prediction::status(lua, r)?;
             ok(enum_val(lua, "PredictionStatus", v)?)
         }
-        ("RunService", "IsResimulating") => ok(Value::Boolean(false)),
+        ("RunService", "IsResimulating") => {
+            let on = world(lua)?.predicted.is_resimulating;
+            ok(Value::Boolean(on))
+        }
         ("RunService", "SetPredictionMode") => {
-            if opt_inst(&arg(args, 1)).is_none() {
+            let Some(r) = opt_inst(&arg(args, 1)) else {
                 return Err(rt_err("Argument 1 missing or nil"));
-            }
-            enum_arg(args, 2, "PredictionMode")?;
+            };
+            let mode = enum_arg(args, 2, "PredictionMode")?;
+            crate::prediction::set_prediction_mode(lua, r, mode)?;
             nothing()
         }
 
@@ -2417,6 +2427,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    // Enum.StepFrequency value → simulation frames between calls
+    // (rustudio_core::fixed_sim).
+    rs.set(
+        "sim_period",
+        lua.create_function(|_, v: u8| Ok(rustudio_core::fixed_sim::FixedSim::period_frames(v)))?,
+    )?;
     rs.set(
         "frame_dt",
         lua.create_function(|lua, ()| {
@@ -2719,8 +2735,10 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         st.sim_hooked
     };
     // BindToSimulation / BindToAnimation run inside the physics step: just
-    // before this frame's PostSimulation.
-    if hooked {
+    // before this frame's PostSimulation. (Under fixed simulation Play runs
+    // them per simulation frame instead: Runtime::sim_binds.)
+    let fixed = world(lua).is_ok_and(|w| w.sim.fixed);
+    if hooked && !fixed {
         let mut w = world(lua)?;
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
@@ -2910,7 +2928,7 @@ fn serialize(lua: &Lua, list: Table) -> mlua::Result<Value> {
     let mut out = Vec::new();
     {
         let w = world(lua)?;
-        rbx_binary::to_writer(&mut out, &w.d().dom, &refs).map_err(|e| rt_err(e.to_string()))?;
+        rustudio_core::doc::binary_to_writer(&mut out, &w.d().dom, &refs).map_err(|e| rt_err(e.to_string()))?;
     }
     Ok(Value::Buffer(lua.create_buffer(out)?))
 }
@@ -3033,5 +3051,197 @@ mod offline_data_model_tests {
         }).unwrap();
         assert!(!crate::gui::share().core_menu_open);
         runtime.leave();
+    }
+}
+
+/// BindToSimulation / BindToAnimation under fixed simulation (Studio 0.749,
+/// measured), driven frame by frame as Play does (Runtime::sim_binds).
+#[cfg(test)]
+mod fixed_simulation_bind_tests {
+    use crate::runtime::{BindKind, RunMode, Runtime, World};
+    use rustudio_core::doc::Document;
+    use rustudio_core::log::Level;
+
+    fn server_world(fixed: bool) -> Runtime {
+        let mut doc = Document::new_place();
+        if fixed {
+            rustudio_core::authority::set_server(&mut doc);
+        }
+        let runtime = Runtime::new().unwrap();
+        let mut w = World::new(doc, RunMode::Run);
+        w.sim.fixed = fixed;
+        runtime.enter(w);
+        runtime.bind_globals().unwrap();
+        runtime
+    }
+
+    fn run(rt: &Runtime, code: &str) {
+        rt.lua.load(code).set_name("=ReplicatedStorage.Module").exec().unwrap();
+        rt.dispatch();
+    }
+
+    fn frames(rt: &Runtime, range: std::ops::Range<u64>) {
+        for f in range {
+            rt.sim_binds(BindKind::Animation, f);
+            rt.sim_binds(BindKind::Simulation, f);
+        }
+    }
+
+    fn global(rt: &Runtime, code: &str) -> String {
+        rt.lua.load(code).eval::<String>().unwrap()
+    }
+
+    #[test]
+    fn priority_runs_low_first_and_ties_later_first() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.order = {}
+            local rs = game:GetService("RunService")
+            for _, p in { { 3000, "3000" }, { 1000, "1000" }, { 2000, "a" }, { 2000, "b" } } do
+                rs:BindToSimulation(function() table.insert(_G.order, p[2]) end, Enum.StepFrequency.Hz60, p[1])
+            end
+        "#);
+        frames(&rt, 0..1);
+        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "1000,b,a,3000");
+        rt.leave();
+    }
+
+    /// Studio 0.749: six bindings at the default priority, made Hz60 first … Hz1 last,
+    /// ran Hz60 first at frame 0.
+    #[test]
+    fn equal_priority_runs_the_faster_frequency_first() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.order = {}
+            local rs = game:GetService("RunService")
+            for _, f in { "Hz60", "Hz30", "Hz1" } do
+                rs:BindToSimulation(function() table.insert(_G.order, f) end, Enum.StepFrequency[f])
+            end
+        "#);
+        frames(&rt, 0..1);
+        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "Hz60,Hz30,Hz1");
+        rt.leave();
+    }
+
+    #[test]
+    fn delta_time_is_the_frequency_period() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.calls = {}
+            game:GetService("RunService"):BindToSimulation(function(dt)
+                table.insert(_G.calls, string.format("%d:%.4f", _G.frame, dt))
+            end, Enum.StepFrequency.Hz15)
+        "#);
+        for f in 0..10 {
+            rt.lua.load(format!("_G.frame = {f}")).exec().unwrap();
+            frames(&rt, f..f + 1);
+        }
+        assert_eq!(global(&rt, "return table.concat(_G.calls, ' ')"), "0:0.0667 4:0.0667 8:0.0667");
+        rt.leave();
+    }
+
+    #[test]
+    fn disconnect_inside_the_callback_stops_the_next_call() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.n = 0
+            local c
+            c = game:GetService("RunService"):BindToSimulation(function()
+                _G.n += 1
+                c:Disconnect()
+            end, Enum.StepFrequency.Hz60)
+        "#);
+        frames(&rt, 0..5);
+        assert_eq!(global(&rt, "return tostring(_G.n)"), "1");
+        rt.leave();
+    }
+
+    #[test]
+    fn erroring_callback_stays_bound() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.n = 0
+            game:GetService("RunService"):BindToSimulation(function()
+                _G.n += 1
+                if _G.n <= 3 then error("boom " .. _G.n) end
+            end, Enum.StepFrequency.Hz60)
+        "#);
+        frames(&rt, 0..10);
+        assert_eq!(global(&rt, "return tostring(_G.n)"), "10");
+        let errors: Vec<String> = rt
+            .world_mut()
+            .unwrap()
+            .output
+            .iter()
+            .filter(|(l, m)| *l == Level::Error && m.contains("boom"))
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().all(|m| m.contains("ReplicatedStorage.Module")), "{errors:?}");
+        rt.leave();
+    }
+
+    #[test]
+    fn bind_to_animation_runs_before_bind_to_simulation() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.order = {}
+            local rs = game:GetService("RunService")
+            rs:BindToSimulation(function() table.insert(_G.order, "sim") end, Enum.StepFrequency.Hz60, 1)
+            rs:BindToAnimation(function() table.insert(_G.order, "anim") end, Enum.StepFrequency.Hz60, 9000)
+        "#);
+        frames(&rt, 0..1);
+        assert_eq!(global(&rt, "return table.concat(_G.order, ',')"), "anim,sim");
+        rt.leave();
+    }
+
+    #[test]
+    fn a_binding_made_in_a_frame_starts_on_the_next() {
+        let rt = server_world(true);
+        run(&rt, r#"
+            _G.late = 0
+            local rs = game:GetService("RunService")
+            local made = false
+            rs:BindToAnimation(function()
+                if made then return end
+                made = true
+                -- (BindToSimulation itself has no simulation access: a
+                -- deferred thread binds, between this frame's animation
+                -- and simulation callbacks.)
+                task.defer(function()
+                    rs:BindToSimulation(function() _G.late += 1 end, Enum.StepFrequency.Hz60)
+                end)
+            end, Enum.StepFrequency.Hz60)
+        "#);
+        frames(&rt, 0..1);
+        assert_eq!(global(&rt, "return tostring(_G.late)"), "0");
+        frames(&rt, 1..3);
+        assert_eq!(global(&rt, "return tostring(_G.late)"), "2");
+        rt.leave();
+    }
+
+    /// Studio 0.749: without fixed simulation both return connections
+    /// and run about once per rendered frame (not per simulation frame).
+    #[test]
+    fn binding_without_fixed_simulation_runs_per_frame() {
+        let rt = server_world(false);
+        run(&rt, r#"
+            _G.n, _G.a = 0, 0
+            local rs = game:GetService("RunService")
+            local c = rs:BindToSimulation(function() _G.n += 1 end, Enum.StepFrequency.Hz60)
+            local d = rs:BindToAnimation(function() _G.a += 1 end, Enum.StepFrequency.Hz60)
+            assert(typeof(c) == "RBXScriptConnection" and typeof(d) == "RBXScriptConnection")
+        "#);
+        let rs = {
+            let w = rt.world_mut().unwrap();
+            let d = w.doc.as_ref().unwrap();
+            d.find_child(d.dom.root_ref(), "RunService").unwrap()
+        };
+        for _ in 0..3 {
+            rt.fire(rs, "PostSimulation", vec![mlua::Value::Number(1.0 / 60.0)]);
+            rt.step(1.0 / 60.0);
+        }
+        assert_eq!(global(&rt, "return _G.n .. ',' .. _G.a"), "3,3");
+        rt.leave();
     }
 }

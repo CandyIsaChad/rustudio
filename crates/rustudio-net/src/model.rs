@@ -180,14 +180,19 @@ fn parse_attribute(name: &str, value: &[u8]) -> AttributeChange {
 /// their own name).
 fn local_name(wire: &str) -> &str {
     match wire {
-        "size" => "Size",
+        "size" | "size_xml" => "Size",
+        "heat_xml" => "Heat",
+        "opacity_xml" => "Opacity",
+        "riseVelocity_xml" => "RiseVelocity",
         "shape" => "Shape",
+        "style" => "Style",
         "formFactorRaw" => "FormFactor",
         "Color3uint8" => "Color",
         "MaterialVariantSerialized" => "MaterialVariant",
         "CollisionGroupReplicate" => "CollisionGroup",
         "AttributesReplicate" => "Attributes",
         "RenderFidelityReplicate" => "RenderFidelity",
+        "AvatarJointUpgrade_SerializedRollout" => "AvatarJointUpgrade",
         // TextSource.UserId is NotReplicated (api-dump.json); the
         // server's schema sends it as UserIdReplicated (int64).
         "UserIdReplicated" => "UserId",
@@ -574,12 +579,10 @@ impl LiveModel {
                 }
             }
             Prepared::Value(value) => {
-                // Studio keeps one time of day and the wire carries only
-                // TimeOfDay: a ClockTime kept beside it locally would
-                // win over the server's new value in every reader.
-                if name == "TimeOfDay" && inst.class.as_str() == "Lighting" {
-                    inst.properties.remove(&ustr("ClockTime"));
-                }
+                // Studio keeps one value per twin pair and the wire carries
+                // only the canonical property: a local twin kept beside it
+                // would shadow the server's new value in readers.
+                clear_stale_local_twin(inst, name.as_str());
                 inst.properties.insert(name, value);
             }
             Prepared::Ref(_) | Prepared::Unstored => {}
@@ -656,31 +659,51 @@ impl LiveModel {
     }
 }
 
-/// The legacy names whose Content twin is `twin` (the inverse of
-/// `rustudio_core::doc::content_twin`, which this crate can't depend on).
-fn content_legacy_names(twin: &str) -> &'static [&'static str] {
-    match twin {
-        "MeshContent" => &["MeshId"],
-        "TextureContent" => &["TextureID", "TextureId", "Texture", "Graphic"],
-        "ShirtTemplateContent" => &["ShirtTemplate"],
-        "PantsTemplateContent" => &["PantsTemplate"],
-        "ImageContent" => &["Image"],
-        "ColorMapContent" => &["ColorMap"],
-        "NormalMapContent" => &["NormalMap"],
-        "MetalnessMapContent" => &["MetalnessMap"],
-        "RoughnessMapContent" => &["RoughnessMap"],
-        "AudioContent" => &["SoundId", "Asset"],
-        "AnimationContent" => &["AnimationId"],
-        "SkyboxBackContent" => &["SkyboxBk"],
-        "SkyboxDownContent" => &["SkyboxDn"],
-        "SkyboxFrontContent" => &["SkyboxFt"],
-        "SkyboxLeftContent" => &["SkyboxLf"],
-        "SkyboxRightContent" => &["SkyboxRt"],
-        "SkyboxUpContent" => &["SkyboxUp"],
-        "SunTextureContent" => &["SunTextureId"],
-        "MoonTextureContent" => &["MoonTextureId"],
-        _ => &[],
+/// Removes a local-only twin when the server updates its canonical replicated
+/// counterpart, so `Document::prop` derives the twin from the server's value.
+fn clear_stale_local_twin(inst: &mut rbx_dom_weak::Instance, name: &str) {
+    let class = inst.class.as_str();
+    match (class, name) {
+        ("Lighting", "TimeOfDay") => {
+            inst.properties.remove(&ustr("ClockTime"));
+        }
+        ("ScreenGui", "ScreenInsets") => {
+            inst.properties.remove(&ustr("IgnoreGuiInset"));
+        }
+        ("Script" | "LocalScript", "Disabled") => {
+            inst.properties.remove(&ustr("Enabled"));
+        }
+        ("WeldConstraint", "State") => {
+            inst.properties.remove(&ustr("Enabled"));
+        }
+        ("MaterialService", "Use2022MaterialsXml") => {
+            inst.properties.remove(&ustr("Use2022Materials"));
+        }
+        ("Humanoid", "Health_XML") => {
+            inst.properties.remove(&ustr("Health"));
+        }
+        ("TrussPart", "Style") => {
+            inst.properties.remove(&ustr("style"));
+        }
+        ("UICorner", "TopLeftRadius" | "TopRightRadius" | "BottomLeftRadius" | "BottomRightRadius") => {
+            inst.properties.remove(&ustr("CornerRadius"));
+        }
+        ("BodyColors", "HeadColor3") => { inst.properties.remove(&ustr("HeadColor")); }
+        ("BodyColors", "LeftArmColor3") => { inst.properties.remove(&ustr("LeftArmColor")); }
+        ("BodyColors", "LeftLegColor3") => { inst.properties.remove(&ustr("LeftLegColor")); }
+        ("BodyColors", "RightArmColor3") => { inst.properties.remove(&ustr("RightArmColor")); }
+        ("BodyColors", "RightLegColor3") => { inst.properties.remove(&ustr("RightLegColor")); }
+        ("BodyColors", "TorsoColor3") => { inst.properties.remove(&ustr("TorsoColor")); }
+        (_, "Color") if rustudio_core::doc::is_a(class, "BasePart") => {
+            inst.properties.remove(&ustr("BrickColor"));
+        }
+        _ => {}
     }
+}
+
+/// The legacy names whose Content twin is `twin`.
+fn content_legacy_names(twin: &str) -> Vec<&'static str> {
+    rustudio_core::doc::content_legacy_names(twin)
 }
 
 /// The Name an instance has when the wire leaves it out: the class's

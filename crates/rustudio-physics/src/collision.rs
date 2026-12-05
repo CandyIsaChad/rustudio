@@ -56,7 +56,10 @@ const CACHE_VERSION: &str = "hacd-c0.01-v1";
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
     S.get_or_init(|| {
-        #[cfg(not(target_arch = "wasm32"))]
+        // On wasm32 (single-threaded) and iOS (strict 3 GiB Jetsam cap), do not
+        // spawn V-HACD worker threads: anchored meshes use exact trimeshes
+        // directly and moving/Hull meshes compute a single convex hull.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -103,11 +106,39 @@ fn store() -> &'static Store {
 /// the voxel grid is V-HACD's own default 64³ for Precise and half that for
 /// Default, which Roblox documents as the coarser of the two.
 pub fn params(fidelity: u32) -> VHACDParameters {
+    let resolution = if cfg!(target_os = "ios") {
+        // 24³ (~14k voxels vs 262k at 64³) avoids 100+ MiB per-mesh spikes on iOS.
+        24
+    } else if fidelity == FIDELITY_PRECISE {
+        64
+    } else {
+        32
+    };
     VHACDParameters {
         concavity: 0.01,
-        resolution: if fidelity == FIDELITY_PRECISE { 64 } else { 32 },
+        resolution,
         ..Default::default()
     }
+}
+
+/// (queued jobs, cached entries) in the background collision decomposition store.
+pub fn stats() -> (usize, usize) {
+    let s = store();
+    let q = s.queue.lock().map(|g| g.len()).unwrap_or(0);
+    let st = s.states.lock().map(|g| g.len()).unwrap_or(0);
+    (q, st)
+}
+
+/// Drops cached collision hulls and queued jobs under mobile/iOS memory pressure.
+pub fn clear_cache() {
+    let s = store();
+    if let Ok(mut q) = s.queue.lock() {
+        q.clear();
+    }
+    if let Ok(mut st) = s.states.lock() {
+        st.clear();
+    }
+    TOUCH_HULL_DONE.with(|m| m.borrow_mut().clear());
 }
 
 fn cache_file(id: &str, fidelity: u32) -> PathBuf {
@@ -347,7 +378,12 @@ pub fn is_pending(id: &str, fidelity: u32) -> bool {
             )
         });
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (id, fidelity);
+        false
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     {
         matches!(hulls(id, fidelity), Lookup::Pending)
     }
@@ -370,6 +406,15 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
         }
         FIDELITY_HULL
     };
+    // On iOS, never queue background V-HACD decompositions (which can spike
+    // RAM by hundreds of MiB when thousands of MeshParts enter Workspace at
+    // once). Anchored Default/Precise MeshParts use `col::trimesh` directly in
+    // physics.rs, while Hull / unanchored callers get a fast single convex hull.
+    #[cfg(target_os = "ios")]
+    let fidelity = {
+        let _ = fidelity;
+        FIDELITY_HULL
+    };
     let s = store();
     let key = (id.to_string(), fidelity);
     {
@@ -388,6 +433,10 @@ pub fn hulls(id: &str, fidelity: u32) -> Lookup {
                 None if rustudio_core::assets::mesh_triangles(id).is_none() => State::Missing(rustudio_core::time::Instant::now()),
                 None => State::Failed,
             };
+            #[cfg(target_os = "ios")]
+            if states.len() >= 256 {
+                states.clear();
+            }
             states.insert(key, st.clone());
             return match st {
                 State::Ready(h) => Lookup::Ready(h),
@@ -461,19 +510,21 @@ pub fn shape_from_hulls(hulls: &[Vec<Vec3>], size: Vec3) -> Option<rp::SharedSha
 /// which for a character's non-colliding mesh accessories was every frame
 /// (measured: ~2 % of a large game's gameplay thread). The input is held
 /// with its entry, so its address isn't reused while listed.
+type TouchHullDone = HashMap<usize, (rp::SharedShape, rp::SharedShape)>;
+thread_local! {
+    static TOUCH_HULL_DONE: std::cell::RefCell<TouchHullDone> = Default::default();
+}
+
 pub fn touch_hull(s: &rp::SharedShape) -> rp::SharedShape {
-    type Done = HashMap<usize, (rp::SharedShape, rp::SharedShape)>;
-    thread_local! {
-        static DONE: std::cell::RefCell<Done> = Default::default();
-    }
     let key = Arc::as_ptr(&s.0) as *const () as usize;
-    if let Some(out) = DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
+    if let Some(out) = TOUCH_HULL_DONE.with(|m| m.borrow().get(&key).map(|(_, out)| out.clone())) {
         return out;
     }
     let out = touch_hull_uncached(s);
-    DONE.with(|m| {
+    TOUCH_HULL_DONE.with(|m| {
         let mut m = m.borrow_mut();
-        if m.len() >= 4096 {
+        let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+        if m.len() >= cap {
             m.clear();
         }
         m.insert(key, (s.clone(), out.clone()));

@@ -1428,6 +1428,26 @@ impl Pcm {
     pub fn len_secs(&self) -> f64 {
         self.chans.first().map_or(0.0, |c| c.len() as f64 / self.rate.max(1) as f64)
     }
+
+    pub fn bytes(&self) -> usize {
+        self.chans
+            .iter()
+            .map(|c| c.capacity().saturating_mul(std::mem::size_of::<f32>()))
+            .sum()
+    }
+}
+
+/// Probes an audio asset's duration in seconds without retaining decoded PCM
+/// samples in RAM. Ogg Vorbis reads the last page's granule position plus the
+/// header sample rate; WAV/FLAC/MP3-with-Xing read container metadata; raw
+/// streams without headers count samples in O(1) memory.
+pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
+    let dec = decoder(bytes)?;
+    if let Some(frames) = ogg_vorbis_frames(bytes) {
+        let rate = dec.sample_rate().get().max(1) as f64;
+        return Ok(frames as f64 / rate);
+    }
+    Ok(length_of(dec).unwrap_or(0.0))
 }
 
 /// Decodes a whole asset (Ogg / MP3 / WAV / FLAC) to planar f32.

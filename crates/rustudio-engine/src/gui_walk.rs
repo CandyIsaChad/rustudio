@@ -39,6 +39,7 @@ pub(super) struct TextFitCache {
     // layout waits for a later frame's budget.
     drawn: rustc_hash::FxHashMap<Ref, Arc<egui::Galley>>,
     frame: Option<u64>,
+    ppp: u32,
     // Reserve time for HUD text even when world signs fill their budget.
     spent: [Duration; 2],
     screen: bool,
@@ -132,7 +133,11 @@ fn probe_font_definitions(mut definitions: egui::FontDefinitions) -> egui::FontD
 impl TextFitCache {
     pub(super) fn begin_frame(&mut self, ctx: &egui::Context, budgeted: bool) {
         let frame = ctx.cumulative_frame_nr();
-        if self.frame == Some(frame) {
+        let ppp = ctx.pixels_per_point().to_bits();
+        if self.ppp != 0 && self.ppp != ppp {
+            *self = Self::default();
+        }
+        if self.frame == Some(frame) && self.ppp == ppp {
             return;
         }
         if let Some(fonts) = &self.probe_fonts {
@@ -142,6 +147,7 @@ impl TextFitCache {
             }
         }
         self.frame = Some(frame);
+        self.ppp = ppp;
         self.spent = [Duration::ZERO; 2];
         self.budgeted = budgeted;
     }
@@ -229,8 +235,13 @@ impl TextFitCache {
     fn layout(&mut self, ctx: &egui::Context, mut job: LayoutJob) -> Option<Arc<egui::Galley>> {
         // epaint normalizes the wrapping width before it stores the layout.
         job.wrap.max_width = job.wrap.max_width.round();
-        let key = text_job_hash(&job, ());
-        if let Some(galley) = self.galleys.get(key).filter(|g| *g.job == job) {
+        let ppp = ctx.pixels_per_point();
+        let key = text_job_hash(&job, ppp.to_bits());
+        if let Some(galley) = self
+            .galleys
+            .get(key)
+            .filter(|g| *g.job == job && g.pixels_per_point == ppp)
+        {
             return Some(galley.clone());
         }
         let start = self.can_start_work().then(Instant::now)?;
@@ -260,13 +271,16 @@ impl TextFitCache {
 
     /// `galley` as `r`'s text this frame, or (None: deferred) the text it
     /// last drew, so a label being resized never goes blank.
-    fn drawn(&mut self, r: Ref, galley: Option<Arc<egui::Galley>>) -> Option<Arc<egui::Galley>> {
+    fn drawn(&mut self, ctx: &egui::Context, r: Ref, galley: Option<Arc<egui::Galley>>) -> Option<Arc<egui::Galley>> {
         match galley {
             Some(galley) => {
                 self.drawn.insert(r, galley.clone());
                 Some(galley)
             }
-            None => self.drawn.get(&r).cloned(),
+            None => {
+                let ppp = ctx.pixels_per_point();
+                self.drawn.get(&r).filter(|g| g.pixels_per_point == ppp).cloned()
+            }
         }
     }
 
@@ -635,9 +649,14 @@ impl Walk<'_, '_> {
     fn chat_pill_hit(&mut self, d: &Document, tb: Ref) {
         let parent = |r: Ref| d.dom.get_by_ref(r).map(|i| i.parent()).filter(|p| p.is_some());
         let named = |r: Ref, n: &str| name_of(d, r) == n;
-        let Some(tbc) = parent(tb).filter(|r| named(*r, "TextBoxContainer")) else { return };
-        let Some(tc) = parent(tbc).filter(|r| named(*r, "TextContainer")) else { return };
-        let Some(group) = parent(tc).filter(|r| named(*r, "InputGroup")) else { return };
+        let group = parent(tb)
+            .filter(|r| named(*r, "InputGroup"))
+            .or_else(|| {
+                let tbc = parent(tb).filter(|r| named(*r, "TextBoxContainer"))?;
+                let tc = parent(tbc).filter(|r| named(*r, "TextContainer"))?;
+                parent(tc).filter(|r| named(*r, "InputGroup"))
+            });
+        let Some(group) = group else { return };
         let mut a = Some(group);
         let mut in_chat = false;
         while let Some(r) = a {
@@ -3262,7 +3281,7 @@ impl Walk<'_, '_> {
         }
         // A deferred size or layout (a press's UIScale dip, a tween) draws
         // the text as it was until its turn comes.
-        let Some(galley) = self.gui.text_fit.drawn(r, galley) else {
+        let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
             return (None, false);
         };
         let gs = galley.size();

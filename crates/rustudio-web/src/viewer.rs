@@ -418,11 +418,7 @@ impl PlaceViewer {
 
     pub fn set_clock_time(&mut self, hours: f32) {
         if let Some(l) = self.doc.find_child(self.doc.dom.root_ref(), "Lighting") {
-            let h = hours.clamp(0.0, 24.0);
-            if let Some(inst) = self.doc.dom.get_by_ref_mut(l) {
-                inst.properties.insert("ClockTime".into(), Variant::Float32(h));
-            }
-            self.doc.mark_prop(l, rbx_dom_weak::ustr("ClockTime"));
+            self.doc.set_prop_live(l, rbx_dom_weak::ustr("ClockTime"), Variant::Float32(hours));
         }
     }
 

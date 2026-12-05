@@ -292,6 +292,43 @@ fn color(lua: &Lua, r: f32, g: f32, b: f32) -> mlua::Result<Value> {
     variant_to_lua(lua, &Variant::Color3(rbx_dom_weak::types::Color3::new(r, g, b)), None)
 }
 
+/// `Player:GetCameraState()` under Server Authority: `{ CFrame,
+/// FieldOfView, ViewportSize }`. The server answers the camera the player's
+/// client last sent (input_stream.rs), identity / 70 / (1, 1) before the
+/// first one (measured, Studio 0.749); a client answers its
+/// own camera, for its LocalPlayer only (another player: estimate, not
+/// measured in a solo Play).
+fn camera_state(lua: &Lua, this: Ref) -> mlua::Result<MultiValue> {
+    let (side, server) = {
+        let w = world(lua)?;
+        (w.side, w.authority.server)
+    };
+    if !server {
+        return Err(rt_err("GetCameraState requires Server Authority to be enabled"));
+    }
+    let state = if side == Side::Server {
+        world(lua)?.camera_states.get(&this).copied().unwrap_or_default()
+    } else {
+        let local = {
+            let w = world(lua)?;
+            let d = w.d();
+            d.find_child(d.dom.root_ref(), "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
+                Some(Variant::Ref(r)) => Some(r),
+                _ => None,
+            })
+        };
+        if local != Some(this) {
+            return Err(rt_err("GetCameraState can only be called on the local player from the client"));
+        }
+        crate::input_stream::client_camera(lua).unwrap_or_default()
+    };
+    let t = lua.create_table()?;
+    t.set("CFrame", LCFrame(state.cframe))?;
+    t.set("FieldOfView", state.fov as f64)?;
+    t.set("ViewportSize", vec2(lua, state.viewport.to_array())?)?;
+    one(Value::Table(t))
+}
+
 fn vec2(lua: &Lua, v: [f32; 2]) -> mlua::Result<Value> {
     Ok(Value::UserData(lua.create_userdata(LVector2(glam::Vec2::new(v[0], v[1])))?))
 }
@@ -403,7 +440,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         }
         "ClearCachedAvatarAppearance" | "PromptAgeCheck" => none(),
         "SetSuperSafeChat" => none(),
-        "GetCameraState" => Err(rt_err("GetCameraState requires Server Authority to be enabled")),
+        "GetCameraState" => camera_state(lua, this),
         "GetData" => Err(rt_err("Player:GetData() is not yet enabled!")),
         // A Play joined without a teleport has no data; after a play-testing
         // teleport: SourcePlaceId, SourceGameId, TeleportData, Members (play_teleport.rs).
@@ -1927,5 +1964,79 @@ mod removed_player_tests {
                 .expect("CoreScript write should succeed")
         });
         assert!(core_ok);
+    }
+
+    /// Regression test: fallback ExperienceChat (`players_chat_ui.luau`) fade loop
+    /// must hold `BackgroundTransparency` and message `TextTransparency` completely
+    /// steady once active (`want_bg == 1`, `bg_alpha == 1`), rather than oscillating
+    /// on alternating frames due to `if want_bg > bg_alpha ... else bg_alpha -= fade`.
+    #[test]
+    fn fallback_chat_ui_transparency_does_not_flicker_while_active() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        d.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let tcs = d.dom.insert(
+            root,
+            InstanceBuilder::new("TextChatService")
+                .with_name("TextChatService")
+                .with_property("CreateDefaultTextChannels", Variant::Bool(true)),
+        );
+        d.dom.insert(tcs, InstanceBuilder::new("ChatWindowConfiguration").with_name("ChatWindowConfiguration"));
+        d.dom.insert(tcs, InstanceBuilder::new("ChatInputBarConfiguration").with_name("ChatInputBarConfiguration"));
+        let players = d
+            .find_child(root, "Players")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("Players").with_name("Players")));
+        let lp = d.dom.insert(
+            players,
+            InstanceBuilder::new("Player")
+                .with_name("Tester")
+                .with_property("UserId", Variant::Int64(1)),
+        );
+        if let Some(i) = d.dom.get_by_ref_mut(players) {
+            i.properties.insert("LocalPlayer".into(), Variant::Ref(lp));
+        }
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1024.0, 768.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        // Activate chat via SetCore("ChatActive", true) and step until fully faded in.
+        rt.lua
+            .load(r#"__rs_pc_set_core("ChatActive", true)"#)
+            .exec()
+            .unwrap();
+        for _ in 0..20 {
+            rt.step(1.0 / 30.0);
+        }
+        let read_bg_t = |rt: &Runtime| -> f64 {
+            crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ec = game:GetService("CoreGui"):FindFirstChild("ExperienceChat")
+                        assert(ec, "ExperienceChat mounted")
+                        local al = ec:FindFirstChild("appLayout")
+                        assert(al, "appLayout mounted")
+                        return al.BackgroundTransparency
+                        "#,
+                    )
+                    .eval()
+                    .unwrap()
+            })
+        };
+        let first = read_bg_t(&rt);
+        assert!(
+            (first - 0.3).abs() < 1e-4,
+            "expected steady active chat BackgroundTransparency ~0.3, got {first}"
+        );
+        for frame in 0..10 {
+            rt.step(1.0 / 30.0);
+            let cur = read_bg_t(&rt);
+            assert!(
+                (cur - first).abs() < 1e-5,
+                "chat BackgroundTransparency flickered on frame {frame}: {first} -> {cur}"
+            );
+        }
     }
 }

@@ -1,6 +1,7 @@
 import AVFoundation
 import Darwin
 import Foundation
+import Metal
 import os
 import UIKit
 import UniformTypeIdentifiers
@@ -169,8 +170,32 @@ private final class RustudioIosBridge: NSObject {
 
     func safeInsets() -> (Float, Float, Float, Float) {
         if Thread.isMainThread {
-            if let insets = activeWindow()?.safeAreaInsets {
-                let cur = (Float(insets.left), Float(insets.top), Float(insets.right), Float(insets.bottom))
+            if let win = activeWindow() {
+                let insets = win.safeAreaInsets
+                var l = Float(insets.left)
+                let t = Float(insets.top)
+                var r = Float(insets.right)
+                let b = Float(insets.bottom)
+                // iOS reports symmetrical horizontal safe-area insets in landscape
+                // (e.g. 47-59pt on both left and right) even though the notch /
+                // Dynamic Island is only on one edge. Keep full clearance on the
+                // hardware-cutout edge and trim the opposite edge to 8pt so HUD
+                // bars and docked drawers sit cleanly near the screen edge.
+                // (`play_safe_insets_dp` still takes `l.max(r)` for symmetrical
+                // Roblox Play mode.)
+                if l > 24.0 && r > 24.0 && abs(l - r) < 4.0 {
+                    switch win.windowScene?.interfaceOrientation {
+                    case .landscapeRight:
+                        // Top of phone (notch/Dynamic Island) is on the left edge.
+                        r = min(r, 8.0)
+                    case .landscapeLeft:
+                        // Top of phone (notch/Dynamic Island) is on the right edge.
+                        l = min(l, 8.0)
+                    default:
+                        break
+                    }
+                }
+                let cur = (l, t, r, b)
                 lock.lock()
                 cachedSafeInsets = cur
                 lock.unlock()
@@ -203,7 +228,11 @@ private final class RustudioIosBridge: NSObject {
         }
         lock.lock()
         defer { lock.unlock() }
-        if let warn = lastMemoryWarning, Date().timeIntervalSince(warn) < 15.0 {
+        // Consume each UIApplicationDidReceiveMemoryWarningNotification once
+        // instead of keeping it latched true for 15s (which triggered repeated
+        // stop-the-world GC/cache trims every 5s even with 600+ MiB free).
+        if lastMemoryWarning != nil {
+            lastMemoryWarning = nil
             return true
         }
         return false
@@ -580,6 +609,42 @@ public func rustudio_ios_open_url(_ url: UnsafePointer<CChar>?) {
 @_cdecl("rustudio_ios_low_memory")
 public func rustudio_ios_low_memory() -> Bool {
     RustudioIosBridge.shared.lowMemory()
+}
+
+@_cdecl("rustudio_ios_memory_stats")
+public func rustudio_ios_memory_stats(
+    _ outFootprintMb: UnsafeMutablePointer<UInt64>?,
+    _ outAvailMb: UnsafeMutablePointer<UInt64>?
+) {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(
+        MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+    )
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+        }
+    }
+    let footprintBytes: UInt64 = (kr == KERN_SUCCESS) ? UInt64(info.phys_footprint) : 0
+    let availBytes = UInt64(os_proc_available_memory())
+    outFootprintMb?.pointee = footprintBytes >> 20
+    outAvailMb?.pointee = availBytes >> 20
+}
+
+private let cachedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+
+@_cdecl("rustudio_ios_memory_breakdown")
+public func rustudio_ios_memory_breakdown(
+    _ outHeapUsedMb: UnsafeMutablePointer<UInt64>?,
+    _ outHeapAllocMb: UnsafeMutablePointer<UInt64>?,
+    _ outMetalMb: UnsafeMutablePointer<UInt64>?
+) {
+    var stats = malloc_statistics_t()
+    malloc_zone_statistics(nil, &stats)
+    outHeapUsedMb?.pointee = UInt64(stats.size_in_use) >> 20
+    outHeapAllocMb?.pointee = UInt64(stats.size_allocated) >> 20
+    let metalBytes = UInt64(cachedMetalDevice?.currentAllocatedSize ?? 0)
+    outMetalMb?.pointee = metalBytes >> 20
 }
 
 @_cdecl("rustudio_ios_take_pending_open_url")

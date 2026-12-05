@@ -2473,11 +2473,123 @@
    "source": "Roblox Studio's Device Simulator, measured: about 46 points across"
   },
   {
+   "name": "UseFixedSimulation Default is on",
+   "group": "server authority",
+   "value": false,
+   "unit": "bool",
+   "source": "Roblox's RolloutState docs and the Server Authority Full Release post: Default follows the rollout phase; fixed simulation is opt-in today"
+  },
+  {
+   "name": "NextGenerationReplication Default is on",
+   "group": "server authority",
+   "value": false,
+   "unit": "bool",
+   "source": "Roblox's RolloutState docs and the Server Authority Full Release post: Default follows the rollout phase; opt-in today"
+  },
+  {
+   "name": "simulation rate",
+   "group": "server authority",
+   "value": 60,
+   "unit": "frames/s",
+   "source": "Roblox docs, Enum.StepFrequency (the simulation pipeline runs at 60 Hz); Studio 0.749"
+  },
+  {
+   "name": "most simulation frames per rendered frame",
+   "group": "server authority",
+   "value": 4,
+   "unit": "frames",
+   "source": "measured, Studio 0.749: frames of 0.9-1.0 s ran 4 on the server, the rest dropped"
+  },
+  {
+   "name": "StepFrequency periods (Hz60, Hz30, Hz15, Hz10, Hz5, Hz1)",
+   "group": "server authority",
+   "value": [1, 2, 4, 6, 12, 60],
+   "unit": "simulation frames",
+   "source": "Roblox docs (each frequency divides the 60 Hz base rate); Studio 0.749: deltaTime = period / 60"
+  },
+  {
+   "name": "prediction radius growth",
+   "group": "server authority",
+   "value": 5.3,
+   "unit": "studs/s",
+   "source": "measured, Studio 0.749: ~10 studs at 8 s, ~39 at 14 s, ~202 at 46 s after spawn"
+  },
+  {
+   "name": "prediction radius cap",
+   "group": "server authority",
+   "value": 1024,
+   "unit": "studs",
+   "estimated": true
+  },
+  {
+   "name": "attributes per instance (server, NextGenerationReplication)",
+   "group": "server authority",
+   "value": 64,
+   "unit": "attributes",
+   "source": "measured, Studio 0.749"
+  },
+  {
+   "name": "attribute name / string value length (server, NextGenerationReplication)",
+   "group": "server authority",
+   "value": 50,
+   "unit": "UTF-8 bytes",
+   "source": "Studio behavior "
+  },
+  {
+   "name": "attribute payload (server, NextGenerationReplication)",
+   "group": "server authority",
+   "value": 1024,
+   "unit": "bytes",
+   "source": "Studio behavior: sum of name byte length + 6 + value bytes (bool 1, Vector2int16 2, Color3uint8 3, Int32/Float32/BrickColor/EnumItem 4, Vector3int16 6, Float64/Int64/Vector2/UDim/NumberRange 8, Vector3/Color3 12, UDim2/Rect 16, Font 21, CFrame 49, string 4 + len, ColorSequence 4 + 20n, NumberSequence 4 + 12n)"
+  },
+  {
+   "name": "Aurora physics misprediction position tolerance",
+   "group": "server authority",
+   "value": 0.1,
+   "unit": "studs",
+   "source": "Studio behavior: 100 * 0.001f; linvel tol/dt (6.0), angvel tol/(2*dt) (3.0), rot (|q|+1)*tol*0.5"
+  },
+  {
    "name": "throttled frame rate",
    "group": "performance",
    "value": 30,
    "unit": "frames/s",
    "estimated": true
+  },
+  {
+   "name": "particle fast forward dt",
+   "group": "effects",
+   "value": 0.01667,
+   "unit": "s/frame",
+   "source": "Roblox Studio 0.746 ParticleEmitter::fastForward "
+  },
+  {
+   "name": "fire size range",
+   "group": "effects",
+   "value": [2, 30],
+   "unit": "studs",
+   "source": "Roblox Studio 0.746 Fire::getSize / setSize "
+  },
+  {
+   "name": "fire heat range",
+   "group": "effects",
+   "value": [-25, 25],
+   "unit": "studs/s",
+   "source": "Roblox Studio 0.746 Fire::getHeat / setHeat "
+  },
+  {
+   "name": "smoke size range",
+   "group": "effects",
+   "value": [0.1, 100],
+   "unit": "studs",
+   "source": "Roblox Studio 0.746 Smoke::getSize / setSize "
+  },
+  {
+   "name": "smoke rise velocity range",
+   "group": "effects",
+   "value": [-25, 25],
+   "unit": "studs/s",
+   "source": "Roblox Studio 0.746 Smoke::getRiseVelocity / setRiseVelocity "
   }
  ]
 }

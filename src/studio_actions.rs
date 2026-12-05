@@ -120,9 +120,10 @@ impl Editor {
             "export_obj" | "export_gltf" => (edit && sel, None),
             "import_3d" => {
                 if self.builtin_tools.plugins_enabled {
-                    self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"))
+                    let (on, chk) = self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                    if on { (true, chk) } else { (edit, None) }
                 } else {
-                    (false, None)
+                    (edit, None)
                 }
             }
             "save" | "save_as" => (edit, None),
@@ -310,6 +311,7 @@ impl Editor {
             }
             "show_grid" => (true, Some(self.show_grid)),
             "mobile_ui" => (true, Some(rustudio_core::rustudio_settings::mobile_ui())),
+            "fly_pad" => (true, Some(rustudio_core::rustudio_settings::desktop_fly_pad())),
             "show_welds" => (true, Some(self.show_welds)),
             "constraint_details" => (true, Some(self.show_constraint_details)),
             "draw_constraints_on_top" => (true, Some(self.draw_constraints_on_top)),
@@ -485,7 +487,16 @@ impl Editor {
             "export_obj" => self.export_obj_selection(),
             "export_gltf" => self.export_gltf_selection(),
             "import_3d" => {
-                self.trigger_builtin_plugin_button("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                let (plugin_ready, _) = if self.builtin_tools.plugins_enabled {
+                    self.builtin_button_state("AssetImporter", Some("Mesh Importer"), Some("Import"))
+                } else {
+                    (false, None)
+                };
+                if plugin_ready {
+                    self.trigger_builtin_plugin_button("AssetImporter", Some("Mesh Importer"), Some("Import"));
+                } else {
+                    self.import_3d_file();
+                }
             }
             "character" => {
                 if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::RigBuilder) {
@@ -817,6 +828,10 @@ impl Editor {
                 let on = !rustudio_core::rustudio_settings::mobile_ui();
                 rustudio_core::rustudio_settings::set_mobile_ui(on);
             }
+            "fly_pad" => {
+                let on = !rustudio_core::rustudio_settings::desktop_fly_pad();
+                rustudio_core::rustudio_settings::set_desktop_fly_pad(on);
+            }
             "show_welds" => {
                 self.show_welds = !self.show_welds;
                 self.ui.layout_dirty = true;
@@ -1134,11 +1149,42 @@ impl Editor {
     }
 
     /// The menu bar: Studio's menus in Studio's order.
-    pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) {
+    /// Returns `(button_rect, popup_id, was_open_before_click)` for touch hitbox extension.
+    pub fn studio_menu_bar(&mut self, ui: &mut egui::Ui) -> Vec<(egui::Rect, egui::Id, bool)> {
         let ctx = ui.ctx().clone();
         let mut chosen: Option<String> = None;
+        let center_menus = rustudio_core::rustudio_settings::touch_device();
+        let mut touch_hits: Vec<(egui::Rect, egui::Id, bool)> = Vec::new();
         egui::MenuBar::new().ui(ui, |ui| {
+            let lead = if center_menus {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let btn_pad = ui.spacing().button_padding.x * 2.0;
+                let gap = ui.spacing().item_spacing.x;
+                let menus_w: f32 = MENUS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (title, _))| {
+                        let tw = ui
+                            .painter()
+                            .layout_no_wrap((*title).into(), font.clone(), theme::text())
+                            .size()
+                            .x;
+                        tw + btn_pad + if i > 0 { gap } else { 0.0 }
+                    })
+                    .sum();
+                let l = ((ui.available_width() - menus_w) * 0.5).max(0.0);
+                if l > gap {
+                    ui.add_space(l - gap);
+                } else if l > 0.5 {
+                    ui.add_space(l);
+                }
+                l
+            } else {
+                0.0
+            };
             for (title, items) in MENUS {
+                let expected_popup_id = ui.next_auto_id().with("popup");
+                let was_open = egui::Popup::is_id_open(&ctx, expected_popup_id);
                 let r = ui.menu_button(*title, |ui| {
                     self.menu_items(ui, items, &mut chosen);
                     if *title == "Plugins" {
@@ -1150,42 +1196,49 @@ impl Editor {
                     }
                 });
                 self.ui_rects.insert(menu_rect_key(title), r.response.rect);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let dirty = if self.game.doc.dirty() { " •" } else { "" };
-                // A place from Roblox: its experience and creator, and
-                // whether Team Create is on (File > Experience Settings).
-                #[cfg(not(target_arch = "wasm32"))]
-                let cloud = match &self.game.doc.cloud {
-                    Some(o) => {
-                        let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
-                            Some((_, s)) if s.enabled == Some(true) => " · Team Create on",
-                            _ => "",
-                        };
-                        format!(" @ {} ({}) v{}{tc}", o.experience, o.creator_label(), o.version)
-                    }
-                    None => String::new(),
-                };
-                #[cfg(target_arch = "wasm32")]
-                let cloud = String::new();
-                let r = ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title))
-                            .color(theme::text_dim()),
-                    )
-                    .truncate(),
-                );
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
-                    r.on_hover_text(s.describe());
+                if center_menus {
+                    let popup_id = egui::Popup::default_response_id(&r.response);
+                    touch_hits.push((r.response.rect, popup_id, was_open));
                 }
-                #[cfg(target_arch = "wasm32")]
-                let _ = r;
-            });
+            }
+            if !center_menus || lead > 130.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dirty = if self.game.doc.dirty() { " •" } else { "" };
+                    // A place from Roblox: its experience and creator, and
+                    // whether Team Create is on (File > Experience Settings).
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let cloud = match &self.game.doc.cloud {
+                        Some(o) => {
+                            let tc = match self.cloud.status.as_ref().filter(|(u, _)| *u == o.universe_id) {
+                                Some((_, s)) if s.enabled == Some(true) => " · Team Create on",
+                                _ => "",
+                            };
+                            format!(" @ {} ({}) v{}{tc}", o.experience, o.creator_label(), o.version)
+                        }
+                        None => String::new(),
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let cloud = String::new();
+                    let r = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}{dirty}{cloud} - rustudio", self.game.doc.title))
+                                .color(theme::text_dim()),
+                        )
+                        .truncate(),
+                    );
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((_, s)) = self.cloud.status.as_ref().filter(|_| self.game.doc.cloud.is_some()) {
+                        r.on_hover_text(s.describe());
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = r;
+                });
+            }
         });
         if let Some(a) = chosen {
             self.ui_action(&ctx, &a);
         }
+        touch_hits
     }
 
     fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {

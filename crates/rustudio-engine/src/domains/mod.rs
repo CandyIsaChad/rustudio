@@ -32,6 +32,55 @@
 
 use std::sync::LazyLock;
 
+/// Bounded worker pool for blocking HTTP / cloud-service requests started by
+/// Luau scripts (BadgeService, MarketplaceService, DataStoreService, Avatar,
+/// Chat, AssetService). Prevents games that fire hundreds of badge/API calls at
+/// once from spawning hundreds of OS threads and hitting iOS's pthread limit
+/// (`EAGAIN` / `WouldBlock`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn spawn_io(job: impl FnOnce() + Send + 'static) {
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Pool {
+        queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+        wake: Condvar,
+    }
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let p = Pool {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        // Spawn workers after static init finishes via a separate OnceLock below.
+        p
+    });
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let workers = if cfg!(target_os = "ios") { 6 } else { 16 };
+        for i in 0..workers {
+            let _ = std::thread::Builder::new()
+                .name(format!("domain-io-{i}"))
+                .spawn(move || loop {
+                    let task = {
+                        let Some(p) = POOL.get() else { break };
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(t) = q.pop_front() {
+                                break t;
+                            }
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                });
+        }
+    });
+    let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(Box::new(job));
+    pool.wake.notify_one();
+}
+
 use mlua::{Lua, MultiValue, Value};
 use rbx_dom_weak::types::Ref;
 

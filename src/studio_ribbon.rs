@@ -211,12 +211,12 @@ fn constraint_menu_entry(ui: &mut egui::Ui, entry: Option<(&str, &str)>, act: &m
 /// A top-row icon button (Play, Pause, Stop, Notifications…).
 fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), sense);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), sense);
     if enabled && resp.hovered() {
         ui.painter().rect_filled(r, 3.0, theme::hover_bg());
     }
     let col = if enabled { color } else { color.gamma_multiply(0.35) };
-    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(6.0, 4.0)), icon, col);
+    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(4.0, 4.0)), icon, col);
     resp
 }
 
@@ -274,9 +274,15 @@ fn paint_right_fade(painter: &egui::Painter, rect: Rect, bg: Color32) {
 
 impl Editor {
     fn right_controls_width(&self, ui: &egui::Ui, compact_extras: bool, compact_collab: bool) -> f32 {
-        let spacing = if compact_extras { 4.0 } else { 6.0 };
+        let spacing = if compact_collab {
+            2.0
+        } else if compact_extras {
+            4.0
+        } else {
+            6.0
+        };
         let collab_w = if compact_collab {
-            28.0
+            24.0
         } else {
             let tw = ui
                 .painter()
@@ -291,9 +297,9 @@ impl Editor {
         };
         let mut items = vec![
             24.0, // account
-            28.0, // bell
-            28.0, // users-group
-            28.0, // share
+            24.0, // bell
+            24.0, // users-group
+            24.0, // share
             collab_w,
             self.mcp_top_button_width(ui, compact_extras),
             self.assistant_top_button_width(ui, compact_extras),
@@ -501,33 +507,6 @@ impl Editor {
     /// pinned on the right, and overflowing tabs fade smoothly behind `⋮`.
     pub fn studio_top_row(&mut self, ui: &mut egui::Ui) {
         let mode = self.game.play.as_ref().map(|p| p.mode);
-        let avail = ui.available_width();
-        let showing_play_side = self
-            .game
-            .play
-            .as_ref()
-            .is_some_and(|p| p.mode == rustudio_engine::runtime::RunMode::Play);
-
-        let mut left_items = 6; // Test combo, play, pause, stop, device sim, mobile ui
-        if crate::viewport_fullscreen::supported() {
-            left_items += 1;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            left_items += 1;
-        }
-        let mut left_est = 94.0 + (left_items - 1) as f32 * 28.0 + (left_items - 1) as f32 * 4.0;
-        if showing_play_side {
-            left_est += 92.0 + 4.0;
-        }
-
-        // Keep right controls full-label as long as there is room for at least the first tab + `⋮`.
-        // Only compact Rustudio's extra right-side pills (Assistant/File Sync/MCP) on very narrow
-        // windows so `Home` + fade + `⋮` remain visible on the same single row.
-        let right_full_w = self.right_controls_width(ui, false, false);
-        let right_compact_extras_w = self.right_controls_width(ui, true, false);
-        let compact_extras = avail < left_est + right_full_w + 112.0;
-        let compact_collab = compact_extras && avail < left_est + right_compact_extras_w + 80.0;
 
         let mut left_end = ui.cursor().min.x;
         let mut right_start = ui.max_rect().max.x;
@@ -623,6 +602,22 @@ impl Editor {
             {
                 rustudio_core::rustudio_settings::set_mobile_ui(!mob_on);
             }
+            let fly_on = rustudio_core::rustudio_settings::desktop_fly_pad();
+            let fly_resp = top_icon(
+                ui,
+                "device-gamepad-2",
+                if fly_on { theme::accent() } else { theme::text() },
+                true,
+            )
+            .on_hover_text(if fly_on {
+                "Movement Gizmos: On — shows on-screen fly joystick & altitude pad in the 3D viewport (click to hide)"
+            } else {
+                "Movement Gizmos: Off — show on-screen fly joystick & altitude pad in the 3D viewport"
+            });
+            self.ui_rects.insert("test.fly_pad", fly_resp.rect);
+            if fly_resp.clicked() {
+                rustudio_core::rustudio_settings::set_desktop_fly_pad(!fly_on);
+            }
             if crate::viewport_fullscreen::supported() {
                 let (enabled, active) = self.action_state("full_screen");
                 let color = if active == Some(true) { theme::accent() } else { theme::text() };
@@ -659,12 +654,31 @@ impl Editor {
             }
             left_end = ui.cursor().min.x;
 
+            // Compact Assistant / File Sync / MCP (and then Collaborate) the moment
+            // the right controls start touching the full middle ribbon tabs.
+            let (_, _, tabs_full_w) = measure_ribbon_tabs(ui);
+            let tabs_slot_need = tabs_full_w + 24.0; // gap_l (12) + tabs + '+' + gap_r (8) + small cushion
+            let right_full_w = self.right_controls_width(ui, false, false);
+            let right_compact_extras_w = self.right_controls_width(ui, true, false);
+            let remaining = (ui.max_rect().max.x - left_end).max(0.0);
+            let compact_extras = remaining < tabs_slot_need + right_full_w;
+            let compact_collab = compact_extras && remaining < tabs_slot_need + right_compact_extras_w;
+
             let right_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // Clip the right strip so it can never paint over the left controls on extreme narrow widths.
                 let mut rclip = ui.clip_rect();
                 rclip.min.x = rclip.min.x.max(left_end + 4.0);
                 ui.set_clip_rect(rclip);
-                ui.spacing_mut().item_spacing = egui::vec2(if compact_extras { 4.0 } else { 6.0 }, 0.0);
+                ui.spacing_mut().item_spacing = egui::vec2(
+                    if compact_collab {
+                        2.0
+                    } else if compact_extras {
+                        4.0
+                    } else {
+                        6.0
+                    },
+                    0.0,
+                );
                 // The account: a round button and its menu (Add Account, Log Out).
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                 if let Some(id) = self.game.account.user_id() {
@@ -699,7 +713,7 @@ impl Editor {
                 }
                 top_icon(ui, "share", theme::text(), false).on_hover_text("Share: not in rustudio yet");
                 if compact_collab {
-                    let (cr, cresp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+                    let (cr, cresp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
                     let bg = if self.cloud.live_collaborators_open {
                         theme::active_tab()
                     } else if cresp.hovered() {
@@ -720,11 +734,16 @@ impl Editor {
                         "user-plus",
                         theme::text(),
                     );
+                    self.ui_rects.insert("collab.button", cr);
                     if cresp.on_hover_text("Collaborate").clicked() {
                         self.cloud.live_collaborators_open = true;
                     }
-                } else if ui.button("Collaborate").clicked() {
-                    self.cloud.live_collaborators_open = true;
+                } else {
+                    let cresp = ui.button("Collaborate");
+                    self.ui_rects.insert("collab.button", cresp.rect);
+                    if cresp.clicked() {
+                        self.cloud.live_collaborators_open = true;
+                    }
                 }
                 // (right to left: the MCP button sits left of Collaborate)
                 self.mcp_top_button(ui, compact_extras);
@@ -1672,10 +1691,11 @@ mod tests {
             "test.pause",
             "test.stop",
             "test.device_simulator",
+            "test.fly_pad",
         ];
         let right_keys = ["assistant.button", "filesync.button", "mcp.button", "account"];
 
-        for width in [1440.0_f32, 1140.0, 980.0, 761.0, 560.0] {
+        for width in [1440.0_f32, 1220.0, 1140.0, 980.0, 761.0, 560.0] {
             ed.ui_rects.clear();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1775,8 +1795,17 @@ mod tests {
 
             if width >= 1400.0 {
                 assert!(overflow_r.is_none(), "wide window ({width}) should show + not overflow menu");
-            } else if width <= 990.0 {
+            } else if width <= 960.0 {
                 assert!(overflow_r.is_some(), "narrow window ({width}) should turn + into overflow menu");
+            }
+            if overflow_r.is_some() {
+                let asst_w = ed.ui_rects["assistant.button"].width();
+                let mcp_w = ed.ui_rects["mcp.button"].width();
+                let collab_w = ed.ui_rects["collab.button"].width();
+                assert!(
+                    asst_w <= 30.0 && mcp_w <= 30.0 && collab_w <= 30.0,
+                    "width={width}: Assistant ({asst_w}), MCP ({mcp_w}), and Collaborate ({collab_w}) must compact before middle tabs overflow"
+                );
             }
         }
     }

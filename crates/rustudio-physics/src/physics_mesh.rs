@@ -447,6 +447,69 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
     best
 }
 
+type ColliderShapeKey = (u32, [u32; 3], bool, bool);
+static COLLIDER_SHAPES: OnceLock<Mutex<HashMap<ColliderShapeKey, Option<rapier3d::prelude::SharedShape>>>> = OnceLock::new();
+
+/// Drops cached Rapier collider & sweep shapes derived from `PhysicalConfigData`
+/// under mobile/iOS memory pressure (rebuilt on demand).
+pub fn clear_shape_caches() {
+    if let Some(cache) = COLLIDER_SHAPES.get() {
+        if let Ok(mut c) = cache.lock() {
+            c.clear();
+        }
+    }
+    if let Ok(mut reg) = registry().lock() {
+        reg.shapes.clear();
+    }
+}
+
+/// Drops all `PhysicalConfigData` caches including decoded convex pieces.
+/// Safe to call only when no live `Physics` world references registry ids (e.g. after Play stops).
+pub fn clear_all_caches() {
+    if let Some(cache) = COLLIDER_SHAPES.get() {
+        if let Ok(mut c) = cache.lock() {
+            c.clear();
+        }
+    }
+    if let Ok(mut reg) = registry().lock() {
+        reg.shapes.clear();
+        reg.by_blob.clear();
+        reg.pieces.clear();
+    }
+}
+
+/// Fast header-only read of `Enum.CollisionFidelity` from `CollisionFidelity` or
+/// the 15-byte `PhysicalConfigData` (`CSGPHS`) header, without zstd decompression.
+pub fn fidelity_fast(d: &Document, r: Ref) -> Option<u32> {
+    if let Some(Variant::Enum(e)) = d
+        .dom
+        .get_by_ref(r)
+        .and_then(|i| i.properties.get(&rbx_dom_weak::ustr("CollisionFidelity")))
+    {
+        return Some(e.to_u32());
+    }
+    let Variant::SharedString(s) = d.prop(r, "PhysicalConfigData")? else {
+        return None;
+    };
+    let blob = s.data();
+    if blob.len() < 12 || &blob[..6] != b"CSGPHS" {
+        return None;
+    }
+    if blob.get(10..15) == Some(b"BLOCK") {
+        return Some(FIDELITY_BOX);
+    }
+    let version = u32_at(blob, 6).ok()?;
+    if version != 8 {
+        return None;
+    }
+    match blob[10] {
+        1 => Some(FIDELITY_HULL),
+        2 => Some(FIDELITY_DEFAULT),
+        3 => Some(FIDELITY_PRECISE),
+        _ => None,
+    }
+}
+
 /// Physics' collider from the pieces registered under `id`, stretched by
 /// `scale` (Size / InitialSize): Studio's own convex pieces (its physics
 /// collides with these, not with a decomposition of the render mesh), as a
@@ -457,10 +520,8 @@ pub fn ray(p: &Pieces, xf: &rustudio_core::math::Xform, scale: Vec3, o: Vec3, di
 /// moving CanCollide=false part only reports touches). Cached.
 pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Option<rapier3d::prelude::SharedShape> {
     use rapier3d::prelude::{Pose, SharedShape, Vector};
-    type Key = (u32, [u32; 3], bool, bool);
-    static SHAPES: OnceLock<Mutex<HashMap<Key, Option<SharedShape>>>> = OnceLock::new();
     let key = (id, scale.to_array().map(f32::to_bits), touch_only, fixed);
-    let cache = SHAPES.get_or_init(Default::default);
+    let cache = COLLIDER_SHAPES.get_or_init(Default::default);
     if let Some(s) = cache.lock().ok()?.get(&key) {
         return s.clone();
     }
@@ -486,7 +547,8 @@ pub fn collider_shape(id: u32, scale: Vec3, touch_only: bool, fixed: bool) -> Op
         }
     };
     if let Ok(mut c) = cache.lock() {
-        if c.len() > 4096 {
+        let cap = if cfg!(target_os = "ios") { 256 } else { 4096 };
+        if c.len() > cap {
             c.clear();
         }
         c.insert(key, shape.clone());

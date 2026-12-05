@@ -124,18 +124,34 @@ pub fn surface_maps(doc: &Document, r: Ref) -> Option<[Option<String>; 3]> {
     maps.iter().any(Option::is_some).then_some(maps)
 }
 
-/// The saved texture-pack asset, when this part has a SurfaceAppearance.
-pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
+fn sa_pack_id(doc: &Document, sa: Ref) -> Option<u64> {
     if !crate::matpack::enabled() {
         return None;
     }
-    let sa = doc.dom.get_by_ref(part)?.children().iter().copied()
-        .find(|c| doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance"))?;
     let uri = content_string(doc.prop(sa, "TexturePack"))
         .or_else(|| content_string(doc.prop(sa, "TexturePackContent")))?;
     rustudio_core::assets::asset_ref(&uri)
         .filter(|asset| asset.id != 0 && asset.version.is_none())
         .map(|asset| asset.id)
+}
+
+/// The saved texture-pack asset, when this part has a SurfaceAppearance.
+pub fn surface_appearance_pack(doc: &Document, part: Ref) -> Option<u64> {
+    if !crate::matpack::enabled() {
+        return None;
+    }
+    let mut pack = None;
+    for c in doc.dom.get_by_ref(part)?.children() {
+        if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") {
+            let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
+                || content_string(doc.prop(*c, "ColorMapContent")).is_some();
+            let p = sa_pack_id(doc, *c);
+            if has_color || p.is_some() {
+                pack = p;
+            }
+        }
+    }
+    pack
 }
 
 /// A SurfaceAppearance's emission: EmissiveMaskContent with
@@ -186,9 +202,7 @@ fn part_surface_tint(doc: &Document, part: Ref) -> Option<[f32; 3]> {
         if doc.class_of(*c).is_some_and(|k| k == "SurfaceAppearance") && !sa_unloaded(doc, *c) {
             let has_color = content_string(doc.prop(*c, "ColorMap")).is_some()
                 || content_string(doc.prop(*c, "ColorMapContent")).is_some();
-            let has_pack = crate::matpack::enabled()
-                && (content_string(doc.prop(*c, "TexturePack")).is_some()
-                    || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+            let has_pack = sa_pack_id(doc, *c).is_some();
             tint = (has_color || has_pack).then(|| surface_tint(doc, *c));
         }
     }
@@ -223,9 +237,7 @@ fn surface_details(
                 // part (Studio).
                 let color_map = content_string(doc.prop(*c, "ColorMap"))
                     .or_else(|| content_string(doc.prop(*c, "ColorMapContent")));
-                let has_pack = crate::matpack::enabled()
-                    && (content_string(doc.prop(*c, "TexturePack")).is_some()
-                        || content_string(doc.prop(*c, "TexturePackContent")).is_some());
+                let has_pack = sa_pack_id(doc, *c).is_some();
                 texture = (color_map.is_some() || has_pack)
                     .then(|| (color_map, kind, surface_tint(doc, *c)));
             }

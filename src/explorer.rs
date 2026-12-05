@@ -1288,6 +1288,12 @@ impl Editor {
                     actions.push(RowAction::ExportGltf);
                     ui.close();
                 }
+                if let Some(asset) = rustudio_core::asset_import::exportable_asset_of(&self.game.doc, r) {
+                    if item(ui, asset.menu_label, true) {
+                        actions.push(RowAction::ExportAssetFile(r));
+                        ui.close();
+                    }
+                }
                 if item(ui, "Save to File…", true) {
                     actions.push(RowAction::SaveSelection);
                     ui.close();
@@ -1463,6 +1469,7 @@ impl Editor {
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
+            RowAction::ExportAssetFile(r) => self.export_asset_file(r),
             RowAction::PublishAsPlugin => self.publish_as_plugin(),
             RowAction::GroupFolder => {
                 let sel = self.game.doc.selection.clone();
@@ -1517,6 +1524,7 @@ enum RowAction {
     SaveSelection,
     ExportObj,
     ExportGltf,
+    ExportAssetFile(Ref),
     PublishAsPlugin,
     Action(&'static str),
     SelectChildren(Ref),

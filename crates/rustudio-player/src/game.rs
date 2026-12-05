@@ -252,7 +252,8 @@ impl Game {
         self.device.is_none()
             && (cfg!(any(target_os = "android", target_os = "ios"))
                 || (cfg!(target_arch = "wasm32")
-                    && rustudio_core::rustudio_settings::mobile_ui()))
+                    && (rustudio_core::rustudio_settings::mobile_ui()
+                        || rustudio_core::rustudio_settings::touch_device())))
     }
 
     /// What the client is told about its device: the simulated device's own
@@ -767,7 +768,80 @@ impl Game {
         self.cam.focus = focus
             .filter(|f| (*f - xf.pos).length() > 0.5)
             .unwrap_or(xf.pos + look * 20.0);
+        if let Some(fov) = cam.and_then(|c| rustudio_core::doc::f32_of(self.doc.prop(c, "FieldOfView"))) {
+            if fov.is_finite() && (1.0..=120.0).contains(&fov) {
+                self.cam.fov_deg = fov;
+            }
+        }
         true
+    }
+
+    /// Applies a persisted camera pose (e.g. from local per-place camera state)
+    /// and mirrors it onto `Workspace.CurrentCamera` without marking the
+    /// document dirty.
+    pub fn apply_saved_camera_pose(
+        &mut self,
+        pos: Vec3,
+        yaw: f32,
+        pitch: f32,
+        focus: Vec3,
+        fov_deg: f32,
+    ) -> bool {
+        if !pos.is_finite() || !yaw.is_finite() || !pitch.is_finite() || !focus.is_finite() {
+            return false;
+        }
+        let max_pitch = 89.5_f32.to_radians();
+        self.cam = Camera {
+            mode: self.cam.mode,
+            ..Camera::default()
+        };
+        self.cam.pos = pos;
+        self.cam.yaw = yaw;
+        self.cam.pitch = pitch.clamp(-max_pitch, max_pitch);
+        let look = self.cam.forward();
+        self.cam.focus = if (focus - pos).length() > 0.5 {
+            focus
+        } else {
+            pos + look * 20.0
+        };
+        if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
+            self.cam.fov_deg = fov_deg;
+        }
+        self.sync_camera_to_doc();
+        true
+    }
+
+    /// Writes the current editor viewport camera into `Workspace.CurrentCamera`
+    /// (`CFrame`, `Focus`, `FieldOfView`) without bumping `doc.revision` or
+    /// recording undo/Team Create edits.
+    pub fn sync_camera_to_doc(&mut self) {
+        if self.play.is_some() || self.doc.kind != doc::DocKind::Place {
+            return;
+        }
+        let Some(cam_ref) = self.doc.ensure_current_camera() else {
+            return;
+        };
+        let c = &self.cam;
+        if !c.pos.is_finite() || !c.focus.is_finite() {
+            return;
+        }
+        let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
+        let cf = rustudio_core::math::Xform { pos: c.pos, rot }.to_cframe();
+        let focus = rustudio_core::math::Xform {
+            pos: c.focus,
+            rot: glam::Mat3::IDENTITY,
+        }
+        .to_cframe();
+        if let Some(inst) = self.doc.dom.get_by_ref_mut(cam_ref) {
+            inst.properties
+                .insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
+            inst.properties
+                .insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(focus));
+            if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
+                inst.properties
+                    .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
+            }
+        }
     }
 }
 
@@ -799,6 +873,61 @@ impl Game {
             (lo + hi) * 0.5,
             ((hi - lo).length() * 0.5).clamp(8.0, 2000.0),
         );
+    }
+
+    /// Compact one-line subsystem memory breakdown for iOS Jetsam diagnostics.
+    pub fn memory_detail(&self) -> String {
+        let render = self
+            .renderer
+            .as_ref()
+            .map(|r| r.memory_summary())
+            .unwrap_or_else(|| "no_renderer".to_string());
+        let (tex_q, tex_total) = self.textures.counts();
+        let (mesh_q, mesh_total) = self.meshes.counts();
+        let voxels_chunks = self
+            .terrain_drawn
+            .as_ref()
+            .map_or(0, |(_, _, v)| v.chunk_count());
+        // Each 32^3 voxel chunk holds 32 KiB mat + 32 KiB occ (+ optional water).
+        let voxels_mib = (voxels_chunks * 64) >> 10;
+        let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
+        let (col_q, col_n) = rustudio_physics::collision::stats();
+        let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
+        let q_lvl = self.automatic_quality.profile().level();
+        let cpu_ms = self.quality_cpu_ms;
+        let (lua_s, lua_c) = self
+            .play
+            .as_ref()
+            .map_or((0usize, 0usize), |s| s.lua_memory_bytes());
+        let (c_orph, c_dest, c_slots, c_phys) = self
+            .play
+            .as_ref()
+            .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
+        format!(
+            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
+            q_lvl,
+            cpu_ms,
+            self.assets.memory_bytes() >> 20,
+            self.textures.pixels_bytes() >> 20,
+            tex_q,
+            tex_total,
+            mesh_q,
+            mesh_total,
+            tris_mib,
+            col_q,
+            col_n,
+            pcm_bytes >> 20,
+            pcm_n,
+            lua_s >> 20,
+            lua_c >> 20,
+            c_orph,
+            c_dest,
+            c_slots,
+            c_phys,
+            voxels_mib,
+            voxels_chunks,
+            self.scene.parts.len(),
+        )
     }
 }
 
@@ -953,5 +1082,73 @@ mod native_safe_inset_tests {
         g.force_native_touch = false;
         assert_eq!(g.active_native_safe_insets(g.viewport_rect), [0.0; 4]);
         assert_eq!(g.script_view_size(), [393.0, 852.0]);
+    }
+
+    #[test]
+    fn sync_camera_to_doc_roundtrips_binary_and_xml_without_dirtying_doc() {
+        for xml in [false, true] {
+            let mut g = Game::new(None);
+            g.doc = doc::Document::new_place();
+            let rev_before = g.doc.revision;
+            assert!(!g.doc.dirty());
+
+            g.cam.pos = Vec3::new(42.5, 18.25, -91.0);
+            g.cam.yaw = 0.75;
+            g.cam.pitch = -0.35;
+            g.cam.focus = Vec3::new(10.0, 2.0, -40.0);
+            g.cam.fov_deg = 62.5;
+            let expected_forward = g.cam.forward();
+
+            g.sync_camera_to_doc();
+            assert_eq!(g.doc.revision, rev_before);
+            assert!(!g.doc.dirty());
+
+            let bytes = g.doc.encode_all(xml).expect("encode place");
+            let loaded = doc::Document::from_place_bytes(
+                &bytes,
+                if xml { "cam.rbxlx" } else { "cam.rbxl" }.into(),
+            )
+            .expect("decode place");
+
+            let mut g2 = Game::new(None);
+            g2.doc = loaded;
+            assert!(g2.use_saved_camera(), "xml={xml}: expected saved camera");
+            assert!((g2.cam.pos - Vec3::new(42.5, 18.25, -91.0)).length() < 1e-3);
+            assert!((g2.cam.forward() - expected_forward).length() < 1e-3);
+            assert!((g2.cam.focus - Vec3::new(10.0, 2.0, -40.0)).length() < 1e-3);
+            assert!((g2.cam.fov_deg - 62.5).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn apply_saved_camera_pose_rejects_non_finite_and_updates_current_camera() {
+        let mut g = Game::new(None);
+        g.doc = doc::Document::new_place();
+        assert!(!g.apply_saved_camera_pose(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            0.0,
+            0.0,
+            Vec3::ZERO,
+            70.0
+        ));
+
+        assert!(g.apply_saved_camera_pose(
+            Vec3::new(-12.0, 34.0, 56.0),
+            -1.1,
+            0.25,
+            Vec3::new(0.0, 10.0, 0.0),
+            55.0
+        ));
+        assert!((g.cam.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-4);
+        assert!((g.cam.fov_deg - 55.0).abs() < 1e-4);
+        assert!(!g.doc.dirty());
+
+        let ws = g.doc.workspace().unwrap();
+        let cam_ref = match g.doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) => r,
+            other => panic!("expected CurrentCamera ref, got {other:?}"),
+        };
+        let xf = rustudio_render::scene::xform_of(&g.doc, cam_ref).expect("Camera CFrame");
+        assert!((xf.pos - Vec3::new(-12.0, 34.0, 56.0)).length() < 1e-3);
     }
 }

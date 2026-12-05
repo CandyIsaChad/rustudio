@@ -191,7 +191,7 @@ pub fn cached_bytes(id: &str, doc_dir: Option<&std::path::Path>) -> Option<Vec<u
         if let Some(b) = local_asset(a.id) {
             return Some(b.to_vec());
         }
-        if let Ok(b) = std::fs::read(cache_path(a)) {
+        if let Some(b) = read_cache_file(&cache_path(a)) {
             return Some(b);
         }
         return None;
@@ -587,7 +587,7 @@ impl std::fmt::Display for TextureResolveError {
             Self::InvalidWrapper(e) => write!(f, "invalid Decal XML: {e}"),
             Self::CircularReference => f.write_str("circular Decal image reference"),
             Self::NestedWrapper => f.write_str("nested Decal image reference (one hop allowed)"),
-            Self::InvalidImage => f.write_str("Decal target is not a PNG, JPEG or DDS image"),
+            Self::InvalidImage => f.write_str("Decal target is not a PNG, JPEG, DDS, BMP or TGA image"),
             Self::UnsupportedFormat(head) => write!(f, "texture: unrecognised format (first bytes: {head})"),
         }
     }
@@ -604,21 +604,60 @@ fn texture_xml(bytes: &[u8]) -> bool {
     (bytes.starts_with(b"<roblox") && !bytes.starts_with(b"<roblox!")) || bytes.starts_with(b"<?xml")
 }
 
+fn is_texture_wrapper(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"<roblox!") || texture_xml(bytes)
+}
+
 fn image_magic(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(&[0xff, 0xd8, 0xff]) || bytes.starts_with(b"DDS ")
+    texture::is_supported_image(bytes)
 }
 
 /// Only accept explicit Roblox cloud ids in an asset wrapper, never a local
 /// path, arbitrary URL, thumbnail, or a generated content URI.
 fn decal_image_ref(uri: &str) -> Option<AssetRef> {
     let lower = uri.trim().to_ascii_lowercase();
-    let rest = ["rbxassetid://", "https://www.roblox.com/asset/?id=", "http://www.roblox.com/asset/?id=", "https://roblox.com/asset/?id=", "http://roblox.com/asset/?id=", "https://www.roblox.com/asset?id=", "http://www.roblox.com/asset?id=", "https://roblox.com/asset?id=", "http://roblox.com/asset?id="]
-        .iter().find_map(|prefix| lower.strip_prefix(*prefix))?;
-    let (id, version) = if let Some((id, version)) = rest.split_once("?version=").or_else(|| rest.split_once("&version=")) {
-        (id, Some(version.parse::<u64>().ok()?))
-    } else { (rest, None) };
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    let id = id.parse::<u64>().ok()?;
+    if let Some(rest) = lower.strip_prefix("rbxassetid://") {
+        let (id, version) = if let Some((id, version)) = rest.split_once("?version=").or_else(|| rest.split_once("&version=")) {
+            (id, Some(version.parse::<u64>().ok()?))
+        } else {
+            (rest, None)
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let id = id.parse::<u64>().ok()?;
+        return (id != 0).then_some(AssetRef { id, version });
+    }
+    let query = [
+        "https://www.roblox.com/asset/?",
+        "http://www.roblox.com/asset/?",
+        "https://roblox.com/asset/?",
+        "http://roblox.com/asset/?",
+        "https://www.roblox.com/asset?",
+        "http://www.roblox.com/asset?",
+        "https://roblox.com/asset?",
+        "http://roblox.com/asset?",
+        "https://assetdelivery.roblox.com/v1/asset/?",
+        "http://assetdelivery.roblox.com/v1/asset/?",
+        "https://assetdelivery.roblox.com/v1/asset?",
+        "http://assetdelivery.roblox.com/v1/asset?",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(*prefix))?;
+    let mut id: Option<u64> = None;
+    let mut version: Option<u64> = None;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        match k {
+            "id" => id = Some(v.parse::<u64>().ok()?),
+            "version" => version = Some(v.parse::<u64>().ok()?),
+            _ => {}
+        }
+    }
+    let id = id?;
     (id != 0).then_some(AssetRef { id, version })
 }
 
@@ -633,12 +672,17 @@ fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
-    if bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"<!DOCTYPE")) {
-        return Err(invalid("DTD is not allowed"));
-    }
-    let dom = rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
-        .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?;
-    let mut decals = dom.descendants().filter(|i| i.class == "Decal");
+    let dom = if bytes.starts_with(b"<roblox!") {
+        crate::doc::Document::decode(bytes)
+            .map_err(|e| TextureResolveError::InvalidWrapper(e))?
+    } else {
+        if bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"<!DOCTYPE")) {
+            return Err(invalid("DTD is not allowed"));
+        }
+        rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
+            .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?
+    };
+    let mut decals = dom.descendants().filter(|i| matches!(i.class.as_str(), "Decal" | "Texture"));
     let decal = decals.next().ok_or_else(|| invalid("no Decal instance"))?;
     if decals.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
     // Reflection migrations may expose the legacy property or its Content twin.
@@ -707,7 +751,7 @@ impl TextureResolver {
             None => {
                 let Some(bytes) = read(id, &mut fetch)? else { return Ok(None); };
                 if image_magic(&bytes) { return Ok(Some(bytes)); }
-                if !texture_xml(&bytes) {
+                if !is_texture_wrapper(&bytes) {
                     let head = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
                     return Err(TextureResolveError::UnsupportedFormat(head));
                 }
@@ -721,7 +765,7 @@ impl TextureResolver {
             }
         };
         let Some(bytes) = read(&texture_asset_uri(target), &mut fetch)? else { return Ok(None); };
-        if texture_xml(&bytes) { return Err(TextureResolveError::NestedWrapper); }
+        if is_texture_wrapper(&bytes) { return Err(TextureResolveError::NestedWrapper); }
         if !image_magic(&bytes) { return Err(TextureResolveError::InvalidImage); }
         Ok(Some(bytes))
     }
@@ -735,6 +779,7 @@ pub struct AssetStore {
     pending: HashSet<AssetRef>,
     failed: HashMap<AssetRef, String>,
     memory: HashMap<AssetRef, Arc<Vec<u8>>>,
+    memory_bytes: usize,
     texture_resolver: TextureResolver,
     tx: Sender<(AssetRef, Result<(), String>)>,
     rx: Receiver<(AssetRef, Result<(), String>)>,
@@ -758,6 +803,7 @@ impl Default for AssetStore {
             pending: HashSet::new(),
             failed: HashMap::new(),
             memory: HashMap::new(),
+            memory_bytes: 0,
             texture_resolver: TextureResolver::default(),
             tx,
             rx,
@@ -828,6 +874,21 @@ fn note_refused(id: u64, why: &str) {
 pub fn forget_refusals() {
     if let Ok(mut g) = REFUSED.lock() {
         *g = None;
+    }
+}
+
+/// Forgets cached refusals for specific asset IDs (e.g. when a newly uploaded
+/// asset is re-inserted after Roblox moderation finishes).
+pub fn forget_refusal_ids(ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = REFUSED.lock() {
+        if let Some(map) = g.as_mut() {
+            for id in ids {
+                map.remove(id);
+            }
+        }
     }
 }
 
@@ -1231,7 +1292,7 @@ fn wasm_queue_fetch(
             } else {
                 let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
                     let url = format!("./rbx-assets/{}.bin", a.id);
-                    crate::studio_vfs::fetch_url_bytes(&url).await.ok()
+                    crate::studio_vfs::fetch_url_bytes(&url).await.ok().filter(|b| !b.is_empty())
                 } else {
                     None
                 };
@@ -1257,10 +1318,11 @@ fn wasm_queue_fetch(
                         Err(rustudio_account::Error::new("sign in to download versioned asset"))
                     };
                     match fetched {
-                        Ok(bytes) => {
+                        Ok(bytes) if !bytes.is_empty() => {
                             crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
                             Ok(())
                         }
+                        Ok(_) => Err(format!("asset {}: empty response", a.id)),
                         Err(e) => Err(format!("asset {}: {e}", a.id)),
                     }
                 }
@@ -1333,7 +1395,7 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
         return Ok(b);
     }
     let a = AssetRef { id, version: None };
-    if let Ok(b) = std::fs::read(cache_path(a)) {
+    if let Some(b) = read_cache_file(&cache_path(a)) {
         return Ok(Arc::new(b));
     }
     // The upload ledger's source files first (the person's own uploads);
@@ -1354,7 +1416,7 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     let fetched = match refused(id) {
         Some(why) => Err(why),
         None => download_shared(a, || {
-            if let Ok(b) = std::fs::read(cache_path(a)) {
+            if let Some(b) = read_cache_file(&cache_path(a)) {
                 return Ok(b);
             }
             let b = download_asset_bytes(id)?;
@@ -1373,13 +1435,49 @@ fn fetch_cached(id: u64, local: bool) -> Result<Arc<Vec<u8>>, String> {
     }
 }
 
+/// Reads a non-empty cached asset file (empty files from interrupted writes
+/// are treated as a cache miss rather than poisoning texture decoding).
+fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok().filter(|b| !b.is_empty())
+}
+
+/// Atomically writes a non-empty asset file into the disk cache via a sibling
+/// temporary file and rename so concurrent readers on Windows/Unix never read
+/// a partially written or truncated 0-byte file.
+fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset.bin");
+    let tmp = path.with_file_name(format!("{name}.{pid}.{seq}.tmp"));
+    std::fs::write(&tmp, bytes)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            // On Windows, a racing reader/writer can briefly block replace when
+            // the destination is already populated with non-empty data.
+            if read_cache_file(path).is_some() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Saves downloaded bytes under the asset's cache path.
 fn write_cache(a: AssetRef, bytes: &[u8]) {
-    let path = cache_path(a);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(&path, bytes);
+    let _ = write_cache_file(&cache_path(a), bytes);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2118,10 +2216,58 @@ impl AssetStore {
         if !matches!(&result,Fetch::Pending){track_fetch(&key,&result);}
         result
     }
+    /// Clears cached download failures and process-wide refusals for specific
+    /// asset IDs (and any Decal alias targets they point to) so re-inserting a
+    /// freshly uploaded asset after moderation finishes retries immediately.
+    pub fn retry_ids(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        let mut all: HashSet<u64> = ids.iter().copied().collect();
+        for (&src, &dst) in &self.texture_resolver.aliases {
+            if all.contains(&src.id) {
+                all.insert(dst.id);
+            }
+        }
+        let all_vec: Vec<u64> = all.iter().copied().collect();
+        forget_refusal_ids(&all_vec);
+        let before = self.failed.len();
+        self.failed.retain(|a, _| !all.contains(&a.id));
+        self.texture_resolver
+            .aliases
+            .retain(|src, dst| !all.contains(&src.id) && !all.contains(&dst.id));
+        self.failed.len() != before
+    }
+
     /// Drops in-memory raw asset bytes so caches can be trimmed under mobile
     /// memory pressure (re-fetched or read from `studio_vfs` on demand).
     pub fn trim_memory(&mut self) {
         self.memory.clear();
+        self.memory_bytes = 0;
+    }
+
+    /// Bytes currently retained in `AssetStore::memory`.
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_bytes
+    }
+
+    fn insert_memory(&mut self, a: AssetRef, b: Arc<Vec<u8>>) {
+        #[cfg(target_os = "ios")]
+        {
+            const IOS_ASSET_MEM_CAP: usize = 32 << 20;
+            if self.memory_bytes.saturating_add(b.len()) > IOS_ASSET_MEM_CAP {
+                self.memory.clear();
+                self.memory_bytes = 0;
+            }
+            if b.len() > IOS_ASSET_MEM_CAP {
+                return;
+            }
+        }
+        let len = b.len();
+        if let Some(prev) = self.memory.insert(a, b) {
+            self.memory_bytes = self.memory_bytes.saturating_sub(prev.len());
+        }
+        self.memory_bytes = self.memory_bytes.saturating_add(len);
     }
 
     fn fetch_inner(&mut self, a: AssetRef) -> Fetch {
@@ -2133,7 +2279,7 @@ impl AssetStore {
             if crate::rustudio_settings::mobile_ui() {
                 return Fetch::Ready(b);
             }
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         // Downloading: its bytes reach the disk cache only when it's done.
@@ -2143,16 +2289,16 @@ impl AssetStore {
         if self.pending.contains(&a) {
             return Fetch::Pending;
         }
-        if let Ok(b) = std::fs::read(cache_path(a)) {
+        if let Some(b) = read_cache_file(&cache_path(a)) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         // The person's own upload's source file; the local store only once
         // Roblox's copy failed (`poll`, `local_store_path`).
         if let Some(b) = ledger_path(a.id).and_then(|p| std::fs::read(p).ok()) {
             let b = Arc::new(b);
-            self.memory.insert(a, b.clone());
+            self.insert_memory(a, b.clone());
             return Fetch::Ready(b);
         }
         if let Some(why) = self.failed.get(&a) {
@@ -2164,7 +2310,7 @@ impl AssetStore {
             if a.version.is_none() {
                 if let Some(bytes) = local_store_path(a.id).and_then(|p| std::fs::read(p).ok()) {
                     let b = Arc::new(bytes);
-                    self.memory.insert(a, b.clone());
+                    self.insert_memory(a, b.clone());
                     return Fetch::Ready(b);
                 }
             }
@@ -2212,7 +2358,7 @@ impl AssetStore {
             schedule(Priority::Needed, move || {
                 let result = download_shared(a, || {
                     // (a preload may have cached it while this job queued)
-                    if let Ok(bytes) = std::fs::read(cache_path(a)) {
+                    if let Some(bytes) = read_cache_file(&cache_path(a)) {
                         return Ok(bytes);
                     }
                     // Copy the session out so downloads run side by side.
@@ -2225,11 +2371,7 @@ impl AssetStore {
                             || public_asset_typed(a.id),
                         )
                         .map_err(|error| download_error(a.id, error))?;
-                    let path = cache_path(a);
-                    if let Some(dir) = path.parent() {
-                        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                    }
-                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                    write_cache_file(&cache_path(a), &bytes).map_err(|e| e.to_string())?;
                     Ok(bytes)
                 })
                 .map(|_| ());
@@ -2271,7 +2413,7 @@ impl AssetStore {
                         .then(|| local_store_path(a.id).and_then(|p| std::fs::read(p).ok()))
                         .flatten()
                     {
-                        self.memory.insert(a, Arc::new(b));
+                        self.insert_memory(a, Arc::new(b));
                         done.push(a);
                         continue;
                     }
@@ -2530,6 +2672,11 @@ pub struct MeshCache {
 }
 
 impl MeshCache {
+    /// (parsing or waiting to upload, asked for so far).
+    pub fn counts(&self) -> (usize, usize) {
+        (self.parses.len() + self.deriving.len(), self.entries.len())
+    }
+
     /// `id`'s mesh; `colors` false: without its vertex colours when the
     /// mesh is in a Roblox format (a SpecialMesh's, scene.rs
     /// MeshAsset::vertex_colors: Studio drops them), cached apart. Decided
@@ -2862,10 +3009,15 @@ pub struct LoadedTexture {
 const LOOSE_PIXELS_BYTES: usize = 192 << 20;
 
 fn loose_pixels_limit() -> usize {
+    #[cfg(target_os = "ios")]
+    {
+        return 16 << 20;
+    }
     #[cfg(target_arch = "wasm32")]
     if crate::rustudio_settings::mobile_ui() {
         return 8 << 20;
     }
+    #[cfg(not(target_os = "ios"))]
     LOOSE_PIXELS_BYTES
 }
 
@@ -2939,10 +3091,15 @@ impl PixelSource {
 const MAX_INFLIGHT_DECODES: usize = 32;
 
 fn max_inflight_decodes() -> usize {
+    #[cfg(target_os = "ios")]
+    {
+        return 6;
+    }
     #[cfg(target_arch = "wasm32")]
     if crate::rustudio_settings::mobile_ui() {
         return 4;
     }
+    #[cfg(not(target_os = "ios"))]
     MAX_INFLIGHT_DECODES
 }
 
@@ -2996,6 +3153,11 @@ impl TextureCache {
     /// (decoding or waiting to upload, asked for so far).
     pub fn counts(&self) -> (usize, usize) {
         (self.decoding.len() + self.decoded.len(), self.entries.len())
+    }
+
+    /// Total CPU pixel bytes currently held in `TextureCache::pixels` (pinned + loose).
+    pub fn pixels_bytes(&self) -> usize {
+        self.pixels.values().map(|p| p.pixels.len()).sum()
     }
 
     /// An EditableImage's pixels (`rbxtemp://rustudio/editable/img/<n>@<gen>`),
@@ -3465,6 +3627,25 @@ impl TextureCache {
             self.composite_failed.remove(&key);
             self.composing.forget(&key);
         }
+    }
+
+    /// Forgets failed entries matching any cloud asset ID in `ids` so a
+    /// re-inserted or newly approved asset can be fetched and decoded again.
+    pub fn retry_ids(&mut self, ids: &[u64]) -> bool {
+        if ids.is_empty() {
+            return false;
+        }
+        let set: HashSet<u64> = ids.iter().copied().collect();
+        let before = self.entries.len();
+        self.entries.retain(|id, v| {
+            v.is_some() || asset_ref(id).is_none_or(|a| !set.contains(&a.id))
+        });
+        self.reasons.retain(|id, _| {
+            asset_ref(id).is_none_or(|a| !set.contains(&a.id))
+        });
+        let had_failed_comp = !self.composite_failed.is_empty();
+        self.composite_failed.clear();
+        self.entries.len() != before || had_failed_comp
     }
 
     /// Forgets failed `rbxasset://` / `rbxlocaltheme://` entries once new files
@@ -4133,6 +4314,65 @@ mod tests {
         bytes.extend_from_slice(&texture_wrapper("http://www.roblox.com/asset?id=90000001023"));
         assert_eq!(decal_xml_image(&bytes).unwrap(), AssetRef { id: 90000001023, version: None });
         assert!(matches!(TextureResolver::default().resolve("rbxassetid://90000001024", |_| Fetch::Ready(Arc::new(b"not an image".to_vec()))), Err(TextureResolveError::UnsupportedFormat(_))));
+    }
+
+    #[test]
+    fn texture_resolver_handles_binary_decal_and_assetdelivery_uri() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let d = dom.insert(
+            root,
+            InstanceBuilder::new("Decal")
+                .with_property("Texture", rbx_dom_weak::types::ContentId::from("https://assetdelivery.roblox.com/v1/asset/?id=90000001099")),
+        );
+        let mut bin = Vec::new();
+        rbx_binary::to_writer(&mut bin, &dom, &[d]).unwrap();
+        assert!(bin.starts_with(b"<roblox!"));
+        let png = texture_test_png();
+        let mut resolver = TextureResolver::default();
+        let got = resolver
+            .resolve("rbxassetid://90000001098", |id| {
+                if id.ends_with("1098") {
+                    Fetch::Ready(Arc::new(bin.clone()))
+                } else {
+                    assert_eq!(id, "rbxassetid://90000001099");
+                    Fetch::Ready(png.clone())
+                }
+            })
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&got, &png));
+    }
+
+    #[test]
+    fn retry_ids_clears_refusal_and_failed_texture() {
+        let id = 90000001105u64;
+        let a = AssetRef { id, version: None };
+        let uri = texture_asset_uri(a);
+        note_refused(id, "Asset is moderated");
+        let mut store = AssetStore::default();
+        store.failed.insert(a, "Asset is moderated".into());
+        let mut cache = TextureCache::default();
+        cache.entries.insert(uri.clone(), None);
+        assert!(cache.failed(&uri));
+        assert!(store.retry_ids(&[id]));
+        assert!(cache.retry_ids(&[id]));
+        assert!(refused(id).is_none());
+        assert!(!store.failed.contains_key(&a));
+        assert!(!cache.failed(&uri));
+    }
+
+    #[test]
+    fn empty_cache_file_is_ignored_and_write_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("rustudio-cache-test-{}", std::process::id()));
+        let path = dir.join("test_asset.bin");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(&path, b"").unwrap();
+        assert!(read_cache_file(&path).is_none());
+        write_cache_file(&path, b"hello").unwrap();
+        assert_eq!(read_cache_file(&path).as_deref(), Some(&b"hello"[..]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The unit box is centred on the mesh's bounds; their centre comes
@@ -4910,12 +5150,38 @@ pub fn bump_mesh_generation() {
     MESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
+static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
+
+/// Total bytes held in the global parsed mesh triangle cache.
+pub fn mesh_triangles_bytes() -> usize {
+    MESH_TRIANGLES_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|m| {
+                m.values()
+                    .flatten()
+                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .sum()
+            })
+        })
+        .unwrap_or(0)
+}
+
+/// Drops cached parsed mesh triangles under mobile/iOS memory pressure (re-parsed on demand from disk cache).
+pub fn clear_mesh_triangles_cache() {
+    if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
+        if let Some(map) = g.as_mut() {
+            map.clear();
+        }
+    }
+}
+
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
-    static CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
     if !place_content_ok(id) {
         return None;
     }
-    if let Some(hit) = CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
+    if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
         return hit.clone();
     }
     let bytes: Option<Vec<u8>> =
@@ -4943,9 +5209,21 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     // Retain successful parses only, so the overlay can follow the mesh once
     // its bytes arrive instead of permanently keeping the box fallback.
     if tris.is_some() {
-        if let Ok(mut g) = CACHE.lock() {
-            g.get_or_insert_with(HashMap::new)
-                .insert(id.to_string(), tris.clone());
+        if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
+            let map = g.get_or_insert_with(HashMap::new);
+            #[cfg(target_os = "ios")]
+            {
+                const IOS_TRIS_CAP: usize = 16 << 20;
+                let cur: usize = map
+                    .values()
+                    .flatten()
+                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .sum();
+                if cur > IOS_TRIS_CAP {
+                    map.clear();
+                }
+            }
+            map.insert(id.to_string(), tris.clone());
         }
         bump_mesh_generation();
     }

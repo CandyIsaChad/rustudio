@@ -91,6 +91,13 @@ pub mod audio {
             let frames = self.chans.first().map_or(0, Vec::len);
             if self.rate == 0 { 0.0 } else { frames as f64 / self.rate as f64 }
         }
+
+        pub fn bytes(&self) -> usize {
+            self.chans
+                .iter()
+                .map(|c| c.capacity().saturating_mul(std::mem::size_of::<f32>()))
+                .sum()
+        }
     }
 
     fn bridge() -> Option<JsValue> {
@@ -178,6 +185,10 @@ pub mod audio {
 
     pub fn decode_pcm(_bytes: &Arc<Vec<u8>>) -> Result<Pcm, String> {
         Err("raw PCM graph decoding not enabled on wasm32".into())
+    }
+
+    pub fn probe_duration_secs(bytes: &Arc<Vec<u8>>) -> Result<f64, String> {
+        wav_duration(bytes).ok_or_else(|| "audio duration probing not enabled on wasm32".into())
     }
 
     pub fn graph_demand() -> Option<(usize, usize)> {

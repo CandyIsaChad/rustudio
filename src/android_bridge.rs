@@ -157,6 +157,60 @@ pub fn hide_keyboard_now() {
 }
 pub fn push_ime_text(_text: String) {}
 
+/// Publishes canvas-CSS-pixel rectangles `[x0, y0, x1, y1]` for text-editable
+/// Roblox GUI objects (`single_tap`: `TextBox` / active inline edit;
+/// `double_tap`: Edit-mode `TextLabel` / `TextButton`) so mobile web browsers
+/// (especially iOS / iPadOS Safari) can synchronously focus `eframe`'s hidden
+/// `text_agent` `<input>` inside `touchend` even on fast taps or release-triggered
+/// clicks. Cached so JS is only touched when the rectangles change.
+pub fn sync_web_text_rects(single_tap: &[[f32; 4]], double_tap: &[[f32; 4]]) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::cell::RefCell;
+        thread_local! {
+            static LAST: RefCell<(Vec<[u32; 4]>, Vec<[u32; 4]>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let quant = |rects: &[[f32; 4]]| -> Vec<[u32; 4]> {
+            rects
+                .iter()
+                .map(|r| r.map(|v| (v.round().clamp(-32768.0, 32768.0) as i32) as u32))
+                .collect()
+        };
+        let q_single = quant(single_tap);
+        let q_double = quant(double_tap);
+        let changed = LAST.with(|cell| {
+            let mut prev = cell.borrow_mut();
+            if prev.0 == q_single && prev.1 == q_double {
+                false
+            } else {
+                prev.0 = q_single;
+                prev.1 = q_double;
+                true
+            }
+        });
+        if !changed {
+            return;
+        }
+        if let Some(win) = web_sys::window() {
+            let to_js = |rects: &[[f32; 4]]| -> js_sys::Array {
+                let arr = js_sys::Array::new_with_length((rects.len() * 4) as u32);
+                for (i, r) in rects.iter().enumerate() {
+                    let base = (i * 4) as u32;
+                    arr.set(base, wasm_bindgen::JsValue::from_f64(r[0] as f64));
+                    arr.set(base + 1, wasm_bindgen::JsValue::from_f64(r[1] as f64));
+                    arr.set(base + 2, wasm_bindgen::JsValue::from_f64(r[2] as f64));
+                    arr.set(base + 3, wasm_bindgen::JsValue::from_f64(r[3] as f64));
+                }
+                arr
+            };
+            let _ = js_sys::Reflect::set(&win, &"__rswTextRects".into(), &to_js(single_tap));
+            let _ = js_sys::Reflect::set(&win, &"__rswDoubleTapTextRects".into(), &to_js(double_tap));
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = (single_tap, double_tap);
+}
+
 pub fn set_orientation(mode: u8) {
     let clamped = mode.min(2);
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
@@ -336,8 +390,26 @@ pub fn load_mobile_layout() -> rustudio_core::mobile_layout::MobileLayoutConfig 
     }
 }
 
-/// Detects whether the current browser is a touch phone/tablet (e.g. iPhone/iPad
-/// Safari) or explicitly requested `?mobile=1` in the URL query string.
+/// Detects whether the current browser is a touch-primary phone/tablet with no
+/// fine mouse pointer (ignores `?mobile=0` UI layout overrides).
+pub fn is_touch_browser() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(win) = web_sys::window() {
+            if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswIsMobile".into()) {
+                if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(fn_val) {
+                    if let Ok(v) = func.call0(&wasm_bindgen::JsValue::NULL) {
+                        return v.as_bool().unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects whether the current browser should boot into Mobile UI (a touch
+/// phone/tablet, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
 pub fn detect_mobile_browser() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -352,14 +424,7 @@ pub fn detect_mobile_browser() -> bool {
                     }
                 }
             }
-            if let Ok(fn_val) = js_sys::Reflect::get(&win, &"__rswIsMobile".into()) {
-                if let Ok(func) = wasm_bindgen::JsCast::dyn_into::<js_sys::Function>(fn_val) {
-                    if let Ok(v) = func.call0(&wasm_bindgen::JsValue::NULL) {
-                        return v.as_bool().unwrap_or(false);
-                    }
-                }
-            }
         }
     }
-    false
+    is_touch_browser()
 }

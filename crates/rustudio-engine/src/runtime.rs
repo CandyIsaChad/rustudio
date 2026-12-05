@@ -45,6 +45,8 @@ pub mod domains;
 pub mod security;
 #[path = "runtime_routes.rs"]
 mod routes;
+#[path = "sim_access.rs"]
+pub mod sim_access;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -138,6 +140,42 @@ pub struct RemoteMsg {
 }
 
 /// Everything Lua callbacks touch, stored as Lua app data.
+/// Fixed simulation on this side (Workspace.UseFixedSimulation, AuthorityMode
+/// Server: rustudio_core::fixed_sim): whether it is on and the simulation
+/// frame now running (or, between frames, the frames run so far). `time()`
+/// is `frame / 60` while it is on (measured in Studio 0.749). Whether a simulation callback
+/// is running is `in_simulation()`, a thread-local flag.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SimState {
+    pub fixed: bool,
+    pub frame: u64,
+}
+
+/// Which callbacks `Runtime::sim_binds` runs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BindKind {
+    /// RunService:BindToAnimation.
+    Animation,
+    /// RunService:BindToSimulation.
+    Simulation,
+}
+
+thread_local! {
+    static IN_SIMULATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Callbacks running on any thread: `in_simulation` reads this plain
+/// atomic first, and the thread-local only when some thread is inside a
+/// callback (the full member write and call paths ask it every time).
+static SIM_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a BindToSimulation / BindToAnimation callback is running on this
+/// thread (set around `Runtime::sim_binds`).
+#[inline]
+pub fn in_simulation() -> bool {
+    SIM_RUNNING.load(std::sync::atomic::Ordering::Relaxed) != 0 && IN_SIMULATION.with(|c| c.get())
+}
+
 pub struct World {
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
@@ -167,6 +205,20 @@ pub struct World {
     now: Vec<(Ref, String, Vec<Value>, u64)>,
     /// The place's Workspace.SignalBehavior, read when the world is made.
     pub signal_mode: signal_timing::SignalMode,
+    /// The settings Play runs with (Workspace.AuthorityMode Server forces
+    /// its five on: rustudio_core::authority), set at Play start.
+    pub authority: rustudio_core::authority::Effective,
+    /// The fixed simulation's state on this side (Play sets it).
+    pub sim: SimState,
+    /// Server Authority, server: each Player's camera as its client last
+    /// sent it (input_stream.rs; `Player:GetCameraState`).
+    pub camera_states: HashMap<Ref, crate::input_stream::CameraState>,
+    /// Server Authority, client: what it predicts (`RunService:
+    /// GetPredictionStatus` / `SetPredictionMode`, sim_access.rs).
+    pub predicted: crate::prediction::Predicted,
+    /// Server Authority: instances made inside simulation callbacks and
+    /// their stitch keys (stitch.rs), taken by Play each frame.
+    pub stitch: crate::stitch::Stitch,
     /// Re-entrancy depth fires made now get (set while a deferred event's
     /// handlers run).
     defer_depth: u32,
@@ -871,6 +923,11 @@ impl World {
     pub fn new(doc: Document, mode: RunMode) -> Self {
         World {
             signal_mode: signal_timing::SignalMode::of(&doc),
+            authority: rustudio_core::authority::effective(&doc),
+            sim: SimState::default(),
+            camera_states: HashMap::new(),
+            predicted: Default::default(),
+            stitch: Default::default(),
             doc: Some(doc),
             shutdown_requested: false,
             mode,
@@ -1812,6 +1869,11 @@ fn member_self(lua: &Lua, args: &MultiValue, base: &str, name: &str) -> mlua::Re
     if !doc::is_a(&class, base) {
         return Err(expected());
     }
+    // (A method taken as a value, `inst.Destroy(inst)`: the same rule as
+    // `inst:Destroy()` inside a simulation callback, sim_access.rs.)
+    if in_simulation() {
+        sim_access::check_call(lua, routes::route(class, name, -1).sim_call)?;
+    }
     Ok(this)
 }
 
@@ -1905,6 +1967,13 @@ fn namecall(lua: &Lua, name: &str, atom: i32, args: MultiValue) -> mlua::Result<
     let class_u = inst_class(lua, this)?.0;
     rustudio_core::telemetry::touch(class_u.as_str(), name);
     let rt = routes::route(class_u, name, atom);
+    // Inside a simulation callback, a method without simulation access
+    // (sim_access.rs); the fast path stepped aside for this.
+    if in_simulation() {
+        if let Err(e) = sim_access::check_call(lua, rt.sim_call) {
+            return checked(lua, Err(e));
+        }
+    }
     // Capability gates (security.rs) answer for restricted members first,
     // as they do for reads.
     if rt.restricted {
@@ -2777,6 +2846,11 @@ fn store_in_place(w: &mut World, r: Ref, key: rbx_dom_weak::Ustr, value: &Varian
 fn newindex_entry(lua: &Lua, r: Ref, key: &str, value: Value, atom: i32) -> mlua::Result<()> {
     let (class_u, _) = inst_class(lua, r)?;
     let rt = routes::route(class_u, key, atom);
+    // Inside a simulation callback, a property without simulation access on
+    // an instance in the DataModel (sim_access.rs).
+    if in_simulation() {
+        sim_access::check_write(lua, r, rt.sim_write)?;
+    }
     if rt.restricted {
         security::newindex_hook(lua, r, key)?;
     }
@@ -5938,6 +6012,151 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Stitch keys (and client-made prediction markers) for a `Clone` copy made
+/// inside a simulation callback: walks `this` and `r` in lockstep, skipping
+/// `Archivable = false` descendants (which `Clone` omits).
+/// (Out of line: kept off the instance methods' hot dispatch.)
+#[inline(never)]
+fn record_clone_keys(lua: &Lua, this: Ref, r: Ref) -> mlua::Result<()> {
+    let mut w = world(lua)?;
+    if !w.authority.server {
+        return Ok(());
+    }
+    let is_client = w.side == Side::Client;
+    if is_client {
+        let copied: Vec<Ref> = w.d().dom.descendants_of(r).map(|i| i.referent()).collect();
+        for c in copied {
+            w.predicted.client_made.insert(c);
+        }
+    }
+    if !in_simulation() {
+        return Ok(());
+    }
+    // Walk `this` (skipping Archivable=false subtrees) in lockstep with `r`
+    // (which already had Archivable=false subtrees pruned).
+    let pairs: Vec<(Ref, Ref, rbx_dom_weak::Ustr)> = {
+        let d = w.d();
+        let mut out = Vec::new();
+        let mut stack = vec![(this, r)];
+        let arch = ustr("Archivable");
+        while let Some((s_ref, c_ref)) = stack.pop() {
+            let Some(si) = d.dom.get_by_ref(s_ref) else { continue };
+            let Some(ci) = d.dom.get_by_ref(c_ref) else { continue };
+            out.push((s_ref, c_ref, ci.class));
+            let s_kids: Vec<Ref> = si
+                .children()
+                .iter()
+                .copied()
+                .filter(|k| {
+                    d.dom
+                        .get_by_ref(*k)
+                        .is_some_and(|ki| !matches!(ki.properties.get(&arch), Some(Variant::Bool(false))))
+                })
+                .collect();
+            let c_kids = ci.children();
+            for (&sk, &ck) in s_kids.iter().zip(c_kids.iter()).rev() {
+                stack.push((sk, ck));
+            }
+        }
+        out
+    };
+    let frame = w.sim.frame;
+    for (s, c, class) in pairs {
+        w.stitch.record(c, class, crate::stitch::Source::Instance(s), frame, is_client);
+    }
+    Ok(())
+}
+
+/// An attribute's exact wire bytes in Server Authority's payload limit
+/// (Studio, `mech::SA_ATTR_VALUE_BYTES`).
+fn attribute_payload_bytes(v: &Variant) -> usize {
+    let kind = match v {
+        Variant::String(s) => return mech::SA_ATTR_STRING_OVERHEAD + s.len(),
+        Variant::BinaryString(s) => return mech::SA_ATTR_STRING_OVERHEAD + AsRef::<[u8]>::as_ref(s).len(),
+        Variant::ColorSequence(cs) => {
+            return mech::SA_ATTR_STRING_OVERHEAD + cs.keypoints.len() * mech::SA_ATTR_COLOR_SEQ_KEYPOINT_BYTES;
+        }
+        Variant::NumberSequence(ns) => {
+            return mech::SA_ATTR_STRING_OVERHEAD + ns.keypoints.len() * mech::SA_ATTR_NUMBER_SEQ_KEYPOINT_BYTES;
+        }
+        Variant::Bool(_) => "bool",
+        Variant::Vector2int16(_) => "Vector2int16",
+        Variant::Color3uint8(_) => "Color3uint8",
+        Variant::Int32(_) => "Int32",
+        Variant::Float32(_) => "Float32",
+        Variant::BrickColor(_) => "BrickColor",
+        Variant::EnumItem(_) => "EnumItem",
+        Variant::Vector3int16(_) => "Vector3int16",
+        Variant::Float64(_) | Variant::Int64(_) => "number",
+        Variant::Vector2(_) => "Vector2",
+        Variant::UDim(_) => "UDim",
+        Variant::NumberRange(_) => "NumberRange",
+        Variant::Vector3(_) => "Vector3",
+        Variant::Color3(_) => "Color3",
+        Variant::UDim2(_) => "UDim2",
+        Variant::Rect(_) => "Rect",
+        Variant::Font(_) => "Font",
+        Variant::CFrame(_) => "CFrame",
+        _ => "other",
+    };
+    mech::SA_ATTR_VALUE_BYTES.iter().find(|(k, _)| *k == kind).map_or(16, |(_, b)| *b)
+}
+
+/// Server Authority (NextGenerationReplication), on the server only
+/// (Studio,):
+/// SetAttribute errors and stores nothing past 64 attributes, a name or a
+/// string value longer than 50 UTF-8 bytes, or 1024 bytes of attribute payload.
+/// Skipped on Client, in `RunMode::Edit`, for internal/CoreScripts, and for
+/// `TestService` and its descendants.
+#[inline(never)]
+fn check_server_attribute_limits(lua: &Lua, r: Ref, name: &str, var: Option<&Variant>) -> mlua::Result<()> {
+    if security::internal(lua) {
+        return Ok(());
+    }
+    let w = world(lua)?;
+    if w.side != Side::Server || !w.authority.next_gen_replication || w.mode == RunMode::Edit {
+        return Ok(());
+    }
+    // Studio: TestService and its descendants are exempt.
+    let d = w.d();
+    if let Some(ts) = d.find_child(d.dom.root_ref(), "TestService") {
+        if r == ts || d.is_ancestor(ts, r) {
+            return Ok(());
+        }
+    }
+    // Studio: checks UTF-8 byte length (> 0x32), not char count.
+    if name.len() > mech::SA_ATTR_NAME_MAX {
+        return Err(rt_err(format!("Attribute name exceeds {} character limit (\"{name}\")", mech::SA_ATTR_NAME_MAX)));
+    }
+    let Some(var) = var else { return Ok(()) };
+    let long_string = match var {
+        Variant::String(s) => s.len() > mech::SA_ATTR_STRING_MAX,
+        Variant::BinaryString(s) => AsRef::<[u8]>::as_ref(s).len() > mech::SA_ATTR_STRING_MAX,
+        _ => false,
+    };
+    if long_string {
+        return Err(rt_err(format!(
+            "Attribute string value exceeds {} character limit (\"{name}\")",
+            mech::SA_ATTR_STRING_MAX
+        )));
+    }
+    let empty = Attributes::new();
+    let attrs = match d.dom.get_by_ref(r).and_then(|i| i.properties.get(&ustr("Attributes"))) {
+        Some(Variant::Attributes(a)) => a,
+        _ => &empty,
+    };
+    let count = attrs.iter().filter(|(k, _)| k.as_str() != name).count() + 1;
+    if count > mech::SA_ATTR_MAX {
+        return Err(rt_err(format!("Attribute count exceeds {} attributes", mech::SA_ATTR_MAX)));
+    }
+    let entry = |k: &str, v: &Variant| k.len() + mech::SA_ATTR_ENTRY_OVERHEAD + attribute_payload_bytes(v);
+    let payload: usize = attrs.iter().filter(|(k, _)| k.as_str() != name).map(|(k, v)| entry(k, v)).sum::<usize>() + entry(name, var);
+    if payload > mech::SA_ATTR_PAYLOAD_MAX {
+        return Err(rt_err(format!("Attribute total payload exceeds {} bytes", mech::SA_ATTR_PAYLOAD_MAX)));
+    }
+    Ok(())
+}
+
 fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
     Ok(match v {
         Value::Nil => None,
@@ -6123,10 +6342,48 @@ fn call_method_routed(
             ) {
                 return one(Value::Nil);
             }
+            // Studio: during client resimulation, recycle a
+            // rolled-back speculative leaf clone of the same source & class.
+            let recycled = {
+                let mut w = world(lua)?;
+                let is_leaf = w.d().dom.get_by_ref(this).is_some_and(|i| i.children().is_empty());
+                if is_leaf && in_simulation() && w.side == Side::Client && w.authority.server {
+                    let frame = w.sim.frame;
+                    if let Some((class, name, props)) = w
+                        .d()
+                        .dom
+                        .get_by_ref(this)
+                        .map(|i| (i.class, i.name.clone(), i.properties.clone()))
+                    {
+                        if let Some((old_ref, _)) =
+                            w.stitch.try_recycle(class, crate::stitch::Source::Instance(this), frame)
+                        {
+                            if let Some(inst) = w.dm().dom.get_by_ref_mut(old_ref) {
+                                inst.name = name;
+                                inst.properties = props;
+                                w.dm().mark_tree(old_ref);
+                                w.structure_changed = true;
+                                Some(old_ref)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(r) = recycled {
+                return one(inst_value(lua, r)?);
+            }
             // clone_within leaves the copy unparented, like Instance:Clone().
             let r = world(lua)?.dm().dom.clone_within(this);
-            domains::assets_cloud::scene::track_instance(lua,r)?;
-            // Descendants with Archivable = false aren't copied (Roblox).
+            // Descendants with Archivable = false aren't copied (Roblox):
+            // prune them BEFORE recording stitch keys so indices stay 1:1.
             {
                 let mut w = world(lua)?;
                 let skip: Vec<Ref> = w
@@ -6149,6 +6406,11 @@ fn call_method_routed(
                 }
                 w.structure_changed = true;
             }
+            domains::assets_cloud::scene::track_instance(lua, r)?;
+            // Inside a simulation callback under Server Authority each
+            // surviving instance of the copy gets a stitch key (stitch.rs),
+            // and on client all copied refs are marked client_made.
+            record_clone_keys(lua, this, r)?;
             one(inst_value(lua, r)?)
         }
         "Destroy" => {
@@ -6208,8 +6470,11 @@ fn call_method_routed(
         }
         "SetAttribute" => {
             let n = arg_str(&args, 1, "string")?;
-            check_attribute_name(&n)?;
             let var = attribute_value(&arg(&args, 2))?;
+            // (Server Authority's limits on the server come first, with
+            // Studio's 50-character message for a long name.)
+            check_server_attribute_limits(lua, this, &n, var.as_ref())?;
+            check_attribute_name(&n)?;
             set_attr(lua, this, &n, var)?;
             none()
         }
@@ -6864,9 +7129,9 @@ impl Runtime {
         domains::plugin_api::freeze();
         luau_flags();
         let lua = Lua::new();
-        // On mobile browsers (iOS Safari ~1 GB Jetsam cap), tighten Luau's GC
+        // On mobile browsers and iOS (strict Jetsam cap), tighten Luau's GC
         // goal so the heap collects early instead of doubling before sweeping.
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         if rustudio_core::rustudio_settings::mobile_ui() {
             let _ = unsafe {
                 lua.exec_raw::<()>((), |state| {
@@ -7010,17 +7275,55 @@ impl Runtime {
                         "Unable to create an Instance of type \"{class}\""
                     )));
                 }
-                let r = {
+                // (Inside a simulation callback under Server Authority the
+                // instance gets a stitch key: stitch.rs.)
+                let script = in_simulation().then(|| running_script(lua)).flatten();
+                let (r, recycled) = {
                     let mut w = world(lua)?;
-                    // The constructor's Name (BindableEvent "Event", BloomEffect "Bloom" …).
-                    let r = w.dm().dom.insert(
-                        Ref::none(),
-                        InstanceBuilder::new(class.as_str()).with_name(doc::default_instance_name(&class)),
-                    );
-                    w.structure_changed = true;
-                    r
+                    let is_client = w.side == Side::Client;
+                    let class_u = ustr(&class);
+                    // Studio: during client resimulation, recycle
+                    // a rolled-back speculative instance with the same stitch
+                    // key so existing Lua object references stay identical!
+                    let reused = if let (Some(s), true, true) = (script, is_client, w.authority.server) {
+                        let frame = w.sim.frame;
+                        w.stitch
+                            .try_recycle(class_u, crate::stitch::Source::Script(s), frame)
+                            .and_then(|(old_ref, _)| {
+                                let inst = w.dm().dom.get_by_ref_mut(old_ref)?;
+                                inst.name = doc::default_instance_name(&class).to_string();
+                                inst.properties.clear();
+                                w.dm().mark_tree(old_ref);
+                                w.structure_changed = true;
+                                Some(old_ref)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(old_ref) = reused {
+                        (old_ref, true)
+                    } else {
+                        // The constructor's Name (BindableEvent "Event", BloomEffect "Bloom" …).
+                        let r = w.dm().dom.insert(
+                            Ref::none(),
+                            InstanceBuilder::new(class.as_str()).with_name(doc::default_instance_name(&class)),
+                        );
+                        w.structure_changed = true;
+                        // (Server Authority: the client's own instances are never
+                        // predicted automatically, prediction.rs.)
+                        if is_client && w.authority.server {
+                            w.predicted.client_made.insert(r);
+                        }
+                        if let (Some(s), true) = (script, w.authority.server) {
+                            let frame = w.sim.frame;
+                            w.stitch.record(r, class_u, crate::stitch::Source::Script(s), frame, is_client);
+                        }
+                        (r, false)
+                    }
                 };
-                domains::assets_cloud::scene::track_instance(lua,r)?;
+                if !recycled {
+                    domains::assets_cloud::scene::track_instance(lua, r)?;
+                }
                 if let Some(p) = opt_inst(&parent) {
                     set_parent(lua, r, p)?;
                 }
@@ -7039,18 +7342,48 @@ impl Runtime {
                 if !doc::is_script_creatable(&class) {
                     return Err(rt_err(format!("Unable to create an Instance of type \"{class}\"")));
                 }
-                let r = {
+                let (r, recycled) = {
                     let mut w = world(lua)?;
+                    let is_client = w.side == Side::Client;
+                    let class_u = ustr(&class);
                     let (name, props) = {
                         let i = w.d().dom.get_by_ref(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                         (i.name.clone(), i.properties.clone())
                     };
-                    let b = InstanceBuilder::new(class.as_str()).with_name(name).with_prop_map(props);
-                    let r = w.dm().dom.insert(Ref::none(), b);
-                    w.structure_changed = true;
-                    r
+                    let reused = if in_simulation() && is_client && w.authority.server {
+                        let frame = w.sim.frame;
+                        w.stitch
+                            .try_recycle(class_u, crate::stitch::Source::Instance(src), frame)
+                            .and_then(|(old_ref, _)| {
+                                let inst = w.dm().dom.get_by_ref_mut(old_ref)?;
+                                inst.name = name.clone();
+                                inst.properties = props.clone();
+                                w.dm().mark_tree(old_ref);
+                                w.structure_changed = true;
+                                Some(old_ref)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(old_ref) = reused {
+                        (old_ref, true)
+                    } else {
+                        let b = InstanceBuilder::new(class.as_str()).with_name(name).with_prop_map(props);
+                        let r = w.dm().dom.insert(Ref::none(), b);
+                        w.structure_changed = true;
+                        if is_client && w.authority.server {
+                            w.predicted.client_made.insert(r);
+                        }
+                        if in_simulation() && w.authority.server {
+                            let frame = w.sim.frame;
+                            w.stitch.record(r, class_u, crate::stitch::Source::Instance(src), frame, is_client);
+                        }
+                        (r, false)
+                    }
                 };
-                domains::assets_cloud::scene::track_instance(lua, r)?;
+                if !recycled {
+                    domains::assets_cloud::scene::track_instance(lua, r)?;
+                }
                 inst_value(lua, r)
             })?,
         )?;
@@ -7146,7 +7479,15 @@ impl Runtime {
             "time",
             lua.create_function(|lua, ()| {
                 let w = world(lua)?;
-                Ok(if w.mode == RunMode::Edit { 0.0 } else { w.time })
+                Ok(if w.mode == RunMode::Edit {
+                    0.0
+                } else if w.sim.fixed {
+                    // Fixed simulation: the simulation frame / 60 in single
+                    // precision, inside callbacks and out (Studio 0.749).
+                    rustudio_core::fixed_sim::FixedSim::time_of(w.sim.frame)
+                } else {
+                    w.time
+                })
             })?,
         )?;
         g.set(
@@ -7674,6 +8015,22 @@ impl Runtime {
                 Ok(())
             })?,
         )?;
+        g.set(
+            "__rs_particles_ff",
+            lua.create_function(|lua, (inst, frames): (LInst, f64)| {
+                let Some(id) = world(lua)?.doc.as_ref().map(|d| d.id) else {
+                    return Ok(());
+                };
+                if frames > 0.0 {
+                    rustudio_render::effects::fast_forward(
+                        id,
+                        inst.0,
+                        frames.min(mech::FX_FAST_FORWARD_MAX_FRAMES as f64) as u32,
+                    );
+                }
+                Ok(())
+            })?,
+        )?;
         // PhysicsService collision groups (library.luau), in the session's
         // shared table.
         g.set(
@@ -8093,6 +8450,148 @@ impl Runtime {
         }
     }
 
+    /// Runs this side's `kind` callbacks due at simulation `frame`, in
+    /// priority order (services.luau `run_binds`), with the simulation flag
+    /// set (`in_simulation`); what they fire is dispatched after it is
+    /// cleared. Uses an RAII `Drop` guard so `IN_SIMULATION`, `SIM_RUNNING`,
+    /// and `FastPaths` are always restored even on panic/unwind.
+    pub fn sim_binds(&self, kind: BindKind, frame: u64) {
+        struct SimBindGuard<'a> {
+            lua: &'a Lua,
+            fast: Option<routes::FastPaths>,
+        }
+        impl Drop for SimBindGuard<'_> {
+            fn drop(&mut self) {
+                IN_SIMULATION.with(|c| c.set(false));
+                SIM_RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(fast) = self.fast.take() {
+                    fast.on(self.lua);
+                }
+            }
+        }
+        if let Some(mut w) = self.world_mut() {
+            w.sim.frame = frame;
+        }
+        let name = match kind {
+            BindKind::Animation => "anim",
+            BindKind::Simulation => "sim",
+        };
+        // (Every member write and call takes the full path meanwhile, where
+        // sim_access.rs checks it.)
+        let fast = routes::FastPaths::off(&self.lua);
+        SIM_RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        IN_SIMULATION.with(|c| c.set(true));
+        let _guard = SimBindGuard { lua: &self.lua, fast };
+        let r = domains::services::run_sim_binds(&self.lua, name, frame);
+        drop(_guard);
+        if let Err(e) = r {
+            if let Some(mut w) = self.world_mut() {
+                w.output.push((Level::Error, describe_error(&e)));
+            }
+        }
+        self.dispatch();
+    }
+
+    /// Sets `RunService:IsResimulating()` (`AuroraService + 0x372`,
+    //).
+    pub fn set_resimulating(&self, on: bool) {
+        if let Some(mut w) = self.world_mut() {
+            w.predicted.is_resimulating = on;
+        }
+    }
+
+    /// Fires `RunService.Misprediction(rollbackTime, mispredictions, { ResimulationTime })`
+    /// with Studio's exact table layout (,
+    //).
+    pub fn fire_misprediction(
+        &self,
+        rollback_time: f64,
+        reports: &[crate::prediction::InstanceMisprediction],
+        resim_time: f64,
+    ) {
+        let rs = {
+            let Some(w) = self.world_mut() else { return };
+            let root = w.d().dom.root_ref();
+            w.d().find_child(root, "RunService")
+        };
+        let Some(rs) = rs else { return };
+        let lua = &self.lua;
+        let Ok(list) = lua.create_table_with_capacity(reports.len(), 0) else {
+            return;
+        };
+        for (idx, rep) in reports.iter().enumerate() {
+            let Ok(entry) = lua.create_table_with_capacity(0, 3) else {
+                continue;
+            };
+            if let Ok(iv) = inst_value(lua, rep.inst) {
+                let _ = entry.set("Instance", iv);
+            }
+            if let Ok(props_tbl) = lua.create_table_with_capacity(0, rep.properties.len()) {
+                for (pname, diff) in &rep.properties {
+                    if let Ok(pair) = lua.create_table_with_capacity(0, 2) {
+                        let pv = diff
+                            .predicted
+                            .as_ref()
+                            .and_then(|v| variant_to_lua(lua, v, None).ok())
+                            .unwrap_or(Value::Nil);
+                        let av = diff
+                            .authoritative
+                            .as_ref()
+                            .and_then(|v| variant_to_lua(lua, v, None).ok())
+                            .unwrap_or(Value::Nil);
+                        let _ = pair.set("Predicted", pv);
+                        let _ = pair.set("Authoritative", av);
+                        let _ = props_tbl.set(pname.as_str(), pair);
+                    }
+                }
+                let _ = entry.set("Properties", props_tbl);
+            }
+            if let Ok(attrs_tbl) = lua.create_table_with_capacity(0, rep.attributes.len()) {
+                for (aname, diff) in &rep.attributes {
+                    if let Ok(pair) = lua.create_table_with_capacity(0, 2) {
+                        let pv = diff
+                            .predicted
+                            .as_ref()
+                            .and_then(|v| variant_to_lua(lua, v, None).ok())
+                            .unwrap_or(Value::Nil);
+                        let av = diff
+                            .authoritative
+                            .as_ref()
+                            .and_then(|v| variant_to_lua(lua, v, None).ok())
+                            .unwrap_or(Value::Nil);
+                        let _ = pair.set("Predicted", pv);
+                        let _ = pair.set("Authoritative", av);
+                        let _ = attrs_tbl.set(aname.as_str(), pair);
+                    }
+                }
+                let _ = entry.set("Attributes", attrs_tbl);
+            }
+            let _ = list.set(idx + 1, entry);
+        }
+        let Ok(info) = lua.create_table_with_capacity(0, 1) else {
+            return;
+        };
+        let _ = info.set("ResimulationTime", resim_time);
+        self.fire(
+            rs,
+            "Misprediction",
+            vec![Value::Number(rollback_time), Value::Table(list), Value::Table(info)],
+        );
+        self.dispatch();
+    }
+
+    /// Fires `RunService.Rollback(rollbackTime)`.
+    pub fn fire_rollback(&self, rollback_time: f64) {
+        let rs = {
+            let Some(w) = self.world_mut() else { return };
+            let root = w.d().dom.root_ref();
+            w.d().find_child(root, "RunService")
+        };
+        let Some(rs) = rs else { return };
+        self.fire(rs, "Rollback", vec![Value::Number(rollback_time)]);
+        self.dispatch();
+    }
+
     /// Queues the native frame step that follows `after` (the Animator after
     /// PreAnimation) at this point of the event queue.
     pub fn queue_frame_hook(&self, r: Ref, after: &str, dt: f64) {
@@ -8425,15 +8924,18 @@ impl Runtime {
     /// startup to reclaim script-compilation & bootstrap temporary allocations).
     pub fn gc_collect(&self) {
         let _ = self.lua.gc_collect();
+        // Second pass sweeps weak-table entries & userdata finalized by pass 1.
+        #[cfg(target_os = "ios")]
+        let _ = self.lua.gc_collect();
     }
 
     /// Nothing to do while no unparented instance is watched (except on mobile
     /// browsers, where incremental GC keeps transient Luau heap growth flat).
     pub fn gc_step(&self, dt: f64) {
         let lua = &self.lua;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
         let mobile = false;
         let Some(busy) = lua
             .app_data_ref::<World>()
@@ -8450,7 +8952,14 @@ impl Runtime {
         } else {
             heap_kb * (dt / mech::GC_IDLE_CYCLE_S).clamp(0.0, 1.0)
         };
-        let kb = kb.ceil().clamp(1.0, mech::GC_FRAME_MAX_KB);
+        let frame_max_kb = if cfg!(target_os = "ios") && heap_kb > 150_000.0 {
+            // Allow up to 1 MiB/frame of incremental GC when a large iOS place's
+            // Luau heap exceeds 150 MiB so GC keeps pace at 15–30 FPS.
+            1024.0
+        } else {
+            mech::GC_FRAME_MAX_KB
+        };
+        let kb = kb.ceil().clamp(1.0, frame_max_kb);
         let _ = unsafe {
             lua.exec_raw::<()>((), |state| {
                 mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCSTEP, kb as std::ffi::c_int);
@@ -9543,6 +10052,25 @@ impl Runtime {
                 if new <= 0.0 && old > 0.0 {
                     w.fire(r, "Died", vec![]);
                 }
+            }
+        }
+    }
+
+    /// Replication / stitching: resets a client-only property absent on the
+    /// server back to its class default (fires Changed).
+    pub fn reset_prop_default(&self, r: Ref, name: &str) {
+        let lua = &self.lua;
+        let removed = world(lua).ok().and_then(|mut w| {
+            let key = ustr(name);
+            let i = w.dm().dom.get_by_ref_mut(r)?;
+            i.properties.remove(&key)?;
+            w.dm().mark_prop(r, key);
+            Some(())
+        });
+        if removed.is_some() {
+            if let (Ok(s), Ok(mut w)) = (lua.create_string(name), world(lua)) {
+                w.fire(r, "Changed", vec![Value::String(s)]);
+                w.fire(r, &format!("Changed:{name}"), vec![]);
             }
         }
     }
@@ -13229,5 +13757,110 @@ mod weld_offset_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(line(&out, "OK"), "", "{out:?}");
+    }
+
+    #[test]
+    fn fire_and_smoke_defaults_clamps_and_fast_forward() {
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        let ws = d.dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let s = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Script").with_name("FireSmokeTest").with_property(
+                "Source",
+                r#"
+                local part = Instance.new("Part")
+                part.Parent = workspace
+
+                local fire = Instance.new("Fire")
+                assert(fire.Enabled == true, "Fire.Enabled")
+                assert(math.abs(fire.Size - 5) < 1e-5, "Fire.Size=" .. tostring(fire.Size))
+                assert(math.abs(fire.size - 5) < 1e-5, "Fire.size=" .. tostring(fire.size))
+                assert(math.abs(fire.Heat - 9) < 1e-5, "Fire.Heat=" .. tostring(fire.Heat))
+                assert(math.abs(fire.TimeScale - 1) < 1e-5, "Fire.TimeScale")
+                assert(math.abs(fire.LocalTransparencyModifier - 0) < 1e-5, "Fire.LTM")
+                assert(math.abs(fire.Color.R - 236/255) < 1e-3, "Fire.Color.R")
+                assert(math.abs(fire.Color.G - 139/255) < 1e-3, "Fire.Color.G")
+                assert(math.abs(fire.Color.B - 70/255) < 1e-3, "Fire.Color.B")
+                assert(math.abs(fire.SecondaryColor.R - 139/255) < 1e-3, "Fire.SecondaryColor.R")
+                assert(math.abs(fire.SecondaryColor.G - 80/255) < 1e-3, "Fire.SecondaryColor.G")
+                assert(math.abs(fire.SecondaryColor.B - 55/255) < 1e-3, "Fire.SecondaryColor.B")
+
+                fire.Size = 100
+                assert(math.abs(fire.Size - 30) < 1e-5, "Fire.Size max clamp")
+                fire.Size = -5
+                assert(math.abs(fire.Size - 2) < 1e-5, "Fire.Size min clamp")
+                fire.size = 12
+                assert(math.abs(fire.Size - 12) < 1e-5, "Fire.size alias write")
+                fire.Heat = 99
+                assert(math.abs(fire.Heat - 25) < 1e-5, "Fire.Heat max clamp")
+                fire.Heat = -99
+                assert(math.abs(fire.Heat - -25) < 1e-5, "Fire.Heat min clamp")
+                fire.LocalTransparencyModifier = 1.5
+                assert(math.abs(fire.LocalTransparencyModifier - 1) < 1e-5, "Fire.LTM clamp")
+                fire.Parent = part
+                local ok_ff, err_ff = pcall(function() fire:FastForward(30) end)
+                assert(not ok_ff and string.find(tostring(err_ff), "lacking capability RobloxScript", 1, true),
+                    "expected RobloxScript capability check, got: " .. tostring(err_ff))
+
+                local smoke = Instance.new("Smoke")
+                assert(smoke.Enabled == true, "Smoke.Enabled")
+                assert(math.abs(smoke.Size - 1) < 1e-5, "Smoke.Size=" .. tostring(smoke.Size))
+                assert(math.abs(smoke.Opacity - 0.5) < 1e-5, "Smoke.Opacity=" .. tostring(smoke.Opacity))
+                assert(math.abs(smoke.RiseVelocity - 1) < 1e-5, "Smoke.RiseVelocity=" .. tostring(smoke.RiseVelocity))
+                assert(math.abs(smoke.TimeScale - 1) < 1e-5, "Smoke.TimeScale")
+                assert(math.abs(smoke.LocalTransparencyModifier - 0) < 1e-5, "Smoke.LTM")
+                assert(smoke.Color == Color3.new(1, 1, 1), "Smoke.Color")
+
+                smoke.Size = 0
+                assert(math.abs(smoke.Size - 0.1) < 1e-5, "Smoke.Size min clamp")
+                smoke.Size = 999
+                assert(math.abs(smoke.Size - 100) < 1e-5, "Smoke.Size max clamp")
+                smoke.Opacity = -2
+                assert(math.abs(smoke.Opacity - 0) < 1e-5, "Smoke.Opacity min clamp")
+                smoke.Opacity = 3
+                assert(math.abs(smoke.Opacity - 1) < 1e-5, "Smoke.Opacity max clamp")
+                smoke.RiseVelocity = -40
+                assert(math.abs(smoke.RiseVelocity - -25) < 1e-5, "Smoke.RiseVelocity min clamp")
+                smoke.RiseVelocity = 40
+                assert(math.abs(smoke.RiseVelocity - 25) < 1e-5, "Smoke.RiseVelocity max clamp")
+                smoke.Parent = part
+
+                print("OK")
+                "#.to_string(),
+            ),
+        );
+        let core_s = d.dom.insert(
+            ws,
+            InstanceBuilder::new("LocalScript").with_name("FireSmokeCoreFF").with_property(
+                "Source",
+                r#"
+                local part = Instance.new("Part")
+                part.Parent = workspace
+                local fire = Instance.new("Fire")
+                fire.Parent = part
+                fire:FastForward(30)
+                local smoke = Instance.new("Smoke")
+                smoke.Parent = part
+                smoke:FastForward(60)
+                local sp = Instance.new("Sparkles")
+                sp.Parent = part
+                sp:FastForward(15)
+                local pe = Instance.new("ParticleEmitter")
+                pe.Parent = part
+                pe:FastForward(15)
+                print("CORE_OK")
+                "#.to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.run_script_as(core_s, security::CORE);
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
+        assert_eq!(line(&out, "OK"), "", "{out:?}");
+        assert_eq!(line(&out, "CORE_OK"), "", "{out:?}");
     }
 }

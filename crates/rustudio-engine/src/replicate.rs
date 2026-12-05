@@ -23,8 +23,7 @@ pub const SERVER_ONLY: &[&str] = &["ServerStorage", "ServerScriptService"];
 /// (its parent never exists on the client). Each client makes its own
 /// Workspace.CurrentCamera instead. [verified: Studio 0.747
 /// `MegaReplicator::crashIfQueueingNoReplicateObject` aborts with "Queueing
-/// never replicate instance!" when the class descriptor's flag word (+0x1bc,
-/// copied from the class's registration attributes) has neither bit 0x2 nor
+/// never replicate instance!" when the class descriptor's flag word (/// copied from the class's registration attributes) has neither bit 0x2 nor
 /// 0x4; Camera registers 0x119 (neither), as ServerStorage 0x109 does, while
 /// Folder, Part, Workspace, ViewportFrame and ObjectValue register 0x11b and
 /// PlayerGui 0x105. API dump: Camera is tagged NotReplicated.]
@@ -86,6 +85,15 @@ pub struct RepMap {
     frame_budget: Option<Duration>,
     /// Bumped by every link / unlink (readers caching a mapped set).
     revision: u64,
+    /// Server Authority stitching (stitch.rs): the client's instances made
+    /// in simulation callbacks by key (keys in the server's refs) with
+    /// their frame, deferred client keys whose source wasn't linked yet
+    /// (e.g. same-frame `Instance.new` followed by `Clone`), and the
+    /// server's made ones' keys. Play fills both before each frame's
+    /// replication (`add_stitch_keys`).
+    stitch_client: rustc_hash::FxHashMap<crate::stitch::StitchKey, (Ref, u64)>,
+    stitch_client_deferred: Vec<(Ref, crate::stitch::StitchKey)>,
+    stitch_server: rustc_hash::FxHashMap<Ref, crate::stitch::StitchKey>,
 }
 
 /// One unit of replication work.
@@ -168,6 +176,102 @@ impl RepMap {
     /// Changes each time a server ↔ client pair is made or dropped.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The frame's stitch keys: the server's made instances, and the
+    /// client's (their sources mapped to the server's refs when already
+    /// linked, or held in `stitch_client_deferred` to be resolved lazily
+    /// once a same-frame parent/source stitches).
+    pub fn add_stitch_keys(&mut self, server: Vec<(Ref, crate::stitch::StitchKey)>, client: Vec<(Ref, crate::stitch::StitchKey)>) {
+        for (r, key) in server {
+            self.stitch_server.insert(r, key);
+        }
+        for (c, key) in client {
+            let frame = key.frame;
+            match key.source.mapped(&self.c2s) {
+                Some(source) => {
+                    self.stitch_client.insert(crate::stitch::StitchKey { source, ..key }, (c, frame));
+                }
+                None => {
+                    self.stitch_client_deferred.push((c, key));
+                }
+            }
+        }
+    }
+
+    /// Resolves any deferred client stitch keys whose `Source` has now been
+    /// linked in `c2s` (e.g. same-frame `Instance.new` followed by `Clone`).
+    fn promote_deferred_stitches(&mut self) {
+        if self.stitch_client_deferred.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::new();
+        for (c, key) in self.stitch_client_deferred.drain(..) {
+            let frame = key.frame;
+            if let Some(source) = key.source.mapped(&self.c2s) {
+                self.stitch_client.insert(crate::stitch::StitchKey { source, ..key }, (c, frame));
+            } else {
+                remaining.push((c, key));
+            }
+        }
+        self.stitch_client_deferred = remaining;
+    }
+
+    /// Drops any pending client stitch keys created at or after `frame`
+    /// (called when rolling back speculative client frames).
+    pub fn rollback_client_stitches(&mut self, frame: u64) {
+        self.stitch_client.retain(|_, (_, f)| *f < frame);
+        self.stitch_client_deferred.retain(|(_, k)| k.frame < frame);
+    }
+
+    /// After a frame's replication: once nothing older is still queued
+    /// (budgeted replication can leave a server copy waiting),
+    /// the client's made instances that found no server copy go (Studio
+    /// 0.749: a client-only one is removed once the server's
+    /// state for its frame arrives), and the server's keys that never
+    /// arrived (an unparented instance) are forgotten. Returns the client
+    /// instances to destroy.
+    pub fn unmatched_stitches(&mut self) -> Vec<Ref> {
+        self.unmatched_stitches_up_to(u64::MAX)
+    }
+
+    /// Expires unmatched client stitches created at `frame <= confirmed_frame`
+    ///, leaving newer ahead-of-server speculative instances
+    /// intact while latency > 0.
+    pub fn unmatched_stitches_up_to(&mut self, confirmed_frame: u64) -> Vec<Ref> {
+        if !self.queue.is_empty()
+            || (self.stitch_client.is_empty()
+                && self.stitch_client_deferred.is_empty()
+                && self.stitch_server.is_empty())
+        {
+            return Vec::new();
+        }
+        self.stitch_server.retain(|_, k| k.frame > confirmed_frame);
+        let mut gone = Vec::new();
+        self.stitch_client.retain(|_, (c, f)| {
+            if *f <= confirmed_frame {
+                gone.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        self.stitch_client_deferred.retain(|(c, k)| {
+            if k.frame <= confirmed_frame {
+                gone.push(*c);
+                false
+            } else {
+                true
+            }
+        });
+        gone
+    }
+
+    /// Whether any stitch key is waiting (a new Play starts with none).
+    pub fn stitches_pending(&self) -> bool {
+        !self.stitch_client.is_empty()
+            || !self.stitch_client_deferred.is_empty()
+            || !self.stitch_server.is_empty()
     }
 
     fn link(&mut self, s: Ref, c: Ref) {
@@ -778,6 +882,11 @@ fn arrive(
     seq: u64,
     created: &mut Vec<Ref>,
 ) -> bool {
+    // Server Authority: the client already made this instance in a
+    // simulation callback (stitch.rs); the two become one.
+    if stitch_arrive(server, client, map, r, cp, seq) {
+        return true;
+    }
     // The client made its own PlayerGui as it joined (Roblox: the join's
     // Preloaded::loadFromBuffer runs Player::createPlayerGui on the local
     // player before ReplicatedFirst starts). The server's, when it arrives,
@@ -863,6 +972,131 @@ fn arrive(
         }
     }
     if big {
+        map.queue.push_front(Pending { seq, at: Instant::now(), kind: PendingKind::Attach { s: r, next: 0 } });
+    }
+    true
+}
+
+/// A stitch arrival (Server Authority, stitch.rs): the server's
+/// `r` has the key of an instance the client made in the same simulation
+/// frame. The client's instance becomes `r`'s copy: linked, given the
+/// server's properties (Refs mapped as on any arrival) and attributes,
+/// parented under `cp`, its children paired by key as they arrive (an
+/// Attach), and no longer "client made" for prediction. The client keeps
+/// its own object (Studio 0.749).
+fn stitch_arrive(server: &Document, client: &Runtime, map: &mut RepMap, r: Ref, cp: Ref, seq: u64) -> bool {
+    if map.stitch_server.is_empty() {
+        return false;
+    }
+    map.promote_deferred_stitches();
+    let Some(key) = map.stitch_server.remove(&r) else { return false };
+    let Some(&(c, _)) = map.stitch_client.get(&key) else { return false };
+    let Some(inst) = server.dom.get_by_ref(r) else { return false };
+    let ok = client.world_mut().is_some_and(|w| {
+        w.d().dom.get_by_ref(c).is_some_and(|ci| ci.class == inst.class) && !map.c2s.contains_key(&c)
+    });
+    if !ok {
+        return false;
+    }
+    map.stitch_client.remove(&key);
+    map.link(r, c);
+    let attrs_key = ustr("Attributes");
+    let tags_key = ustr("Tags");
+    let props: Vec<(rbx_dom_weak::Ustr, Variant)> = inst
+        .properties
+        .iter()
+        .filter(|(k, _)| **k != attrs_key && **k != tags_key)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    // 1. Reset any client-only non-default properties absent on the server.
+    let stale_props: Vec<rbx_dom_weak::Ustr> = client
+        .world_mut()
+        .and_then(|w| {
+            let ci = w.d().dom.get_by_ref(c)?;
+            Some(
+                ci.properties
+                    .keys()
+                    .copied()
+                    .filter(|k| *k != attrs_key && *k != tags_key && !inst.properties.contains_key(k))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for k in stale_props {
+        client.reset_prop_default(c, k.as_str());
+    }
+    // 2. Apply server properties that differ on the client.
+    let name = inst.name.clone();
+    for (k, v) in props {
+        let same = client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).and_then(|i| i.properties.get(&k)) == Some(&v));
+        if same {
+            continue;
+        }
+        let v = remap_value(server, c, k.as_str(), v, map);
+        client.apply_prop(c, k.as_str(), v);
+    }
+    if client.world_mut().is_some_and(|w| w.d().dom.get_by_ref(c).is_some_and(|i| i.name != name)) {
+        client.apply_name(c, &name);
+    }
+    // 3. Reconcile Attributes: apply server attributes and clear any client-only
+    //    speculative attributes absent on the server.
+    let stale_attrs: Vec<String> = client
+        .world_mut()
+        .and_then(|w| {
+            let Variant::Attributes(ca) = w.d().dom.get_by_ref(c)?.properties.get(&attrs_key)? else {
+                return None;
+            };
+            let sa = match inst.properties.get(&attrs_key) {
+                Some(Variant::Attributes(a)) => Some(a),
+                _ => None,
+            };
+            Some(
+                ca.iter()
+                    .filter(|(k, _)| sa.is_none_or(|a| a.get(k.as_str()).is_none()))
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    for k in stale_attrs {
+        client.apply_attr(c, &k, None);
+    }
+    if let Some(Variant::Attributes(a)) = inst.properties.get(&attrs_key) {
+        for (k, v) in a.iter() {
+            client.apply_attr(c, k, Some(v.clone()));
+        }
+    }
+    // 4. Reconcile CollectionService Tags.
+    let client_tags: Vec<String> = client
+        .world_mut()
+        .and_then(|w| match w.d().dom.get_by_ref(c)?.properties.get(&tags_key) {
+            Some(Variant::Tags(t)) => Some(t.iter().map(str::to_string).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let server_tags: Vec<String> = match inst.properties.get(&tags_key) {
+        Some(Variant::Tags(t)) => t.iter().map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    for t in &client_tags {
+        if !server_tags.contains(t) {
+            client.apply_tag(c, t, false);
+        }
+    }
+    for t in &server_tags {
+        if !client_tags.contains(t) {
+            client.apply_tag(c, t, true);
+        }
+    }
+    let parent = client.world_mut().and_then(|w| w.d().dom.get_by_ref(c).map(|i| i.parent()));
+    if parent != Some(cp) {
+        client.apply_parent_replicated(c, cp);
+    }
+    if let Some(mut w) = client.world_mut() {
+        w.stitch.confirm_stitched(c);
+        w.predicted.client_made.remove(&c);
+    }
+    if !inst.children().is_empty() {
         map.queue.push_front(Pending { seq, at: Instant::now(), kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true

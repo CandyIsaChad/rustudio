@@ -298,6 +298,7 @@ pub const VIEW: &[M] = &[
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
+    I("Movement Gizmos", "", "fly_pad"),
     S,
     I("Show View Selector", "", "view_selector"),
     I("Show Wind Direction", "", "wind_direction"),

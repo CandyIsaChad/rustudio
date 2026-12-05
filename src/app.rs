@@ -123,6 +123,7 @@ pub struct HudStats {
     pub property_rows: usize,
     pub output_lines: usize,
     pub viewport_drawn: bool,
+    pub viewport_layer: Option<egui::LayerId>,
     pub toolbar_buttons: usize,
     pub status_drawn: bool,
 }
@@ -302,6 +303,8 @@ pub struct Editor {
     pub chars: crate::char_builder::CharBuilder,
     /// Places stored on Roblox: File > Open from Roblox, Save to Roblox.
     pub cloud: crate::cloud_ui::CloudUi,
+    /// Per-place editor camera persistence (src/camera_store.rs).
+    pub(crate) camera_state: crate::camera_store::CameraStateTracker,
     pub(crate) account_destination: Option<crate::account_ui::Picker>,
     /// Explorer > Save / Export > Save to Roblox… dialog (Model / Animation).
     pub save_to_roblox: Option<crate::save_to_roblox::SaveToRobloxDialog>,
@@ -387,6 +390,9 @@ pub struct Editor {
     pub dialogs: crate::file_dialog::Dialogs,
     #[cfg(not(target_arch = "wasm32"))]
     export_jobs: crate::export_progress::ExportJobs,
+    /// Background raw asset export (Sound/Image/Mesh/Animation) completion channel.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_asset_export: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Studio's chrome: ribbon tab, run type, panel toggles, popups (src/studio_ui.rs).
     pub ui: crate::studio_ui::UiState,
     /// View > Screenshot waiting for the frame.
@@ -412,11 +418,14 @@ pub struct Editor {
     model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
     model_imports_rx: std::sync::mpsc::Receiver<PendingModelImport>,
     pending_model_imports: usize,
+    #[cfg(target_arch = "wasm32")]
+    pending_web_drop_target: Option<crate::toolbox::insert::Target>,
 }
 
 struct PendingModelImport {
     path: PathBuf,
     parent: Ref,
+    drop_target: Option<crate::toolbox::insert::Target>,
     doc_id: u64,
     result: Result<rbx_dom_weak::WeakDom, String>,
 }
@@ -660,10 +669,20 @@ impl RustudioApp {
             if let Ok(dh) = cc.display_handle() {
                 if let RawDisplayHandle::Wayland(w) = dh.as_raw() {
                     // SAFETY: winit's root display stays alive for the lifetime of the process.
-                    unsafe { crate::os_clipboard::init_wayland_display(w.display.as_ptr()) };
+                    unsafe {
+                        crate::os_clipboard::init_wayland_display(w.display.as_ptr());
+                        // Fallback in case RustudioApp was constructed outside NativeLoop.
+                        crate::wayland_dnd::init_wayland_display(w.display.as_ptr());
+                    }
+                    crate::wayland_dnd::set_egui_ctx(cc.egui_ctx.clone());
                 }
             }
-            cc.window_handle().ok().map(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)))
+            if let Ok(wh) = cc.window_handle() {
+                crate::wayland_dnd::init_native_window(wh.as_raw());
+                Some(matches!(wh.as_raw(), RawWindowHandle::Wayland(_)))
+            } else {
+                None
+            }
         };
         #[cfg(target_arch = "wasm32")]
         let wayland = None;
@@ -684,6 +703,8 @@ impl RustudioApp {
 
     #[cfg(target_arch = "wasm32")]
     pub fn new_web(cc: &eframe::CreationContext<'_>, demo: bool) -> Self {
+        crate::wayland_dnd::init_web_canvas();
+        rustudio_core::rustudio_settings::set_touch_device(crate::android_bridge::is_touch_browser());
         if crate::android_bridge::detect_mobile_browser() {
             rustudio_core::rustudio_settings::set_mobile_ui(true);
         }
@@ -747,6 +768,8 @@ impl RustudioApp {
             dialogs: crate::file_dialog::Dialogs::new(egui_ctx.clone()),
             #[cfg(not(target_arch = "wasm32"))]
             export_jobs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_asset_export: None,
             tool: initial_tool,
             lock_return_tool: None,
             lock_return_dragger: None,
@@ -782,6 +805,7 @@ impl RustudioApp {
             panel_cache: Default::default(),
             chars: Default::default(),
             cloud: crate::cloud_ui::CloudUi::new(),
+            camera_state: Default::default(),
             account_destination: None,
             save_to_roblox: None,
             open_script: Vec::new(),
@@ -842,6 +866,8 @@ impl RustudioApp {
             model_imports_tx,
             model_imports_rx,
             pending_model_imports: 0,
+            #[cfg(target_arch = "wasm32")]
+            pending_web_drop_target: None,
         };
         ed.init_native_plugin_suite();
         ed.info(format!(
@@ -1191,7 +1217,59 @@ impl Editor {
 // ------------------------------------------------------------------ actions
 
 impl Editor {
+    pub(crate) fn camera_place_key(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let project_file = self.project.as_ref().map(|p| p.file.as_path());
+        #[cfg(target_arch = "wasm32")]
+        let project_file: Option<&std::path::Path> = None;
+        crate::camera_store::place_key(&self.game.doc, project_file)
+    }
+
+    pub(crate) fn flush_camera_state(&mut self) {
+        if self.game.play.is_some() || self.place_loading() {
+            return;
+        }
+        let active = crate::camera_store::enabled(&self.harness);
+        let key = self.camera_place_key();
+        self.camera_state.flush(active, key, &self.game.cam, false);
+    }
+
+    pub(crate) fn save_camera_state_now(&mut self) {
+        if self.game.play.is_some() {
+            return;
+        }
+        let active = crate::camera_store::enabled(&self.harness);
+        let key = self.camera_place_key();
+        self.camera_state.flush(active, key, &self.game.cam, true);
+    }
+
+    pub(crate) fn tick_camera_state(&mut self) {
+        if self.game.play.is_some()
+            || self.place_loading()
+            || self.game.cam.view_transition.is_some()
+        {
+            return;
+        }
+        let active = crate::camera_store::enabled(&self.harness);
+        let key = self.camera_place_key();
+        self.camera_state.tick(active, key, &self.game.cam);
+    }
+
+    fn restore_camera_for_doc(&mut self) {
+        let key = self.camera_place_key();
+        let restored = crate::camera_store::enabled(&self.harness)
+            && key
+                .as_deref()
+                .and_then(crate::camera_store::load)
+                .is_some_and(|saved| saved.apply(&mut self.game));
+        if !restored && !self.game.use_saved_camera() {
+            self.frame_all();
+        }
+        self.camera_state.anchor(key, &self.game.cam);
+    }
+
     pub fn set_document(&mut self, doc: Document) {
+        self.flush_camera_state();
         self.confirm_saving = None;
         self.reset_cloud_save_dialogs();
         self.game_settings.reset_for_new_place();
@@ -1219,9 +1297,7 @@ impl Editor {
         self.bytecode_panel.clear();
         self.explorer = ExplorerState::default();
         self.explorer.expand_defaults(&self.game.doc);
-        if !self.game.use_saved_camera() {
-            self.frame_all();
-        }
+        self.restore_camera_for_doc();
         // Plugins run in the place that's open: the
         // old place's go, the new place gets them all.
         self.plugin_store.on_place_opened();
@@ -1318,6 +1394,9 @@ impl Editor {
                 self.set_document(doc);
                 crate::project_config::set_active(Some(st.config.clone()));
                 self.project = Some(st);
+                if self.game.doc.path.is_none() {
+                    self.restore_camera_for_doc();
+                }
                 self.info(format!(
                     "Opened project \"{}\" from {} ({n} instances, {synced} from files{place})",
                     self.project.as_ref().map(|p| p.name.as_str()).unwrap_or(""),
@@ -1439,10 +1518,13 @@ impl Editor {
                 match purpose {
                     Purpose::OpenPlace => self.open_bytes(&name, &bytes),
                     Purpose::InsertModel => {
+                        let drop_target = self.pending_web_drop_target.take();
                         let parent = self.paste_target(false);
-                        let refs = self.game.doc.paste(&bytes, parent, "Insert from file");
-                        self.info(format!("Inserted {} object(s) from {name}", refs.len()));
-                        self.select(refs);
+                        let target = self.import_target_kind(parent);
+                        match rustudio_core::asset_import::import_local_bytes(&name, &bytes, None, target) {
+                            Ok(dom) => self.paste_imported_dom(dom, parent, drop_target, &name),
+                            Err(e) => self.error(format!("Failed to insert {name}: {e}")),
+                        }
                     }
                     Purpose::GameSettingsIcon => {
                         self.game_settings_picked_image_bytes(true, name, bytes);
@@ -1457,6 +1539,23 @@ impl Editor {
                 }
             }
             return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rx) = self.pending_asset_export.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(msg)) => {
+                    self.pending_asset_export = None;
+                    self.info(msg);
+                }
+                Ok(Err(err)) => {
+                    self.pending_asset_export = None;
+                    self.error(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.pending_asset_export = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
         }
         if let Some((purpose, paths)) = self.dialogs.poll_multi() {
             if !paths.is_empty() && purpose == Purpose::AssetManagerImport {
@@ -1500,6 +1599,39 @@ impl Editor {
                 else { self.start_export(selection, path, crate::export_progress::Format::Gltf); }
                 #[cfg(target_arch = "wasm32")]
                 { let _ = (selection, document, path); self.warn("glTF export is only available on native builds"); }
+            }
+            Purpose::ExportAssetFile { uri, unwrap_decal } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let doc_dir = self.game.doc.path.as_deref().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = self.dialogs.ctx.clone();
+                    self.pending_asset_export = Some(rx);
+                    self.info(format!("Exporting asset to '{}'…", path.display()));
+                    let _ = std::thread::Builder::new()
+                        .name("asset-export".into())
+                        .spawn(move || {
+                            let res = rustudio_core::asset_import::resolve_exportable_asset_bytes(
+                                &uri,
+                                doc_dir.as_deref(),
+                                unwrap_decal,
+                                true,
+                            )
+                            .and_then(|bytes| {
+                                std::fs::write(&path, &bytes)
+                                    .map_err(|e| format!("Could not write '{}': {e}", path.display()))?;
+                                Ok(format!("Exported '{}' ({} bytes)", path.display(), bytes.len()))
+                            });
+                            let _ = tx.send(res);
+                            if let Some(c) = ctx {
+                                c.request_repaint();
+                            }
+                        });
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (uri, unwrap_decal, path);
+                }
             }
             Purpose::SaveLocalPlugin(sel) => {
                 self.game.doc.selection = sel;
@@ -1611,6 +1743,7 @@ impl Editor {
                 DocKind::Model => "model.rbxm".to_string(),
             };
             let xml = filename.ends_with(".rbxlx") || filename.ends_with(".rbxmx");
+            self.game.sync_camera_to_doc();
             match self.with_restored_anim_pose(|ed| ed.game.doc.encode_all(xml)) {
                 Ok(bytes) => {
                     crate::file_dialog::download_bytes(&filename, &bytes);
@@ -1639,34 +1772,134 @@ impl Editor {
     }
 
     pub fn save_to(&mut self, p: PathBuf) {
+        self.game.sync_camera_to_doc();
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
-            Ok(()) => self.system(format!("Saved to '{}'", p.display())),
+            Ok(()) => {
+                self.save_camera_state_now();
+                self.system(format!("Saved to '{}'", p.display()));
+            }
             Err(e) => self.error(format!("Save failed: {e}")),
+        }
+    }
+
+    pub(crate) fn import_target_kind(&self, parent: Ref) -> rustudio_core::asset_import::TargetKind {
+        use rustudio_core::asset_import::TargetKind;
+        let Some(cls) = self.game.doc.class_of(parent) else {
+            return TargetKind::Workspace;
+        };
+        if rustudio_core::doc::is_a(cls.as_str(), "BasePart") {
+            TargetKind::BasePart
+        } else if rustudio_core::doc::is_a(cls.as_str(), "GuiObject")
+            || rustudio_core::doc::is_a(cls.as_str(), "LayerCollector")
+        {
+            TargetKind::GuiObject
+        } else {
+            TargetKind::Workspace
         }
     }
 
     pub fn insert_from_file(&mut self) {
         use crate::file_dialog::{Kind, Purpose};
-        let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]);
+        let d = rfd::AsyncFileDialog::new()
+            .add_filter("All Supported Assets", rustudio_core::asset_import::ALL_IMPORT_EXTENSIONS)
+            .add_filter("Roblox Models", &["rbxm", "rbxmx"])
+            .add_filter("3D Models & Meshes", rustudio_core::asset_import::MESH_3D_EXTENSIONS)
+            .add_filter("Images", rustudio_core::asset_import::IMAGE_EXTENSIONS)
+            .add_filter("Audio", rustudio_core::asset_import::AUDIO_EXTENSIONS);
+        self.dialogs.start(Purpose::InsertModel, d, Kind::PickFile);
+    }
+
+    pub fn import_3d_file(&mut self) {
+        use crate::file_dialog::{Kind, Purpose};
+        let d = rfd::AsyncFileDialog::new()
+            .set_title("Import 3D Model")
+            .add_filter("3D Models & Meshes", rustudio_core::asset_import::MESH_3D_EXTENSIONS);
         self.dialogs.start(Purpose::InsertModel, d, Kind::PickFile);
     }
 
     pub(crate) fn insert_model_file(&mut self, path: PathBuf) {
+        self.insert_model_file_at(path, None);
+    }
+
+    pub(crate) fn insert_model_file_at(&mut self, path: PathBuf, drop_pos: Option<egui::Pos2>) {
+        let drop_target = drop_pos.and_then(|pos| {
+            let rect = self.game.viewport_rect;
+            (rect.is_positive() && rect.contains(pos)).then(|| self.toolbox_drop_target(rect, pos))
+        });
         let parent = self.paste_target(false);
+        let target = if drop_target.is_some() {
+            rustudio_core::asset_import::TargetKind::Workspace
+        } else {
+            self.import_target_kind(parent)
+        };
         let doc_id = self.game.doc.id;
         let tx = self.model_imports_tx.clone();
         self.info(format!("Importing {}…", path.display()));
         match std::thread::Builder::new()
             .name("model-import".into())
             .spawn(move || {
-                let result = std::fs::read(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| rustudio_core::doc::Document::decode(&bytes));
-                let _ = tx.send(PendingModelImport { path, parent, doc_id, result });
+                let result = rustudio_core::asset_import::import_local_file(&path, target);
+                let _ = tx.send(PendingModelImport { path, parent, drop_target, doc_id, result });
             })
         {
             Ok(_) => self.pending_model_imports += 1,
             Err(e) => self.error(format!("Could not start model import: {e}")),
+        }
+    }
+
+    fn paste_imported_dom(
+        &mut self,
+        mut dom: rbx_dom_weak::WeakDom,
+        default_parent: Ref,
+        drop_target: Option<crate::toolbox::insert::Target>,
+        display_name: &str,
+    ) {
+        let roots = dom.root().children().to_vec();
+        let mut parent = default_parent;
+        if let Some(crate::toolbox::insert::Target::Drop { at, ray_origin, ray_dir, part, face }) = drop_target {
+            let single_decal = matches!(
+                roots.as_slice(),
+                [r] if dom.get_by_ref(*r).is_some_and(|i| matches!(i.class.as_str(), "Decal" | "Texture"))
+            );
+            if single_decal {
+                if let Some(p) = part.filter(|&p| self.game.doc.exists(p)) {
+                    parent = p;
+                    if let Some(f) = face {
+                        if let Some(i) = dom.get_by_ref_mut(roots[0]) {
+                            i.properties.insert(
+                                "Face".into(),
+                                rbx_dom_weak::types::Variant::Enum(rbx_dom_weak::types::Enum::from_u32(f)),
+                            );
+                        }
+                    }
+                } else if let Some(ws) = self.game.doc.workspace() {
+                    parent = ws;
+                }
+            } else if let Some((lo, hi)) = crate::toolbox::insert::aabb(&dom, &roots) {
+                if let Some(ws) = self.game.doc.workspace() {
+                    parent = ws;
+                }
+                let to = match at {
+                    Some(p) => {
+                        if self.game.snap_move {
+                            crate::toolbox::insert::snap(p, self.game.move_inc)
+                        } else {
+                            p
+                        }
+                    }
+                    None => ray_origin + ray_dir * 64.0,
+                };
+                let boxes = self.world_boxes();
+                let d = crate::toolbox::insert::move_to(lo, hi, to, &boxes);
+                crate::toolbox::insert::translate(&mut dom, &roots, d);
+            }
+        }
+        let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
+        if refs.is_empty() {
+            self.warn(format!("{display_name}: file contained no objects"));
+        } else {
+            self.info(format!("Inserted {} object(s) from {display_name}", refs.len()));
+            self.select(refs);
         }
     }
 
@@ -1678,17 +1911,8 @@ impl Editor {
             }
             match done.result {
                 Ok(dom) => {
-                    let refs = self.game.doc.try_paste_dom(dom, done.parent, "Insert from file");
-                    if refs.is_empty() {
-                        self.warn(format!("{}: model file contained no objects", done.path.display()));
-                    } else {
-                        self.info(format!(
-                            "Inserted {} object(s) from {}",
-                            refs.len(),
-                            done.path.display()
-                        ));
-                        self.select(refs);
-                    }
+                    let label = done.path.display().to_string();
+                    self.paste_imported_dom(dom, done.parent, done.drop_target, &label);
                 }
                 Err(e) => self.error(format!("Failed to insert {}: {e}", done.path.display())),
             }
@@ -1708,9 +1932,31 @@ impl Editor {
             self.warn("Select something to save as a model");
             return;
         }
-        use crate::file_dialog::{Kind, Purpose};
-        let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
-        self.dialogs.start(Purpose::SaveSelection { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let sel = self.game.doc.top_level(&self.game.doc.selection);
+            let stem = sel
+                .first()
+                .and_then(|&r| self.game.doc.dom.get_by_ref(r))
+                .map(|i| i.name.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("model");
+            let filename = format!("{stem}.rbxm");
+            match self.game.doc.encode(&sel, false) {
+                Ok(bytes) => {
+                    crate::file_dialog::download_bytes(&filename, &bytes);
+                    self.system(format!("Saved {filename} ({} bytes)", bytes.len()));
+                }
+                Err(e) => self.error(format!("Save failed: {e}")),
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::file_dialog::{Kind, Purpose};
+            let d = rfd::AsyncFileDialog::new().add_filter("Roblox model", &["rbxm", "rbxmx"]).set_file_name("model.rbxm");
+            self.dialogs.start(Purpose::SaveSelection { selection: self.game.doc.selection.clone(), document: self.game.doc.id }, d, Kind::SaveFile);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1795,6 +2041,58 @@ impl Editor {
                 self.info(format!("Exported {filename} ({} bytes)", bytes.len()));
             }
             Err(err) => self.warn(format!("glTF export failed: {err}")),
+        }
+    }
+
+    pub fn export_asset_file(&mut self, r: Ref) {
+        let Some(asset) = rustudio_core::asset_import::exportable_asset_of(&self.game.doc, r) else {
+            self.warn("Selected instance has no exportable asset");
+            return;
+        };
+        let doc_dir = self.game.doc.path.as_deref().and_then(std::path::Path::parent);
+        #[cfg(target_arch = "wasm32")]
+        {
+            match rustudio_core::asset_import::resolve_exportable_asset_bytes(
+                &asset.uri,
+                doc_dir,
+                asset.unwrap_decal,
+                false,
+            ) {
+                Ok(bytes) => {
+                    let ext = rustudio_core::asset_import::detect_asset_extension(&bytes)
+                        .unwrap_or(asset.default_ext);
+                    let filename = format!("{}.{ext}", asset.stem);
+                    crate::file_dialog::download_bytes(&filename, &bytes);
+                    self.info(format!("Exported {filename} ({} bytes)", bytes.len()));
+                }
+                Err(e) => self.warn(format!("Export failed: {e}")),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::file_dialog::{Kind, Purpose};
+            let detected_ext = rustudio_core::asset_import::resolve_exportable_asset_bytes(
+                &asset.uri,
+                doc_dir,
+                asset.unwrap_decal,
+                false,
+            )
+            .ok()
+            .and_then(|b| rustudio_core::asset_import::detect_asset_extension(&b))
+            .unwrap_or(asset.default_ext);
+            let default_name = format!("{}.{detected_ext}", asset.stem);
+            let d = rfd::AsyncFileDialog::new()
+                .set_title(asset.menu_label.trim_end_matches('…'))
+                .add_filter(detected_ext.to_ascii_uppercase(), &[detected_ext])
+                .set_file_name(&default_name);
+            self.dialogs.start(
+                Purpose::ExportAssetFile {
+                    uri: asset.uri,
+                    unwrap_decal: asset.unwrap_decal,
+                },
+                d,
+                Kind::SaveFile,
+            );
         }
     }
 
@@ -1896,7 +2194,7 @@ impl Editor {
     /// Paste goes next to the selection (or into it with `into`), else Workspace.
     /// If the selected instance is a top-level Service (parent is DataModel root,
     /// e.g. StarterGui), paste into that service rather than directly under DataModel.
-    fn paste_target(&self, into: bool) -> Ref {
+    pub(crate) fn paste_target(&self, into: bool) -> Ref {
         paste_target_for(&self.game.doc, into)
     }
 
@@ -2670,6 +2968,7 @@ impl Editor {
             PendingAction::Quit => {
                 // Cleanly close any live Team Create session (sends QUIC
                 // CONNECTION_CLOSE and flushes pending DraftStore files) before exit.
+                self.flush_camera_state();
                 self.disconnect_live_session();
                 crate::studio_settings::flush();
                 rustudio_core::rustudio_settings::flush();
@@ -2683,6 +2982,7 @@ impl Editor {
     /// session, the file or project folder, or a Roblox place's local copy)
     /// and exits this one.
     fn restart(&mut self) {
+        self.flush_camera_state();
         let mut args: Vec<String> = Vec::new();
         if let Some((universe, place)) = self.live_team_create_ids() {
             args = vec!["--team-create".into(), universe.to_string(), place.to_string()];
@@ -3417,6 +3717,7 @@ impl RustudioApp {
 
 impl eframe::App for RustudioApp {
     fn on_exit(&mut self) {
+        self.ed.flush_camera_state();
         crate::studio_settings::flush();
         rustudio_core::rustudio_settings::flush();
         rustudio_render::pipeline_cache::save(true);
@@ -3526,6 +3827,22 @@ impl eframe::App for RustudioApp {
                 }
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
+            // `UIWindow.safeAreaInsets`, which shrinks `ctx.content_rect()`.
+            // Our Mobile HUD / Start Page / Play UI already apply safe-area
+            // insets explicitly via `android_bridge::safe_insets_dp()` on top
+            // of `ctx.content_rect()`, so leaving egui's insets set would
+            // double-inset every edge (~100pt instead of ~47pt). Clear egui's
+            // safe_area_insets so `content_rect() == viewport_rect()` and
+            // full-bleed panels + HUD bars align cleanly.
+            // Note: do NOT clamp `raw.max_texture_side` to 4096 on iOS — Metal
+            // supports 16384px wide font atlases (16384x512 = same 32 MiB as
+            // 4096x2048), whereas clamping to 4096 on 3x Retina causes glyph
+            // atlas repacks/resets that corrupt cached text UVs.
+            raw.safe_area_insets = Some(egui::SafeAreaInsets::default());
+        }
         // A scripted run's window on Windows sits on the real desktop: the
         // person's (or an idle session's) mouse pointer over it would hover
         // and click like the script (a ribbon tooltip in a screenshot). Linux
@@ -3554,6 +3871,7 @@ impl eframe::App for RustudioApp {
         // when no text widget wants keyboard input so editor Paste / Paste Into
         // shortcuts still fire.
         self.ed.pending_paste_into = false;
+        crate::wayland_dnd::drain_into_raw_input(ctx, raw);
         if let Some(shift) = crate::os_clipboard::take_pending_paste_key() {
             if !ctx.egui_wants_keyboard_input()
                 && !self.ed.gui_gizmo.is_editing_text()
@@ -3600,7 +3918,17 @@ impl eframe::App for RustudioApp {
             rustudio_core::load_trace::mark("first ui pass");
             self.egui_ctx = Some(ui.ctx().clone());
         }
+        let atlas_before = ui
+            .ctx()
+            .fonts(|f| (f.font_image_size(), f.font_atlas_generation()));
         self.frame(ui);
+        if ui
+            .ctx()
+            .fonts(|f| (f.font_image_size(), f.font_atlas_generation()))
+            != atlas_before
+        {
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -3744,8 +4072,89 @@ impl RustudioApp {
         }
         // Files opened from iOS Files / AirDrop / Share Sheet.
         #[cfg(target_os = "ios")]
-        while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
-            ed.request(PendingAction::Open(Some(p)));
+        {
+            while let Some(p) = rustudio_core::ios_ffi::take_pending_open_url() {
+                ed.request(PendingAction::Open(Some(p)));
+            }
+            // Periodic iOS Jetsam footprint tracking (logs whenever footprint shifts >= 32 MiB or every 15s on first samples).
+            static LAST_MEM_LOG: std::sync::Mutex<Option<(std::time::Instant, u64)>> = std::sync::Mutex::new(None);
+            if let Ok(mut slot) = LAST_MEM_LOG.lock() {
+                let due = slot.is_none_or(|(t, _)| t.elapsed() >= std::time::Duration::from_secs(10));
+                if due {
+                    if let Some((used, avail)) = rustudio_core::platform::memory_stats_mb() {
+                        let prev = slot.map(|(_, u)| u).unwrap_or(u64::MAX);
+                        if prev == u64::MAX || used.abs_diff(prev) >= 32 {
+                            let (h_used, h_alloc, metal) =
+                                rustudio_core::platform::memory_breakdown_mb().unwrap_or((0, 0, 0));
+                            log::info!(
+                                target: "rustudio::mem",
+                                "[mem] heartbeat: footprint={used} MiB, avail={avail} MiB, heap={h_used}/{h_alloc} MiB, metal={metal} MiB, playing={} | {}",
+                                ed.game.is_playing(),
+                                ed.game.memory_detail(),
+                            );
+                            *slot = Some((std::time::Instant::now(), used));
+                        } else {
+                            *slot = Some((std::time::Instant::now(), prev));
+                        }
+                    }
+                }
+            }
+            // React to UIApplicationDidReceiveMemoryWarningNotification OR
+            // proactively trim when Jetsam headroom dips below 260 MiB. When
+            // headroom is still healthy (>= 450 MiB), throttle OS warning trims
+            // to once per 30s so repeated iOS warnings don't cause 70ms hitches
+            // every 5 seconds during steady-state gameplay.
+            static LAST_TRIM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let avail_mb = rustudio_core::platform::memory_stats_mb().map(|(_, avail)| avail);
+            let os_warning = rustudio_core::platform::low_memory();
+            let low_headroom = !os_warning && avail_mb.is_some_and(|avail| avail < 260);
+            if os_warning || low_headroom {
+                let tight = avail_mb.is_none_or(|avail| avail < 450);
+                let cooldown = if os_warning && tight {
+                    std::time::Duration::from_secs(2)
+                } else if low_headroom {
+                    std::time::Duration::from_secs(12)
+                } else {
+                    std::time::Duration::from_secs(30)
+                };
+                let should_trim = LAST_TRIM.lock().ok().is_some_and(|mut slot| {
+                    let due = slot.is_none_or(|t| t.elapsed() >= cooldown);
+                    if due {
+                        *slot = Some(std::time::Instant::now());
+                    }
+                    due
+                });
+                if should_trim {
+                    let label = if os_warning {
+                        "iOS memory warning"
+                    } else {
+                        "iOS low-headroom trim"
+                    };
+                    rustudio_core::platform::log_memory(&format!(
+                        "{label} (before trim) | {}",
+                        ed.game.memory_detail()
+                    ));
+                    ed.game.trim_play_memory();
+                    ed.game.assets.trim_memory();
+                    ed.game.textures.evict_all_loose();
+                    rustudio_core::assets::clear_mesh_triangles_cache();
+                    rustudio_core::mesh_bvh::clear_cache();
+                    rustudio_physics::physics::clear_caches();
+                    rustudio_engine::gui::clear_measured_cache();
+                    rustudio_engine::runtime::domains::media::clear_pcm_cache();
+                    if let Some(rs) = ed.game.render_state.as_ref() {
+                        let _ = rs.device.poll(egui_wgpu::wgpu::PollType::Poll);
+                    }
+                    if os_warning {
+                        rustudio_render::gpu_health::mark_oom(
+                            "iOS memory warning",
+                            "UIApplicationDidReceiveMemoryWarningNotification",
+                        );
+                    }
+                    rustudio_core::heap::trim();
+                    rustudio_core::platform::log_memory(&format!("{label} (after trim)"));
+                }
+            }
         }
         ed.poll_file_dialogs();
         ed.poll_model_imports();
@@ -3763,7 +4172,12 @@ impl RustudioApp {
         #[cfg(target_arch = "wasm32")]
         {
             if let Some(file) = ctx.input(|i| i.raw.dropped_files.first().cloned()) {
-                ed.dialogs.start_dropped(file);
+                let pos = crate::wayland_dnd::drop_cursor_pos(&ctx);
+                ed.pending_web_drop_target = pos.and_then(|p| {
+                    let rect = ed.game.viewport_rect;
+                    (rect.is_positive() && rect.contains(p)).then(|| ed.toolbox_drop_target(rect, p))
+                });
+                ed.dialogs.start_dropped(file, ed.start.visible);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -3776,6 +4190,7 @@ impl RustudioApp {
                     .filter(|p| !p.as_os_str().is_empty())
                     .collect()
             });
+            let drop_pos = (!dropped.is_empty()).then(|| crate::wayland_dnd::drop_cursor_pos(&ctx)).flatten();
             for path in dropped {
                 match path
                     .extension()
@@ -3783,8 +4198,10 @@ impl RustudioApp {
                     .map(|e| e.to_ascii_lowercase())
                     .as_deref()
                 {
-                    Some("rbxm" | "rbxmx") if !ed.start.visible => ed.insert_model_file(path),
                     Some("rbxl" | "rbxlx") => ed.request(PendingAction::Open(Some(path))),
+                    Some(ext) if !ed.start.visible && rustudio_core::asset_import::is_supported_import_ext(ext) => {
+                        ed.insert_model_file_at(path, drop_pos);
+                    }
                     _ => {}
                 }
             }
@@ -4011,15 +4428,48 @@ impl RustudioApp {
 
         {
             let _p = rustudio_core::bench::scope("editor_chrome");
+            let touch_dev = rustudio_core::rustudio_settings::touch_device();
+            let screen = ctx.content_rect();
+            let portrait = screen.height() > screen.width();
+            let zoom = ctx.zoom_factor().max(0.5);
+            let insets = if touch_dev {
+                crate::android_bridge::safe_insets_dp(ctx.pixels_per_point()).map(|v| v / zoom)
+            } else {
+                [0.0; 4]
+            };
+            let to_i8 = |v: f32| v.round().clamp(0.0, 120.0) as i8;
+            // On touch / no-mouse devices (e.g. phones in Desktop UI), clear top
+            // cutouts/status bar and add a small vertical drop in portrait so the
+            // menu bar stays out of the rounded corners and clock/battery overlay.
+            let top_pad = if touch_dev {
+                if portrait {
+                    if insets[1] > 0.0 { insets[1] + 6.0 } else { 14.0 }
+                } else {
+                    insets[1]
+                }
+            } else {
+                0.0
+            };
+            let side_l = if touch_dev { insets[0] } else { 0.0 };
+            let side_r = if touch_dev { insets[2] } else { 0.0 };
+            let bot_pad = if touch_dev { insets[3] } else { 0.0 };
+            let bot_corner = if touch_dev && portrait { 10.0 } else { 0.0 };
+
+            let mut menu_touch_hits = Vec::new();
             egui::Panel::top("menu")
                 .frame(
                     egui::Frame::new()
                         .fill(theme::menu_bar())
-                        .inner_margin(egui::Margin::symmetric(6, 2)),
+                        .inner_margin(egui::Margin {
+                            left: to_i8(6.0 + side_l),
+                            right: to_i8(6.0 + side_r),
+                            top: to_i8(2.0 + top_pad),
+                            bottom: 2,
+                        }),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("menu_bar");
-                    ed.studio_menu_bar(ui);
+                    menu_touch_hits = ed.studio_menu_bar(ui);
                 });
             if ed.start.visible {
                 ctx.request_repaint();
@@ -4028,17 +4478,68 @@ impl RustudioApp {
                 .frame(
                     egui::Frame::new()
                         .fill(theme::panel())
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                        .inner_margin(egui::Margin {
+                            left: to_i8(8.0 + side_l),
+                            right: to_i8(8.0 + side_r),
+                            top: 4,
+                            bottom: 4,
+                        }),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
+            // On touch devices, keep the menu bar visually slim while invisibly
+            // extending each menu button's hitbox 10px downward (and to the top
+            // edge) so File/Edit/View/... are easy to tap without bloating chrome.
+            if touch_dev && !menu_touch_hits.is_empty() {
+                let mut bounds = egui::Rect::NOTHING;
+                for &(rect, _, _) in &menu_touch_hits {
+                    let hit_rect = egui::Rect::from_min_max(
+                        egui::pos2(rect.min.x - 1.5, (rect.min.y - 4.0).max(0.0)),
+                        egui::pos2(rect.max.x + 1.5, rect.max.y + 10.0),
+                    );
+                    bounds = bounds.union(hit_rect);
+                }
+                if bounds.is_positive() {
+                    egui::Area::new(egui::Id::new("menu_bar_touch_hits"))
+                        .order(egui::Order::Background)
+                        .fixed_pos(bounds.min)
+                        .constrain(false)
+                        .show(&ctx, |ui| {
+                            for &(rect, popup_id, was_open) in &menu_touch_hits {
+                                let hit_rect = egui::Rect::from_min_max(
+                                    egui::pos2(rect.min.x - 1.5, (rect.min.y - 4.0).max(0.0)),
+                                    egui::pos2(rect.max.x + 1.5, rect.max.y + 10.0),
+                                );
+                                ui.expand_to_include_rect(hit_rect);
+                                let hit = ui.interact(
+                                    hit_rect,
+                                    popup_id.with("touch_hit"),
+                                    egui::Sense::click(),
+                                );
+                                if hit.clicked() {
+                                    if was_open {
+                                        egui::Popup::close_id(&ctx, popup_id);
+                                    } else {
+                                        egui::Popup::open_id(&ctx, popup_id);
+                                    }
+                                    ctx.request_repaint();
+                                }
+                            }
+                        });
+                }
+            }
             egui::Panel::top("toolbar")
                 .frame(
                     egui::Frame::new()
                         .fill(theme::panel())
-                        .inner_margin(egui::Margin::symmetric(6, 4)),
+                        .inner_margin(egui::Margin {
+                            left: to_i8(6.0 + side_l),
+                            right: to_i8(6.0 + side_r),
+                            top: 4,
+                            bottom: 4,
+                        }),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("ribbon");
@@ -4048,7 +4549,12 @@ impl RustudioApp {
                 .frame(
                     egui::Frame::new()
                         .fill(theme::panel_dark())
-                        .inner_margin(egui::Margin::symmetric(8, 3)),
+                        .inner_margin(egui::Margin {
+                            left: to_i8(8.0 + side_l.max(bot_corner)),
+                            right: to_i8(8.0 + side_r.max(bot_corner)),
+                            top: 3,
+                            bottom: to_i8(3.0 + bot_pad),
+                        }),
                 )
                 .show(ui, |ui| ed.status_bar(ui));
             ed.native_plugins_bottom_bars(ui);
@@ -4249,6 +4755,7 @@ impl RustudioApp {
             }
         }
         let ed = &mut self.ed;
+        ed.draw_edit_fly_pad(&ctx);
         ed.number_sequence_editor_ui(&ctx);
         ed.color_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
@@ -4285,6 +4792,42 @@ impl RustudioApp {
         self.sync_web_unsaved_guard();
         let ctx = ctx.clone();
         let ed = &mut self.ed;
+        // Handle external OS soft-keyboard dismiss (e.g. iOS Safari Done ✓)
+        // for focused Roblox TextBoxes and Edit-mode inline GUI text edits,
+        // without interfering with egui TextEdits inside panels/drawers.
+        if (ed.game.gui.focus.is_some() || ed.gui_gizmo.inline_text.is_some())
+            && !ctx.egui_wants_keyboard_input()
+        {
+            if ed.game.gui.focus_age_secs(&ctx) <= 0.25 {
+                let _ = crate::android_bridge::take_input_blurred();
+            } else if crate::android_bridge::take_input_blurred() {
+                if ed.gui_gizmo.inline_text.is_some() {
+                    ed.finish_inline_text(true);
+                } else {
+                    ed.game.gui.blur_focus(&ctx);
+                }
+            }
+        }
+        // Publish unobscured Roblox TextBox / Edit-mode text rects for Web
+        // touch browsers so iOS/iPadOS Safari opens the virtual keyboard on
+        // first tap inside `touchend`.
+        let menu_open = ed.game.play.as_ref().is_some_and(|s| s.game.menu_open);
+        if ed.hud.viewport_drawn && ed.ui.show_gui && !menu_open {
+            let playing = ed.game.is_playing();
+            let inline_target = (!playing)
+                .then(|| ed.gui_gizmo.inline_text.as_ref().map(|e| e.r))
+                .flatten();
+            let (single, double) = ed.game.gui.web_text_hit_rects(
+                &ed.game.doc,
+                &ctx,
+                ed.hud.viewport_layer,
+                playing,
+                inline_target,
+            );
+            crate::android_bridge::sync_web_text_rects(&single, &double);
+        } else {
+            crate::android_bridge::sync_web_text_rects(&[], &[]);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         ed.export_jobs.modal(&ctx, rustudio_core::rustudio_settings::mobile_ui());
         crate::christmas::paint_overlay(&ctx);
@@ -4294,6 +4837,7 @@ impl RustudioApp {
         ed.mcp_tick(&ctx);
         ed.assistant_tick(&ctx);
         ed.edit_audio_tick();
+        ed.tick_camera_state();
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;

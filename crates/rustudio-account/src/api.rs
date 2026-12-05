@@ -261,7 +261,7 @@ pub fn agent() -> ureq::Agent {
             .max_idle_connections(24)
             .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
             .build();
-        ureq::Agent::from(config)
+        crate::http::agent_with_config(config)
     });
     AGENT.clone()
 }
@@ -352,7 +352,29 @@ impl Client {
         source: CookieSource,
     ) -> std::result::Result<Client, SignedOut> {
         let session = Session::validate(cookie).map_err(|e| SignedOut::Rejected(e.0))?;
-        let avatar = session.avatar_json().ok();
+        let cached_avatar = ProfileCache::load(&session.cookie()).and_then(|c| c.avatar);
+        let avatar = if let Some(av) = cached_avatar {
+            // Reuse the cached avatar immediately so startup sign-in doesn't
+            // block on a second round-trip to avatar.roblox.com; refresh it
+            // quietly in the background.
+            let bg = session.downloader();
+            std::thread::spawn(move || {
+                if let Ok(fresh) = bg.avatar_json() {
+                    let c = bg.cookie();
+                    if ProfileCache::load(&c).is_some() {
+                        let _ = ProfileCache {
+                            key: c.cache_key(),
+                            profile: bg.profile.clone(),
+                            avatar: Some(fresh),
+                        }
+                        .save();
+                    }
+                }
+            });
+            Some(av)
+        } else {
+            session.avatar_json().ok()
+        };
         let _ = ProfileCache {
             key: session.cookie().cache_key(),
             profile: session.profile.clone(),
@@ -383,10 +405,18 @@ impl Client {
     /// The signed-in person's avatar description (avatar.roblox.com/v1/avatar),
     /// from the cache when it belongs to this cookie.
     pub fn avatar_json(&self) -> Result<serde_json::Value> {
-        if let Some(v) = ProfileCache::load(&self.session.cookie()).and_then(|c| c.avatar) {
+        let c = self.session.cookie();
+        if let Some(v) = ProfileCache::load(&c).and_then(|c| c.avatar) {
             return Ok(v);
         }
-        self.session.avatar_json()
+        let v = self.session.avatar_json()?;
+        let _ = ProfileCache {
+            key: c.cache_key(),
+            profile: self.session.profile.clone(),
+            avatar: Some(v.clone()),
+        }
+        .save();
+        Ok(v)
     }
 
     /// The experiences the account owns, plus bookmarked ones.

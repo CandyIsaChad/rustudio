@@ -156,11 +156,20 @@ impl GpuCaps {
     /// (as Studio does through quality level 16), which also leaves out the
     /// 4x-only HBAO.
     pub fn sampled_msaa(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            // Mobile TBDR + 3x Retina displays stay crisp at 1x while avoiding
+            // 4x MSAA render-target memory & resolve bandwidth bottlenecks.
+            return false;
+        }
         #[cfg(target_arch = "wasm32")]
         if self.weak_reason().is_some() {
             return false;
         }
-        self.backend != wgpu::Backend::Gl
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.backend != wgpu::Backend::Gl
+        }
     }
 
     /// Compute shaders (skinning, HBAO, light grid builds).
@@ -172,10 +181,18 @@ impl GpuCaps {
     }
 
 
-    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB).
+    /// True for discrete GPUs with tight dedicated VRAM (<= 3 GiB), or iOS
+    /// where CPU + GPU share a strict ~3 GiB Jetsam process memory limit.
     pub fn is_low_vram(&self) -> bool {
-        self.device_type == wgpu::DeviceType::DiscreteGpu
-            && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
+        #[cfg(target_os = "ios")]
+        {
+            return true;
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            self.device_type == wgpu::DeviceType::DiscreteGpu
+                && self.vram_bytes.is_some_and(|b| b <= LOW_VRAM_BYTES)
+        }
     }
 
     /// Approximate GPU memory budget (bytes) reserved for part textures so
@@ -187,20 +204,30 @@ impl GpuCaps {
                 return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            return 160 * 1024 * 1024;
+        }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 32 * 1024 * 1024;
         }
+        #[cfg(not(target_os = "ios"))]
         texture_vram_budget_for(self.device_type, self.vram_bytes, self.weak_reason().is_some())
     }
 
     /// Starting maximum dimension for uploaded part textures before budget
     /// pressure steps it down further. Capable > 3 GiB GPUs upload full size.
     pub fn initial_texture_max_dim(&self) -> u32 {
+        #[cfg(target_os = "ios")]
+        {
+            return 512;
+        }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
             return 256;
         }
+        #[cfg(not(target_os = "ios"))]
         if self.is_low_vram() {
             512
         } else {
@@ -211,31 +238,38 @@ impl GpuCaps {
     /// Why this adapter runs in weak-GPU mode, if it does (before the
     /// RUSTUDIO_LOWEND override).
     pub fn weak_reason(&self) -> Option<String> {
-        #[cfg(target_arch = "wasm32")]
-        if rustudio_core::rustudio_settings::mobile_ui() {
-            return Some("mobile browser memory budget".into());
-        }
-        if self.device_type == wgpu::DeviceType::Cpu {
-            return Some("software adapter".into());
-        }
-        if self.backend == wgpu::Backend::Gl {
-            return Some("OpenGL backend".into());
-        }
-        if old_intel(self.vendor, &self.name) {
-            return Some("pre-Skylake Intel graphics".into());
-        }
-        if self.is_low_vram() {
-            return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
-        }
-        if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
-            || self.limits.max_texture_dimension_2d < 8192
+        #[cfg(target_os = "ios")]
         {
-            return Some(format!(
-                "downlevel limits ({} sampled textures per stage, {} px textures)",
-                self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
-            ));
+            return Some("iOS unified memory budget".into());
         }
-        None
+        #[cfg(not(target_os = "ios"))]
+        {
+            #[cfg(target_arch = "wasm32")]
+            if rustudio_core::rustudio_settings::mobile_ui() {
+                return Some("mobile browser memory budget".into());
+            }
+            if self.device_type == wgpu::DeviceType::Cpu {
+                return Some("software adapter".into());
+            }
+            if self.backend == wgpu::Backend::Gl {
+                return Some("OpenGL backend".into());
+            }
+            if old_intel(self.vendor, &self.name) {
+                return Some("pre-Skylake Intel graphics".into());
+            }
+            if self.is_low_vram() {
+                return Some(format!("low VRAM ({} MiB)", self.vram_bytes.unwrap_or(0) >> 20));
+            }
+            if self.limits.max_sampled_textures_per_shader_stage < FULL_SAMPLED_TEXTURES
+                || self.limits.max_texture_dimension_2d < 8192
+            {
+                return Some(format!(
+                    "downlevel limits ({} sampled textures per stage, {} px textures)",
+                    self.limits.max_sampled_textures_per_shader_stage, self.limits.max_texture_dimension_2d
+                ));
+            }
+            None
+        }
     }
 }
 
@@ -313,22 +347,35 @@ pub fn gui_vram_budget() -> usize {
             return if mb == 0 { usize::MAX } else { (mb as usize).saturating_mul(1024 * 1024) };
         }
     }
+    #[cfg(target_os = "ios")]
+    {
+        return 96 * 1024 * 1024;
+    }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::mobile_ui() {
         return 24 * 1024 * 1024;
     }
-    let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
-    let vram = (raw > 0).then_some(raw);
-    let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
-        wgpu::DeviceType::DiscreteGpu
-    } else {
-        wgpu::DeviceType::IntegratedGpu
-    };
-    gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
+    #[cfg(not(target_os = "ios"))]
+    {
+        let raw = GLOBAL_VRAM_BYTES.load(Ordering::Relaxed);
+        let vram = (raw > 0).then_some(raw);
+        let dtype = if GLOBAL_DISCRETE.load(Ordering::Relaxed) {
+            wgpu::DeviceType::DiscreteGpu
+        } else {
+            wgpu::DeviceType::IntegratedGpu
+        };
+        gui_vram_budget_for(dtype, vram, rustudio_core::rustudio_settings::weak_gpu())
+    }
 }
 
 /// Process-wide GPU memory budget (bytes) for `WorldGuiPass` mipmap copies.
 pub fn world_gui_mips_budget() -> usize {
+    #[cfg(target_os = "ios")]
+    {
+        // iOS shares CPU + GPU RAM under a strict Jetsam limit; sample base
+        // textures directly instead of holding duplicate mipmapped copies.
+        return 0;
+    }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::weak_gpu() {
         // Mobile browsers (especially iOS Safari) run under strict ~350–500 MB
@@ -336,8 +383,11 @@ pub fn world_gui_mips_budget() -> usize {
         // particle textures and sample the base textures directly instead.
         return 0;
     }
-    let b = gui_vram_budget();
-    if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let b = gui_vram_budget();
+        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+    }
 }
 
 /// Intel's Gen7/Gen7.5/Gen8 graphics (HD 2500/4000, HD 4200-5200 Haswell,

@@ -1504,6 +1504,10 @@ pub fn server_owned_roots(doc_id: u64) -> Vec<Ref> {
 const NO_WS: &str = "Can only call Network Ownership API on a part that is descendent of Workspace";
 const NO_ANCHORED: &str =
     "Network Ownership API cannot be called on Anchored parts or parts welded to Anchored parts.";
+const NO_SA_SET_OWNER: &str =
+    "Can not call BasePart:SetNetworkOwner() when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
+const NO_SA_OWNERSHIP_API: &str =
+    "Can not call Network Ownership API when workspace.AuthorityMode = Enums.AuthorityMode.Server.";
 
 /// Studio's checks before any ownership call: Err(message).
 fn ownership_check(d: &Document, r: Ref) -> Result<Ref, &'static str> {
@@ -1714,6 +1718,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
                     v => opt_inst(&v).ok_or_else(|| rt_err("Unable to cast value to Object"))?,
                 };
                 let w = world(lua)?;
+                if w.authority.server {
+                    return Err(rt_err(NO_SA_SET_OWNER));
+                }
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 let player = if d.class_of(who).is_some_and(|c| c == "Player") { who } else { Ref::none() };
@@ -1724,6 +1731,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "SetNetworkOwnershipAuto" if part => {
             (|| {
                 let w = world(lua)?;
+                if w.authority.server {
+                    return Err(rt_err(NO_SA_OWNERSHIP_API));
+                }
                 let d = w.d();
                 let root = ownership_check(d, this).map_err(rt_err)?;
                 OWNERS.with(|o| o.borrow_mut().insert((d.id, root), Owner { player: Ref::none(), auto: true }));
@@ -1732,30 +1742,41 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         }
         "GetNetworkOwner" | "GetNetworkOwnershipAuto" if part => {
             (|| {
-                let (owner, doc_id, root) = {
+                let (owner, doc_id, root, server_authority) = {
                     let w = world(lua)?;
                     let d = w.d();
                     let root = ownership_check(d, this).map_err(rt_err)?;
                     let set = OWNERS.with(|o| o.borrow().get(&(d.id, root)).copied());
+                    // Server Authority: the server owns everything (Studio 0.749,
+                    // measured: nil and auto for the character and a car).
+                    let set = if w.authority.server { None } else { set };
                     let owner = match set {
+                        _ if w.authority.server => Ref::none(),
                         Some(o) if !o.auto => o.player,
                         _ if in_dead_character(d, this) => Ref::none(),
                         _ => character_owner(d, this)
                             .or_else(|| auto_owner(&w, d, root))
                             .unwrap_or_else(Ref::none),
                     };
-                    (owner, d.id, root)
+                    (owner, d.id, root, w.authority.server)
                 };
                 if name == "GetNetworkOwner" {
                     inst_value(lua, owner).and_then(one)
                 } else {
-                    let auto = OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
+                    let auto = server_authority
+                        || OWNERS.with(|o| o.borrow().get(&(doc_id, root)).is_none_or(|o| o.auto));
                     one(Value::Boolean(auto))
                 }
             })()
         }
         "CanSetNetworkOwnership" if part => {
             let w = world(lua).ok()?;
+            if w.authority.server {
+                return Some(
+                    lua.create_string(NO_SA_OWNERSHIP_API)
+                        .map(|s| MultiValue::from_iter([Value::Boolean(false), Value::String(s)])),
+                );
+            }
             let r = match ownership_check(w.d(), this) {
                 Ok(_) => Ok(MultiValue::from_iter([Value::Boolean(true), Value::Nil])),
                 Err(m) => lua

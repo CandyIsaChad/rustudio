@@ -1158,8 +1158,12 @@ impl Game {
             };
             self.seek_sound(server, client, t);
         }
+        let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
             if mine(h, self) {
+                if side == Side::Client && server_authority {
+                    continue;
+                }
                 if let Some(s) = self.play.as_mut() {
                     s.game.move_target = Some(target);
                 }
@@ -1170,7 +1174,12 @@ impl Game {
                 }
             }
         }
+        // (Server Authority: the client's Humanoid.Jump moves nothing; the
+        // server's Jump comes from the player's ControlState.)
         for h in reqs.jumps {
+            if mine(h, self) && side == Side::Client && server_authority {
+                continue;
+            }
             if mine(h, self) {
                 if let Some(s) = self.play.as_mut() {
                     s.game.jump = true;
@@ -1233,14 +1242,14 @@ impl Game {
             }
         }
         for (h, state) in reqs.change_state {
-            if mine(h, self) {
+            if mine(h, self) && !(side == Side::Client && server_authority) {
                 if let Some(s) = self.play.as_mut() {
                     s.game.forced_state = Some(state);
                 }
             }
         }
         for (seat, h) in reqs.sits {
-            if mine(h, self) {
+            if mine(h, self) && !(side == Side::Client && server_authority) {
                 let seat = match side {
                     Side::Client => self.server_of(seat),
                     Side::Server => Some(seat),
@@ -1251,7 +1260,7 @@ impl Game {
             }
         }
         for (h, state, on) in reqs.state_enabled {
-            if mine(h, self) {
+            if mine(h, self) && !(side == Side::Client && server_authority) {
                 if let Some(s) = self.play.as_mut() {
                     if on {
                         s.game.states_off.remove(&state);

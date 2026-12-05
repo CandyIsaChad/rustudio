@@ -82,6 +82,33 @@ impl Drop for PlayWorker {
 mod tests {
     use super::*;
 
+    /// Review Focus 3: the fixed simulation's clock and callbacks live in the
+    /// Game the worker owns, so a threaded Play runs 60 simulation frames a
+    /// simulated second like the direct one.
+    #[test]
+    fn fixed_sim_runs_on_the_play_worker() {
+        let mut game = Game::new(None);
+        rustudio_core::authority::set_server(&mut game.doc);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.has_play_worker());
+        let ctx = egui::Context::default();
+        for _ in 0..10 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let bind = r#"
+            _G.n = 0
+            game:GetService("RunService"):BindToSimulation(function() _G.n += 1 end, Enum.StepFrequency.Hz60)
+        "#;
+        assert_eq!(game.run_luau_as(Side::Server, bind, rustudio_engine::runtime::security::GAME), None);
+        for _ in 0..60 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        let e = game.run_luau(Side::Server, "error('N[' .. tostring(_G.n) .. ']', 0)").unwrap_or_default();
+        let n: i32 = e.split("N[").nth(1).and_then(|r| r.split(']').next()).and_then(|v| v.parse().ok()).unwrap_or(-1);
+        assert!((59..=61).contains(&n), "{e}");
+    }
+
     #[test]
     fn gameplay_commands_execute_in_order_on_one_thread() {
         let worker = PlayWorker::spawn(Box::new(()), |game, _| { game.frame_no = 12; }).unwrap();
@@ -880,7 +907,9 @@ impl Game {
         match std::env::var("RUSTUDIO_PLAY_WORKER").as_deref() {
             Ok("0") => false,
             Ok("1") => true,
-            _ => self.fixed_dt.is_none(),
+            // On iOS, running Play in-process avoids duplicating the full place
+            // DataModel and presentation mirror across threads under the 3 GiB Jetsam cap.
+            _ => !cfg!(target_os = "ios") && self.fixed_dt.is_none(),
         }
     }
 

@@ -2494,6 +2494,26 @@ methods["InputAction.GetState"] = function(a)
     if not action_live(a) then return zero_of(a.Type) end
     return state_of(a)
 end
+-- Server Authority (input_stream.rs): "input actions that are under a
+-- player node are replicated from the client to the server" (Roblox's
+-- docs). The client's actions under its Player with a state of their own,
+-- out; the server's copy of one takes the client's state, in (firing its
+-- Pressed / Released / StateChanged on a change: estimate).
+__rs_ias_owned_states = function()
+    local lp = game:GetService("Players").LocalPlayer
+    local out = {}
+    if lp == nil then return out end
+    for a in action_state do
+        if a.Parent ~= nil and a:IsDescendantOf(lp) then
+            table.insert(out, { a, methods["InputAction.GetState"](a) })
+        end
+    end
+    return out
+end
+__rs_ias_set_remote_state = function(a, v)
+    if a.Parent == nil or not a:IsDescendantOf(game:GetService("Players")) then return end
+    set_state(a, v)
+end
 methods["InputAction.Fire"] = function(a, v)
     local t = a.Type
     if t == Enum.InputActionType.Bool and type(v) ~= "boolean" then

@@ -239,8 +239,8 @@ impl Editor {
         }
     }
 
-    /// Reads and inserts a local `.rbxm`/`.rbxmx` model file (or browser-picked
-    /// bytes) into the active document, returning the inserted top-level refs.
+    /// Reads and inserts a local model, 3D mesh, image, or audio file (or
+    /// browser-picked bytes) into the active document, returning inserted refs.
     fn asset_manager_import_local_model(
         &mut self,
         path: &std::path::Path,
@@ -257,21 +257,19 @@ impl Editor {
         };
         #[cfg(target_arch = "wasm32")]
         let bytes: &[u8] = {
-            let _ = path;
             in_memory.ok_or_else(|| "File bytes unavailable in browser".to_string())?
         };
-        let root = self.game.doc.dom.root_ref();
-        let parent = match self.game.doc.selection.first() {
-            Some(&r) => match self.game.doc.dom.get_by_ref(r).map(|i| i.parent()) {
-                Some(p) if p == root => r,
-                Some(p) if p.is_some() => p,
-                _ => self.game.doc.default_parent(),
-            },
-            None => self.game.doc.default_parent(),
-        };
-        let refs = self.game.doc.try_paste(bytes, parent, "Insert from file")?;
+        let parent = self.paste_target(false);
+        let target = self.import_target_kind(parent);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset");
+        let base_dir = if in_memory.is_some() { None } else { path.parent() };
+        let dom = rustudio_core::asset_import::import_local_bytes(name, bytes, base_dir, target)?;
+        let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
         if refs.is_empty() {
-            return Err("model file contained no instances".into());
+            return Err("file contained no instances".into());
         }
         Ok(refs)
     }

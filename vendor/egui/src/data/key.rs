@@ -382,9 +382,9 @@ impl Key {
             "⏶" | "ArrowUp" | "Up" => Self::ArrowUp,
 
             "Escape" | "Esc" => Self::Escape,
-            "Tab" => Self::Tab,
+            "Tab" | "\t" => Self::Tab,
             "Backspace" => Self::Backspace,
-            "Enter" | "Return" | "NumpadEnter" => Self::Enter,
+            "Enter" | "Return" | "NumpadEnter" | "\n" | "\r" => Self::Enter,
 
             "Help" | "Insert" => Self::Insert,
             "Delete" => Self::Delete,

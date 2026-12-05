@@ -48,6 +48,18 @@ pub fn run(
         hook(&mut builder);
     }
     let event_loop = builder.build()?;
+    // Bind our Wayland `wl_data_device` synchronously BEFORE `eframe::create_native`
+    // spawns `smithay-clipboard`, so we are always the primary `wl_data_device`
+    // (`m_vDevices[0]` on Hyprland) for file drag-and-drop.
+    {
+        use eframe::egui_wgpu::wgpu::rwh::{HasDisplayHandle, RawDisplayHandle};
+        if let Ok(dh) = event_loop.display_handle() {
+            if let RawDisplayHandle::Wayland(w) = dh.as_raw() {
+                // SAFETY: winit's event loop display stays alive for the lifetime of the process.
+                unsafe { crate::wayland_dnd::init_wayland_display(w.display.as_ptr()) };
+            }
+        }
+    }
     // Mailbox doesn't hold frames back to the refresh: pace them ourselves,
     // except on Wayland where egui-wgpu calls window.pre_present_notify() every
     // frame and winit already holds RedrawRequested until the compositor's

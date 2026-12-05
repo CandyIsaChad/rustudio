@@ -163,6 +163,18 @@ const BLIT: &str = r#"
 }
 "#;
 
+impl Layers {
+    /// (live ViewportFrame target count, estimated GPU bytes across their targets).
+    pub(super) fn target_memory(&self) -> (usize, u64) {
+        let bytes: u64 = self
+            .targets
+            .values()
+            .map(|t| u64::from(t.size[0]) * u64::from(t.size[1]) * 16)
+            .sum();
+        (self.targets.len(), bytes)
+    }
+}
+
 impl Renderer {
     /// Puts item `r` in ViewportFrame `layer` (None: the world). Its draws
     /// are dropped; `set_item` hands them again.

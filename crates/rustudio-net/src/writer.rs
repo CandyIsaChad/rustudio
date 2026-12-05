@@ -41,7 +41,7 @@ pub fn property_with(
             (cls.name == class && prop.name == name).then_some((global, prop.ty))
         })
     };
-    let (global, ty) = find(wire_name(name))
+    let (global, ty) = find(wire_name_for(class, name))
         .or_else(|| find(name))
         .ok_or_else(|| format!("{class}.{name} is not replicated by this server"))?;
 
@@ -132,6 +132,32 @@ fn collision_group_wire<'a>(name: &str, value: &'a PropValue) -> std::borrow::Co
         }
         value => std::borrow::Cow::Borrowed(value),
     }
+}
+
+/// Class-aware wire property name (e.g. `Fire.Size` -> `size_xml` while
+/// `BasePart.Size` -> `size`, `Model.Scale` -> `ScaleFactor`, `TrussPart.Style`
+/// -> `style`, and legacy `ContentId` properties -> their `*Content` twin).
+pub fn wire_name_for<'a>(class: &str, name: &'a str) -> &'a str {
+    match (class, name) {
+        ("Fire", "Heat") => return "heat_xml",
+        ("Fire" | "Smoke", "Size") => return "size_xml",
+        ("Smoke", "Opacity") => return "opacity_xml",
+        ("Smoke", "RiseVelocity") => return "riseVelocity_xml",
+        ("Model", "Scale") => return "ScaleFactor",
+        ("TrussPart", "Style") => return "style",
+        ("Humanoid", "Health") => return "Health_XML",
+        ("MaterialService", "Use2022Materials") => return "Use2022MaterialsXml",
+        ("WeldConstraint", "Part0") => return "Part0Internal",
+        ("WeldConstraint", "Part1") => return "Part1Internal",
+        ("StarterPlayer", "AvatarJointUpgrade") => return "AvatarJointUpgrade_SerializedRollout",
+        ("TextSource", "UserId") => return "UserIdReplicated",
+        ("CharacterMesh", "MeshId") => return "MeshId",
+        _ => {}
+    }
+    if let Some(twin) = rustudio_core::doc::content_twin(name) {
+        return twin;
+    }
+    wire_name(name)
 }
 
 pub fn wire_name(name: &str) -> &str {
@@ -545,7 +571,7 @@ fn new_object(
     let mut skipped=Vec::new();
     for (name,value) in props {
         let find=|n: &str| cls.props.iter().enumerate().find(|(_,p)| p.name==n);
-        let Some((pi,prop))=find(wire_name(name)).or_else(|| find(name)) else {
+        let Some((pi,prop))=find(wire_name_for(class, name)).or_else(|| find(name)) else {
             skipped.push((name.clone(),format!("{class}.{name} is not replicated by this server")));
             continue;
         };

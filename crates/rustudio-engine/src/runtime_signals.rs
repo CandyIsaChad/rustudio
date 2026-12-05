@@ -53,7 +53,12 @@ const ANCESTRY_EVENTS: &[&str] = &[
 
 impl SignalMode {
     /// Workspace.SignalBehavior of a loaded place (Default = Immediate).
+    /// AuthorityMode Server plays Deferred whatever the file says
+    /// (rustudio_core::authority).
     pub fn of(doc: &Document) -> Self {
+        if rustudio_core::authority::mode(doc) == rustudio_core::authority::Mode::Server {
+            return SignalMode::Deferred;
+        }
         let dom = &doc.dom;
         let Some(ws) = doc.find_child(dom.root_ref(), "Workspace") else {
             return SignalMode::Immediate;

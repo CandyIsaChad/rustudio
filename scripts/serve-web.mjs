@@ -417,7 +417,13 @@ function handle(req, res) {
 
 for (const host of HOSTS) {
   const srv = http.createServer(handle);
-  attachUdpRelay(srv);
+  attachUdpRelay(srv, {
+    onLog: (msg) => {
+      const line = `[relay ${new Date().toISOString()}] ${msg}\n`;
+      process.stdout.write(line);
+      appendDiagLog(line);
+    },
+  });
   srv.on("upgrade", (req, socket, head) => {
     if (rbxWsRelay.handleUpgrade(req, socket, head)) return;
     mcpRelay.handleUpgrade(req, socket, head);

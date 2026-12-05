@@ -90,6 +90,9 @@ pub(super) struct HumFrameOut {
     pub humanoid: Ref,
     pub touches: Option<rustc_hash::FxHashSet<(Ref, Ref)>>,
     pub state_change: Option<(State, State)>,
+    /// The state changes of this rendered frame's earlier simulation
+    /// frames, in order (fixed simulation: `absorb_earlier`).
+    pub earlier_state_changes: Vec<(State, State)>,
     pub seat_change: Option<SeatChange>,
     pub move_event: Option<(&'static str, f32)>,
     pub running_speed: Option<f32>,
@@ -106,6 +109,7 @@ impl Default for HumFrameOut {
             humanoid: Ref::none(),
             touches: None,
             state_change: None,
+            earlier_state_changes: Vec::new(),
             seat_change: None,
             move_event: None,
             running_speed: None,
@@ -113,6 +117,27 @@ impl Default for HumFrameOut {
             limbs_off: false,
             active_input: false,
         }
+    }
+}
+
+impl HumFrameOut {
+    /// Fixed simulation: what an earlier simulation frame of the same
+    /// rendered frame produced, kept for the frame's events (the latest
+    /// value of each one-off, every state change in order).
+    pub fn absorb_earlier(&mut self, earlier: HumFrameOut) {
+        let mut states = earlier.earlier_state_changes;
+        states.extend(earlier.state_change);
+        states.append(&mut self.earlier_state_changes);
+        self.earlier_state_changes = states;
+        self.seat_change = self.seat_change.take().or(earlier.seat_change);
+        self.move_event = self.move_event.or(earlier.move_event);
+        self.running_speed = self.running_speed.or(earlier.running_speed);
+        self.floor_changed = self.floor_changed.or(earlier.floor_changed);
+        if self.touches.is_none() {
+            self.touches = earlier.touches;
+        }
+        self.limbs_off |= earlier.limbs_off;
+        self.active_input |= earlier.active_input;
     }
 }
 
@@ -136,6 +161,9 @@ impl Game {
     /// PreSimulation.
     pub(super) fn lua_pre_physics(&mut self, mode: RunMode, dt: f32, phase: u8) {
         let time = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
+        // Fixed simulation: the Animators step per simulation frame, after
+        // the BindToAnimation callbacks (play_fixed_sim.rs).
+        let fixed = self.play.as_ref().is_some_and(|s| s.fixed.is_some());
         let root = self.doc.dom.root_ref();
         let srs = self.doc.find_child(root, "RunService");
         let d = Value::Number(dt as f64);
@@ -144,7 +172,9 @@ impl Game {
             if phase == 0 {
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
-                rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                if !fixed {
+                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                }
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
@@ -168,7 +198,9 @@ impl Game {
                 // frame of motion ahead of its camera: feel/README.md.)
                 rt.fire_bare(rs, "PreAnimation", vec![d.clone()]);
             } else {
-                rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                if !fixed {
+                    rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                }
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
@@ -188,6 +220,12 @@ impl Game {
     /// frames and friction stopped the player at half rate (T26_presim_pmove: below 20
     /// u/s 0.55 s after release where Studio takes 0.27).
     pub(super) fn hum_client_writes(&mut self, model: Ref) {
+        // (Server Authority: the server is authoritative; the client's
+        // velocity writes and movers on its copy are not simulated.
+        // Estimate.)
+        if self.server_authority() {
+            return;
+        }
         let s = self.play.as_mut().expect("playing");
         let model_c = s.map.s2c.get(&model).copied();
         let reqs: Vec<(Ref, Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
@@ -248,6 +286,12 @@ impl Game {
     /// PreRender (play.rs), with the Focus heading; the rapier path keeps the old
     /// call at the start of the next frame with the view camera's look.
     pub(super) fn hum_face_camera(&mut self) {
+        // (Server Authority: Roblox's PlayerModule turns the rendered root
+        // itself, `applyRenderedRotation`, and the server's root from the
+        // ControlState's LookDirection.)
+        if self.server_authority() {
+            return;
+        }
         let Some((humanoid, model, swim_active)) = self.play.as_ref().and_then(|s| {
             let c = s.character.as_ref()?;
             let swim_active = c.state == State::Swimming
@@ -371,7 +415,13 @@ impl Game {
         let last = ch.last_root?;
         let root = ch.rig.root;
         let server = rustudio_render::scene::xform_of(doc, root);
-        let client = || rustudio_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?);
+        // (Server Authority: a client's write to its copy moves nothing.)
+        let client = || {
+            if s.authority.server {
+                return None;
+            }
+            rustudio_render::scene::xform_of(s.other_doc.as_ref()?, *s.map.s2c.get(&root)?)
+        };
         let changed = |xf: &Xform| {
             (xf.pos - last.pos).length() > 1e-4 || !(xf.rot - last.rot).abs_diff_eq(Mat3::ZERO, 1e-4)
         };
@@ -396,7 +446,11 @@ impl Game {
     /// there, it fell below FallenPartsDestroyHeight and died for good, and
     /// every later round was lost at its start.
     pub(super) fn owner_has_character(&self, model: Ref) -> bool {
-        let client = self.play.as_ref().and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
+        let client = self
+            .play
+            .as_ref()
+            .filter(|s| !s.authority.server)
+            .and_then(|s| s.other_doc.as_ref().zip(s.map.s2c.get(&model).copied()));
         let (doc, mut at) = client.unwrap_or((&self.doc, model));
         let Some(workspace) = doc.workspace() else { return true };
         while let Some(i) = doc.dom.get_by_ref(at) {
@@ -425,7 +479,7 @@ impl Game {
             matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
                 || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
-        match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c)) {
+        match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.authority.server) {
             Some((c, cd)) => {
                 anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
             }
@@ -696,7 +750,9 @@ impl Game {
         let health = self.owned_humanoid_f32(humanoid, "Health", 100.0).min(self.humanoid_f32(humanoid, "Health", 100.0));
         let camera_relative = {
             let s = self.play.as_ref().expect("playing");
-            s.camera_relative.then(|| {
+            // (Server Authority: the server's PlayerModule turns the root to
+            // the ControlState's LookDirection itself.)
+            (s.camera_relative && !s.authority.server).then(|| {
                 let look = self.cam.forward();
                 rustudio_physics::humanoid::yaw_of_look(look)
             })
@@ -712,6 +768,7 @@ impl Game {
                 .map
                 .s2c
                 .get(&root)
+                .filter(|_| !s.authority.server)
                 .and_then(|c| s.other_doc.as_ref().and_then(|cd| from(cd, *c)))
                 .filter(|g| g != rustudio_core::collision_groups::DEFAULT)
                 .or_else(|| from(&self.doc, root))
@@ -1005,7 +1062,12 @@ impl Game {
                 continue;
             }
             let r = i.referent();
-            let client = s.map.s2c.get(&r).and_then(|c| s.other_doc.as_ref().and_then(|cd| cd.prop(*c, "CanCollide")));
+            let client = s
+                .map
+                .s2c
+                .get(&r)
+                .filter(|_| !s.authority.server)
+                .and_then(|c| s.other_doc.as_ref().and_then(|cd| cd.prop(*c, "CanCollide")));
             let v = client.or_else(|| self.doc.prop(r, "CanCollide"));
             collide.insert(r, !matches!(v, Some(Variant::Bool(false))));
         }
@@ -1094,6 +1156,26 @@ impl Game {
         }
     }
 
+    /// After the frame's BindToSimulation callbacks (they run after
+    /// stepHumanoid): a root they moved (CFrame, PivotTo) is where the world
+    /// steps the body from, as a write made before stepHumanoid is. Without
+    /// this the step and its pose put the root back where stepHumanoid left
+    /// it, so a game that walks a pinned (Anchored) character along a path
+    /// from its simulation saw it stand still.
+    pub(super) fn hum_sim_root_writes(&mut self) {
+        let Some(s) = self.play.as_mut() else { return };
+        let Some(xf) = Self::hum_written_root(&self.doc, s) else { return };
+        let Some((model, root, unseated)) = s.character.as_ref().map(|c| (c.model, c.rig.root, c.seat.is_none())) else {
+            return;
+        };
+        let held = Self::root_anchored(&self.doc, s, root, unseated);
+        s.physics.teleport_humanoid(model, &xf);
+        s.physics.anchor_humanoid(model, held.then_some(xf));
+        if let Some(ch) = s.character.as_mut() {
+            ch.last_root = Some(xf);
+        }
+    }
+
     /// Just before the world steps (after Stepped / PreSimulation's writes reached
     /// it): each side's root as the step starts from. `hum_post` honours a script
     /// write made after this, while the batch is in flight.
@@ -1117,7 +1199,12 @@ impl Game {
         let Some(ch) = s.character.as_mut() else { return };
         let Some((server_was, client_was)) = ch.dynamic.roots_seen.take() else { return };
         let root = ch.rig.root;
-        let client = s.map.s2c.get(&root).and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
+        let client = s
+            .map
+            .s2c
+            .get(&root)
+            .filter(|_| !s.authority.server)
+            .and_then(|c| s.other_doc.as_ref().and_then(|cd| rustudio_render::scene::xform_of(cd, *c)));
         let server = rustudio_render::scene::xform_of(&self.doc, root);
         let moved = |now: Option<Xform>, was: Option<Xform>| match (now, was) {
             (Some(n), Some(w)) => ((n.pos - w.pos).length() > 1e-4 || !(n.rot - w.rot).abs_diff_eq(Mat3::ZERO, 1e-4)).then_some(n),

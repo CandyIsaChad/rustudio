@@ -2514,7 +2514,13 @@ impl Editor {
                 .doc
                 .selection
                 .iter()
-                .filter_map(|r| self.game.doc.prop(*r, name).map(|v| (*r, v)))
+                .filter_map(|&r| {
+                    let c = self.game.doc.class_of(r)?;
+                    if !has_prop(&c, name) {
+                        return None;
+                    }
+                    self.prop_value(r, &c, name).map(|v| (r, v))
+                })
                 .collect();
             self.props.slider_drag = Some(SliderDrag { prop: name.to_string(), originals });
             self.props.active_row = Some(name.to_string());
@@ -2534,7 +2540,7 @@ impl Editor {
                     .originals
                     .into_iter()
                     .filter_map(|(r, old)| {
-                        let new = self.game.doc.dom.get_by_ref(r)?.properties.get(&ustr(name)).cloned()?;
+                        let new = self.game.doc.prop(r, name)?;
                         (new != old).then(|| (r, ustr(name), Some(old), new))
                     })
                     .collect();
@@ -2551,7 +2557,19 @@ impl Editor {
 
     /// Opens Studio's Select Color dialog for `prop` on the selection.
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
-        let originals = self.game.doc.selection.iter().filter_map(|r| self.game.doc.prop(*r, prop).map(|v| (*r, v))).collect();
+        let originals = self
+            .game
+            .doc
+            .selection
+            .iter()
+            .filter_map(|&r| {
+                let c = self.game.doc.class_of(r)?;
+                if !has_prop(&c, prop) {
+                    return None;
+                }
+                self.prop_value(r, &c, prop).map(|v| (r, v))
+            })
+            .collect();
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
     }
 
@@ -3212,7 +3230,18 @@ impl Editor {
                         .copied()
                         .filter(|r| self.game.doc.class_of(*r).is_some_and(|c| has_prop(&c, &name)))
                         .collect();
-                    let changes = targets.iter().map(|r| (*r, ustr(&name), v.clone())).collect();
+                    let changes = targets
+                        .iter()
+                        .map(|r| {
+                            let val = match (&v, self.game.doc.class_of(*r)) {
+                                (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
+                                    .map(Variant::Float32)
+                                    .unwrap_or_else(|| v.clone()),
+                                _ => v.clone(),
+                            };
+                            (*r, ustr(&name), val)
+                        })
+                        .collect();
                     self.game.doc.set_props(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
                 }
                 Edit::SubProp(name, sub) => {
@@ -4095,6 +4124,8 @@ mod tests {
         assert!(!super::is_non_default("Frame", "BackgroundTransparency", &Variant::Float32(0.0), false));
         assert!(super::is_non_default("Frame", "BackgroundTransparency", &Variant::Float32(0.5), false));
         assert!(!super::is_non_default("Frame", "AbsoluteSize", &Variant::Vector2(Vector2::new(100.0, 100.0)), true));
+        assert!(!super::is_non_default("Lighting", "ClockTime", &Variant::Float32(14.0), false));
+        assert!(super::is_non_default("Lighting", "ClockTime", &Variant::Float32(9.0), false));
     }
 
     /// Regression test: clicking a value cell (e.g. Position) must focus the

@@ -582,6 +582,12 @@ pub struct Gui {
     tb_last_click: Option<(Ref, f64, Pos2)>,
     /// Caret blink anchor in `egui` input time (reset on every edit/navigation).
     tb_blink: f64,
+    /// Last focused `Ref` that published `PlatformOutput::ime` (detects focus
+    /// switches so `should_interrupt_composition` clears stale mobile/IME buffers).
+    tb_ime_last_focus: Option<Ref>,
+    /// `egui` input time (seconds) when the current `TextBox` or inline text edit
+    /// gained focus (guards against stale browser blur events on the opening frames).
+    tb_focus_at: f64,
     /// Internal clipboard mirror (synced alongside OS clipboard via `ctx.copy_text`,
     /// also enables headless Ctrl+C/X/V).
     tb_clipboard: String,
@@ -2518,9 +2524,11 @@ impl Gui {
             budget.saturating_sub(needed_bytes)
         };
         let mut freed = 0usize;
+        let mut evicted_gui = false;
 
         // Pass 1: Drop optional GUI mipmap copies first (zero missing images).
         if !self.mips.is_empty() {
+            evicted_gui = true;
             self.mips.clear();
             for img in self.images.values_mut() {
                 if let Img::Ready { mip_bytes, .. } = img {
@@ -2569,6 +2577,7 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
@@ -2606,12 +2615,22 @@ impl Gui {
                 if is_fx {
                     self.fx_images.remove(&key);
                 } else {
+                    evicted_gui = true;
                     self.images.remove(&key);
                     self.mips.remove(&key);
                 }
                 self.gui_vram_bytes = self.gui_vram_bytes.saturating_sub(bytes);
                 freed = freed.saturating_add(bytes);
             }
+        }
+
+        if evicted_gui {
+            // Cached ScreenGui/BillboardGui meshes retain TextureIds of evicted
+            // handles; clear caches so visible GUIs re-fetch fresh handles on
+            // the next frame instead of drawing missing textures every frame.
+            self.memo.clear();
+            self.cache.clear();
+            self.clear_billboard_canvases();
         }
 
         rustudio_render::gpu_health::note_vram_reclaimed("GUI/FX textures", freed);
@@ -2783,7 +2802,7 @@ impl Gui {
 
     fn gui_image_limits(&self) -> (u32, usize) {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let (mut max_dim, mut max_mips) = if mobile {
@@ -2815,7 +2834,7 @@ impl Gui {
 
     fn fx_image_max_dim(&self) -> u32 {
         let low = rustudio_render::gpu_caps::is_low_vram_global();
-        let mobile = cfg!(target_arch = "wasm32") && rustudio_core::rustudio_settings::mobile_ui();
+        let mobile = cfg!(any(target_arch = "wasm32", target_os = "ios")) && rustudio_core::rustudio_settings::mobile_ui();
         let oom = rustudio_render::gpu_health::oom_seen();
         let budget = rustudio_render::gpu_caps::gui_vram_budget();
         let mut max_dim = if low || mobile { 256u32 } else { u32::MAX };
@@ -4372,6 +4391,15 @@ fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui:
     }
     m.insert(key, (generation, galley.clone()));
     galley
+}
+
+/// Drops cached measured text galleys under mobile/iOS memory pressure or on Play stop.
+pub fn clear_measured_cache() {
+    if let Ok(mut m) = MEASURED.lock() {
+        if let Some(map) = m.as_mut() {
+            map.clear();
+        }
+    }
 }
 
 /// Fonts were added to the text context: what was measured before, and

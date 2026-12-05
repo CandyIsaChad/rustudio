@@ -374,6 +374,10 @@ pub struct MobileUiState {
     /// Last rendered screen rects of each widget (used by Customize Mode overlay).
     widget_rects: HashMap<String, Rect>,
     drag_edit: Option<HudDragEdit>,
+    /// User-dragged top-left position of the Playtest Stop/FPS pill (`None` = default top-right).
+    play_pill_pos: Option<Pos2>,
+    /// Last measured size of the Playtest Stop/FPS pill (for safe-area clamping).
+    play_pill_size: Vec2,
     pub cmd_input: String,
     pub open_scripts: Vec<Ref>,
     pub active_script: Option<Ref>,
@@ -470,6 +474,8 @@ impl Default for MobileUiState {
             add_action_category: 0,
             widget_rects: HashMap::new(),
             drag_edit: None,
+            play_pill_pos: None,
+            play_pill_size: Vec2::ZERO,
             cmd_input: String::new(),
             open_scripts: Vec::new(),
             active_script: None,
@@ -733,7 +739,7 @@ const SNAP_STEPS: &[f32] = &[0.25, 0.5, 1.0, 2.0, 4.0];
 impl Editor {
     /// Resets per-frame touch fly state and draws the Edit-mode dynamic fly
     /// joystick + right-thumb Up/Down altitude buttons.
-    /// Used in both Mobile UI (layout-driven) and Android Desktop UI.
+    /// Used in both Mobile UI (layout-driven) and Desktop UI (viewport-bounded).
     pub fn draw_edit_fly_pad(&mut self, ctx: &egui::Context) {
         self.mobile_ui.fly_vec = Vec3::ZERO;
         self.mobile_ui.joystick_active = false;
@@ -741,20 +747,25 @@ impl Editor {
         self.mobile_ui.altitude_zone_rect = Rect::NOTHING;
 
         let mobile_on = rustudio_core::rustudio_settings::mobile_ui();
-        if !cfg!(any(target_os = "android", target_os = "ios")) && !mobile_on {
+        let desktop_on = !mobile_on && rustudio_core::rustudio_settings::desktop_fly_pad();
+        if !mobile_on && !desktop_on {
+            self.mobile_ui.joystick_touch = None;
+            self.mobile_ui.joystick_mouse_origin = None;
+            self.mobile_ui.altitude_touch = None;
             return;
         }
         let customizing = mobile_on && self.mobile_ui.customize_mode;
-        if self.game.is_playing() || (!self.mobile_ui.show_fly_pad && !customizing) {
+        if self.game.is_playing()
+            || (mobile_on && !self.mobile_ui.show_fly_pad && !customizing)
+            || (desktop_on && self.ui.viewport_hidden)
+        {
             self.mobile_ui.joystick_touch = None;
             self.mobile_ui.joystick_mouse_origin = None;
             self.mobile_ui.altitude_touch = None;
             return;
         }
         if self.start.visible
-            || self.mobile_ui.menu_open
-            || self.mobile_ui.insert_open
-            || self.mobile_ui.open_dropdown.is_some()
+            || (mobile_on && (self.mobile_ui.menu_open || self.mobile_ui.insert_open || self.mobile_ui.open_dropdown.is_some()))
             || self.device_sim.popup.is_some()
             || self.device_sim.calibrating.is_some()
             || self.device_sim.manage.is_some()
@@ -764,8 +775,9 @@ impl Editor {
             || self.cloud.settings_open
             || self.plugin_store.ui.open
             || self.game.account.open
-            || (self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
-            || (self.mobile_ui.open_drawer.is_some_and(MobileDrawer::is_wide_bottom_in_landscape)
+            || (mobile_on && self.mobile_ui.open_drawer == Some(MobileDrawer::Scripts) && self.mobile_ui.scripts_fullscreen)
+            || (mobile_on
+                && self.mobile_ui.open_drawer.is_some_and(MobileDrawer::is_wide_bottom_in_landscape)
                 && self.mobile_ui.wide_drawer_fullscreen)
         {
             self.mobile_ui.joystick_touch = None;
@@ -774,16 +786,21 @@ impl Editor {
             return;
         }
         let screen = ctx.content_rect();
-        let rect = if self.game.device.is_some() { screen } else { self.game.viewport_rect };
-        if !rect.is_positive() || rect.width() < 260.0 || rect.height() < 180.0 {
+        let rect = if mobile_on && self.game.device.is_some() { screen } else { self.game.viewport_rect };
+        let (min_w, min_h) = if mobile_on { (260.0, 180.0) } else { (150.0, 130.0) };
+        if !rect.is_positive() || rect.width() < min_w || rect.height() < min_h {
+            self.mobile_ui.joystick_touch = None;
+            self.mobile_ui.joystick_mouse_origin = None;
+            self.mobile_ui.altitude_touch = None;
             return;
         }
         let portrait = screen.height() > screen.width();
-        let anim_open = self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
-        let wide_bottom_open = self
-            .mobile_ui
-            .open_drawer
-            .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
+        let anim_open = mobile_on && self.mobile_ui.open_drawer == Some(MobileDrawer::Anim);
+        let wide_bottom_open = mobile_on
+            && self
+                .mobile_ui
+                .open_drawer
+                .is_some_and(MobileDrawer::is_wide_bottom_in_landscape);
         if mobile_on
             && !anim_open
             && (portrait || wide_bottom_open)
@@ -809,7 +826,17 @@ impl Editor {
         } else {
             0.0
         };
-        let mut bounds = safe_bounds(screen, insets, drawer_w);
+        let mut bounds = if mobile_on {
+            safe_bounds(screen, insets, drawer_w)
+        } else {
+            let pad = (rect.width().min(rect.height()) * 0.04).clamp(6.0, 14.0);
+            [
+                (rect.min.x + pad).min(rect.center().x),
+                (rect.min.y + pad).min(rect.center().y),
+                (rect.max.x - pad).max(rect.center().x),
+                (rect.max.y - pad).max(rect.center().y),
+            ]
+        };
         // When Animation Editor is open as a bottom sheet, lift the fly joystick
         // and altitude rocker cleanly above the timeline so camera movement stays
         // available while posing the rig in the upper 3D viewport.
@@ -841,35 +868,54 @@ impl Editor {
             self.mobile_ui.altitude_touch = None;
         }
 
-        // Read Joystick config from layout.
-        let (j_vis, j_pl, j_rad, j_hit, j_dyn, j_op) = self
-            .mobile_ui
-            .layout
-            .widget("joystick")
-            .map(|w| {
-                let pl = *w.placement(portrait);
-                let (r, h, d) = match w.kind {
-                    WidgetKind::Joystick { radius, touch_pad, dynamic } => (radius, touch_pad, dynamic),
-                    _ => (56.0, 91.0, true),
-                };
-                (pl.visible, pl, r, h, d, w.opacity)
-            })
-            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Left, rustudio_core::mobile_layout::AnchorV::Bottom, 71.0, 62.0), 56.0, 91.0, true, 0.88));
+        // Read Joystick config from layout (Mobile UI) or compact viewport-anchored defaults (Desktop UI).
+        let (j_vis, j_pl, j_rad, j_hit, j_dyn, j_op) = if mobile_on {
+            self.mobile_ui
+                .layout
+                .widget("joystick")
+                .map(|w| {
+                    let pl = *w.placement(portrait);
+                    let (r, h, d) = match w.kind {
+                        WidgetKind::Joystick { radius, touch_pad, dynamic } => (radius, touch_pad, dynamic),
+                        _ => (56.0, 91.0, true),
+                    };
+                    (pl.visible, pl, r, h, d, w.opacity)
+                })
+                .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Left, rustudio_core::mobile_layout::AnchorV::Bottom, 71.0, 62.0), 56.0, 91.0, true, 0.88))
+        } else {
+            (
+                true,
+                WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Left, rustudio_core::mobile_layout::AnchorV::Bottom, 6.0, 8.0),
+                50.0,
+                36.0,
+                true,
+                0.86,
+            )
+        };
 
-        // Read Altitude Pad config from layout.
-        let (a_vis, a_pl, a_sz, a_horiz, a_op) = self
-            .mobile_ui
-            .layout
-            .widget("altitude")
-            .map(|w| {
-                let pl = *w.placement(portrait);
-                let (s, hz) = match w.kind {
-                    WidgetKind::AltitudePad { button_size, horizontal } => (button_size, horizontal),
-                    _ => (46.0, false),
-                };
-                (pl.visible, pl, s, hz, w.opacity)
-            })
-            .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88));
+        // Read Altitude Pad config from layout (Mobile UI) or viewport-anchored defaults (Desktop UI).
+        let (a_vis, a_pl, a_sz, a_horiz, a_op) = if mobile_on {
+            self.mobile_ui
+                .layout
+                .widget("altitude")
+                .map(|w| {
+                    let pl = *w.placement(portrait);
+                    let (s, hz) = match w.kind {
+                        WidgetKind::AltitudePad { button_size, horizontal } => (button_size, horizontal),
+                        _ => (46.0, false),
+                    };
+                    (pl.visible, pl, s, hz, w.opacity)
+                })
+                .unwrap_or((true, WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 80.0, 62.0), 46.0, false, 0.88))
+        } else {
+            (
+                true,
+                WidgetPlacement::new(rustudio_core::mobile_layout::AnchorH::Right, rustudio_core::mobile_layout::AnchorV::Bottom, 6.0, 8.0),
+                42.0,
+                false,
+                0.86,
+            )
+        };
 
         let mut j_pl = j_pl;
         let mut a_pl = a_pl;
@@ -880,9 +926,22 @@ impl Editor {
             a_pl.offset_y = a_pl.offset_y.min(10.0);
         }
 
-        let pad_r = (j_rad * j_pl.scale * if compact { 0.86 } else { 1.0 } * lift_scale).clamp(28.0, 88.0);
-        let knob_r = (pad_r * 0.41).clamp(12.0, 34.0);
-        let hit_pad = (j_hit * if compact { 0.72 } else { 1.0 } * if anim_lifted { 0.55 } else { 1.0 }).clamp(12.0, 120.0);
+        let desktop_scale = if mobile_on {
+            1.0
+        } else {
+            (rect.width().min(rect.height()) / 360.0).clamp(0.56, 0.92)
+        };
+        let pad_r = if mobile_on {
+            (j_rad * j_pl.scale * if compact { 0.86 } else { 1.0 } * lift_scale).clamp(28.0, 88.0)
+        } else {
+            (j_rad * desktop_scale).clamp(26.0, 48.0)
+        };
+        let knob_r = (pad_r * 0.41).clamp(11.0, 34.0);
+        let hit_pad = if mobile_on {
+            (j_hit * if compact { 0.72 } else { 1.0 } * if anim_lifted { 0.55 } else { 1.0 }).clamp(12.0, 120.0)
+        } else {
+            (j_hit * desktop_scale).clamp(10.0, 42.0)
+        };
 
         let ring_size = [pad_r * 2.0, pad_r * 2.0];
         let [jx, jy] = j_pl.resolve_top_left(bounds, ring_size);
@@ -895,12 +954,12 @@ impl Editor {
         } else {
             rect.max.y - 2.0
         };
-        let stick_zone = Rect::from_min_max(
-            Pos2::new((rest_center.x - pad_r - hit_pad).max(rect.min.x + 2.0), (rest_center.y - pad_r - hit_pad).max(rect.min.y + 52.0)),
-            Pos2::new((rest_center.x + pad_r + hit_pad).min(rect.max.x - 2.0), (rest_center.y + pad_r + (hit_pad * 0.6).min(48.0)).min(zone_max_y)),
-        );
 
-        let alt_btn_sz = (a_sz * a_pl.scale * if compact { 0.91 } else { 1.0 } * lift_scale).clamp(28.0, 72.0);
+        let alt_btn_sz = if mobile_on {
+            (a_sz * a_pl.scale * if compact { 0.91 } else { 1.0 } * lift_scale).clamp(28.0, 72.0)
+        } else {
+            (a_sz * desktop_scale).clamp(26.0, 42.0)
+        };
         // Connected rocker capsule: Up and Down touch seamlessly at the center divider.
         let alt_size = if a_horiz {
             [alt_btn_sz * 2.0, alt_btn_sz]
@@ -920,6 +979,18 @@ impl Editor {
             Pos2::new(alt_rect.max.x + 8.0, (alt_rect.max.y + 8.0).min(zone_max_y)),
         );
         self.mobile_ui.widget_rects.insert("altitude".into(), alt_rect);
+
+        let stick_min_y_floor = rect.min.y + if mobile_on { 52.0 } else { 6.0 };
+        let stick_max_x_cap = if mobile_on {
+            rect.max.x - 2.0
+        } else {
+            (alt_zone.min.x - 4.0).max(rest_center.x + pad_r).min(rect.max.x - 2.0)
+        };
+        let stick_zone = Rect::from_min_max(
+            Pos2::new((rest_center.x - pad_r - hit_pad).max(rect.min.x + 2.0), (rest_center.y - pad_r - hit_pad).max(stick_min_y_floor)),
+            Pos2::new((rest_center.x + pad_r + hit_pad).min(stick_max_x_cap), (rest_center.y + pad_r + (hit_pad * 0.6).min(48.0)).min(zone_max_y)),
+        );
+        let paint_clip = if mobile_on { screen } else { rect };
 
         // Continuous signed altitude velocity (-1.0..=1.0) from touch position relative
         // to the rocker midpoint so sliding cleanly switches Up <-> Down even if the
@@ -1143,7 +1214,7 @@ impl Editor {
                     }
 
                     if hud_hide < 0.995 {
-                        let p = ui.painter().with_clip_rect(screen);
+                        let p = ui.painter().with_clip_rect(paint_clip);
                         let j_slide = hud_hide_offset(&j_pl, ring_rect.min, ring_size, screen, true, hud_hide);
                         let draw_center = active_center + j_slide;
                         let vis_mul = (if j_vis { j_op } else { 0.30 }) * (1.0 - hud_hide);
@@ -1225,7 +1296,7 @@ impl Editor {
                         active_y = 0.0;
                     }
 
-                    let p = ui.painter();
+                    let p = &ui.painter().with_clip_rect(paint_clip);
                     let vis_mul = (if a_vis { a_op } else { 0.30 }) * (1.0 - hud_hide);
                     let rad = (alt_btn_sz * 0.5).round().clamp(8.0, 48.0) as u8;
                     let pill_cr = CornerRadius::same(rad);
@@ -1528,7 +1599,9 @@ impl Editor {
             } else {
                 self.mobile_ui.widget_rects.remove("mobile_drawer_sheet");
                 self.mobile_ui.was_ime_open = ime_h > 40.0;
-                let _ = android_bridge::take_input_blurred();
+                if self.game.gui.focus.is_none() && self.gui_gizmo.inline_text.is_none() {
+                    let _ = android_bridge::take_input_blurred();
+                }
             }
             if self.mobile_ui.box_select_mode || self.mobile_ui.anims.box_select > 0.005 {
                 self.mobile_box_select_banner(ctx, screen, insets);
@@ -2236,17 +2309,34 @@ impl Editor {
             .as_ref()
             .filter(|p| p.mode == rustudio_engine::runtime::RunMode::Play)
             .map(|p| p.showing);
-        // Anchor top-right in the topbar row so it stays completely clear of
+        // Default top-right in the topbar row so it stays completely clear of
         // Roblox's top-left Chrome Unibar AND never overlaps SettingsHub's tabs.
+        // Users can also drag the FPS side to move the whole pill anywhere inside
+        // the safe screen bounds.
         let stop_w = if portrait { 54.0 } else { 62.0 };
         let btn_h = if portrait { 26.0 } else { 28.0 };
         let icon_btn_w = btn_h + 4.0;
         let stop_fs = if portrait { 11.5 } else { 12.5 };
         let sub_fs = if portrait { 10.5 } else { 11.5 };
-        egui::Area::new(egui::Id::new("mobile_play_top_pill"))
+        let est = if self.mobile_ui.play_pill_size.x > 1.0 && self.mobile_ui.play_pill_size.y > 1.0 {
+            self.mobile_ui.play_pill_size
+        } else {
+            Vec2::new(if portrait { 196.0 } else { 224.0 }, btn_h + 8.0)
+        };
+        let min_x = screen.min.x + insets[0].max(6.0);
+        let max_x = (screen.max.x - insets[2].max(6.0) - est.x).max(min_x);
+        let min_y = screen.min.y + insets[1].max(6.0);
+        let max_y = (screen.max.y - insets[3].max(6.0) - est.y).max(min_y);
+        let default_pos = Pos2::new((screen.max.x - right_pad - est.x).clamp(min_x, max_x), top_y.clamp(min_y, max_y));
+        let pill_pos = match self.mobile_ui.play_pill_pos {
+            Some(p) => Pos2::new(p.x.clamp(min_x, max_x), p.y.clamp(min_y, max_y)),
+            None => default_pos,
+        };
+        let area_resp = egui::Area::new(egui::Id::new("mobile_play_top_pill"))
             .order(egui::Order::Middle)
             .sense(Sense::click_and_drag())
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-right_pad, top_y))
+            .fixed_pos(pill_pos)
+            .constrain(false)
             .show(ctx, |ui| {
                 glass_frame(Margin::symmetric(if portrait { 6 } else { 8 }, 4), 18, 0.88).show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
@@ -2327,18 +2417,43 @@ impl Editor {
                                 }
                             }
                         }
-                        let fps_w = if portrait { 42.0 } else { 48.0 };
-                        let (fr, _) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::hover());
+                        // Draggable FPS handle: drag here to reposition the Stop/FPS pill anywhere.
+                        let fps_w = if portrait { 52.0 } else { 58.0 };
+                        let (fr, fps_resp) = ui.allocate_exact_size(Vec2::new(fps_w, btn_h), Sense::drag());
+                        if fps_resp.dragged() {
+                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
+                        }
+                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
                         ui.painter().text(
-                            fr.center(),
+                            text_center,
                             Align2::CENTER_CENTER,
                             format!("{:.0} fps", self.fps),
                             FontId::monospace(sub_fs),
-                            theme::text_dim(),
+                            if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
                         );
+                        // Subtle 2x3 grip dots on the right edge to hint draggability.
+                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
+                        for row in -1i32..=1 {
+                            for col in 0i32..=1 {
+                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
+                                ui.painter().circle_filled(dp, 1.0, dot_col);
+                            }
+                        }
+                        if fps_resp.drag_started() {
+                            android_bridge::haptic(HapticKind::Tick);
+                        }
+                        if fps_resp.dragged() {
+                            let next = pill_pos + fps_resp.drag_delta();
+                            self.mobile_ui.play_pill_pos = Some(Pos2::new(
+                                next.x.clamp(min_x, max_x),
+                                next.y.clamp(min_y, max_y),
+                            ));
+                            ctx.request_repaint();
+                        }
                     });
                 });
             });
+        self.mobile_ui.play_pill_size = area_resp.response.rect.size();
     }
 
     /// Floating Output & Command Bar sheet shown during Mobile Playtest when
@@ -3443,6 +3558,7 @@ impl Editor {
         let mut pending_action: Option<MobileAction> = None;
         let mut pending_dropdown: Option<(String, Pos2)> = None;
         let mut pending_play = false;
+        let mut pending_play_pill_drag: Option<(String, [f32; 4], [f32; 2], [f32; 2], bool)> = None;
         let mut pending_switch_drawer_page: Option<usize> = None;
 
         for w in &widgets {
@@ -3492,16 +3608,45 @@ impl Editor {
                                     if ui.add_sized([play_w, play_h], play_btn).clicked() {
                                         pending_play = true;
                                     }
-                                    if !portrait || screen.width() > 380.0 {
-                                        let fps_w = 48.0 * pl.scale.clamp(0.85, 1.25);
-                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(fps_w, play_h), Sense::hover());
+                                    if !portrait || screen.width() >= 340.0 {
+                                        let fps_w = 56.0 * pl.scale.clamp(0.85, 1.25);
+                                        let (fr, fps_resp) = ui.allocate_exact_size(
+                                            Vec2::new(fps_w, play_h),
+                                            if pill_interact { Sense::drag() } else { Sense::hover() },
+                                        );
+                                        if fps_resp.dragged() {
+                                            ui.painter().rect_filled(fr, 10.0, glass_ink(28));
+                                        }
+                                        let text_center = Pos2::new(fr.center().x - 4.0, fr.center().y);
                                         ui.painter().text(
-                                            fr.center(),
+                                            text_center,
                                             Align2::CENTER_CENTER,
                                             format!("{:.0} fps", self.fps),
                                             FontId::monospace(11.0 * pl.scale.clamp(0.85, 1.2)),
-                                            theme::text_dim(),
+                                            if fps_resp.dragged() { theme::text() } else { theme::text_dim() },
                                         );
+                                        let dot_col = theme::text_dim().gamma_multiply(if fps_resp.dragged() { 0.9 } else { 0.45 });
+                                        for row in -1i32..=1 {
+                                            for col in 0i32..=1 {
+                                                let dp = Pos2::new(fr.max.x - 6.0 + col as f32 * 3.0, fr.center().y + row as f32 * 3.5);
+                                                ui.painter().circle_filled(dp, 1.0, dot_col);
+                                            }
+                                        }
+                                        if fps_resp.drag_started() {
+                                            android_bridge::haptic(HapticKind::Tick);
+                                        }
+                                        if fps_resp.dragged() || fps_resp.drag_stopped() {
+                                            let d = if fps_resp.dragged() { fps_resp.drag_delta() } else { Vec2::ZERO };
+                                            let nx = (x + d.x).clamp(b[0], (b[2] - est[0]).max(b[0]));
+                                            let ny = (y + d.y).clamp(b[1], (b[3] - est[1]).max(b[1]));
+                                            pending_play_pill_drag = Some((
+                                                w.id.clone(),
+                                                b,
+                                                [nx, ny],
+                                                est,
+                                                fps_resp.drag_stopped(),
+                                            ));
+                                        }
                                     }
                                 });
                             });
@@ -4378,6 +4523,19 @@ impl Editor {
                     self.mobile_ui.anims.drawer,
                 );
             }
+        }
+        if let Some((wid, b, new_pos, sz, stopped)) = pending_play_pill_drag {
+            if let Some(w) = self.mobile_ui.layout.widget_mut(&wid) {
+                let pl_mut = w.placement_mut(portrait);
+                pl_mut.set_from_top_left(b, new_pos, sz);
+                if pl_mut.anchor_h == rustudio_core::mobile_layout::AnchorH::Center {
+                    pl_mut.offset_x = (new_pos[0] + sz[0] * 0.5) - screen.center().x;
+                }
+            }
+            if stopped {
+                android_bridge::save_mobile_layout(&self.mobile_ui.layout);
+            }
+            ctx.request_repaint();
         }
         if pending_play {
             android_bridge::haptic(HapticKind::Double);
@@ -7927,11 +8085,16 @@ impl Editor {
                                                 .corner_radius(CornerRadius::same(8));
                                                 if ui.add_sized([gfx_w, 30.0], btn).clicked() {
                                                     android_bridge::haptic(HapticKind::Tick);
-                                                    let q_def = if rustudio_core::rustudio_settings::weak_gpu() {
+                                                    let q_def = if cfg!(target_os = "ios") {
+                                                        "manual"
+                                                    } else if rustudio_core::rustudio_settings::weak_gpu() {
                                                         "automatic"
                                                     } else {
                                                         "manual"
                                                     };
+                                                    let sh_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
+                                                    let ssao_def = if cfg!(target_os = "ios") { "off" } else { "on" };
+                                                    let gr_def = if cfg!(target_os = "ios") { "reduced" } else { "full" };
                                                     match id {
                                                         "auto" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "automatic", q_def);
@@ -7939,26 +8102,26 @@ impl Editor {
                                                         "low" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "low", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "off", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "off", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "off", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "off", gr_def);
                                                         }
                                                         "med" => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "medium", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "reduced", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "reduced", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "off", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "reduced", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "reduced", gr_def);
                                                         }
                                                         _ => {
                                                             rustudio_core::rustudio_settings::set_choice("quality", "manual", q_def);
                                                             rustudio_core::rustudio_settings::set_choice("detail", "high", "high");
-                                                            rustudio_core::rustudio_settings::set_choice("shadows", "full", "full");
-                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", "on");
+                                                            rustudio_core::rustudio_settings::set_choice("shadows", "full", sh_def);
+                                                            rustudio_core::rustudio_settings::set_choice("ssao", "off", ssao_def);
                                                             rustudio_core::rustudio_settings::set_choice("bloom", "on", "on");
-                                                            rustudio_core::rustudio_settings::set_choice("grass", "full", "full");
+                                                            rustudio_core::rustudio_settings::set_choice("grass", "full", gr_def);
                                                         }
                                                     }
                                                     rustudio_core::rustudio_settings::flush();

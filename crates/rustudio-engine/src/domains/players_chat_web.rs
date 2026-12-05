@@ -85,7 +85,7 @@ pub fn poll(key: &str, job: Job) -> Poll {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::spawn(move || {
+        crate::runtime::domains::spawn_io(move || {
             let r = (|| {
                 if !rustudio_core::assets::wait_for_session(std::time::Duration::from_secs(20)) {
                     return Err("HTTP 401 (Unauthorized)".to_string());

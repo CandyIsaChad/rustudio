@@ -198,8 +198,12 @@ fn secret_lookup(user: &str, legacy_attrs: &[&str]) -> Option<Cookie> {
     if keyring_disabled() {
         return None;
     }
-    if let Ok(Some(v)) = crate::store::load(user) {
-        return Cookie::new(&String::from_utf8_lossy(&v));
+    match crate::store::load(user) {
+        Ok(Some(v)) => return Cookie::new(&String::from_utf8_lossy(&v)),
+        Ok(None) => {}
+        // Don't fall back to an older `secret-tool` copy on a transient keyring
+        // error, or a stale cookie could replace/masquerade as the active one.
+        Err(_) => return None,
     }
     let c = legacy::lookup(legacy_attrs)?;
     if crate::store::save(user, c.0.as_bytes()).is_ok() {
@@ -484,7 +488,7 @@ fn session_agent_with_timeout(timeout: Option<std::time::Duration>) -> ureq::Age
             env!("CARGO_PKG_VERSION")
         ))
         .build();
-    ureq::Agent::from(config)
+    crate::http::agent_with_config(config)
 }
 
 /// A validated session.
@@ -1069,7 +1073,7 @@ impl Session {
     /// changed. Every reply is checked anyway (`apply_rotation`); this is for
     /// a session that has not talked to a rotating endpoint since the value
     /// went stale.
-    fn refresh_cookie(&self) -> Result<bool> {
+    pub fn refresh_cookie(&self) -> Result<bool> {
         let before = self.held();
         let (status, _) = self.get(AUTHENTICATED_URL)?;
         Ok(status == 200 && self.held().0 != before.0)

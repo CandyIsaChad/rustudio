@@ -173,6 +173,7 @@ impl Editor {
                 opts.place_id = Some(c.place_id);
                 opts.game_id = Some(c.universe_id);
             }
+            self.game.sync_camera_to_doc();
             match crate::project_export::export(&self.game.doc, &dir, &opts) {
                 Ok(rep) => {
                     self.info(format!(

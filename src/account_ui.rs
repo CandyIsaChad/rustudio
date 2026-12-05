@@ -76,16 +76,24 @@ impl Editor {
 
     /// The account dropdown under the top-right account button.
     fn account_popover(&mut self, ctx: &egui::Context) {
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let w: f32 = 300.0_f32.min((screen.width() - 16.0).max(220.0));
         let button = self.ui_rects.get("account").copied();
-        let pos = match button {
-            Some(r) => egui::pos2(
-                (r.max.x - w).clamp(screen.min.x + 8.0, (screen.max.x - w - 8.0).max(screen.min.x + 8.0)),
-                (r.max.y + 6.0).min((screen.max.y - 180.0).max(screen.min.y + 8.0)),
-            ),
-            None => egui::pos2((screen.max.x - w - 8.0).max(screen.min.x + 8.0), screen.min.y + 44.0),
+        let pos = if touch && screen.width() < 520.0 {
+            let [_, top_inset, _, _] = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            egui::pos2(
+                (screen.center().x - w * 0.5).max(screen.min.x + 8.0),
+                (screen.min.y + top_inset + 52.0).min((screen.max.y - 220.0).max(screen.min.y + 8.0)),
+            )
+        } else {
+            match button {
+                Some(r) => egui::pos2(
+                    (r.max.x - w).clamp(screen.min.x + 8.0, (screen.max.x - w - 8.0).max(screen.min.x + 8.0)),
+                    (r.max.y + 6.0).min((screen.max.y - 180.0).max(screen.min.y + 8.0)),
+                ),
+                None => egui::pos2((screen.max.x - w - 8.0).max(screen.min.x + 8.0), screen.min.y + 44.0),
+            }
         };
         let frame = egui::Frame::new()
             .fill(theme::panel_dark())
@@ -142,7 +150,7 @@ impl Editor {
             Retry,
             BrowserSignIn,
         }
-        let touch = cfg!(target_os = "android") || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let web_or_touch = touch || cfg!(target_arch = "wasm32");
         let auth_mode = auth_host_mode();
         let mut todo: Option<Do> = None;
@@ -196,9 +204,16 @@ impl Editor {
                 });
             });
             if let SessionState::SignedOut(why) = &a.state {
-                if why != "signed out" && !why.starts_with("signed out (") {
+                if why != "signed out"
+                    && !why.starts_with("signed out (no session:")
+                    && why != "signed out (session closed for this run)"
+                {
+                    let detail = why
+                        .strip_prefix("signed out (")
+                        .and_then(|s| s.strip_suffix(')'))
+                        .unwrap_or(why);
                     ui.add_space(10.0);
-                    ui.label(RichText::new(why).size(12.0).color(theme::warn()));
+                    ui.label(RichText::new(detail).size(12.0).color(theme::warn()));
                 }
             }
         });
@@ -221,49 +236,10 @@ impl Editor {
         }
 
         if a.adding || (!signed && !checking && accounts.is_empty()) {
-            // Add account: one field, one button.
+            // Add account: Quick Login code first on touch/mobile, cookie fallback below.
             pad(ui, 14.0, 12.0, |ui| {
-                ui.label(RichText::new("Add account").size(13.0).strong().color(theme::text()));
+                ui.label(RichText::new("Sign in to Roblox").size(13.0).strong().color(theme::text()));
                 ui.add_space(8.0);
-                let field = ui.horizontal(|ui| {
-                    let paste_w = if touch { 52.0 } else { 0.0 };
-                    let te = ui.add(
-                        egui::TextEdit::singleline(&mut a.cookie_input)
-                            .password(true)
-                            .hint_text("Paste .ROBLOSECURITY cookie")
-                            .margin(egui::vec2(8.0, 6.0))
-                            .desired_width((ui.available_width() - paste_w - if paste_w > 0.0 { 6.0 } else { 0.0 }).max(120.0)),
-                    );
-                    if touch {
-                        if ui.add_sized([48.0, 26.0], egui::Button::new("Paste")).clicked() {
-                            if let Some(clip) = crate::android_bridge::clipboard_get() {
-                                if !clip.trim().is_empty() {
-                                    a.cookie_input = clip.trim().to_string();
-                                }
-                            }
-                        }
-                    }
-                    te
-                }).inner;
-                if !touch
-                    && a.adding
-                    && a.cookie_input.is_empty()
-                    && !field.has_focus()
-                    && a.add_error.is_none()
-                {
-                    field.request_focus();
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("From a browser signed in to roblox.com")
-                        .size(11.5)
-                        .color(theme::text_dim()),
-                );
-                if let Some(e) = &a.add_error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(e).size(12.0).color(theme::error()));
-                }
-                ui.add_space(10.0);
                 if let Some(q) = &mut a.quick {
                     let code = q.code.lock().unwrap().clone();
                     let note = q.note.lock().unwrap().clone();
@@ -285,7 +261,7 @@ impl Editor {
                                                     .add(
                                                         egui::Button::new(RichText::new("Copy code").size(12.0).color(theme::text()))
                                                             .fill(theme::panel_alt())
-                                                            .min_size(egui::vec2(96.0, 28.0)),
+                                                            .min_size(egui::vec2(96.0, 30.0)),
                                                     )
                                                     .clicked()
                                                 {
@@ -296,7 +272,7 @@ impl Editor {
                                                     .add(
                                                         egui::Button::new(RichText::new("Open Roblox ↗").size(12.0).color(egui::Color32::WHITE))
                                                             .fill(theme::accent())
-                                                            .min_size(egui::vec2(118.0, 28.0)),
+                                                            .min_size(egui::vec2(118.0, 30.0)),
                                                     )
                                                     .clicked()
                                                 {
@@ -338,21 +314,67 @@ impl Editor {
                         }
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                    ui.add_space(10.0);
                 } else if auth_mode == AuthHostMode::Full {
+                    let btn_label = if touch { "Sign in with Code" } else { "Sign in with your browser" };
+                    let btn_fill = if touch { theme::accent() } else { theme::panel_alt() };
+                    let btn_fg = if touch { egui::Color32::WHITE } else { theme::text() };
                     let browser = ui.add_enabled(
                         !a.busy(),
-                        egui::Button::new(RichText::new("Sign in with your browser").color(theme::text()))
-                            .min_size(egui::vec2(ui.available_width(), 26.0)),
+                        egui::Button::new(RichText::new(btn_label).strong().color(btn_fg))
+                            .fill(btn_fill)
+                            .min_size(egui::vec2(ui.available_width(), if touch { 34.0 } else { 26.0 })),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Shows a code to confirm on roblox.com, in the browser you're signed in to")
+                        RichText::new("Shows a 6-character code to confirm on roblox.com")
                             .size(11.5)
                             .color(theme::text_dim()),
                     );
                     if browser.clicked() {
                         todo = Some(Do::BrowserSignIn);
                     }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                }
+                let field = ui.horizontal(|ui| {
+                    let paste_w = if touch { 52.0 } else { 0.0 };
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut a.cookie_input)
+                            .password(true)
+                            .hint_text("Or paste .ROBLOSECURITY cookie")
+                            .margin(egui::vec2(8.0, 6.0))
+                            .desired_width((ui.available_width() - paste_w - if paste_w > 0.0 { 6.0 } else { 0.0 }).max(120.0)),
+                    );
+                    if touch {
+                        if ui.add_sized([48.0, 26.0], egui::Button::new("Paste")).clicked() {
+                            if let Some(clip) = crate::android_bridge::clipboard_get() {
+                                if !clip.trim().is_empty() {
+                                    a.cookie_input = clip.trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                    te
+                }).inner;
+                if !touch
+                    && a.adding
+                    && a.cookie_input.is_empty()
+                    && !field.has_focus()
+                    && a.add_error.is_none()
+                {
+                    field.request_focus();
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("From a browser signed in to roblox.com")
+                        .size(11.5)
+                        .color(theme::text_dim()),
+                );
+                if let Some(e) = &a.add_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(e).size(12.0).color(theme::error()));
                 }
                 ui.add_space(10.0);
                 let mut go = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

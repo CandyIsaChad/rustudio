@@ -28,6 +28,8 @@ pub mod collaborators;
 pub mod data;
 pub mod game_settings;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod plugins;

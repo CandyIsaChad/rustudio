@@ -478,7 +478,7 @@ pub mod cloud_ui {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                     let mut bytes = Vec::new();
-                    rbx_binary::Serializer::new()
+                    rustudio_core::doc::binary_serializer()
                         .compression_type(rbx_binary::CompressionType::Zstd)
                         .serialize(&mut bytes, &dom, &roots)
                         .map_err(|err| format!("Could not encode the place: {err}"))?;
@@ -1060,6 +1060,7 @@ impl Editor {
             self.cloud.upload_result = None;
         }
         self.system("Saving to Roblox...");
+        self.game.sync_camera_to_doc();
         self.cloud
             .start_save(self.game.account.shared_client(), &self.game.doc, job, overwrite);
     }
@@ -1112,6 +1113,7 @@ impl Editor {
                             self.game.doc.cloud = Some(origin);
                             self.cloud.status = None;
                             self.game.doc.mark_saved_at(job.revision);
+                            self.save_camera_state_now();
                         }
                     } else if let Some(origin) = self.game.doc.cloud.as_mut().filter(|origin| {
                         (origin.universe_id, origin.place_id) == (job.universe, job.place)
