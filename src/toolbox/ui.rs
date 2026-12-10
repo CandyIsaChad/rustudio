@@ -455,7 +455,8 @@ impl Editor {
                 if icon_button(ui, "bookmark", 28.0, false, "Saved: your saved Creator Store items").clicked() {
                     cmds.push(Cmd::Url("https://create.roblox.com/store/saved".into()));
                 }
-                let active = self.toolbox.st.filters.active();
+                let cur_kind = self.toolbox.current_cat().and_then(|c| categories::find(&c)).map(|c| c.kind).unwrap_or(Kind::Model);
+                let active = self.toolbox.st.filters.active_for(cur_kind);
                 let fb = icon_button(ui, "adjustments-horizontal", 28.0, self.toolbox.ui.filters_open, "Filters");
                 if active {
                     ui.painter().circle_filled(fb.rect.right_top() + Vec2::new(-4.0, 4.0), 3.5, theme::accent());
@@ -1837,13 +1838,15 @@ impl Editor {
                         ui.add(egui::TextEdit::singleline(&mut f.artist).id(ui.id().with("tb_filter_artist")).hint_text("Artist").desired_width(f32::INFINITY));
                         ui.label(egui::RichText::new("Album").font(bold(13.0)).color(theme::text()));
                         ui.add(egui::TextEdit::singleline(&mut f.album).id(ui.id().with("tb_filter_album")).hint_text("Album").desired_width(f32::INFINITY));
-                    } else {
+                    } else if !matches!(kind, Kind::Decal | Kind::Video | Kind::Font) {
                         ui.label(egui::RichText::new("Price").font(bold(13.0)).color(theme::text()));
                         price_editor(ui, &mut f);
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new("Contains").font(bold(13.0)).color(theme::text()));
-                        ui.label(egui::RichText::new("Only show items that contain one or more of the following instances").size(11.5).color(theme::text_dim()));
-                        contains_editor(ui, &mut f);
+                        if matches!(kind, Kind::Model | Kind::Package) {
+                            ui.add_space(6.0);
+                            ui.label(egui::RichText::new("Contains").font(bold(13.0)).color(theme::text()));
+                            ui.label(egui::RichText::new("Only show items that contain one or more of the following instances").size(11.5).color(theme::text_dim()));
+                            contains_editor(ui, &mut f);
+                        }
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {

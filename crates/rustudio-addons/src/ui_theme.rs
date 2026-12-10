@@ -120,6 +120,7 @@ pub struct UiTheme {
     pub hover_bg: Rgba,
     pub hover_3d: Rgba,
     pub faint_bg: Rgba,
+    pub info: Rgba,
     pub warn: Rgba,
     pub error: Rgba,
     pub success: Rgba,
@@ -169,6 +170,7 @@ impl UiTheme {
             hover_bg: Rgba::rgb(44, 45, 51),
             hover_3d: Rgba::rgb(179, 230, 255),
             faint_bg: Rgba::rgb(30, 31, 37),
+            info: Rgba::rgb(143, 180, 255),
             warn: Rgba::rgb(240, 200, 90),
             error: Rgba::rgb(240, 96, 86),
             success: Rgba::rgb(78, 201, 120),
@@ -217,6 +219,7 @@ impl UiTheme {
             hover_bg: Rgba::rgb(228, 232, 240),
             hover_3d: Rgba::rgb(56, 163, 255),
             faint_bg: Rgba::rgb(247, 248, 250),
+            info: Rgba::rgb(29, 91, 255),
             warn: Rgba::rgb(181, 116, 0),
             error: Rgba::rgb(204, 43, 43),
             success: Rgba::rgb(29, 138, 70),
@@ -299,6 +302,7 @@ impl UiTheme {
         apply_color("hover_bg", &c.hover_bg, &mut theme.hover_bg);
         apply_color("hover_3d", &c.hover_3d, &mut theme.hover_3d);
         apply_color("faint_bg", &c.faint_bg, &mut theme.faint_bg);
+        apply_color("info", &c.info, &mut theme.info);
         apply_color("warn", &c.warn, &mut theme.warn);
         apply_color("error", &c.error, &mut theme.error);
         apply_color("success", &c.success, &mut theme.success);
@@ -414,6 +418,158 @@ impl UiTheme {
 
         Ok((theme, warnings))
     }
+
+    /// Serializes this UI theme into a clean, human-readable TOML document
+    /// compatible with [`UiTheme::parse_toml`].
+    pub fn to_toml(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(1400);
+        let appearance = match self.appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+        };
+        let _ = writeln!(out, "id = {}", toml_quote(&self.id));
+        let _ = writeln!(out, "name = {}", toml_quote(&self.name));
+        let _ = writeln!(out, "appearance = \"{appearance}\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[colors]");
+        let colors: [(&str, Rgba); 33] = [
+            ("bg", self.bg),
+            ("panel", self.panel),
+            ("panel_alt", self.panel_alt),
+            ("panel_dark", self.panel_dark),
+            ("menu_bar", self.menu_bar),
+            ("active_tab", self.active_tab),
+            ("divider", self.divider),
+            ("text", self.text),
+            ("text_dim", self.text_dim),
+            ("accent", self.accent),
+            ("select", self.select),
+            ("select_bg", self.select_bg),
+            ("hover_bg", self.hover_bg),
+            ("hover_3d", self.hover_3d),
+            ("faint_bg", self.faint_bg),
+            ("info", self.info),
+            ("warn", self.warn),
+            ("error", self.error),
+            ("success", self.success),
+            ("selection_text", self.selection_text),
+            ("on_accent", self.on_accent),
+            ("device_bar_bg", self.device_bar_bg),
+            ("device_pill_bg", self.device_pill_bg),
+            ("device_pill_open_bg", self.device_pill_open_bg),
+            ("device_frame_body", self.device_frame_body),
+            ("device_frame_body_grey", self.device_frame_body_grey),
+            ("device_side_button", self.device_side_button),
+            ("device_bezel_feature", self.device_bezel_feature),
+            ("device_chip_bg", self.device_chip_bg),
+            ("toast_bg", self.toast_bg),
+            ("toast_text", self.toast_text),
+            ("toast_action", self.toast_action),
+            ("toast_border", self.toast_border),
+        ];
+        for (k, c) in colors {
+            let _ = writeln!(out, "{k} = \"{}\"", c.to_hex());
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[metrics]");
+        let _ = writeln!(out, "corner_radius_window = {}", self.corner_radius_window);
+        let _ = writeln!(out, "corner_radius_widget = {}", self.corner_radius_widget);
+        let _ = writeln!(
+            out,
+            "item_spacing = [{:.1}, {:.1}]",
+            self.item_spacing[0], self.item_spacing[1]
+        );
+        let _ = writeln!(
+            out,
+            "button_padding = [{:.1}, {:.1}]",
+            self.button_padding[0], self.button_padding[1]
+        );
+        let _ = writeln!(out, "tab_bar_height = {:.1}", self.tab_bar_height);
+        let _ = writeln!(
+            out,
+            "dock_separator_width = {:.1}",
+            self.dock_separator_width
+        );
+
+        if !self.studio_style_guide.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "[studio_style_guide]");
+            let mut keys: Vec<&String> = self.studio_style_guide.keys().collect();
+            keys.sort();
+            for key in keys {
+                let row = &self.studio_style_guide[key];
+                let items: Vec<String> = row.iter().map(|c| format!("\"{}\"", c.to_hex())).collect();
+                let _ = writeln!(out, "{} = [{}]", toml_key(key), items.join(", "));
+            }
+        }
+        out
+    }
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_key(k: &str) -> String {
+    if !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        k.to_string()
+    } else {
+        toml_quote(k)
+    }
+}
+
+/// Converts an arbitrary user-entered theme name into a valid custom addon ID
+/// of the form `"custom.<slug>"` (guaranteed to satisfy `validate_addon_id`).
+pub fn slugify_custom_theme_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("theme");
+    }
+    // Prefix is "custom." (7 bytes); keep total length well under 128.
+    slug.truncate(80);
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("theme");
+    }
+    format!("custom.{slug}")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -445,6 +601,7 @@ struct RawColors {
     hover_bg: Option<String>,
     hover_3d: Option<String>,
     faint_bg: Option<String>,
+    info: Option<String>,
     warn: Option<String>,
     error: Option<String>,
     success: Option<String>,
@@ -477,7 +634,7 @@ fn relative_luminance(c: Rgba) -> f32 {
     0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
 }
 
-fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+pub fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
@@ -544,5 +701,49 @@ MainBackground = ["#ffffff", "#eeeeee"]
         assert_eq!(ssg[0], Rgba::rgb(255, 255, 255));
         assert_eq!(ssg[1], Rgba::rgb(238, 238, 238));
         assert_eq!(ssg[2], Rgba::rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn to_toml_round_trips_all_fields() {
+        let mut original = UiTheme::base_dark();
+        original.id = "custom.ocean-night".into();
+        original.name = "Ocean \"Night\"".into();
+        original.accent = Rgba::rgb(0x22, 0xaa, 0xff);
+        original.corner_radius_window = 6;
+        original.corner_radius_widget = 4;
+        original.item_spacing = [8.0, 5.0];
+        original.button_padding = [9.0, 3.0];
+        original.tab_bar_height = 28.0;
+        original.dock_separator_width = 3.0;
+        original.studio_style_guide.insert(
+            "MainBackground".into(),
+            [
+                Rgba::rgb(10, 20, 30),
+                Rgba::rgb(11, 21, 31),
+                Rgba::rgb(12, 22, 32),
+                Rgba::rgb(13, 23, 33),
+                Rgba::rgb(14, 24, 34),
+            ],
+        );
+
+        let toml_src = original.to_toml();
+        let (parsed, warnings) = UiTheme::parse_toml(&toml_src, "fallback", "Fallback").unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed, original);
+    }
+
+    #[test]
+    fn slugify_custom_theme_id_produces_valid_ids() {
+        for (input, expected) in [
+            ("My Midnight Blue", "custom.my-midnight-blue"),
+            ("  Rose & Gold!!  ", "custom.rose-gold"),
+            ("", "custom.theme"),
+            ("!!!", "custom.theme"),
+            ("123 Neon", "custom.123-neon"),
+        ] {
+            let id = slugify_custom_theme_id(input);
+            assert_eq!(id, expected);
+            crate::manifest::validate_addon_id(&id).unwrap();
+        }
     }
 }

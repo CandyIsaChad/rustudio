@@ -758,7 +758,58 @@ pub fn call(lua: &Lua, class: &str, name: &str, this: Ref, args: &MultiValue) ->
                 lstr(lua, "").and_then(ret1)
             }
             "GetResourceByCategory" => lua.create_table().and_then(|t| ret1(Value::Table(t))),
-            "IsPluginInstalled" => ret1(Value::Boolean(false)),
+            "IsPluginInstalled" => (|| {
+                let raw = match argv(args, 1) {
+                    Value::Integer(n) if n > 0 => Some(n as u64),
+                    Value::Number(n) if n.is_finite() && n > 0.0 => Some(n as u64),
+                    Value::String(s) => {
+                        let st = s.to_string_lossy();
+                        let trimmed = st.trim().strip_prefix("cloud_").unwrap_or(st.trim());
+                        trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+                    }
+                    _ => None,
+                };
+                let Some(asset_id) = raw else {
+                    return ret1(Value::Boolean(false));
+                };
+                let cloud_name = format!("cloud_{asset_id}");
+                let in_vm = vm::vm(lua).is_some_and(|v| {
+                    v.plugins
+                        .iter()
+                        .any(|p| p.asset_id == asset_id as i64 || p.name == cloud_name)
+                });
+                #[cfg(target_arch = "wasm32")]
+                let on_disk = in_vm;
+                #[cfg(not(target_arch = "wasm32"))]
+                let on_disk = if in_vm {
+                    true
+                } else {
+                    let uid = crate::plugin_host::settings::user_id().to_string();
+                    let id_str = asset_id.to_string();
+                    let has_installed_files = |root: std::path::PathBuf| -> bool {
+                        let dir = root.join(&uid).join("InstalledPlugins").join(&id_str);
+                        let Ok(entries) = std::fs::read_dir(&dir) else {
+                            return false;
+                        };
+                        entries.flatten().any(|e| {
+                            let p = e.path();
+                            if p.is_dir() {
+                                p.join("Plugin.rbxm").is_file() || p.join("Plugin.rbxmx").is_file()
+                            } else {
+                                p.extension()
+                                    .and_then(|x| x.to_str())
+                                    .is_some_and(|x| {
+                                        x.eq_ignore_ascii_case("rbxm")
+                                            || x.eq_ignore_ascii_case("rbxmx")
+                                    })
+                            }
+                        })
+                    };
+                    has_installed_files(crate::plugin_store::default_root())
+                        || has_installed_files(crate::plugin_host::settings::data_root())
+                };
+                ret1(Value::Boolean(in_vm || on_disk))
+            })(),
             "IsPluginUpToDate" => ret1(Value::Boolean(true)),
             "CopyToClipboard"
             | "OpenInBrowser_DONOTUSE"

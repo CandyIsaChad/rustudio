@@ -37,6 +37,9 @@ use crate::mcp::Op;
 pub use byok::{AssistantProvider, ByokConfig, ModelOption};
 
 const MAX_SAVED_THREADS: usize = 40;
+const MAX_TRANSIENT_RETRIES: u8 = 2;
+const MAX_TOOL_RESULT_CHARS: usize = 64_000;
+const AUTO_RETRY_MAX_PARTIAL_TEXT: usize = 800;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnState {
@@ -102,6 +105,13 @@ pub struct ToolCallRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThinkingBlock {
+    pub thinking: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String, // "user" | "assistant"
@@ -110,6 +120,8 @@ pub struct ChatMessage {
     pub thinking: String,
     #[serde(default)]
     pub thinking_signature: Option<String>,
+    #[serde(default)]
+    pub thinking_blocks: Vec<ThinkingBlock>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
     #[serde(default)]
@@ -253,9 +265,22 @@ impl Thread {
                 }
             } else if msg.role == "assistant" {
                 let mut blocks = Vec::new();
-                // Upstream Anthropic/Roblox rejects Thinking blocks with missing or
-                // empty signatures (e.g. if an earlier turn errored mid-thinking).
-                if !msg.thinking.is_empty() {
+                // Upstream Anthropic/Roblox rejects Thinking blocks with missing,
+                // empty, or concatenated/tampered signatures. Emit per-block
+                // thinking entries when tracked; fall back to legacy single-block
+                // fields for older persisted threads.
+                if !msg.thinking_blocks.is_empty() {
+                    for tb in &msg.thinking_blocks {
+                        if !tb.thinking.is_empty() {
+                            if let Some(sig) = tb.signature.as_deref().filter(|s| !s.is_empty()) {
+                                blocks.push(ContentBlock::Thinking {
+                                    thinking: tb.thinking.clone(),
+                                    signature: sig.to_string(),
+                                });
+                            }
+                        }
+                    }
+                } else if !msg.thinking.is_empty() {
                     if let Some(sig) = msg.thinking_signature.as_deref().filter(|s| !s.is_empty()) {
                         blocks.push(ContentBlock::Thinking {
                             thinking: msg.thinking.clone(),
@@ -263,7 +288,7 @@ impl Thread {
                         });
                     }
                 }
-                if !msg.text.is_empty() {
+                if !msg.text.trim().is_empty() {
                     blocks.push(ContentBlock::Text {
                         text: msg.text.clone(),
                     });
@@ -279,20 +304,22 @@ impl Thread {
                     ) {
                         continue;
                     }
+                    let tool_input = if tc.input.is_object() {
+                        tc.input.clone()
+                    } else {
+                        json!({})
+                    };
                     blocks.push(ContentBlock::ToolUse {
                         id: tc.id.clone(),
                         name: tc.name.clone(),
-                        input: tc.input.clone(),
+                        input: tool_input,
                         thought_signature: tc.thought_signature.clone(),
                     });
                     let keep_img = latest_img_loc == Some((mi, ti));
                     let mut content: Vec<J> = tc
                         .result_content
                         .iter()
-                        .filter(|b| {
-                            keep_img || b.get("type").and_then(|v| v.as_str()) != Some("image")
-                        })
-                        .cloned()
+                        .filter_map(|b| sanitize_tool_result_block(b, keep_img))
                         .collect();
                     if content.is_empty() {
                         let fallback = if tc.output_preview.trim().is_empty() {
@@ -310,16 +337,24 @@ impl Thread {
                     });
                 }
                 if !blocks.is_empty() {
-                    out.push(ApiMessage {
-                        role: "assistant".into(),
-                        content: blocks,
-                    });
+                    if out.last().is_some_and(|prev| prev.role == "assistant") {
+                        out.last_mut().unwrap().content.extend(blocks);
+                    } else {
+                        out.push(ApiMessage {
+                            role: "assistant".into(),
+                            content: blocks,
+                        });
+                    }
                 }
                 if !completed_tools.is_empty() {
-                    out.push(ApiMessage {
-                        role: "user".into(),
-                        content: completed_tools,
-                    });
+                    if out.last().is_some_and(|prev| prev.role == "user") {
+                        out.last_mut().unwrap().content.extend(completed_tools);
+                    } else {
+                        out.push(ApiMessage {
+                            role: "user".into(),
+                            content: completed_tools,
+                        });
+                    }
                 }
             }
         }
@@ -416,7 +451,10 @@ struct ActiveStream {
     request_id: String,
     thread_id: String,
     msg_index: usize,
+    first_message: bool,
+    retry_attempt: u8,
     cur_block_kind: HashMap<usize, String>,
+    cur_thinking_idx: HashMap<usize, usize>,
     cur_tool_idx: HashMap<usize, usize>,
     cur_tool_json: HashMap<usize, String>,
     stop_reason: Option<String>,
@@ -424,6 +462,15 @@ struct ActiveStream {
     turn_output_tokens: Option<u64>,
     turn_cache_read_tokens: Option<u64>,
     last_event: Instant,
+}
+
+/// Scheduled automatic retry after a transient upstream error (e.g. `api_status_error`).
+pub(crate) struct PendingRetry {
+    pub thread_id: String,
+    pub first_message: bool,
+    pub attempt: u8,
+    pub fire_at: Instant,
+    pub reason: String,
 }
 
 /// In-flight async editor operation triggered by a tool call.
@@ -482,6 +529,7 @@ pub struct Assistant {
     stream: Option<ActiveStream>,
     active_tool: Option<ActiveToolOp>,
     pending_turn_after_tools: Option<(String, usize)>,
+    pub(crate) pending_retry: Option<PendingRetry>,
     last_quota_fetch: Option<Instant>,
 }
 
@@ -519,6 +567,7 @@ impl Default for Assistant {
             stream: None,
             active_tool: None,
             pending_turn_after_tools: None,
+            pending_retry: None,
             last_quota_fetch: None,
         }
     }
@@ -526,7 +575,10 @@ impl Default for Assistant {
 
 impl Assistant {
     pub fn is_busy(&self) -> bool {
-        self.stream.is_some() || self.active_tool.is_some()
+        self.stream.is_some()
+            || self.active_tool.is_some()
+            || self.pending_retry.is_some()
+            || self.pending_turn_after_tools.is_some()
     }
 
     pub fn active_thread(&self) -> Option<&Thread> {
@@ -712,15 +764,24 @@ impl Assistant {
             flag.store(true, Ordering::Relaxed);
         }
         self.byok_rx = None;
-        if let Some(st) = self.stream.take() {
+        self.pending_retry = None;
+        let cancelled_stream = self.stream.take();
+        if let Some(st) = &cancelled_stream {
             if let Some(w) = &self.worker {
                 let _ = w.tx.send(WorkerCmd::CancelTurn {
-                    request_id: st.request_id,
+                    request_id: st.request_id.clone(),
                 });
             }
         }
         self.active_tool = None;
         self.pending_turn_after_tools = None;
+        // If we cancelled mid-stream, drop half-streamed tool calls on the active
+        // assistant message rather than marking incomplete tool JSON as Denied.
+        if let Some(st) = cancelled_stream {
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == st.thread_id) {
+                cleanup_failed_assistant_turn(t, st.msg_index);
+            }
+        }
         if let Some(thread) = self.active_thread_mut() {
             for msg in &mut thread.messages {
                 for tc in &mut msg.tool_calls {
@@ -1019,6 +1080,23 @@ impl Editor {
                 Some("Timed out waiting for Assistant response.".into());
         }
 
+        // Fire any scheduled transient-error retry once its backoff elapses.
+        if self
+            .assistant
+            .pending_retry
+            .as_ref()
+            .is_some_and(|r| Instant::now() >= r.fire_at)
+        {
+            if let Some(retry) = self.assistant.pending_retry.take() {
+                if self.assistant.active_thread_id == retry.thread_id
+                    && self.assistant.stream.is_none()
+                    && self.assistant.active_tool.is_none()
+                {
+                    self.assistant_dispatch_turn_with_retry(retry.first_message, retry.attempt);
+                }
+            }
+        }
+
         // Poll any in-flight MCP / background tool operation.
         self.assistant_poll_active_tool(ctx);
 
@@ -1119,6 +1197,7 @@ impl Editor {
                 text,
                 thinking: String::new(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 model_name: None,
                 context_note: Some(context_note),
@@ -1130,7 +1209,51 @@ impl Editor {
         self.assistant_dispatch_turn(is_first);
     }
 
+    /// Retries the latest failed or incomplete assistant turn in the active thread.
+    pub fn assistant_retry_last_turn(&mut self) {
+        if self.assistant.is_busy() {
+            return;
+        }
+        self.assistant.last_error = None;
+        self.assistant.pending_retry = None;
+
+        let first_message = {
+            let Some(thread) = self.assistant.active_thread_mut() else {
+                return;
+            };
+            if thread.messages.is_empty() {
+                return;
+            }
+            // If the last message is an incomplete/cut-off assistant reply with no
+            // completed tool calls, replace it so the retry cleanly regenerates that turn.
+            let drop_trailing_assistant = thread.messages.last().is_some_and(|m| {
+                m.role == "assistant"
+                    && !m.tool_calls.iter().any(|tc| {
+                        matches!(
+                            tc.status,
+                            ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                        )
+                    })
+            });
+            if drop_trailing_assistant {
+                thread.messages.pop();
+            }
+            if thread.messages.is_empty() {
+                return;
+            }
+            !thread.messages.iter().any(|m| m.role == "assistant")
+        };
+
+        self.assistant.scroll_to_bottom = true;
+        self.assistant.save_store();
+        self.assistant_dispatch_turn_with_retry(first_message, 0);
+    }
+
     fn assistant_dispatch_turn(&mut self, first_message: bool) {
+        self.assistant_dispatch_turn_with_retry(first_message, 0);
+    }
+
+    fn assistant_dispatch_turn_with_retry(&mut self, first_message: bool, retry_attempt: u8) {
         let is_byok = self.assistant.byok.provider.is_byok();
         let now = now_ms();
         let request_id = format!("rs-req-{now}");
@@ -1173,6 +1296,7 @@ impl Editor {
                 text: String::new(),
                 thinking: String::new(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: Vec::new(),
                 model_name: Some(cfg.active_model().to_string()),
                 context_note: None,
@@ -1188,7 +1312,10 @@ impl Editor {
                 request_id: request_id.clone(),
                 thread_id,
                 msg_index,
+                first_message,
+                retry_attempt,
                 cur_block_kind: HashMap::new(),
+                cur_thinking_idx: HashMap::new(),
                 cur_tool_idx: HashMap::new(),
                 cur_tool_json: HashMap::new(),
                 stop_reason: None,
@@ -1305,6 +1432,7 @@ impl Editor {
             text: String::new(),
             thinking: String::new(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
@@ -1316,7 +1444,10 @@ impl Editor {
             request_id: request_id.clone(),
             thread_id: thread_id.clone(),
             msg_index,
+            first_message,
+            retry_attempt,
             cur_block_kind: HashMap::new(),
+            cur_thinking_idx: HashMap::new(),
             cur_tool_idx: HashMap::new(),
             cur_tool_json: HashMap::new(),
             stop_reason: None,
@@ -1496,7 +1627,7 @@ impl Editor {
         let auto_approve = self.assistant.auto_approve;
 
         let mut finish_turn = false;
-        let mut error_msg: Option<String> = None;
+        let mut stream_err: Option<(String, String)> = None;
 
         match event {
             StreamEvent::MessageStart { metadata } => {
@@ -1519,7 +1650,24 @@ impl Editor {
                 thought_signature,
             } => {
                 stream.cur_block_kind.insert(content_id, block_type.clone());
-                if block_type == "tool_use" {
+                if block_type == "thinking" {
+                    if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                        if let Some(m) = t.messages.get_mut(msg_index) {
+                            let idx = m.thinking_blocks.len();
+                            m.thinking_blocks.push(ThinkingBlock {
+                                thinking: String::new(),
+                                signature: None,
+                            });
+                            stream.cur_thinking_idx.insert(content_id, idx);
+                            if idx > 0 && !m.thinking.is_empty() {
+                                m.thinking.push_str("\n\n");
+                            }
+                            if m.thinking_blocks.len() > 1 {
+                                m.thinking_signature = None;
+                            }
+                        }
+                    }
+                } else if block_type == "tool_use" {
                     let name = tool_name.unwrap_or_default();
                     let needs_ok = !auto_approve && tools::is_mutating_tool(&name);
                     let status = if needs_ok {
@@ -1556,16 +1704,37 @@ impl Editor {
                 self.assistant.scroll_to_bottom = true;
             }
             StreamEvent::ThinkingDelta {
+                content_id,
                 thinking,
                 signature,
-                ..
             } => {
                 if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                     if let Some(m) = t.messages.get_mut(msg_index) {
+                        let tb_idx = *stream.cur_thinking_idx.entry(content_id).or_insert_with(|| {
+                            let idx = m.thinking_blocks.len();
+                            if idx > 0 && !m.thinking.is_empty() {
+                                m.thinking.push_str("\n\n");
+                            }
+                            m.thinking_blocks.push(ThinkingBlock {
+                                thinking: String::new(),
+                                signature: None,
+                            });
+                            idx
+                        });
+                        if let Some(tb) = m.thinking_blocks.get_mut(tb_idx) {
+                            tb.thinking.push_str(&thinking);
+                            if let Some(sig) = signature.as_deref() {
+                                tb.signature.get_or_insert_with(String::new).push_str(sig);
+                            }
+                        }
                         m.thinking.push_str(&thinking);
-                        if let Some(sig) = signature {
-                            let s = m.thinking_signature.get_or_insert_with(String::new);
-                            s.push_str(&sig);
+                        if m.thinking_blocks.len() == 1 {
+                            if let Some(sig) = signature {
+                                let s = m.thinking_signature.get_or_insert_with(String::new);
+                                s.push_str(&sig);
+                            }
+                        } else {
+                            m.thinking_signature = None;
                         }
                     }
                 }
@@ -1586,7 +1755,10 @@ impl Editor {
                     let parsed = if raw_json.trim().is_empty() {
                         json!({})
                     } else {
-                        serde_json::from_str::<J>(&raw_json).unwrap_or_else(|_| json!({ "_raw": raw_json }))
+                        match serde_json::from_str::<J>(&raw_json) {
+                            Ok(v) if v.is_object() => v,
+                            _ => json!({ "_raw": raw_json }),
+                        }
                     };
                     if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
                         if let Some(m) = t.messages.get_mut(msg_index) {
@@ -1634,16 +1806,7 @@ impl Editor {
                 finish_turn = true;
             }
             StreamEvent::Error { code, message } => {
-                log::warn!(
-                    target: "rustudio::assistant",
-                    "Roblox Assistant stream error: code={code} message={message}"
-                );
-                let msg = if message.is_empty() || message == code {
-                    format!("Roblox Assistant error ({code}) — upstream error, try sending again.")
-                } else {
-                    format!("Roblox Assistant error ({code}): {message}")
-                };
-                error_msg = Some(msg);
+                stream_err = Some((code, message));
                 finish_turn = true;
             }
             StreamEvent::Unknown(_) => {}
@@ -1652,6 +1815,8 @@ impl Editor {
         if finish_turn {
             let finished = self.assistant.stream.take();
             let stop_reason = finished.as_ref().and_then(|s| s.stop_reason.clone());
+            let retry_attempt = finished.as_ref().map_or(0, |s| s.retry_attempt);
+            let first_message = finished.as_ref().is_some_and(|s| s.first_message);
             if let Some(st) = &finished {
                 let turn_sum = st.turn_input_tokens.unwrap_or(0) + st.turn_output_tokens.unwrap_or(0);
                 if turn_sum > 0 {
@@ -1670,10 +1835,68 @@ impl Editor {
                     }
                 }
             }
-            if let Some(err) = error_msg {
-                self.assistant.last_error = Some(err);
-                if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
-                    cleanup_failed_assistant_turn(t, msg_index);
+            if let Some((code, message)) = stream_err {
+                log::warn!(
+                    target: "rustudio::assistant",
+                    "Assistant stream error (attempt {}/{}): code={code} message={message}",
+                    retry_attempt + 1,
+                    MAX_TRANSIENT_RETRIES + 1,
+                );
+                let (partial_text_len, has_executed_tools) = self
+                    .assistant
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| t.messages.get(msg_index))
+                    .map(|m| {
+                        let executed = m.tool_calls.iter().any(|tc| {
+                            matches!(
+                                tc.status,
+                                ToolCallStatus::Done | ToolCallStatus::Error | ToolCallStatus::Denied
+                            )
+                        });
+                        (m.text.len(), executed)
+                    })
+                    .unwrap_or((0, false));
+
+                let can_auto_retry = is_retryable_stream_error(&code, &message)
+                    && retry_attempt < MAX_TRANSIENT_RETRIES
+                    && !has_executed_tools
+                    && partial_text_len < AUTO_RETRY_MAX_PARTIAL_TEXT
+                    && self.assistant.active_thread_id == thread_id;
+
+                if can_auto_retry {
+                    if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                        if msg_index < t.messages.len() && t.messages[msg_index].role == "assistant" {
+                            t.messages.remove(msg_index);
+                        }
+                    }
+                    let delay = Duration::from_millis(1500 * u64::from(retry_attempt + 1));
+                    self.assistant.pending_retry = Some(PendingRetry {
+                        thread_id,
+                        first_message,
+                        attempt: retry_attempt + 1,
+                        fire_at: Instant::now() + delay,
+                        reason: code,
+                    });
+                } else {
+                    let msg = if message.is_empty() || message == code {
+                        if retry_attempt > 0 {
+                            format!(
+                                "Roblox Assistant hit an upstream error ({code}) after retrying. Click Retry or try again in a moment."
+                            )
+                        } else {
+                            format!(
+                                "Roblox Assistant error ({code}) — upstream error, try sending again."
+                            )
+                        }
+                    } else {
+                        format!("Roblox Assistant error ({code}): {message}")
+                    };
+                    self.assistant.last_error = Some(msg);
+                    if let Some(t) = self.assistant.threads.iter_mut().find(|t| t.id == thread_id) {
+                        cleanup_failed_assistant_turn(t, msg_index);
+                    }
                 }
             } else {
                 let has_tools = self
@@ -3181,6 +3404,75 @@ fn make_thread_title(prompt: &str) -> String {
     }
 }
 
+/// Sanitizes a single tool result block before sending it back to an LLM API:
+/// strips raw `image` blocks unless `keep_img` is true, drops empty text blocks
+/// (which upstream Anthropic/Roblox rejects with HTTP 400), drops unrecognized
+/// block types, and truncates oversized text payloads safely on a UTF-8 boundary.
+fn sanitize_tool_result_block(b: &J, keep_img: bool) -> Option<J> {
+    match b.get("type").and_then(|v| v.as_str()) {
+        Some("image") if keep_img => {
+            let data = b.get("data").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+            let mime = b.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png");
+            Some(json!({ "type": "image", "mimeType": mime, "data": data }))
+        }
+        Some("text") => {
+            let text = b.get("text").and_then(|v| v.as_str())?;
+            if text.is_empty() {
+                return None;
+            }
+            if text.len() > MAX_TOOL_RESULT_CHARS {
+                let end = text.floor_char_boundary(MAX_TOOL_RESULT_CHARS);
+                let omitted = text.len() - end;
+                Some(json!({
+                    "type": "text",
+                    "text": format!("{}\n… [truncated {omitted} chars]", &text[..end])
+                }))
+            } else {
+                Some(json!({ "type": "text", "text": text }))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns true when a stream error is likely a transient upstream failure
+/// (e.g. Roblox's `api_status_error`, provider 5xx/529 overload) that is safe
+/// to automatically retry after a brief backoff.
+fn is_retryable_stream_error(code: &str, message: &str) -> bool {
+    let code_lc = code.to_ascii_lowercase();
+    let msg_lc = message.to_ascii_lowercase();
+
+    // Never auto-retry auth, quota, billing, safety, or explicit client-side 400 errors.
+    if msg_lc.contains("quota")
+        || msg_lc.contains("credit")
+        || msg_lc.contains("unauthorized")
+        || msg_lc.contains("forbidden")
+        || msg_lc.contains("api key")
+        || msg_lc.contains("http 400")
+        || msg_lc.contains("http 401")
+        || msg_lc.contains("http 403")
+        || msg_lc.contains("invalid_request")
+        || msg_lc.contains("content policy")
+        || msg_lc.contains("safety")
+    {
+        return false;
+    }
+
+    matches!(
+        code_lc.as_str(),
+        "api_status_error"
+            | "overloaded_error"
+            | "internal_error"
+            | "server_error"
+            | "api_error"
+            | "rate_limit_error"
+            | "unavailable"
+    ) || msg_lc.contains("http 5")
+        || msg_lc.contains("http 429")
+        || msg_lc.contains("overloaded")
+        || msg_lc.contains("temporarily unavailable")
+}
+
 /// Cleans up an assistant message whose stream aborted with an error: drops any
 /// half-streamed, never-executed tool calls so they don't spin forever or
 /// poison subsequent turns, and removes the message entirely if nothing remains.
@@ -3229,6 +3521,7 @@ mod tests {
             text: "Inspect Workspace".into(),
             thinking: String::new(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
             model_name: None,
             context_note: Some("<system-reminder>Edit</system-reminder>".into()),
@@ -3240,6 +3533,7 @@ mod tests {
             text: String::new(),
             thinking: "Checking workspace".into(),
             thinking_signature: Some("sig-1".into()),
+            thinking_blocks: Vec::new(),
             tool_calls: vec![ToolCallRecord {
                 id: "call_1".into(),
                 name: "search_game_tree".into(),
@@ -3289,6 +3583,7 @@ mod tests {
             text: String::new(),
             thinking: String::new(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: vec![ToolCallRecord {
                 id: "call_img".into(),
                 name: "screen_capture".into(),
@@ -3346,6 +3641,7 @@ mod tests {
             text: "make me a sword".into(),
             thinking: String::new(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: Vec::new(),
             model_name: None,
             context_note: None,
@@ -3359,6 +3655,7 @@ mod tests {
             text: "I want to make sure I fix the right thing.".into(),
             thinking: "partial thought without signature".into(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: vec![ToolCallRecord {
                 id: "call_q".into(),
                 name: "ask_questions".into(),
@@ -3396,6 +3693,7 @@ mod tests {
             text: String::new(),
             thinking: String::new(),
             thinking_signature: None,
+            thinking_blocks: Vec::new(),
             tool_calls: vec![ToolCallRecord {
                 id: "call_q2".into(),
                 name: "ask_questions".into(),
@@ -3413,5 +3711,115 @@ mod tests {
         });
         cleanup_failed_assistant_turn(&mut t, 2);
         assert_eq!(t.messages.len(), 2);
+    }
+
+    #[test]
+    fn to_api_messages_preserves_multi_thinking_blocks_and_sanitizes_payloads() {
+        let mut t = Thread::new(AssistantMode::Agent);
+        t.messages.push(ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            text: "check torso weld".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+        t.messages.push(ChatMessage {
+            id: "a1".into(),
+            role: "assistant".into(),
+            text: "Checking torso".into(),
+            thinking: "thought one\n\nthought two".into(),
+            thinking_signature: None,
+            thinking_blocks: vec![
+                ThinkingBlock {
+                    thinking: "thought one".into(),
+                    signature: Some("sig-1".into()),
+                },
+                ThinkingBlock {
+                    thinking: "unsigned thought".into(),
+                    signature: None,
+                },
+                ThinkingBlock {
+                    thinking: "thought two".into(),
+                    signature: Some("sig-2".into()),
+                },
+            ],
+            tool_calls: vec![ToolCallRecord {
+                id: "tc1".into(),
+                name: "execute_luau".into(),
+                input: json!("not-an-object"),
+                thought_signature: None,
+                status: ToolCallStatus::Done,
+                output_preview: String::new(),
+                result_content: vec![
+                    json!({ "type": "text", "text": "" }),
+                    json!({ "type": "text", "text": "x".repeat(MAX_TOOL_RESULT_CHARS + 500) }),
+                ],
+                is_error: false,
+                expanded: false,
+            }],
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+        // Two consecutive assistant messages without a user turn in between must merge.
+        t.messages.push(ChatMessage {
+            id: "a2".into(),
+            role: "assistant".into(),
+            text: "Part 1".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+        t.messages.push(ChatMessage {
+            id: "a3".into(),
+            role: "assistant".into(),
+            text: "Part 2".into(),
+            thinking: String::new(),
+            thinking_signature: None,
+            thinking_blocks: Vec::new(),
+            tool_calls: Vec::new(),
+            model_name: None,
+            context_note: None,
+            thinking_expanded: false,
+        });
+
+        let api = t.to_api_messages(false);
+        assert_eq!(api.len(), 4); // user, assistant(a1), user(tool_result), assistant(a2+a3 merged)
+        // a1 must contain 2 distinct signed Thinking blocks + Text + ToolUse with coerced object input
+        assert_eq!(api[1].content.len(), 4);
+        assert!(matches!(&api[1].content[0], ContentBlock::Thinking { thinking, signature } if thinking == "thought one" && signature == "sig-1"));
+        assert!(matches!(&api[1].content[1], ContentBlock::Thinking { thinking, signature } if thinking == "thought two" && signature == "sig-2"));
+        assert!(matches!(&api[1].content[3], ContentBlock::ToolUse { input, .. } if input.is_object()));
+        // ToolResult must drop empty text block and truncate the oversized one.
+        match &api[2].content[0] {
+            ContentBlock::ToolResult { content, .. } => {
+                assert_eq!(content.len(), 1);
+                let txt = content[0]["text"].as_str().unwrap();
+                assert!(txt.contains("truncated 500 chars"));
+            }
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+        // Consecutive assistant messages a2 + a3 merged into one assistant message.
+        assert_eq!(api[3].role, "assistant");
+        assert_eq!(api[3].content.len(), 2);
+    }
+
+    #[test]
+    fn retryable_stream_error_classification() {
+        assert!(is_retryable_stream_error("api_status_error", ""));
+        assert!(is_retryable_stream_error("api_status_error", "HTTP 529"));
+        assert!(is_retryable_stream_error("overloaded_error", "Overloaded"));
+        assert!(!is_retryable_stream_error("api_status_error", "HTTP 400"));
+        assert!(!is_retryable_stream_error("api_status_error", "Quota exceeded"));
+        assert!(!is_retryable_stream_error("invalid_request_error", "bad input"));
     }
 }

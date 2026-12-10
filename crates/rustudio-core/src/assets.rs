@@ -1381,40 +1381,55 @@ fn wasm_queue_fetch(
             let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
                 Ok(())
             } else {
-                let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
-                    let url = format!("./rbx-assets/{}.bin", a.id);
-                    crate::studio_vfs::fetch_url_bytes(&url).await.ok().filter(|b| !b.is_empty())
-                } else {
-                    None
+                let cache_key = match a.version {
+                    Some(v) => format!("asset/{}_v{v}", a.id),
+                    None => format!("asset/{}", a.id),
                 };
-                if let Some(bytes) = local_bytes {
+                let cached_bytes = rustudio_account::web::web_http::asset_cache_get(&cache_key).await;
+                if let Some(bytes) = cached_bytes {
                     crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
                     Ok(())
                 } else {
-                    let downloader = client
-                        .as_ref()
-                        .and_then(|c| c.lock().ok())
-                        .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
-                    let fetched = if let Some(d) = downloader {
-                        match d.download_asset_async(a.id, a.version).await {
-                            Ok(b) => Ok(b),
-                            Err(_) if a.version.is_none() => {
-                                rustudio_account::api::public_asset_async(a.id).await
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else if a.version.is_none() {
-                        rustudio_account::api::public_asset_async(a.id).await
+                    let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
+                        let url = format!("./rbx-assets/{}.bin", a.id);
+                        crate::studio_vfs::fetch_url_bytes(&url).await.ok().filter(|b| !b.is_empty())
                     } else {
-                        Err(rustudio_account::Error::new("sign in to download versioned asset"))
+                        None
                     };
-                    match fetched {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
-                            Ok(())
+                    if let Some(bytes) = local_bytes {
+                        crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
+                        Ok(())
+                    } else {
+                        let downloader = client
+                            .as_ref()
+                            .and_then(|c| c.lock().ok())
+                            .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
+                        let fetched = if let Some(d) = downloader {
+                            match d.download_asset_async(a.id, a.version).await {
+                                Ok(b) => Ok(b),
+                                Err(_) if a.version.is_none() => {
+                                    rustudio_account::api::public_asset_async(a.id).await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if a.version.is_none() {
+                            rustudio_account::api::public_asset_async(a.id).await
+                        } else {
+                            Err(rustudio_account::Error::new("sign in to download versioned asset"))
+                        };
+                        match fetched {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                let arc = Arc::new(bytes);
+                                crate::studio_vfs::insert_rbx_asset(a.id, arc.clone());
+                                let put_key = cache_key;
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    rustudio_account::web::web_http::asset_cache_put(&put_key, &arc).await;
+                                });
+                                Ok(())
+                            }
+                            Ok(_) => Err(format!("asset {}: empty response", a.id)),
+                            Err(e) => Err(format!("asset {}: {e}", a.id)),
                         }
-                        Ok(_) => Err(format!("asset {}: empty response", a.id)),
-                        Err(e) => Err(format!("asset {}: {e}", a.id)),
                     }
                 }
             };
@@ -3009,6 +3024,152 @@ fn fetch_cdn_image(uri: &str) -> Fetch {
 /// A Pending thumbnail is asked for again (`THUMB_PENDING_RETRIES` times,
 /// waits doubling from `THUMB_PENDING_WAIT_S`), as Roblox retries
 /// [verified: matches Roblox; the counts are estimates].
+#[cfg(target_arch = "wasm32")]
+async fn resolve_rbxthumb_batched(kind: &str, id: u64, size: &str) -> Result<ThumbAnswer, String> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const MAX_BATCH: usize = 100;
+    type Slot = Rc<RefCell<Option<Result<ThumbAnswer, String>>>>;
+    struct Pending {
+        kind: String,
+        id: u64,
+        size: String,
+        slot: Slot,
+    }
+
+    thread_local! {
+        static QUEUE: RefCell<Vec<Pending>> = const { RefCell::new(Vec::new()) };
+        static SCHEDULED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    let slot: Slot = Rc::new(RefCell::new(None));
+    let is_leader = QUEUE.with(|q| {
+        q.borrow_mut().push(Pending {
+            kind: kind.to_string(),
+            id,
+            size: size.to_string(),
+            slot: slot.clone(),
+        });
+        SCHEDULED.with(|s| {
+            if s.get() {
+                false
+            } else {
+                s.set(true);
+                true
+            }
+        })
+    });
+
+    if is_leader {
+        crate::studio_vfs::sleep_ms(25).await;
+        loop {
+            let batch: Vec<Pending> = QUEUE.with(|q| {
+                let mut list = q.borrow_mut();
+                if list.is_empty() {
+                    return Vec::new();
+                }
+                let take = list.len().min(MAX_BATCH);
+                list.drain(..take).collect()
+            });
+            if batch.is_empty() {
+                SCHEDULED.with(|s| s.set(false));
+                break;
+            }
+
+            let payload: Vec<serde_json::Value> = batch
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    serde_json::json!({
+                        "requestId": i.to_string(),
+                        "targetId": p.id,
+                        "type": p.kind,
+                        "size": p.size,
+                        "format": "Png",
+                        "isCircular": false,
+                    })
+                })
+                .collect();
+            let body = serde_json::Value::Array(payload).to_string();
+            let resp = rustudio_account::web::web_http::rbx_fetch(
+                "POST",
+                THUMBNAILS_BATCH_URL,
+                None,
+                None,
+                Some("application/json"),
+                Some(body.as_bytes()),
+            )
+            .await
+            .map_err(|e| e.to_string());
+
+            let mut answers: Vec<Result<ThumbAnswer, String>> = match resp {
+                Ok(r) if (200..300).contains(&r.status) => {
+                    let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&r.bytes);
+                    match parsed {
+                        Ok(v) => {
+                            let mut out: Vec<Result<ThumbAnswer, String>> = (0..batch.len())
+                                .map(|_| Ok(ThumbAnswer::Failed("no thumbnail in the answer".into())))
+                                .collect();
+                            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                                for (pos, item) in arr.iter().enumerate() {
+                                    let idx = item
+                                        .get("requestId")
+                                        .and_then(|r| r.as_str())
+                                        .and_then(|s| s.parse::<usize>().ok())
+                                        .filter(|&i| i < batch.len())
+                                        .unwrap_or(pos);
+                                    if idx >= batch.len() {
+                                        continue;
+                                    }
+                                    let state = item.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                                    let ans = if state == "Pending" {
+                                        ThumbAnswer::Pending
+                                    } else if let Some(url) = item
+                                        .get("imageUrl")
+                                        .and_then(|u| u.as_str())
+                                        .filter(|u| !u.is_empty())
+                                    {
+                                        ThumbAnswer::Image(url.to_string())
+                                    } else if item.get("errorCode").and_then(|c| c.as_u64()) == Some(3) {
+                                        ThumbAnswer::InvalidSize
+                                    } else {
+                                        let why = item.get("errorMessage").and_then(|m| m.as_str()).unwrap_or("");
+                                        ThumbAnswer::Failed(format!("thumbnail {state}: {why}"))
+                                    };
+                                    out[idx] = Ok(ans);
+                                }
+                            }
+                            out
+                        }
+                        Err(e) => (0..batch.len()).map(|_| Err(e.to_string())).collect(),
+                    }
+                }
+                Ok(r) => (0..batch.len()).map(|_| Err(format!("HTTP {}", r.status))).collect(),
+                Err(e) => (0..batch.len()).map(|_| Err(e.clone())).collect(),
+            };
+
+            for (item, ans) in batch.into_iter().zip(answers.drain(..)) {
+                *item.slot.borrow_mut() = Some(ans);
+            }
+        }
+    } else {
+        for _ in 0..2000 {
+            if let Some(res) = slot.borrow_mut().take() {
+                return res;
+            }
+            crate::studio_vfs::sleep_ms(5).await;
+        }
+        return Err("thumbnail batch timed out".into());
+    }
+
+    let out = slot
+        .borrow_mut()
+        .take()
+        .unwrap_or_else(|| Err("thumbnail batch missing result".into()));
+    out
+}
+
 fn fetch_rbxthumb(uri: &str) -> Fetch {
     let req = match ThumbRequest::parse(uri) {
         Ok(r) => r,
@@ -3022,26 +3183,28 @@ fn fetch_rbxthumb(uri: &str) -> Fetch {
             return known;
         }
         if web_image_begin(&key) {
+            let cache_key = format!("thumb/{key}");
             wasm_bindgen_futures::spawn_local(async move {
                 let r = async {
-                    use rustudio_account::web::web_http::rbx_fetch;
+                    use rustudio_account::web::web_http::{asset_cache_get, asset_cache_put, rbx_fetch};
+                    if let Some(hit) = asset_cache_get(&cache_key).await {
+                        return Ok(hit);
+                    }
                     let mut size = req.size();
                     let mut wait = crate::mech::THUMB_PENDING_WAIT_S;
                     let mut tries = 0;
                     loop {
-                        let body = req.body(&size);
-                        let resp = rbx_fetch("POST", THUMBNAILS_BATCH_URL, None, None, Some("application/json"), Some(body.as_bytes()))
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        if !(200..300).contains(&resp.status) {
-                            return Err(format!("HTTP {}", resp.status));
-                        }
-                        match thumb_answer(&String::from_utf8_lossy(&resp.bytes)) {
+                        match resolve_rbxthumb_batched(&req.kind, req.id, &size).await? {
                             ThumbAnswer::Image(url) => {
                                 let img = rbx_fetch("GET", &url, None, None, None, None).await.map_err(|e| e.to_string())?;
                                 if !(200..300).contains(&img.status) {
                                     return Err(format!("image HTTP {}", img.status));
                                 }
+                                let put_key = cache_key.clone();
+                                let put_bytes = img.bytes.clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    asset_cache_put(&put_key, &put_bytes).await;
+                                });
                                 return Ok(img.bytes);
                             }
                             ThumbAnswer::InvalidSize if size != req.fallback_size() => size = req.fallback_size(),

@@ -848,6 +848,9 @@ impl<T: 'static> EventLoop<T> {
             };
 
         let app = self.android_app.clone(); // Don't borrow self as part of poll expression
+        let mut saw_wake = false;
+        let mut handled_main = false;
+        let mut run_iter = false;
         app.poll_events(timeout, |poll_event| {
             let mut main_event = None;
 
@@ -867,10 +870,12 @@ impl<T: 'static> EventLoop<T> {
                     {
                         return;
                     }
+                    saw_wake = true;
                 },
                 android_activity::PollEvent::Timeout => {},
                 android_activity::PollEvent::Main(event) => {
                     main_event = Some(event);
+                    handled_main = true;
                 },
                 unknown_event => {
                     warn!("Unknown poll event {unknown_event:?} (ignored)");
@@ -889,8 +894,39 @@ impl<T: 'static> EventLoop<T> {
                 },
             };
 
-            self.single_iteration(main_event, &mut callback);
+            if main_event.is_some() {
+                self.single_iteration(main_event, &mut callback);
+            } else {
+                run_iter = true;
+            }
         });
+
+        // rustudio: `ALooper_pollOnce` checks `mWakeEventFd` before `LOOPER_ID_MAIN`.
+        // During continuous Play redraws every frame re-arms `ALooper_wake()`, so a
+        // single `poll_events` call keeps returning `PollEvent::Wake` and never
+        // drains `NativeActivity`'s command pipe, blocking Android's Java main
+        // thread in `pthread_cond_wait` until ANR triggers. After `Wake` clears
+        // `mWakeEventFd`, drain any pending `LOOPER_ID_MAIN` events first.
+        if saw_wake && !handled_main {
+            let saved_redraw = std::mem::take(&mut self.pending_redraw);
+            for _ in 0..8 {
+                let mut got_main = false;
+                app.poll_events(Some(Duration::ZERO), |ev| {
+                    if let android_activity::PollEvent::Main(event) = ev {
+                        got_main = true;
+                        handled_main = true;
+                        self.single_iteration(Some(event), &mut callback);
+                    }
+                });
+                if !got_main || self.exiting() {
+                    break;
+                }
+            }
+            self.pending_redraw |= saved_redraw;
+        }
+        if run_iter && !self.exiting() {
+            self.single_iteration(None, &mut callback);
+        }
     }
 
     pub fn window_target(&self) -> &event_loop::ActiveEventLoop {

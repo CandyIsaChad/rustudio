@@ -3447,13 +3447,22 @@ impl Game {
         let mut touch_pointer_override = false;
         let mut clicks = Vec::new();
         let mut ray_clicks = Vec::new();
-        if let Some(p) = pointer.filter(|_| !over_gui) {
-            for (btn, id) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
-                if resp.clicked_by(btn) {
-                    if threaded {
-                        ray_clicks.push((p, id));
-                    } else if let Some((r, at)) = p.click {
-                        clicks.push((r, at, id));
+        let touch_mode = self.touch_mode();
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !touch_mode || vm_active;
+        let native_touch = touch_mode
+            && (self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active));
+        let mut clicked_btns = [false; 3];
+        if !native_touch {
+            if let Some(p) = pointer.filter(|_| !over_gui) {
+                for (btn, id) in [(egui::PointerButton::Primary, 1u8), (egui::PointerButton::Secondary, 2u8)] {
+                    if resp.clicked_by(btn) {
+                        clicked_btns[id as usize] = true;
+                        if threaded {
+                            ray_clicks.push((p, id));
+                        } else if let Some((r, at)) = p.click {
+                            clicks.push((r, at, id));
+                        }
                     }
                 }
             }
@@ -3467,39 +3476,113 @@ impl Game {
         }
         let mut buttons = Vec::new();
         let mut uis = Vec::new();
-        let touch_mode = self.touch_mode();
-        let native_touch = touch_mode && (self.multi_touch_active_frame || self.native_touch_mode());
-        if let Some(capture) = self.play.as_mut().filter(|_| !native_touch).map(|s| &mut s.game.world_mouse) {
-            ctx.input(|i| {
-                for e in &i.events {
-                    if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                        let b = match button {
-                            egui::PointerButton::Primary => 1,
-                            egui::PointerButton::Secondary => 2,
-                            _ => continue,
-                        };
-                        let was_held = capture.is_held(b);
-                        let in_view = rect.contains(*pos) && resp.hovered();
-                        if resp.hovered() || (!*pressed && was_held) {
-                            // A release closing a world press is delivered to UIS as well.
-                            uis.push((b, *pressed, over_gui || !in_view));
+        let lock_center = self.lock_center_held();
+        let grabbed_here = self.game_grab.is_some();
+        if !native_touch {
+            if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
+                let mut lock_clicks = [false; 3];
+                ctx.input(|i| {
+                    for e in &i.events {
+                        if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
+                            let b = match button {
+                                egui::PointerButton::Primary => 1,
+                                egui::PointerButton::Secondary => 2,
+                                _ => continue,
+                            };
+                            let was_held = capture.is_held(b);
+                            let in_view = grabbed_here || (rect.contains(*pos) && resp.hovered());
+                            if resp.hovered() || grabbed_here || (!*pressed && was_held) {
+                                // A release closing a world press is delivered to UIS as well.
+                                uis.push((b, *pressed, over_gui || !in_view));
+                            }
+                            if capture.event(b, *pressed, in_view && !over_gui && i.focused && (allow_mouse || b == 1)) {
+                                buttons.push((b, *pressed));
+                                if !*pressed && lock_center && !resp.hovered() && !over_gui && !clicked_btns[b as usize] {
+                                    lock_clicks[b as usize] = true;
+                                }
+                            }
                         }
-                        if capture.event(b, *pressed, in_view && !over_gui && i.focused && (!touch_mode || b == 1)) {
-                            buttons.push((b, *pressed));
+                    }
+                    // A window/browser can lose focus without delivering PointerButton Up.
+                    // Reconcile against egui's physical state, without inventing a new press.
+                    for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
+                        if (!i.focused || !i.pointer.button_down(button) || (!allow_mouse && b == 2))
+                            && capture.event(b, false, false)
+                        {
+                            buttons.push((b, false));
+                            uis.push((b, false, true));
+                        }
+                    }
+                });
+                if let Some(p) = pointer.filter(|_| !over_gui) {
+                    for id in [1u8, 2u8] {
+                        if lock_clicks[id as usize] {
+                            if threaded {
+                                ray_clicks.push((p, id));
+                            } else if let Some((r, at)) = p.click {
+                                clicks.push((r, at, id));
+                            }
                         }
                     }
                 }
-                // A window/browser can lose focus without delivering PointerButton Up.
-                // Reconcile against egui's physical state, without inventing a new press.
-                for (button, b) in [(egui::PointerButton::Primary, 1), (egui::PointerButton::Secondary, 2)] {
-                    if (!i.focused || !i.pointer.button_down(button) || (touch_mode && b == 2))
-                        && capture.event(b, false, false)
-                    {
-                        buttons.push((b, false));
-                        uis.push((b, false, true));
+            }
+        } else if vm_active {
+            // Simultaneous direct touch (e.g. thumbstick) + unified virtual mouse:
+            // route only genuine virtual-mouse button transitions so the finger's
+            // synthetic pointer events never double-fire.
+            let vm_buttons = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
+            let focused = ctx.input(|i| i.focused);
+            let mut vm_ray_click_reqs: Vec<(egui::Pos2, u8)> = Vec::new();
+            if let Some(capture) = self.play.as_mut().map(|s| &mut s.game.world_mouse) {
+                for &(pos, b, pressed) in &vm_buttons {
+                    if b != 1 && b != 2 {
+                        continue;
+                    }
+                    let was_held = capture.is_held(b);
+                    let in_view = grabbed_here || rect.contains(pos);
+                    let vm_over_gui = core_menu || menu || self.gui.sinks_pointer_at(pos);
+                    if in_view || (!pressed && was_held) {
+                        uis.push((b, pressed, vm_over_gui || !in_view));
+                    }
+                    if capture.event(b, pressed, in_view && !vm_over_gui && focused) {
+                        buttons.push((b, pressed));
+                        if !pressed && in_view && !vm_over_gui {
+                            vm_ray_click_reqs.push((pos, b));
+                        }
                     }
                 }
-            });
+                if !focused {
+                    for b in [1, 2] {
+                        if capture.event(b, false, false) {
+                            buttons.push((b, false));
+                            uis.push((b, false, true));
+                        }
+                    }
+                }
+            }
+            for (pos, b) in vm_ray_click_reqs {
+                let ray_pos = if lock_center { rect.center() } else { pos };
+                let ray = self.cam.ray(rect, ray_pos);
+                let mut vm_ptr = Pointer {
+                    origin: ray.origin,
+                    dir: ray.dir,
+                    hit: None,
+                    click: None,
+                    xy: self.view_xy(ray_pos),
+                    view: self.script_view_size(),
+                    side,
+                };
+                if !threaded {
+                    vm_ptr = self.resolve_play_pointer(vm_ptr);
+                }
+                pointer = Some(vm_ptr);
+                touch_pointer_override = true;
+                if threaded {
+                    ray_clicks.push((vm_ptr, b));
+                } else if let Some((r, at)) = vm_ptr.click {
+                    clicks.push((r, at, b));
+                }
+            }
         }
         let core_scripts = self.play.as_ref().is_some_and(|s| s.game.core_scripts_active);
         // Number keys pick hotbar slots (only when CoreScripts aren't running
@@ -3592,7 +3675,8 @@ impl Game {
         // Hotbar (native fallback only when CoreScripts aren't running).
         let touch_hotbar_slots = std::mem::take(&mut self.pending_hotbar_touch_slots);
         let mut slot_moves = std::mem::take(&mut self.pending_hotbar_slot_moves);
-        let native_touch_hotbar = self.multi_touch_active_frame || self.native_touch_mode();
+        let native_touch_hotbar =
+            self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active);
         let info = self.play_hotbar();
         if !core_scripts && self.show_core_gui && backpack_on && !menu && !core_menu && !info.is_empty() {
             slots.extend(touch_hotbar_slots.into_iter().filter(|&n| n < info.len()));
@@ -3707,7 +3791,7 @@ impl Game {
         // to `TouchEmu` mouse-as-touch for desktop Device Simulator.
         let mut touch_events = Vec::new();
         if self.touch_mode() {
-            if self.multi_touch_active_frame || self.native_touch_mode() {
+            if self.multi_touch_active_frame || (self.native_touch_mode() && !vm_active) {
                 // Flush any desktop TouchEmu fingers cleanly if switching from
                 // emulated mouse-touch to real multi-touch so no ghost finger
                 // ever remains stuck inside CameraInput.touches.
@@ -3741,17 +3825,23 @@ impl Game {
                 // equipped Tools (Tool.Activated / Mouse.Button1Down) and ClickDetectors
                 // fire reliably on world taps—even while another finger holds the
                 // thumbstick—without triggering on GUI taps or camera drags.
-                buttons.retain(|(_, down)| !*down);
-                clicks.clear();
-                ray_clicks.clear();
-                // A switch from mouse to native touch must not strand a held world press.
-                if let Some(s) = self.play.as_mut() {
-                    for b in [1, 2] {
-                        if s.game.world_mouse.event(b, false, false) {
-                            buttons.push((b, false));
+                // When the unified virtual mouse is active, `buttons`/`clicks` above
+                // already come solely from genuine virtual-mouse transitions, so keep them.
+                if !vm_active {
+                    buttons.retain(|(_, down)| !*down);
+                    clicks.clear();
+                    ray_clicks.clear();
+                    // A switch from mouse to native touch must not strand a held world press.
+                    if let Some(s) = self.play.as_mut() {
+                        for b in [1, 2] {
+                            if s.game.world_mouse.event(b, false, false) {
+                                buttons.push((b, false));
+                            }
                         }
                     }
                 }
+                let vm_holding_lmb =
+                    self.play.as_ref().is_some_and(|s| s.game.world_mouse.is_held(1));
                 if !menu {
                     let tool_latched = self.play.as_ref().is_some_and(|s| {
                         s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
@@ -3785,6 +3875,7 @@ impl Game {
                             // Even if an End arrives over GUI, release a latched touch tool hold
                             // (without injecting spurious Button1Up on ordinary GUI/hotbar taps).
                             if (tool_latched || buttons.iter().any(|(b, down)| *b == 1 && *down))
+                                && !vm_holding_lmb
                                 && matches!(
                                     ev,
                                     crate::touch::TouchEvent::LongPress { state: crate::touch::GestureState::End, .. }
@@ -3823,13 +3914,41 @@ impl Game {
                 }
                 // Safety valve: if no fingers are active (or menu opened), release any latched
                 // tool activation so a dropped touchcancel never locks swords/tools after 1 click.
-                if (menu || !self.multi_touch.has_active())
+                if (menu || (!self.multi_touch.has_active() && !vm_holding_lmb))
                     && self.play.as_ref().is_some_and(|s| {
                         s.game.active_server_tool.is_some() || s.game.active_client_tool.is_some()
                     })
                     && !buttons.iter().any(|(b, down)| *b == 1 && !*down)
                 {
                     buttons.push((1, false));
+                }
+            } else if vm_active {
+                // Virtual mouse is active on a touch/simulated-touch device with no
+                // active direct screen touches: flush any simulated TouchEmu fingers
+                // and let virtual mouse events pass through natively.
+                if !self.touch.fingers().is_empty() {
+                    let t = ctx.input(|i| i.time);
+                    if let Some((centre, screen)) = self.touch_frame() {
+                        let flush = self.touch.step(crate::touch::PointerSample {
+                            t,
+                            pos: None,
+                            down: false,
+                            alt: false,
+                            shift: false,
+                            centre,
+                            screen,
+                        });
+                        for e in flush {
+                            let gpe = match &e {
+                                crate::touch::TouchEvent::Ended { id, .. } => {
+                                    self.touch_gpe.remove(id).unwrap_or(false)
+                                }
+                                _ => false,
+                            };
+                            touch_events.push((e, gpe));
+                        }
+                    }
+                    self.touch = Default::default();
                 }
             } else if let Some((centre, screen)) = self.touch_frame() {
                 let (alt, shift, down, t) = ctx.input(|i| (i.modifiers.alt, i.modifiers.shift, i.pointer.primary_down(), i.time));
@@ -3864,8 +3983,10 @@ impl Game {
                     touch_events.push((e, gpe));
                 }
             }
-            uis.clear();
-            buttons.retain(|(b, down)| *b == 1 || !*down);
+            if !vm_active {
+                uis.clear();
+                buttons.retain(|(b, down)| *b == 1 || !*down);
+            }
         } else if !self.touch.fingers().is_empty() || self.multi_touch.has_active() {
             self.touch = Default::default();
             self.multi_touch.clear();
@@ -4863,6 +4984,7 @@ mod world_mouse_tests {
 
     #[test]
     fn mobile_hotbar_touch_claims_gpe_and_does_not_activate_world_tap() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut game = Game::new(None);
         game.force_native_touch = true;
         game.show_core_gui = true;
@@ -5076,6 +5198,262 @@ mod world_mouse_tests {
             }
         }).unwrap();
         assert!((cp - 148.5).abs() < 0.5, "ScrollingFrame did not reach target 148.5 from 348.5 (got cp.y={cp})");
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn virtual_mouse_interacts_with_client_gui_and_world_in_touch_mode() {
+        use rbx_dom_weak::types::{UDim, UDim2};
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct VmResetGuard;
+        impl Drop for VmResetGuard {
+            fn drop(&mut self) {
+                rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+                rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
+            }
+        }
+        let _vm_guard = VmResetGuard;
+        rustudio_engine::mouse_lock::set_virtual_mouse_active(true);
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
+
+        let mut game = Game::new(None);
+        game.force_native_touch = true;
+        game.show_core_gui = false;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        game.viewport_rect = rect;
+
+        let root = game.doc.dom.root_ref();
+        let sg = game.doc.find_child(root, "StarterGui").unwrap();
+        let screen = game.doc.dom.insert(
+            sg,
+            InstanceBuilder::new("ScreenGui")
+                .with_name("VmTestGui")
+                .with_property("IgnoreGuiInset", Variant::Bool(true)),
+        );
+        game.doc.dom.insert(
+            screen,
+            InstanceBuilder::new("TextButton")
+                .with_name("ActionBtn")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 140), UDim::new(0.0, 60))))
+                .with_property("Text", Variant::String("Click Me".into())),
+        );
+
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+
+        for _ in 0..10 {
+            run_frame(&mut game, vec![]);
+        }
+        assert_eq!(
+            game.run_luau(
+                rustudio_engine::runtime::Side::Client,
+                r#"
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+_G.vm_log = {}
+UIS.InputBegan:Connect(function(input, gpe)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.MouseButton2
+    then
+        table.insert(_G.vm_log, input.UserInputType.Name .. ":begin:" .. tostring(gpe))
+    end
+end)
+UIS.InputEnded:Connect(function(input, gpe)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.MouseButton2
+    then
+        table.insert(_G.vm_log, input.UserInputType.Name .. ":end:" .. tostring(gpe))
+    end
+end)
+local pg = Players.LocalPlayer:FindFirstChild("PlayerGui")
+assert(pg, "missing PlayerGui")
+local gui = pg:FindFirstChild("VmTestGui")
+assert(gui, "missing VmTestGui")
+local btn = gui:FindFirstChild("ActionBtn")
+assert(btn, "missing ActionBtn")
+btn.MouseButton1Click:Connect(function()
+    table.insert(_G.vm_log, "btn_click")
+end)
+"#,
+            ),
+            None
+        );
+        run_frame(&mut game, vec![]);
+
+        // Virtual mouse enables UserInputService.MouseEnabled while keeping TouchEnabled.
+        let flags = game.device_input().flags;
+        assert!(flags.touch, "touch must remain enabled on mobile alongside virtual mouse");
+        assert!(flags.mouse, "virtual mouse must report MouseEnabled = true");
+
+        // 1) Click the client TextButton with the virtual mouse in native touch mode.
+        let btn_pos = egui::pos2(80.0, 50.0);
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(btn_pos),
+                egui::Event::PointerButton {
+                    pos: btn_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+
+        // 2) LMB & RMB over the 3D client world reach UserInputService in native touch mode.
+        let world_pos = egui::pos2(500.0, 300.0);
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        run_frame(
+            &mut game,
+            vec![
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+
+        // 3) Simultaneous direct screen touch + genuine virtual mouse click over world.
+        let touch_pos = egui::pos2(100.0, 400.0);
+        let mk_touch = |phase: egui::TouchPhase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(99),
+            phase,
+            pos: touch_pos,
+            force: Some(1.0),
+        };
+        run_frame(&mut game, vec![mk_touch(egui::TouchPhase::Start)]);
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
+        rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(world_pos, 1, true);
+        run_frame(
+            &mut game,
+            vec![
+                mk_touch(egui::TouchPhase::Move),
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
+        rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(world_pos, 1, false);
+        run_frame(
+            &mut game,
+            vec![
+                mk_touch(egui::TouchPhase::Move),
+                egui::Event::PointerMoved(world_pos),
+                egui::Event::PointerButton {
+                    pos: world_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
+        run_frame(&mut game, vec![mk_touch(egui::TouchPhase::End)]);
+        run_frame(&mut game, vec![]);
+
+        let err = game
+            .run_luau(
+                rustudio_engine::runtime::Side::Client,
+                r#"error("OUT[" .. table.concat(_G.vm_log or {}, "|") .. "]", 0)"#,
+            )
+            .unwrap_or_default();
+        let at = err.find("OUT[").unwrap_or_else(|| panic!("unexpected eval: {err}"));
+        let rest = &err[at + 4..];
+        let log = &rest[..rest.rfind(']').unwrap()];
+        let entries: Vec<&str> = log.split('|').filter(|s| !s.is_empty()).collect();
+        assert!(
+            entries.contains(&"btn_click"),
+            "virtual mouse must click client TextButton in touch mode; got {entries:?}"
+        );
+        assert!(
+            entries.contains(&"MouseButton1:begin:false") && entries.contains(&"MouseButton1:end:false"),
+            "virtual mouse LMB must reach client UIS; got {entries:?}"
+        );
+        assert!(
+            entries.contains(&"MouseButton2:begin:false") && entries.contains(&"MouseButton2:end:false"),
+            "virtual mouse RMB must reach client UIS; got {entries:?}"
+        );
+        let lmb_begins = entries.iter().filter(|&&e| e == "MouseButton1:begin:false").count();
+        assert_eq!(
+            lmb_begins, 2,
+            "expected both solo virtual-mouse LMB and simultaneous-touch virtual-mouse LMB (got {entries:?})"
+        );
+
         game.stop_play(&mut ());
     }
 }

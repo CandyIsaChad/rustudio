@@ -843,6 +843,27 @@ function HUM.ReplaceBodyPartR15(self, bodyPart, part)
     return true
 end
 
+local function load_emote_animation(id)
+    id = tonumber(id)
+    if not id or id <= 0 then return nil end
+    -- The engine loads the emote itself (any emote the player owns, not
+    -- just ones InsertService:LoadAsset may insert): the avatar loader.
+    local ok, model = pcall(function()
+        if __rs_avatar_load then return __rs_avatar_load(id) end
+        return game:GetService("InsertService"):LoadAsset(id)
+    end)
+    if ok and model then
+        local anim = model:IsA("Animation") and model or model:FindFirstChildWhichIsA("Animation", true)
+        if anim then return anim end
+        if model:IsA("AnimationClip") or model:FindFirstChildWhichIsA("AnimationClip", true) then
+            local a = Instance.new("Animation")
+            a.AnimationId = "rbxassetid://" .. tostring(id)
+            return a
+        end
+    end
+    return nil
+end
+
 -- PlayEmote(name): the emote named in the Humanoid's HumanoidDescription
 -- (else "No emote exists with name …"), handed as its Animation (nil when
 -- the asset can't be had) to the character's Animate script's PlayEmote
@@ -861,22 +882,27 @@ function HUM.PlayEmoteAsync(self, name)
     if not animate then error("Character has no Animate script", 0) end
     local bf = animate:FindFirstChild("PlayEmote")
     if not (bf and bf:IsA("BindableFunction")) then return false end
-    local anim
-    local id = tonumber(ids[1])
-    if id then
-        -- The engine loads the emote itself (any emote the player owns, not
-        -- just ones InsertService:LoadAsset may insert): the avatar loader.
-        local ok, model = pcall(function()
-            if __rs_avatar_load then return __rs_avatar_load(id) end
-            return game:GetService("InsertService"):LoadAsset(id)
-        end)
-        if ok and model then
-            anim = model:IsA("Animation") and model or model:FindFirstChildWhichIsA("Animation", true)
-        end
-    end
+    local anim = load_emote_animation(ids[1])
     return bf:Invoke(anim) == true
 end
 HUM.PlayEmote = HUM.PlayEmoteAsync
+
+-- PlayEmoteAndGetAnimTrackById(emoteId): called by Roblox's CoreScripts
+-- EmotesMenu wheel when clicking an emote slot. Loads the emote asset by id,
+-- invokes Animate.PlayEmote with the Animation instance, and returns
+-- (didPlay: boolean, animTrack: AnimationTrack?).
+function HUM.PlayEmoteAndGetAnimTrackById(self, emoteId)
+    local id = tonumber(emoteId)
+    if not id or id <= 0 then return false, nil end
+    local animate = self.Parent and self.Parent:FindFirstChild("Animate")
+    if not animate then error("Character has no Animate script", 0) end
+    local bf = animate:FindFirstChild("PlayEmote")
+    if not (bf and bf:IsA("BindableFunction")) then return false, nil end
+    local anim = load_emote_animation(id)
+    if not anim then return false, nil end
+    local played, track = bf:Invoke(anim)
+    return played == true, track
+end
 -- ApplyAvatarRulesAsync(rules): Studio's argument checks, then the
 -- AvatarSettings check (a Humanoid outside the DataModel has none) and the
 -- sub-rules check; a rules object with sub-rules applies. The sub-rules'
@@ -1044,7 +1070,7 @@ end
 
 -- Yielding members go straight into __rs_lua_methods (anim.rs LUA_METHODS),
 -- dispatched here by class.
-local YIELDING = { "PlayEmote", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
+local YIELDING = { "PlayEmote", "PlayEmoteAndGetAnimTrackById", "PlayEmoteAsync", "ApplyAvatarRulesAsync", "GetAnimationClipAsync",
     "GetAnimations", "GetAnimationsAsync" }
 for _, name in YIELDING do
     local prev = __rs_lua_methods[name]

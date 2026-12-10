@@ -21,6 +21,8 @@
  * Zero external npm dependencies (uses only Node.js built-ins).
  */
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 
 const WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD = 32 * 1024 * 1024; // 32 MiB (screenshots / large places)
@@ -41,6 +43,7 @@ const MAX_OAUTH_CLIENTS = 1000;
 const RATE_WINDOW_MS = 60_000;
 const AUTH_FAIL_LIMIT_DEFAULT = 30;
 const DCR_LIMIT_DEFAULT = 20;
+const STATE_SAVE_DEBOUNCE_MS = 500;
 
 function isLoopbackAddr(addr) {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
@@ -403,6 +406,11 @@ export function createMcpRelay(opts = {}) {
   );
   const wsConnsByIp = new Map();
 
+  const rawStateFile = opts.stateFile !== undefined ? opts.stateFile : process.env.MCP_STATE_FILE;
+  const stateFile = typeof rawStateFile === "string" && rawStateFile.trim() ? rawStateFile.trim() : null;
+  const logRelay = (msg) => console.log(`[mcp-relay ${new Date().toISOString()}] ${msg}`);
+  const sidShort = (sid) => String(sid || "").slice(0, 6);
+
   /** @type {Map<string, any>} sessionId -> TabSession */
   const sessions = new Map();
   /** @type {Map<string, any>} clientId -> { client_id, client_name, redirect_uris, created_at } */
@@ -415,6 +423,246 @@ export function createMcpRelay(opts = {}) {
   const accessTokens = new Map();
   /** @type {Map<string, any>} refreshToken -> { sessionId, clientId, clientName, expiresAt } */
   const refreshTokens = new Map();
+
+  let relayClosed = false;
+  let saveTimer = null;
+  let saveDirty = false;
+  let saveInFlight = false;
+  let saveQueued = false;
+
+  function serializeState() {
+    const now = Date.now();
+    const serSessions = [];
+    for (const [sid, s] of sessions) {
+      if (!s.ws && s.disconnectedAt !== null && now - s.disconnectedAt > SESSION_IDLE_EVICT_MS) {
+        continue;
+      }
+      const mcpClients = [];
+      for (const [cid, c] of s.mcpClients) {
+        if (now - c.lastSeen < 10 * 60 * 1000) {
+          mcpClients.push([cid, { name: c.name, lastSeen: c.lastSeen }]);
+        }
+      }
+      serSessions.push([
+        sid,
+        {
+          token: s.token,
+          ownerToken: s.ownerToken,
+          requireToken: s.requireToken,
+          info: s.info,
+          lastSeen: s.lastSeen,
+          // Live tabs get `null` so reload grants a full reconnect grace window.
+          disconnectedAt: s.ws ? null : s.disconnectedAt,
+          mcpClients,
+        },
+      ]);
+    }
+    const serAuthCodes = [];
+    for (const [k, v] of authCodes) if (v.expiresAt > now) serAuthCodes.push([k, v]);
+    const serAccessTokens = [];
+    for (const [k, v] of accessTokens) if (v.expiresAt > now) serAccessTokens.push([k, v]);
+    const serRefreshTokens = [];
+    for (const [k, v] of refreshTokens) if (v.expiresAt > now) serRefreshTokens.push([k, v]);
+    return JSON.stringify({
+      version: 1,
+      savedAt: now,
+      sessions: serSessions,
+      oauthClients: [...oauthClients.entries()],
+      authCodes: serAuthCodes,
+      accessTokens: serAccessTokens,
+      refreshTokens: serRefreshTokens,
+    });
+  }
+
+  function clearSaveTimer() {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  }
+
+  function flushStateSync() {
+    if (!stateFile) return;
+    clearSaveTimer();
+    saveDirty = false;
+    saveQueued = false;
+    const tmp = `${stateFile}.tmp.${process.pid}`;
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(tmp, serializeState(), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, stateFile);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+      logRelay(`state save failed (${stateFile}): ${err?.message || err}`);
+    }
+  }
+
+  async function writeStateAsync() {
+    if (!stateFile || relayClosed) return;
+    if (saveInFlight) {
+      saveQueued = true;
+      return;
+    }
+    saveInFlight = true;
+    saveDirty = false;
+    const payload = serializeState();
+    const tmp = `${stateFile}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      await fs.promises.mkdir(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+      await fs.promises.writeFile(tmp, payload, { encoding: "utf8", mode: 0o600 });
+      if (relayClosed) {
+        try {
+          await fs.promises.unlink(tmp);
+        } catch {}
+        return;
+      }
+      await fs.promises.rename(tmp, stateFile);
+    } catch (err) {
+      try {
+        await fs.promises.unlink(tmp);
+      } catch {}
+      logRelay(`state save failed (${stateFile}): ${err?.message || err}`);
+    } finally {
+      saveInFlight = false;
+      if (!relayClosed && (saveQueued || saveDirty)) {
+        saveQueued = false;
+        scheduleSave();
+      }
+    }
+  }
+
+  function scheduleSave() {
+    if (!stateFile || relayClosed) return;
+    saveDirty = true;
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      if (saveDirty && !relayClosed) {
+        void writeStateAsync();
+      }
+    }, STATE_SAVE_DEBOUNCE_MS);
+    if (typeof saveTimer.unref === "function") saveTimer.unref();
+  }
+
+  function loadStateSync() {
+    if (!stateFile) return;
+    let raw;
+    try {
+      raw = fs.readFileSync(stateFile, "utf8");
+    } catch (err) {
+      if (err?.code !== "ENOENT") {
+        logRelay(`state load failed (${stateFile}): ${err?.message || err}`);
+      }
+      return;
+    }
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch (err) {
+      logRelay(`state parse failed (${stateFile}): ${err?.message || err}`);
+      return;
+    }
+    if (!data || data.version !== 1) return;
+
+    const now = Date.now();
+    if (Array.isArray(data.oauthClients)) {
+      for (const entry of data.oauthClients) {
+        if (oauthClients.size >= MAX_OAUTH_CLIENTS) break;
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [cid, rec] = entry;
+        if (typeof cid !== "string" || !cid || !rec || typeof rec !== "object") continue;
+        oauthClients.set(cid, rec);
+      }
+    }
+    if (Array.isArray(data.sessions)) {
+      for (const entry of data.sessions) {
+        if (sessions.size >= maxSessions) break;
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [sid, rec] = entry;
+        if (typeof sid !== "string" || !SESSION_ID_RE.test(sid) || !rec || typeof rec !== "object") continue;
+        const discAt = typeof rec.disconnectedAt === "number" ? rec.disconnectedAt : now;
+        if (now - discAt > SESSION_IDLE_EVICT_MS) continue;
+        const mcpClients = new Map();
+        if (Array.isArray(rec.mcpClients)) {
+          for (const c of rec.mcpClients) {
+            if (!Array.isArray(c) || c.length < 2) continue;
+            const [mcid, mc] = c;
+            if (typeof mcid === "string" && mc && typeof mc.name === "string" && typeof mc.lastSeen === "number") {
+              if (now - mc.lastSeen < 10 * 60 * 1000) {
+                mcpClients.set(mcid, { name: mc.name, lastSeen: mc.lastSeen });
+              }
+            }
+          }
+        }
+        sessions.set(sid, {
+          id: sid,
+          token: typeof rec.token === "string" ? rec.token : "",
+          ownerToken: typeof rec.ownerToken === "string" ? rec.ownerToken : "",
+          requireToken: rec.requireToken !== false,
+          ws: null,
+          visible: true,
+          info: rec.info && typeof rec.info === "object" ? rec.info : {},
+          lastSeen: typeof rec.lastSeen === "number" ? rec.lastSeen : now,
+          disconnectedAt: discAt,
+          pendingCalls: new Map(),
+          mcpClients,
+          reconnectWaiters: [],
+        });
+      }
+    }
+    if (Array.isArray(data.authCodes)) {
+      for (const entry of data.authCodes) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [code, rec] = entry;
+        if (
+          typeof code === "string" &&
+          rec &&
+          typeof rec.expiresAt === "number" &&
+          rec.expiresAt > now &&
+          sessions.has(rec.sessionId)
+        ) {
+          authCodes.set(code, rec);
+        }
+      }
+    }
+    if (Array.isArray(data.accessTokens)) {
+      for (const entry of data.accessTokens) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [tok, rec] = entry;
+        if (
+          typeof tok === "string" &&
+          rec &&
+          typeof rec.expiresAt === "number" &&
+          rec.expiresAt > now &&
+          sessions.has(rec.sessionId)
+        ) {
+          accessTokens.set(tok, rec);
+        }
+      }
+    }
+    if (Array.isArray(data.refreshTokens)) {
+      for (const entry of data.refreshTokens) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [tok, rec] = entry;
+        if (
+          typeof tok === "string" &&
+          rec &&
+          typeof rec.expiresAt === "number" &&
+          rec.expiresAt > now &&
+          sessions.has(rec.sessionId)
+        ) {
+          refreshTokens.set(tok, rec);
+        }
+      }
+    }
+    logRelay(
+      `state loaded (${stateFile}): sessions=${sessions.size} oauthClients=${oauthClients.size} accessTokens=${accessTokens.size} refreshTokens=${refreshTokens.size}`,
+    );
+  }
+
+  loadStateSync();
 
   function getOrCreateSession(sessionId) {
     let s = sessions.get(sessionId);
@@ -515,9 +763,6 @@ export function createMcpRelay(opts = {}) {
     });
   }
 
-  const logRelay = (msg) => console.log(`[mcp-relay ${new Date().toISOString()}] ${msg}`);
-  const sidShort = (sid) => String(sid || "").slice(0, 6);
-
   function dispatchToTab(session, rpcMsg, clientName) {
     return new Promise(async (resolve, reject) => {
       if (!session.ws) {
@@ -557,18 +802,36 @@ export function createMcpRelay(opts = {}) {
   // Periodic keepalive ping + idle session & expired token eviction
   const pingInterval = setInterval(() => {
     const now = Date.now();
+    let changed = false;
     for (const [sid, s] of sessions) {
       if (s.ws) {
         s.ws.ping();
       } else if (s.disconnectedAt !== null && now - s.disconnectedAt > SESSION_IDLE_EVICT_MS) {
         revokeSessionTokens(sid);
         sessions.delete(sid);
+        changed = true;
       }
     }
-    for (const [k, v] of authCodes) if (v.expiresAt < now) authCodes.delete(k);
-    for (const [k, v] of accessTokens) if (v.expiresAt < now) accessTokens.delete(k);
-    for (const [k, v] of refreshTokens) if (v.expiresAt < now) refreshTokens.delete(k);
+    for (const [k, v] of authCodes) {
+      if (v.expiresAt < now) {
+        authCodes.delete(k);
+        changed = true;
+      }
+    }
+    for (const [k, v] of accessTokens) {
+      if (v.expiresAt < now) {
+        accessTokens.delete(k);
+        changed = true;
+      }
+    }
+    for (const [k, v] of refreshTokens) {
+      if (v.expiresAt < now) {
+        refreshTokens.delete(k);
+        changed = true;
+      }
+    }
     for (const [k, v] of pendingAuths) if (v.expiresAt < now) pendingAuths.delete(k);
+    if (changed) scheduleSave();
   }, WS_PING_INTERVAL_MS);
   if (typeof pingInterval.unref === "function") pingInterval.unref();
 
@@ -694,6 +957,7 @@ export function createMcpRelay(opts = {}) {
             w.resolve(true);
           }
           notifyTabClients(s);
+          scheduleSave();
           return;
         }
 
@@ -712,6 +976,7 @@ export function createMcpRelay(opts = {}) {
           }
           if (typeof msg.require_token === "boolean") boundSession.requireToken = msg.require_token;
           if (msg.info && typeof msg.info === "object") boundSession.info = msg.info;
+          scheduleSave();
         } else if (type === "visibility") {
           boundSession.visible = Boolean(msg.visible);
         } else if (type === "response") {
@@ -735,10 +1000,12 @@ export function createMcpRelay(opts = {}) {
         } else if (type === "revoke_all") {
           revokeSessionTokens(boundSession.id);
           notifyTabClients(boundSession);
+          scheduleSave();
         } else if (type === "revoke_client") {
           const cid = String(msg.client_id || "");
           if (cid) revokeSessionTokens(boundSession.id, cid);
           notifyTabClients(boundSession);
+          scheduleSave();
         }
       },
       onClose() {
@@ -757,6 +1024,7 @@ export function createMcpRelay(opts = {}) {
             );
             boundSession.pendingCalls.delete(id);
           }
+          scheduleSave();
         }
       },
     });
@@ -829,6 +1097,7 @@ export function createMcpRelay(opts = {}) {
       codeChallenge: pa.codeChallenge,
       expiresAt: Date.now() + AUTH_CODE_TTL_MS,
     });
+    scheduleSave();
     const redir = new URL(pa.redirectUri);
     redir.searchParams.set("code", code);
     if (pa.state) redir.searchParams.set("state", pa.state);
@@ -916,6 +1185,7 @@ export function createMcpRelay(opts = {}) {
         if (oldest) oauthClients.delete(oldest);
       }
       oauthClients.set(clientId, record);
+      scheduleSave();
       sendJson(req, res, 201, record);
       return true;
     }
@@ -1125,6 +1395,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         });
         const s = sessions.get(rec.sessionId);
         if (s) notifyTabClients(s);
+        scheduleSave();
         sendJson(req, res, 200, {
           access_token: access,
           token_type: "Bearer",
@@ -1139,7 +1410,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         const rt = params.get("refresh_token") || "";
         const rec = refreshTokens.get(rt);
         if (!rec || rec.expiresAt < Date.now()) {
-          refreshTokens.delete(rt);
+          if (refreshTokens.delete(rt)) scheduleSave();
           sendJson(req, res, 400, { error: "invalid_grant", error_description: "Refresh token expired or revoked" });
           return true;
         }
@@ -1150,6 +1421,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
           clientName: rec.clientName,
           expiresAt: Date.now() + ACCESS_TOKEN_TTL_SEC * 1000,
         });
+        scheduleSave();
         sendJson(req, res, 200, {
           access_token: access,
           token_type: "Bearer",
@@ -1244,7 +1516,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
     if (req.method === "DELETE") {
       const mcpSid = req.headers["mcp-session-id"];
       if (typeof mcpSid === "string" && mcpSid) {
-        session.mcpClients.delete(mcpSid);
+        if (session.mcpClients.delete(mcpSid)) scheduleSave();
         notifyTabClients(session);
       }
       res.writeHead(200, { ...corsHeaders(req) });
@@ -1329,6 +1601,7 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
         session.mcpClients.set(newSid, { name: String(reply.initialized), lastSeen: Date.now() });
         extraHeaders["Mcp-Session-Id"] = newSid;
         notifyTabClients(session);
+        scheduleSave();
       }
 
       if (sseStarted) {
@@ -1371,14 +1644,16 @@ setInterval(async()=>{try{const r=await fetch('/__mcp_oauth/status?auth_id=${enc
   }
 
   function close() {
+    relayClosed = true;
     clearInterval(pingInterval);
+    flushStateSync();
     for (const s of sessions.values()) {
       if (s.ws) s.ws.close(1001, "Server shutting down");
     }
     sessions.clear();
   }
 
-  return { handleHttp, handleUpgrade, close, _sessions: sessions };
+  return { handleHttp, handleUpgrade, close, flushStateSync, _sessions: sessions };
 }
 
 /**

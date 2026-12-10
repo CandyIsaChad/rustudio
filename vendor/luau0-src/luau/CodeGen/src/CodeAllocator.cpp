@@ -133,6 +133,39 @@ static void flushInstructionCache(uint8_t* mem, size_t size)
 #ifdef __EMSCRIPTEN__
 #elif defined(__APPLE__)
     sys_icache_invalidate(mem, size);
+#elif defined(__ANDROID__) && defined(__aarch64__)
+    // rustudio: on AArch64 the builtin below emits a call to __clear_cache in
+    // compiler-rt/libgcc, which a Rust cdylib link for Android may lack,
+    // leaving an undefined symbol that fails dlopen at runtime. Perform the
+    // AArch64 cache maintenance inline using CTR_EL0 line sizes (skipping
+    // steps marked unnecessary by IDC / DIC).
+    uint64_t xstart = (uint64_t)(uintptr_t)mem;
+    uint64_t xend = (uint64_t)(uintptr_t)(mem + size);
+
+    static uint64_t ctr_el0 = 0;
+    if (ctr_el0 == 0)
+        __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr_el0));
+
+    uint64_t addr;
+
+    // CTR_EL0.IDC: data cache cleaning to PoU not required when set.
+    if (((ctr_el0 >> 28) & 0x1) == 0x0)
+    {
+        const uint64_t dcache_line_size = uint64_t(4) << ((ctr_el0 >> 16) & 15);
+        for (addr = xstart & ~(dcache_line_size - 1); addr < xend; addr += dcache_line_size)
+            __asm__ __volatile__("dc cvau, %0" ::"r"(addr));
+    }
+    __asm__ __volatile__("dsb ish");
+
+    // CTR_EL0.DIC: instruction cache invalidation to PoU not required when set.
+    if (((ctr_el0 >> 29) & 0x1) == 0x0)
+    {
+        const uint64_t icache_line_size = uint64_t(4) << ((ctr_el0 >> 0) & 15);
+        for (addr = xstart & ~(icache_line_size - 1); addr < xend; addr += icache_line_size)
+            __asm__ __volatile__("ic ivau, %0" ::"r"(addr));
+        __asm__ __volatile__("dsb ish");
+    }
+    __asm__ __volatile__("isb sy");
 #else
     __builtin___clear_cache((char*)mem, (char*)mem + size);
 #endif

@@ -871,6 +871,28 @@ impl Voxels {
         })
     }
 
+    /// Whether the 32³ chunk at `key` has identical raw voxels (material,
+    /// occupancy, and shoreline water) in both grids.
+    pub fn chunk_same_raw(&self, other: &Voxels, key: [i32; 3]) -> bool {
+        match (self.chunks.get(&key), other.chunks.get(&key)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_as(b, true),
+            _ => false,
+        }
+    }
+
+    /// Copies the 32³ storage chunk at `key` from `src` into `self` (removing
+    /// it if `src` has no chunk there) and updates `count`.
+    pub fn copy_chunk_from(&mut self, src: &Voxels, key: [i32; 3]) {
+        if let Some(old) = self.chunks.remove(&key) {
+            self.count = self.count.saturating_sub(old.voxel_count());
+        }
+        if let Some(c) = src.chunks.get(&key) {
+            self.count += c.voxel_count();
+            self.chunks.insert(key, c.clone());
+        }
+    }
+
     pub fn chunk_has_voxels(&self, v: [i32; 3]) -> bool {
         self.chunks.contains_key(&chunk_key(v))
     }

@@ -1150,19 +1150,23 @@ impl Editor {
                         return;
                     }
                 }
+                let mut patched_cfg: Option<serde_json::Value> = None;
                 if !patch.is_empty() {
-                    if let Err(e) = a.patch_universe_configuration_async(universe_id, &patch).await {
-                        let _ = tx.send(WorkerMsg::Saved {
-                            universe_id,
-                            result: Err(SaveFailure {
-                                message: e.message,
-                                name_moderated: e.name_moderated,
-                                description_moderated: e.description_moderated,
-                                vip_price_cooldown: e.vip_price_cooldown,
-                            }),
-                        });
-                        notify(&ctx);
-                        return;
+                    match a.patch_universe_configuration_async(universe_id, &patch).await {
+                        Ok(resp) => patched_cfg = resp,
+                        Err(e) => {
+                            let _ = tx.send(WorkerMsg::Saved {
+                                universe_id,
+                                result: Err(SaveFailure {
+                                    message: e.message,
+                                    name_moderated: e.name_moderated,
+                                    description_moderated: e.description_moderated,
+                                    vip_price_cooldown: e.vip_price_cooldown,
+                                }),
+                            });
+                            notify(&ctx);
+                            return;
+                        }
                     }
                 }
                 if comm_audio.is_some() || comm_video.is_some() || comm_chat.is_some() {
@@ -1220,7 +1224,10 @@ impl Editor {
                         return;
                     }
                 }
-                let refreshed = a.fetch_game_settings_async(universe_id, root_place_id).await.ok();
+                let mut refreshed = a.fetch_game_settings_async(universe_id, root_place_id).await.ok();
+                if let (Some(snap), Some(resp)) = (refreshed.as_mut(), patched_cfg.as_ref()) {
+                    snap.config.apply_patch_response(resp);
+                }
                 let _ = tx.send(WorkerMsg::Saved { universe_id, result: Ok(refreshed) });
                 notify(&ctx);
             });
@@ -1252,18 +1259,22 @@ impl Editor {
                     return;
                 }
             }
+            let mut patched_cfg: Option<serde_json::Value> = None;
             if !patch.is_empty() {
-                if let Err(e) = a.patch_universe_configuration(universe_id, &patch) {
-                    let _ = tx.send(WorkerMsg::Saved {
-                        universe_id,
-                        result: Err(SaveFailure {
-                            message: e.message,
-                            name_moderated: e.name_moderated,
-                            description_moderated: e.description_moderated,
-                            vip_price_cooldown: e.vip_price_cooldown,
-                        }),
-                    });
-                    return;
+                match a.patch_universe_configuration(universe_id, &patch) {
+                    Ok(resp) => patched_cfg = resp,
+                    Err(e) => {
+                        let _ = tx.send(WorkerMsg::Saved {
+                            universe_id,
+                            result: Err(SaveFailure {
+                                message: e.message,
+                                name_moderated: e.name_moderated,
+                                description_moderated: e.description_moderated,
+                                vip_price_cooldown: e.vip_price_cooldown,
+                            }),
+                        });
+                        return;
+                    }
                 }
             }
             if comm_audio.is_some() || comm_video.is_some() || comm_chat.is_some() {
@@ -1307,7 +1318,10 @@ impl Editor {
                     return;
                 }
             }
-            let refreshed = a.fetch_game_settings(universe_id, root_place_id).ok();
+            let mut refreshed = a.fetch_game_settings(universe_id, root_place_id).ok();
+            if let (Some(snap), Some(resp)) = (refreshed.as_mut(), patched_cfg.as_ref()) {
+                snap.config.apply_patch_response(resp);
+            }
             let _ = tx.send(WorkerMsg::Saved { universe_id, result: Ok(refreshed) });
         });
     }

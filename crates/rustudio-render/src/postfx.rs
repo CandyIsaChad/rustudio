@@ -398,6 +398,10 @@ pub struct PostFx {
     ubo_capacity_slots: usize,
     ubo: wgpu::Buffer,
     ubo_scratch: Vec<u8>,
+    uniform_layout: wgpu::BindGroupLayout,
+    samp_lin: wgpu::Sampler,
+    samp_near: wgpu::Sampler,
+    samp_repeat_near: wgpu::Sampler,
     uniform_bg: wgpu::BindGroup,
     tex_layout: wgpu::BindGroupLayout,
     depth_layout_1x: wgpu::BindGroupLayout,
@@ -428,6 +432,11 @@ pub struct PostFx {
     // Depth-reading pipelines: [0] = 1x, [1] = MSAA (>1x)
     depth_pipes: [Option<DepthPipelines>; 2],
     targets: Option<PostFxTargets>,
+    /// Minimal `hdr_view -> display_view` bind group kept even when full
+    /// bloom/sunrays/blur target allocation fails (OOM or unsupported `R16Float`),
+    /// so `finish_frame` still tonemaps and blits the 3D scene instead of
+    /// leaving `display_view` permanently black.
+    fallback_image_process_bg: Option<wgpu::BindGroup>,
     last_oom_epoch: u64,
 }
 
@@ -510,34 +519,14 @@ impl PostFx {
             ],
         });
 
-        let uniform_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("postfx uniform"),
-            layout: &uniform_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &ubo,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<PostFxUniform>() as u64,
-                        ),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&samp_lin),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&samp_near),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&samp_repeat_near),
-                },
-            ],
-        });
+        let uniform_bg = Self::create_uniform_bg(
+            device,
+            &uniform_layout,
+            &ubo,
+            &samp_lin,
+            &samp_near,
+            &samp_repeat_near,
+        );
 
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -606,16 +595,16 @@ impl PostFx {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: hdr_format,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         queue.write_texture(
             black_tex.as_image_copy(),
-            &[0u8; 8],
+            &[0u8; 4],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(8),
+                bytes_per_row: Some(4),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -761,6 +750,10 @@ impl PostFx {
             ubo_capacity_slots: INITIAL_UBO_SLOTS,
             ubo,
             ubo_scratch: Vec::with_capacity((ubo_stride as usize) * INITIAL_UBO_SLOTS),
+            uniform_layout,
+            samp_lin,
+            samp_near,
+            samp_repeat_near,
             uniform_bg,
             tex_layout,
             depth_layout_1x,
@@ -789,14 +782,82 @@ impl PostFx {
             image_process,
             depth_pipes: [None, None],
             targets: None,
+            fallback_image_process_bg: None,
             last_oom_epoch: crate::gpu_health::oom_epoch(),
         }
+    }
+
+    fn create_uniform_bg(
+        device: &wgpu::Device,
+        uniform_layout: &wgpu::BindGroupLayout,
+        ubo: &wgpu::Buffer,
+        samp_lin: &wgpu::Sampler,
+        samp_near: &wgpu::Sampler,
+        samp_repeat_near: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx uniform"),
+            layout: uniform_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: ubo,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<PostFxUniform>() as u64,
+                        ),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(samp_lin),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(samp_near),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(samp_repeat_near),
+                },
+            ],
+        })
+    }
+
+    fn ensure_ubo_capacity(&mut self, device: &wgpu::Device, needed_slots: usize) {
+        if needed_slots <= self.ubo_capacity_slots {
+            return;
+        }
+        self.ubo_capacity_slots = needed_slots.next_power_of_two();
+        let old = std::mem::replace(
+            &mut self.ubo,
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("postfx ubo"),
+                size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        );
+        #[cfg(target_arch = "wasm32")]
+        old.destroy();
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(old);
+        self.uniform_bg = Self::create_uniform_bg(
+            device,
+            &self.uniform_layout,
+            &self.ubo,
+            &self.samp_lin,
+            &self.samp_near,
+            &self.samp_repeat_near,
+        );
     }
 
     /// Drops resolution-dependent post-FX targets (e.g. before a 1× fallback
     /// target allocation on OOM).
     pub fn drop_targets(&mut self) {
         self.targets = None;
+        self.fallback_image_process_bg = None;
     }
 
     /// Swaps resolution-dependent post-FX targets with another viewport slot
@@ -804,6 +865,7 @@ impl PostFx {
     /// reallocating on every frame.
     pub(crate) fn swap_targets(&mut self, other: &mut Option<PostFxTargets>) {
         std::mem::swap(&mut self.targets, other);
+        self.fallback_image_process_bg = None;
     }
 
     fn ensure_depth_pipes(&mut self, device: &wgpu::Device, samples: u32) {
@@ -946,6 +1008,10 @@ impl PostFx {
         let bg2 = |label: &str, t0: &wgpu::TextureView, t1: &wgpu::TextureView| {
             bg4(label, t0, t1, &self.black_view, &self.black_view)
         };
+        // Always build the zero-allocation HDR->display bind group first so even
+        // if intermediate bloom/sunrays/blur targets fail validation or OOM,
+        // `encode` still blits the 3D scene instead of showing a black viewport.
+        self.fallback_image_process_bg = Some(bg1("postfx image process fallback", hdr_view));
 
         let [w, h] = size;
         let quarter_size = [(w >> 2).max(1), (h >> 2).max(1)];
@@ -1313,7 +1379,62 @@ impl PostFx {
                 t.dof = None;
             }
         }
-        let Some(ref t) = self.targets else { return };
+        let Some(ref t) = self.targets else {
+            // Intermediate post-FX targets failed to allocate (e.g. mobile OOM or
+            // unsupported R16Float render target): still run ImageProcess directly
+            // from `hdr_view -> display_view` so the 3D viewport is never black.
+            if let Some(ref fb_bg) = self.fallback_image_process_bg {
+                let [cc_r, cc_g, cc_b] = studio_cc_matrix(
+                    params.cc_enabled && !params.raw_debug,
+                    params.cc_brightness,
+                    params.cc_contrast,
+                    params.cc_saturation,
+                    params.cc_tint,
+                );
+                let flags = (u32::from(params.terrain_capture_id)) | (u32::from(params.raw_debug) << 1);
+                let u = PostFxUniform {
+                    p0: [params.exposure, 0.0, params.tonemap_mode as u32 as f32, flags as f32],
+                    p1: [0.0, params.bloom_threshold, 1.0, params.near_plane],
+                    p2: [
+                        params.ssao_half_diag[0],
+                        params.ssao_half_diag[1],
+                        if params.is_ortho { 1.0 } else { 0.0 },
+                        1.0,
+                    ],
+                    dof: [0.0; 4],
+                    cc_r,
+                    cc_g,
+                    cc_b,
+                    sun0: [0.0; 4],
+                    sun1: [0.0; 4],
+                    sun2: [0.0; 4],
+                    sun3: [params.inv_proj_xy[0], params.inv_proj_xy[1], 0.0, 0.0],
+                    extra: [0.0; 4],
+                };
+                queue.write_buffer(&self.ubo, 0, bytemuck::bytes_of(&u));
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postfx image process fallback"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: display_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_pipeline(&self.image_process);
+                rp.set_bind_group(0, &self.uniform_bg, &[0]);
+                rp.set_bind_group(1, fb_bg, &[]);
+                rp.draw(0..3, 0..1);
+            }
+            return;
+        };
         let samples = t.samples;
         let dp_slot = usize::from(samples > 1);
         if self.depth_pipes[dp_slot].is_none() {
@@ -1327,6 +1448,18 @@ impl PostFx {
             far_i = 0.0;
             near_i = 0.0;
         }
+        // Size the dynamic UBO and rebuild its bind group BEFORE any pass binds
+        // `&self.uniform_bg`, so passes never reference a stale/undersized buffer.
+        let need_dof = far_i > 0.0 || near_i > 0.0;
+        let bloom_on = !bypass && params.bloom_intensity > 0.0 && params.bloom_size > 0.0;
+        let sr_on = !bypass && params.sun_rays_enabled && params.sun_rays_intensity > 0.0;
+        let need_blur = !bypass && params.blur_size > 0.0;
+        let max_frame_slots = 1
+            + usize::from(need_dof) * 40
+            + usize::from(bloom_on) * 16
+            + usize::from(sr_on) * 6
+            + usize::from(need_blur) * 4;
+        self.ensure_ubo_capacity(device, max_frame_slots);
         let Some(ref t) = self.targets else { return };
         let Some(ref dp) = self.depth_pipes[dp_slot] else { return };
 
@@ -2068,24 +2201,14 @@ impl PostFx {
 
         // Upload all uniform slots for this frame in a single write before submission.
         let needed_slots = self.ubo_scratch.len() / stride;
-        if needed_slots > self.ubo_capacity_slots {
-            // Unreachable under current pass counts (< 40 slots), but safe-guard anyway.
-            self.ubo_capacity_slots = needed_slots.next_power_of_two();
-            let old = std::mem::replace(
-                &mut self.ubo,
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("postfx ubo"),
-                    size: (self.ubo_stride as u64) * (self.ubo_capacity_slots as u64),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-            );
-            #[cfg(target_arch = "wasm32")]
-            old.destroy();
-            #[cfg(not(target_arch = "wasm32"))]
-            drop(old);
+        debug_assert!(
+            needed_slots <= self.ubo_capacity_slots,
+            "postfx UBO exceeded pre-allocated slots ({needed_slots} > {})",
+            self.ubo_capacity_slots,
+        );
+        if needed_slots <= self.ubo_capacity_slots {
+            queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
         }
-        queue.write_buffer(&self.ubo, 0, &self.ubo_scratch);
     }
 }
 

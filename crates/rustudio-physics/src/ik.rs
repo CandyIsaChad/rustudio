@@ -668,6 +668,14 @@ impl IkDragger {
         let q1 = Quat::from_mat3(&final_target.rot).normalize();
         let ang_dist = q0.angle_between(q1);
 
+        // Zero-delta fast path: avoid running compliance iterations when the
+        // target hasn't moved, preventing spurious solver drift / `moved = true`.
+        if dist < 1e-6 && ang_dist < 1e-6 {
+            let achieved_delta = xf_mul(&cur_handle, &self.orig_handle.inverse());
+            let moved = self.collect_moved_parts();
+            return (achieved_delta, moved);
+        }
+
         if collisions {
             // Substep fast drags so thin walls aren't tunneled in a single jump.
             let step_cap = (self.min_dragged_dim * 0.45).clamp(IK_SUBSTEP_MIN, IK_SUBSTEP_MAX);
@@ -677,6 +685,7 @@ impl IkDragger {
 
             if substeps > 1 {
                 let mut prev_pos = cur_handle.pos;
+                let mut prev_rot = q0;
                 let mut stuck_steps = 0usize;
                 for s in 1..=substeps {
                     let t = s as f32 / substeps as f32;
@@ -685,8 +694,12 @@ impl IkDragger {
                         rot: Mat3::from_quat(q0.slerp(q1, t)),
                     };
                     self.solve_iterations(step_cf, translate_stiffness, rotate_stiffness, true, 2, step_cap * 1.5, 15.0);
-                    let now = xf_mul(&self.assemblies[self.dragged_asm].pose, &self.handle_rel).pos;
-                    if (now - prev_pos).length() < 1e-3 && s < substeps {
+                    let now_cf = xf_mul(&self.assemblies[self.dragged_asm].pose, &self.handle_rel);
+                    let now_rot = Quat::from_mat3(&now_cf.rot).normalize();
+                    if (now_cf.pos - prev_pos).length() < 1e-3
+                        && now_rot.angle_between(prev_rot) < 1e-3
+                        && s < substeps
+                    {
                         stuck_steps += 1;
                         if stuck_steps >= 3 {
                             break;
@@ -694,7 +707,8 @@ impl IkDragger {
                     } else {
                         stuck_steps = 0;
                     }
-                    prev_pos = now;
+                    prev_pos = now_cf.pos;
+                    prev_rot = now_rot;
                 }
             }
             // Final settling iterations at full `final_target` (Studio's 16 outer iterations).

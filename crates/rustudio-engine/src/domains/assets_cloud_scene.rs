@@ -323,6 +323,7 @@ const CATEGORIES:&[(&str,usize)]=&[
     ("BaseWrap",9),
     ("FaceControls",9),
     ("AccessoryDescription",9),
+    ("AvatarEffectDescription",9),
     ("BodyPartDescription",9),
     ("FaceInstance",10),
     ("SurfaceAppearance",10),

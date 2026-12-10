@@ -880,7 +880,10 @@ impl Toolbox {
                                 l.corrected = p.corrected;
                             }
                         }
-                        Err(e) => l.error = Some(e),
+                        Err(e) => {
+                            log::warn!("Toolbox {:?} ({:?}) failed: {}", req.source, req.kind, e.describe());
+                            l.error = Some(e);
+                        }
                     }
                 }
                 Msg::Suggest { key, current, others } => self.accept_suggestions(key, &current, &others),
@@ -1035,15 +1038,8 @@ impl Toolbox {
             query: query.trim().to_string(),
             category_path: c.category_path.map(str::to_string),
             sub_type: c.sub_type.map(str::to_string),
-            filters: self.st.filters.clone(),
+            filters: self.st.filters.for_kind(c.kind),
         };
-        if c.kind != Kind::Audio {
-            r.filters.audio_min_s = None;
-            r.filters.audio_max_s = None;
-            r.filters.audio_type = None;
-            r.filters.artist.clear();
-            r.filters.album.clear();
-        }
         if let Some(t) = tile.and_then(audio_tile) {
             if r.query.is_empty() {
                 r.query = t.keyword.to_string();
@@ -1441,5 +1437,29 @@ mod tests {
         assert_eq!(r.filters.audio_type.as_deref(), Some("SoundEffect"));
         let r = tb.store_req("3d__vehicles", "tree", None);
         assert_eq!(r.category_path.as_deref(), Some("3d__vehicles"));
+    }
+
+    #[test]
+    fn store_req_strips_inapplicable_filters() {
+        let mut tb = Toolbox::default();
+        tb.st = Persist::default();
+        tb.st.filters.contains = vec!["Decals".into(), "Scripts".into()];
+        tb.st.filters.min_cents = Some(100);
+        tb.st.filters.free_only = true;
+        tb.st.filters.audio_min_s = Some(10);
+
+        let decal = tb.store_req("2d__decals", "", None);
+        assert!(decal.filters.contains.is_empty());
+        assert_eq!(decal.filters.min_cents, None);
+        assert!(!decal.filters.free_only);
+        assert_eq!(decal.filters.audio_min_s, None);
+        assert!(!tb.st.filters.active_for(Kind::Decal));
+
+        let model = tb.store_req("3d", "", None);
+        assert_eq!(model.filters.contains, vec!["Decals", "Scripts"]);
+        assert_eq!(model.filters.min_cents, Some(100));
+        assert!(model.filters.free_only);
+        assert_eq!(model.filters.audio_min_s, None);
+        assert!(tb.st.filters.active_for(Kind::Model));
     }
 }

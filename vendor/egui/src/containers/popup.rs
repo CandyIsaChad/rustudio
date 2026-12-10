@@ -575,6 +575,8 @@ impl<'a> Popup<'a> {
                     .open_popups
                     .insert(id)
             });
+            let popup_layer_id = LayerId::new(kind.order(), id);
+            ctx.memory_mut(|m| m.areas_mut().register_popup_layer(popup_layer_id));
         }
 
         let anchor_rect = anchor.rect(id, &ctx)?;

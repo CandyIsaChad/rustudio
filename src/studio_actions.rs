@@ -194,6 +194,7 @@ impl Editor {
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
             "customize_shortcuts" => (true, Some(self.plugin_bar.shortcuts.open)),
+            "customize_theme" => (true, Some(self.ui.theme_customizer.open)),
             "manage_addons" => (true, Some(self.ui.manage_addons.open)),
             "command_palette" => (true, Some(self.ui.command_palette.open)),
             a if a.starts_with("addon_panel:") || a.starts_with("addon_cmd:") => (true, None),
@@ -224,7 +225,7 @@ impl Editor {
             "paste" => (
                 self.has_paste_data()
                     || (self.has_active_edit_script()
-                        && crate::script_editor::read_text_clipboard().is_some()),
+                        && crate::script_editor::can_paste_text_clipboard()),
                 None,
             ),
             "paste_original" => (self.has_paste_data(), None),
@@ -260,7 +261,7 @@ impl Editor {
             }
             "lock_tool" => (edit, Some(self.tool == Tool::Lock)),
             "unlock_all" | "select_all" => (true, None),
-            "zoom_in" | "zoom_out" => (true, None),
+            "zoom_in" | "zoom_out" | "zoom_reset" => (true, None),
             "full_screen" => if crate::viewport_fullscreen::supported() {
                 (!self.start.visible, Some(self.viewport_fullscreen.active()))
             } else {
@@ -642,6 +643,7 @@ impl Editor {
             "auto_saves" => self.autosave.open_browser(),
             "studio_settings" => self.ui.studio_settings.open = true,
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
+            "customize_theme" => self.ui.theme_customizer.open_for_active(),
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
             "command_palette" => self.ui.command_palette.toggle(),
             a if a.starts_with("addon_panel:") => {
@@ -742,8 +744,33 @@ impl Editor {
                     self.select(all);
                 }
             }
-            "zoom_in" => self.ui.zoom = (self.ui.zoom + 0.1).min(2.0),
-            "zoom_out" => self.ui.zoom = (self.ui.zoom - 0.1).max(0.6),
+            "zoom_in" => {
+                if self.has_active_edit_script() {
+                    crate::studio_settings::adjust_script_font_pt(1.0);
+                } else {
+                    self.ui.zoom = (self.ui.zoom + 0.1).min(2.0);
+                    self.ui.sync_zoom_for_mode(rustudio_core::rustudio_settings::mobile_ui());
+                    self.ui.layout_dirty = true;
+                }
+            }
+            "zoom_out" => {
+                if self.has_active_edit_script() {
+                    crate::studio_settings::adjust_script_font_pt(-1.0);
+                } else {
+                    self.ui.zoom = (self.ui.zoom - 0.1).max(0.6);
+                    self.ui.sync_zoom_for_mode(rustudio_core::rustudio_settings::mobile_ui());
+                    self.ui.layout_dirty = true;
+                }
+            }
+            "zoom_reset" => {
+                if self.has_active_edit_script() {
+                    crate::studio_settings::reset_script_font_pt();
+                } else {
+                    self.ui.zoom = 1.0;
+                    self.ui.sync_zoom_for_mode(rustudio_core::rustudio_settings::mobile_ui());
+                    self.ui.layout_dirty = true;
+                }
+            }
             "full_screen" => {
                 if crate::viewport_fullscreen::supported() {
                     self.toggle_viewport_fullscreen(ctx);
@@ -1365,12 +1392,40 @@ impl Editor {
         let mut touch_hits: Vec<(egui::Rect, egui::Id, bool)> = Vec::new();
         egui::MenuBar::new().ui(ui, |ui| {
             if touch_mode {
+                // Give top menu items genuine touch-sized padding directly on
+                // the MenuButton widgets (instead of a competing overlay area).
+                ui.spacing_mut().button_padding = egui::vec2(7.0, 4.0);
+                ui.spacing_mut().item_spacing.x = 3.0;
                 // Keep "File" clear of rounded phone corners and display cutouts
                 // with a compact, corner-safe Rustudio emblem badge on the left.
                 let safe_left = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point())[0];
                 let corner_pad = safe_left.max(10.0);
                 ui.add_space(corner_pad);
-                let (badge_r, badge_resp) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
+                let (badge_r, badge_resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                if crate::christmas::is_active() {
+                    let strip_left = ctx.content_rect().left() + 4.0;
+                    let strip_right = badge_r.left() - 4.0;
+                    let avail_w = strip_right - strip_left;
+                    if avail_w >= 48.0 {
+                        let row_bottom = badge_r.bottom() + 4.0;
+                        let max_h = (badge_r.height() + 8.0).min(30.0);
+                        let scale = (avail_w / crate::christmas::STRIP_W as f32)
+                            .min(max_h / crate::christmas::STRIP_H as f32);
+                        let draw_w = (crate::christmas::STRIP_W as f32 * scale).round();
+                        let draw_h = (crate::christmas::STRIP_H as f32 * scale).round();
+                        let strip_r = egui::Rect::from_min_max(
+                            egui::pos2(strip_right - draw_w, row_bottom - draw_h),
+                            egui::pos2(strip_right, row_bottom),
+                        );
+                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(strip_r));
+                        child.set_clip_rect(strip_r);
+                        let strip_resp = crate::christmas::paint_menu_strip(&mut child, strip_r);
+                        if strip_resp.clicked() {
+                            crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                            crate::christmas::trigger(&ctx);
+                        }
+                    }
+                }
                 if badge_resp.hovered() {
                     ui.painter().rect_filled(badge_r, 5.0, theme::hover_bg());
                 }
@@ -1557,6 +1612,9 @@ impl Editor {
         if std::mem::take(&mut self.ui.studio_settings.open_manage_addons_requested) {
             self.ui.manage_addons.open = true;
         }
+        if std::mem::take(&mut self.ui.studio_settings.open_theme_customizer_requested) {
+            self.ui.theme_customizer.open_for_active();
+        }
         crate::studio_settings::tick();
         rustudio_core::rustudio_settings::tick();
     }
@@ -1613,9 +1671,16 @@ impl Editor {
         });
     }
 
-    /// File > Manage Addons… modal (src/addons/ui.rs).
+    /// File > Manage Addons… modal (src/addons/ui.rs) and Customize Theme… modal.
     pub fn manage_addons_ui(&mut self, ctx: &egui::Context) {
         let reqs = self.ui.manage_addons.show(ctx, &mut self.ui.addon_host);
+        if let Some(opt_theme_id) = reqs.open_theme_customizer {
+            match opt_theme_id {
+                Some(id) => self.ui.theme_customizer.open_for_theme_id(&id),
+                None => self.ui.theme_customizer.open_for_active(),
+            }
+        }
+        self.ui.theme_customizer.show(ctx);
         for panel_id in reqs.open_panels {
             let tab = Tab::Addon(crate::addons::intern_panel_id(&panel_id));
             self.ui.panel_requests.push((tab, Some(true)));

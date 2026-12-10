@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createMcpRelay } from "./mcp-relay.mjs";
 
 function base64url(buf) {
@@ -411,5 +414,195 @@ test("Security hardening: takeover blocked, no 404 oracle, WS Origin check, auth
     owner.ws.close();
   } finally {
     await srv.close();
+  }
+});
+
+test("State persistence across restarts preserves OAuth tokens, DCR clients, and session ownership", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rsw-mcp-state-"));
+  const stateFile = path.join(tmpDir, "mcp-state.json");
+  const session = "persistsess1234";
+  const token = "persist-secret-token-0123456789";
+
+  let tok;
+  let reg;
+  let mcpSid;
+
+  // 1. Pair OAuth client + initialize MCP session on server #1, then shut down cleanly
+  const srv1 = await startServer({ stateFile });
+  try {
+    const tab1 = await connectTab(srv1.wsUrl, {
+      session,
+      token,
+      onRequest(req) {
+        if (req.message.method === "initialize") {
+          return {
+            initialized: "PersistentStaticClient",
+            response: { jsonrpc: "2.0", id: req.message.id, result: { protocolVersion: "2025-11-25" } },
+          };
+        }
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: req.message.id,
+            result: { content: [{ type: "text", text: `v1 by ${req.client}` }], isError: false },
+          },
+        };
+      },
+      onAuthRequest: () => true,
+    });
+
+    const asMeta = await (await fetch(`${srv1.base}/.well-known/oauth-authorization-server`)).json();
+    reg = await (
+      await fetch(asMeta.registration_endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "PersistentOAuthClient",
+          redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+        }),
+      })
+    ).json();
+
+    const verifier = base64url(crypto.randomBytes(32));
+    const challenge = base64url(crypto.createHash("sha256").update(verifier).digest());
+    const authUrl = new URL(asMeta.authorization_endpoint);
+    authUrl.searchParams.set("response_type", "code");
+    authUrl.searchParams.set("client_id", reg.client_id);
+    authUrl.searchParams.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
+    authUrl.searchParams.set("code_challenge", challenge);
+    authUrl.searchParams.set("code_challenge_method", "S256");
+    authUrl.searchParams.set("resource", `${srv1.base}/__mcp/${session}`);
+    const html = await (await fetch(authUrl)).text();
+    const authId = /name="auth_id" value="([^"]+)"/.exec(html)[1];
+    await new Promise((r) => setTimeout(r, 50));
+    const status = await (await fetch(`${srv1.base}/__mcp_oauth/status?auth_id=${authId}`)).json();
+    const code = new URL(status.redirect).searchParams.get("code");
+
+    tok = await (
+      await fetch(asMeta.token_endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          code_verifier: verifier,
+          redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+        }),
+      })
+    ).json();
+
+    const initRes = await fetch(`${srv1.base}/__mcp/${session}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "PersistentStaticClient" } } }),
+    });
+    mcpSid = initRes.headers.get("mcp-session-id");
+    assert.ok(mcpSid);
+
+    // Shut down while tab1 is still connected (simulates systemctl restart)
+    await srv1.close();
+    tab1.ws.close();
+  } catch (e) {
+    await srv1.close();
+    throw e;
+  }
+
+  // Verify persisted file exists with restrictive permissions
+  assert.equal(fs.existsSync(stateFile), true);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600);
+  }
+
+  // 2. Boot server #2 from stateFile
+  const srv2 = await startServer({ stateFile });
+  try {
+    // 2a. Attacker cannot hijack restored session_id before real tab reconnects
+    const hijack = await new Promise((resolve) => {
+      const ws = new WebSocket(srv2.wsUrl);
+      ws.addEventListener("open", () => {
+        ws.send(JSON.stringify({ type: "register", session, token: "wrong-attacker-token" }));
+      });
+      ws.addEventListener("close", (ev) => resolve(ev.code));
+    });
+    assert.equal(hijack, 1008);
+
+    // 2b. Call arrives with OLD OAuth access token right BEFORE tab reconnects -> waits & succeeds!
+    const inflightCall = fetch(`${srv2.base}/__mcp/${session}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tok.access_token}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "session_info" } }),
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const tab2 = await connectTab(srv2.wsUrl, {
+      session,
+      token,
+      onRequest(req) {
+        return {
+          response: {
+            jsonrpc: "2.0",
+            id: req.message.id,
+            result: { content: [{ type: "text", text: `v2 by ${req.client}` }], isError: false },
+          },
+        };
+      },
+    });
+
+    const callRes = await inflightCall;
+    assert.equal(callRes.status, 200);
+    const callJson = await callRes.json();
+    assert.equal(callJson.result.isError, false);
+    assert.equal(callJson.result.content[0].text, "v2 by PersistentOAuthClient");
+
+    // 2c. Old static Mcp-Session-Id still preserves client name
+    const staticCall = await (
+      await fetch(`${srv2.base}/__mcp/${session}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "Mcp-Session-Id": mcpSid },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "session_info" } }),
+      })
+    ).json();
+    assert.equal(staticCall.result.content[0].text, "v2 by PersistentStaticClient");
+
+    // 2d. Old refresh token still works after restart
+    const refRes = await fetch(`${srv2.base}/__mcp_oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: tok.refresh_token }),
+    });
+    assert.equal(refRes.status, 200);
+    const refJson = await refRes.json();
+    assert.ok(refJson.access_token.startsWith("rsw_at_"));
+
+    // 2e. DCR client redirect_uri enforcement survives restart
+    const badAuth = new URL(`${srv2.base}/__mcp_oauth/authorize`);
+    badAuth.searchParams.set("response_type", "code");
+    badAuth.searchParams.set("client_id", reg.client_id);
+    badAuth.searchParams.set("redirect_uri", "https://evil.example/cb");
+    badAuth.searchParams.set("code_challenge", "abc");
+    badAuth.searchParams.set("code_challenge_method", "S256");
+    const badRes = await fetch(badAuth);
+    assert.equal(badRes.status, 400);
+
+    // 2f. Revocation persists across restart
+    tab2.ws.send(JSON.stringify({ type: "revoke_all" }));
+    await new Promise((r) => setTimeout(r, 50));
+    await srv2.close();
+    tab2.ws.close();
+
+    const srv3 = await startServer({ stateFile });
+    try {
+      const revoked = await fetch(`${srv3.base}/__mcp/${session}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${refJson.access_token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "session_info" } }),
+      });
+      assert.equal(revoked.status, 401);
+    } finally {
+      await srv3.close();
+    }
+  } finally {
+    await srv2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

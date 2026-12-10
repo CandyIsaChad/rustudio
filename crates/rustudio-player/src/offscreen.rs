@@ -290,6 +290,27 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // while the render thread freed a buffer).
             // WGPU_VALIDATION=1 / WGPU_DEBUG=1 still turn them on.
             setup.instance_descriptor.flags = egui_wgpu::wgpu::InstanceFlags::empty().with_env();
+            #[cfg(target_os = "android")]
+            if egui_wgpu::wgpu::Backends::from_env().is_none() {
+                // Start with a Vulkan-only instance on Android so `create_surface`
+                // never registers both Vulkan (`vkCreateAndroidSurfaceKHR`) and
+                // EGL (`ANativeWindow_setBuffersGeometry`) on the same
+                // `ANativeWindow` (which makes `eglCreateWindowSurface` fail with
+                // `BadAlloc`/`BadSurface` if GLES is chosen). `egui_wgpu::winit`
+                // cleanly drops the Vulkan surface and falls back to a GL-only
+                // instance if Vulkan cannot initialize on a device.
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::VULKAN;
+            }
+            #[cfg(target_os = "windows")]
+            if egui_wgpu::wgpu::Backends::from_env().is_none() {
+                // Start with a DX12-only instance on Windows so `wgpu::Instance::new()`
+                // never eagerly initializes OpenGL/WGL (whose `wgpu-hal WGL Instance
+                // Thread` uses a 256 KiB stack that overflows on Windows 11 with modern
+                // OpenGL ICDs / overlay hooks) or broken third-party implicit Vulkan
+                // layers. `egui_wgpu::winit` lazily falls back to Vulkan, OpenGL, and
+                // finally DX12 WARP when DX12 has no usable hardware GPU.
+                setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::DX12;
+            }
             let descriptor = setup.device_descriptor.clone();
             // A real GPU before a software one, a native API before
             // OpenGL (gpu_caps::rank_adapters): on Windows an HD 4600's GL
@@ -371,5 +392,17 @@ mod tests {
         };
         let checks = egui_wgpu::wgpu::InstanceFlags::VALIDATION | egui_wgpu::wgpu::InstanceFlags::DEBUG;
         assert!(!setup.instance_descriptor.flags.intersects(checks), "{:?}", setup.instance_descriptor.flags);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_defaults_to_dx12_without_eager_gl() {
+        if egui_wgpu::wgpu::Backends::from_env().is_some() {
+            return;
+        }
+        let egui_wgpu::WgpuSetup::CreateNew(setup) = super::wgpu_options(false).wgpu_setup else {
+            panic!("the player creates its own GPU instance");
+        };
+        assert_eq!(setup.instance_descriptor.backends, egui_wgpu::wgpu::Backends::DX12);
     }
 }

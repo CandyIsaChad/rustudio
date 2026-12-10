@@ -41,6 +41,8 @@ pub enum LiveOp {
     Property { reference: Ref, id: u64, class: String, name: String, value: PropValue },
     /// A script Source edit: it goes through the draft store, not a property.
     Source { id: u64, text: String },
+    /// A Terrain.SmoothGrid edit: replicates over 0x8d ClusterItem, not 0x03.
+    Terrain { reference: Ref, id: u64 },
     Delete { reference: Ref, id: u64 },
 }
 
@@ -207,6 +209,10 @@ pub fn plan(
             if !props_seen.insert((r, prop_ustr)) {
                 continue;
             }
+            if class == "Terrain" && target_name == "SmoothGrid" {
+                out.ops.push(LiveOp::Terrain { reference: r, id });
+                continue;
+            }
             if server_owned(class, target_name) {
                 continue;
             }
@@ -367,6 +373,14 @@ fn is_materialized_default_base_prop(name: &str, value: &Variant) -> bool {
         ("Tags", Variant::BinaryString(b)) => AsRef::<[u8]>::as_ref(b).is_empty(),
         ("Tags", Variant::SharedString(s)) => s.data().is_empty(),
         ("Tags", Variant::String(s)) => s.is_empty(),
+        (
+            "ModelMeshData" | "PhysicalConfigData" | "AeroMeshData" | "MeshData" | "MeshData2",
+            Variant::SharedString(s),
+        ) => s.data().is_empty(),
+        ("PrimaryPart", Variant::Ref(r)) => r.is_none(),
+        ("NeedsPivotMigration", Variant::Bool(false)) => true,
+        ("ModelMeshSize", Variant::Vector3(v)) => v.x == 0.0 && v.y == 0.0 && v.z == 0.0,
+        ("ModelMeshCFrame", Variant::CFrame(cf)) => *cf == rbx_types::CFrame::identity(),
         ("Attributes" | "AttributesSerialize" | "AttributesReplicate", Variant::Attributes(a)) => {
             let mut bytes = Vec::new();
             a.to_writer(&mut bytes).is_ok_and(|()| bytes.is_empty())
@@ -647,6 +661,279 @@ pub fn live_value(value: &Variant, model: &LiveModel) -> Option<PropValue> {
     })
 }
 
+/// Applies incoming Team Create `0x8d` terrain chunks to `Terrain.SmoothGrid`
+/// via `terrain_store::Shared`.
+pub(crate) fn write_live_terrain(
+    inst: &mut rbx_dom_weak::Instance,
+    lods: &mut HashMap<[i32; 3], u8>,
+    shared: &mut Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
+    chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
+) -> usize {
+    use rustudio_core::terrain::Voxels;
+    use rustudio_core::terrain_store::{stand_in_of, Shared};
+
+    let property = rbx_dom_weak::ustr("SmoothGrid");
+    let had_lods = !lods.is_empty();
+    let inst_matches_shared = had_lods
+        && match (inst.properties.get(&property), shared.as_ref()) {
+            (Some(rbx_types::Variant::BinaryString(bytes)), Some(current)) => {
+                stand_in_of(bytes.as_ref()).is_some_and(|(id, _)| id == current.id())
+            }
+            _ => false,
+        };
+    let mut boxes = Vec::new();
+    let applied = collect_live_terrain_boxes(lods, chunks, &mut boxes);
+    if applied == 0 {
+        return 0;
+    }
+    let grid = if !had_lods {
+        shared.insert(Shared::new())
+    } else if !inst_matches_shared {
+        let existing = match inst.properties.get(&property) {
+            Some(rbx_types::Variant::BinaryString(bytes)) => {
+                Voxels::decode(bytes.as_ref()).unwrap_or_else(|_| Voxels::empty())
+            }
+            _ => Voxels::empty(),
+        };
+        shared.insert(Shared::from_voxels(existing))
+    } else {
+        shared.get_or_insert_with(Shared::new)
+    };
+    let wrote = grid.write_boxes(boxes);
+    if !had_lods || !inst_matches_shared || wrote {
+        inst.properties.insert(property, rbx_types::Variant::BinaryString(grid.stand_in().into()));
+    }
+    applied
+}
+
+/// Filters incoming terrain chunks by LOD/authority and collapses each
+/// run into world-space half-open voxel boxes `(lo, hi, raw)`.
+pub(crate) fn collect_live_terrain_boxes(
+    lods: &mut HashMap<[i32; 3], u8>,
+    chunks: impl IntoIterator<Item = rustudio_net::replicator::TerrainChunk>,
+    out: &mut Vec<([i32; 3], [i32; 3], (u8, u8, u16))>,
+) -> usize {
+    use rustudio_core::terrain::{material_name, WATER};
+    use rustudio_net::replicator::TerrainRun;
+
+    let mut applied = 0;
+    for mut chunk in chunks {
+        let authoritative = chunk.runs.is_empty() || matches!(chunk.mode, None | Some(2));
+        let selected = (authoritative || lods.get(&chunk.origin).is_none_or(|lod| chunk.lod <= *lod))
+            && chunk.runs.iter().all(|run| material_name(run.material) != "Unknown");
+        if !selected {
+            continue;
+        }
+        lods.insert(chunk.origin, chunk.lod);
+        applied += 1;
+        if chunk.runs.is_empty() {
+            chunk.runs.push(TerrainRun {
+                length: 1 << (3 * chunk.size_log2),
+                material: 0,
+                occupancy: 0,
+                water: 0,
+            });
+        }
+        let edge = 1i32 << chunk.size_log2;
+        let scale = 1i32 << chunk.lod;
+        let cells_total = edge * edge * edge;
+        let mut index = 0i32;
+        for run in chunk.runs {
+            let water = if run.material > WATER && run.occupancy != 255 { run.water } else { 0 };
+            let raw = if run.material == 0 { (0, 0, 0) } else { (run.material, run.occupancy, water) };
+            let mut rem = i32::from(run.length).min(cells_total.saturating_sub(index));
+            let mut pos = index;
+            while rem > 0 {
+                let x = pos % edge;
+                let y = pos / (edge * edge);
+                let z = (pos / edge) % edge;
+                let (l_lo, l_hi, step) = if x == 0 && z == 0 && rem >= edge * edge {
+                    let dy = (rem / (edge * edge)).min(edge - y);
+                    (
+                        [0, y * scale, 0],
+                        [edge * scale, (y + dy) * scale, edge * scale],
+                        dy * edge * edge,
+                    )
+                } else if x == 0 && rem >= edge {
+                    let dz = (rem / edge).min(edge - z);
+                    (
+                        [0, y * scale, z * scale],
+                        [edge * scale, (y + 1) * scale, (z + dz) * scale],
+                        dz * edge,
+                    )
+                } else {
+                    let dx = rem.min(edge - x);
+                    (
+                        [x * scale, y * scale, z * scale],
+                        [(x + dx) * scale, (y + 1) * scale, (z + 1) * scale],
+                        dx,
+                    )
+                };
+                if chunk.boxes.is_empty() {
+                    out.push((
+                        [chunk.origin[0] + l_lo[0], chunk.origin[1] + l_lo[1], chunk.origin[2] + l_lo[2]],
+                        [chunk.origin[0] + l_hi[0], chunk.origin[1] + l_hi[1], chunk.origin[2] + l_hi[2]],
+                        raw,
+                    ));
+                } else {
+                    for &(min, max) in &chunk.boxes {
+                        let c_lo = [
+                            l_lo[0].max(i32::from(min[0])),
+                            l_lo[1].max(i32::from(min[1])),
+                            l_lo[2].max(i32::from(min[2])),
+                        ];
+                        let c_hi = [
+                            l_hi[0].min(i32::from(max[0])),
+                            l_hi[1].min(i32::from(max[1])),
+                            l_hi[2].min(i32::from(max[2])),
+                        ];
+                        if c_lo[0] < c_hi[0] && c_lo[1] < c_hi[1] && c_lo[2] < c_hi[2] {
+                            out.push((
+                                [chunk.origin[0] + c_lo[0], chunk.origin[1] + c_lo[1], chunk.origin[2] + c_lo[2]],
+                                [chunk.origin[0] + c_hi[0], chunk.origin[1] + c_hi[1], chunk.origin[2] + c_hi[2]],
+                                raw,
+                            ));
+                        }
+                    }
+                }
+                pos += step;
+                rem -= step;
+            }
+            index = index.saturating_add(i32::from(run.length));
+        }
+    }
+    applied
+}
+
+fn encode_dirty_chunk_16(
+    before: &rustudio_core::terrain::Voxels,
+    after: &rustudio_core::terrain::Voxels,
+    origin: [i32; 3],
+) -> Option<rustudio_net::replicator::TerrainChunk> {
+    use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+
+    let mut dirty = false;
+    let mut all_air = true;
+    let mut cells = [(0u8, 0u8, 0u16); 16 * 16 * 16];
+    let mut idx = 0usize;
+    for y in 0..16 {
+        for z in 0..16 {
+            for x in 0..16 {
+                let v = [origin[0] + x, origin[1] + y, origin[2] + z];
+                let a = after.get_raw(v);
+                let b = before.get_raw(v);
+                if a != b {
+                    dirty = true;
+                }
+                if a.0 != 0 {
+                    all_air = false;
+                }
+                cells[idx] = a;
+                idx += 1;
+            }
+        }
+    }
+    if !dirty {
+        return None;
+    }
+    let runs = if all_air {
+        Vec::new()
+    } else {
+        let mut runs: Vec<TerrainRun> = Vec::new();
+        let mut i = 0usize;
+        while i < cells.len() {
+            let (mat, occ, water) = cells[i];
+            let (m, o, w) = if mat == 0 { (0, 0, 0) } else { (mat, occ, water) };
+            if w > 0 {
+                runs.push(TerrainRun { length: 1, material: m, occupancy: o, water: w });
+                i += 1;
+                continue;
+            }
+            let mut len = 1usize;
+            while i + len < cells.len() && len < 256 {
+                let (nm, no, nw) = cells[i + len];
+                let next = if nm == 0 { (0, 0, 0) } else { (nm, no, nw) };
+                if next != (m, o, 0) {
+                    break;
+                }
+                len += 1;
+            }
+            runs.push(TerrainRun {
+                length: len as u16,
+                material: m,
+                occupancy: o,
+                water: 0,
+            });
+            i += len;
+        }
+        runs
+    };
+    Some(TerrainChunk {
+        mode: None,
+        origin,
+        size_log2: 4,
+        lod: 0,
+        runs,
+        boxes: Vec::new(),
+    })
+}
+
+/// Diffs two `Voxels` grids only within the inclusive voxel box `(lo, hi)` into
+/// changed 16×16×16 `TerrainChunk`s for fast mid-stroke 20 Hz streaming.
+pub(crate) fn diff_terrain_chunks_in_box(
+    before: &rustudio_core::terrain::Voxels,
+    after: &rustudio_core::terrain::Voxels,
+    lo: [i32; 3],
+    hi: [i32; 3],
+) -> Vec<rustudio_net::replicator::TerrainChunk> {
+    let c_lo = lo.map(|c| c >> 4);
+    let c_hi = hi.map(|c| c >> 4);
+    let mut out = Vec::new();
+    for cy in c_lo[1]..=c_hi[1] {
+        for cz in c_lo[2]..=c_hi[2] {
+            for cx in c_lo[0]..=c_hi[0] {
+                let origin = [cx << 4, cy << 4, cz << 4];
+                if let Some(chunk) = encode_dirty_chunk_16(before, after, origin) {
+                    out.push(chunk);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Diffs two `Voxels` grids into the minimal set of changed 16×16×16 (`size_log2 = 4`,
+/// `lod = 0`) Roblox `TerrainChunk`s for outgoing `0x8d ClusterItem` replication.
+pub(crate) fn diff_terrain_chunks(
+    before: &rustudio_core::terrain::Voxels,
+    after: &rustudio_core::terrain::Voxels,
+) -> Vec<rustudio_net::replicator::TerrainChunk> {
+    use std::collections::BTreeSet;
+
+    let mut keys: BTreeSet<[i32; 3]> = BTreeSet::new();
+    keys.extend(before.chunk_keys());
+    keys.extend(after.chunk_keys());
+
+    let mut out = Vec::new();
+    for key in keys {
+        if before.chunk_same_raw(after, key) {
+            continue;
+        }
+        let base = key.map(|c| c << 5);
+        for sy in 0..2 {
+            for sz in 0..2 {
+                for sx in 0..2 {
+                    let origin = [base[0] + sx * 16, base[1] + sy * 16, base[2] + sz * 16];
+                    if let Some(chunk) = encode_dirty_chunk_16(before, after, origin) {
+                        out.push(chunk);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +1105,7 @@ mod tests {
                 LiveOp::Property { name, .. } => format!("prop {name}"),
                 LiveOp::Source { id, .. } => format!("source {id:#x}"),
                 LiveOp::Delete { id, .. } => format!("delete {id:#x}"),
+                LiveOp::Terrain { id, .. } => format!("terrain {id:#x}"),
             })
             .collect()
     }
@@ -1479,5 +1767,26 @@ mod studio_parity_tests {
                 println!("{} {class} {} bytes; wire: {}; writer skipped: {skipped:?}", path(&doc, reference), frame.len(), wire.join(" | "));
             }
         }
+    }
+
+    #[test]
+    fn duplicate_materialized_empty_shared_strings_are_filtered() {
+        let empty = Variant::SharedString(rbx_types::SharedString::new(Vec::new()));
+        let non_empty = Variant::SharedString(rbx_types::SharedString::new(vec![1, 2, 3]));
+        for prop in ["ModelMeshData", "PhysicalConfigData", "AeroMeshData", "MeshData", "MeshData2"] {
+            assert!(is_materialized_default_base_prop(prop, &empty), "{prop} empty should be filtered");
+            assert!(!is_materialized_default_base_prop(prop, &non_empty), "{prop} non-empty must be preserved");
+        }
+        assert!(is_materialized_default_base_prop("PrimaryPart", &Variant::Ref(Ref::none())));
+        assert!(is_materialized_default_base_prop("NeedsPivotMigration", &Variant::Bool(false)));
+        assert!(!is_materialized_default_base_prop("NeedsPivotMigration", &Variant::Bool(true)));
+        assert!(is_materialized_default_base_prop(
+            "ModelMeshSize",
+            &Variant::Vector3(rbx_types::Vector3::new(0.0, 0.0, 0.0)),
+        ));
+        assert!(is_materialized_default_base_prop(
+            "ModelMeshCFrame",
+            &Variant::CFrame(rbx_types::CFrame::identity()),
+        ));
     }
 }

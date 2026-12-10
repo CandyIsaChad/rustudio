@@ -213,6 +213,7 @@ pub const METHODS: &[(&str, &str)] = &[
 /// (anim_lib.luau's YIELDING table) so they run on the calling thread.
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("PlayEmote", "Humanoid"),
+    ("PlayEmoteAndGetAnimTrackById", "Humanoid"),
     ("PlayEmoteAsync", "Humanoid"),
     ("ApplyAvatarRulesAsync", "Humanoid"),
     ("GetAnimationClipAsync", "AnimationClipProvider"),
@@ -2158,5 +2159,90 @@ task.wait(0.3)
 near(ik:GetNodeWorldCFrame(3).Position.Magnitude, 2 * 0.9913, 0.01)
 print("anim-pass")
 "#, 60);
+    }
+
+    #[test]
+    fn play_emote_and_get_anim_track_by_id() {
+        // CoreScripts (EmotesMenu/Thunks/PlayEmote.lua) invoke
+        // Humanoid:PlayEmoteAndGetAnimTrackById(emoteAssetId) at RobloxScript
+        // identity; verify it loads the emote Animation, invokes Animate.PlayEmote,
+        // and returns (didPlay, animTrack).
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let char_ref = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        let hum_ref = d.dom.insert(char_ref, InstanceBuilder::new("Humanoid"));
+        let _anim_ref = d.dom.insert(hum_ref, InstanceBuilder::new("Animator"));
+        let animate_ref = d.dom.insert(char_ref, InstanceBuilder::new("LocalScript").with_name("Animate"));
+        let _bf_ref = d.dom.insert(animate_ref, InstanceBuilder::new("BindableFunction").with_name("PlayEmote"));
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        let test_src = r#"
+local rig = workspace:WaitForChild("Rig")
+local h = rig:WaitForChild("Humanoid")
+local anim = h:WaitForChild("Animator")
+local bf = rig:WaitForChild("Animate"):WaitForChild("PlayEmote")
+
+local emote_seq = Instance.new("KeyframeSequence")
+local emote_kf = Instance.new("Keyframe", emote_seq)
+emote_kf.Time = 0
+local emote_anim_id = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(emote_seq)
+
+local orig_load = __rs_avatar_load
+__rs_avatar_load = function(id)
+    if id == 123456 then
+        local m = Instance.new("Model")
+        local a = Instance.new("Animation", m)
+        a.Name = "EmoteAnim"
+        a.AnimationId = emote_anim_id
+        return m
+    end
+    return nil
+end
+
+local seen_anim
+bf.OnInvoke = function(arg)
+    seen_anim = arg
+    if typeof(arg) == "Instance" and arg:IsA("Animation") then
+        local track = anim:LoadAnimation(arg)
+        track:Play()
+        return true, track
+    end
+    return false
+end
+
+local didPlay, track = h:PlayEmoteAndGetAnimTrackById(123456)
+assert(didPlay == true, "expected didPlay == true, got " .. tostring(didPlay))
+assert(seen_anim and seen_anim:IsA("Animation") and seen_anim.AnimationId == emote_anim_id)
+assert(track and track:IsA("AnimationTrack") and track.IsPlaying == true)
+
+local badPlay, badTrack = h:PlayEmoteAndGetAnimTrackById(0)
+assert(badPlay == false and badTrack == nil)
+
+__rs_avatar_load = orig_load
+print("emote-by-id-pass")
+"#;
+        // Run as a CoreScript chunk (RobloxScript identity), matching EmotesMenu.
+        let f = rt
+            .lua
+            .load(test_src)
+            .set_name("CoreGui.RobloxGui.CoreScripts/EmotesTest")
+            .into_function()
+            .unwrap();
+        let spawn: mlua::Function = rt.lua.globals().get::<mlua::Table>("task").unwrap().get("spawn").unwrap();
+        spawn.call::<()>(f).unwrap();
+        for _ in 0..5 {
+            rt.step(1.0 / 60.0);
+        }
+        let log = rt
+            .world_mut()
+            .unwrap()
+            .output
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(log.contains("emote-by-id-pass"), "output: {log}");
     }
 }

@@ -153,6 +153,63 @@ pub fn install() {
             }
         }
     }
+
+    #[cfg(windows)]
+    unsafe {
+        // Reserve stack space so a STATUS_STACK_OVERFLOW can still run the filter.
+        let mut guarantee: u32 = 64 * 1024;
+        windows_sys::Win32::System::Threading::SetThreadStackGuarantee(&mut guarantee);
+        windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(
+            on_windows_exception,
+        ));
+    }
+}
+
+#[cfg(windows)]
+fn windows_exception_name(code: u32) -> &'static str {
+    match code {
+        0xC000_0005 => "STATUS_ACCESS_VIOLATION",
+        0xC000_00FD => "STATUS_STACK_OVERFLOW",
+        0xC000_001D => "STATUS_ILLEGAL_INSTRUCTION",
+        0xC000_0094 => "STATUS_INTEGER_DIVIDE_BY_ZERO",
+        0xC000_008E => "STATUS_FLOAT_DIVIDE_BY_ZERO",
+        0xC000_0374 => "STATUS_HEAP_CORRUPTION",
+        0xC000_0409 => "STATUS_STACK_BUFFER_OVERRUN",
+        0x8000_0003 => "STATUS_BREAKPOINT",
+        _ => "WINDOWS_EXCEPTION",
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_windows_exception(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    if !WRITTEN.swap(true, Ordering::SeqCst) {
+        let (code, addr) = if !info.is_null() {
+            let rec = (*info).ExceptionRecord;
+            if !rec.is_null() {
+                ((*rec).ExceptionCode as u32, (*rec).ExceptionAddress as usize)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+        let name = windows_exception_name(code);
+        let summary = format!("{name} (0x{code:08X}) at 0x{addr:016X}");
+        crate::diagnostics::fatal_note(&format!("Native exception {summary}; see crash report"));
+        let bt = if code == 0xC000_00FD {
+            "<skipped on stack overflow>".to_string()
+        } else {
+            Backtrace::force_capture().to_string()
+        };
+        let body = format!(
+            "{}native exception: {summary}\n\nbacktrace:\n{bt}\n",
+            header("windows exception")
+        );
+        let _ = write_report(&body);
+    }
+    windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH
 }
 
 #[cfg(unix)]

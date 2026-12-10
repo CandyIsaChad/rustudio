@@ -64,11 +64,22 @@ pub fn watch(adapter: &wgpu::Adapter, device: &wgpu::Device) {
         }
         if n == 0 {
             let detail = error.to_string();
-            let first = detail.lines().next().unwrap_or("").to_string();
+            let mut summary = String::new();
+            for line in detail.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if !summary.is_empty() {
+                    summary.push_str(" | ");
+                }
+                summary.push_str(line);
+                if summary.len() >= 320 {
+                    summary.truncate(summary.floor_char_boundary(320));
+                    summary.push('…');
+                    break;
+                }
+            }
             if let Ok(mut slot) = UNCAPTURED.lock() {
                 if slot.is_none() {
                     *slot = Some(format!(
-                        "{kind} on {gpu}: {first}. Some parts or textures may not draw; the diagnostic log has the details."
+                        "{kind} on {gpu}: {summary}. Some parts or textures may not draw; the diagnostic log has the details."
                     ));
                 }
             }

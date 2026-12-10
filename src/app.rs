@@ -451,6 +451,8 @@ pub struct Editor {
     pub switch_to_viewport: bool,
     /// Opt-in customizable touch-first Mobile Studio UI & Edit fly pad.
     pub mobile_ui: crate::mobile_ui::MobileUiState,
+    /// Draggable, resizable on-screen Virtual Mouse touchpad overlay.
+    pub virtual_mouse: crate::virtual_mouse::VirtualMousePad,
     /// In-flight yielding Command Bar evaluations `(play_side, eval_id)`.
     pub(crate) command_evals: Vec<(Option<rustudio_engine::runtime::Side>, u64)>,
     pub(crate) command_eval_seq: u64,
@@ -916,6 +918,7 @@ impl RustudioApp {
             bytecode_panel: Default::default(),
             switch_to_viewport: false,
             mobile_ui: crate::mobile_ui::MobileUiState::default(),
+            virtual_mouse: crate::virtual_mouse::VirtualMousePad::new(),
             command_evals: Vec::new(),
             command_eval_seq: 0,
             model_imports_tx,
@@ -2147,7 +2150,7 @@ impl Editor {
 
     pub fn save_to(&mut self, p: PathBuf) {
         self.game.sync_camera_to_doc();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         let prev_path = self.game.doc.path.clone();
         match self.with_restored_anim_pose(|ed| ed.game.doc.save_to(&p)) {
             Ok(()) => {
@@ -2158,13 +2161,32 @@ impl Editor {
                     // doc.path pointing at the deleted staging folder.
                     self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("Exports/saf_"));
                 }
+                #[cfg(target_os = "ios")]
+                let ios_staged_export = p.to_string_lossy().contains("rustudio_export_");
+                #[cfg(target_os = "ios")]
+                if ios_staged_export {
+                    // iOS "Save to Files…" stages into an ephemeral temp dir that
+                    // IosBridge deletes once UIDocumentPickerViewController finishes;
+                    // don't leave doc.path pointing at the deleted staging folder.
+                    self.game.doc.path = prev_path.filter(|old| !old.to_string_lossy().contains("rustudio_export_"));
+                }
                 self.autosave.on_manual_save(self.game.doc.id);
                 self.save_camera_state_now();
-                self.system(format!("Saved to '{}'", p.display()));
                 let name = p
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
+                #[cfg(target_os = "ios")]
+                if ios_staged_export {
+                    self.system(format!("Prepared '{name}' — choose destination in Files"));
+                    self.show_mobile_toast(
+                        "device-floppy",
+                        format!("Choose folder for {name}"),
+                        crate::mobile_ui::ActionToastTone::Neutral,
+                    );
+                    return;
+                }
+                self.system(format!("Saved to '{}'", p.display()));
                 self.show_mobile_toast(
                     "device-floppy",
                     format!("Saved {name}"),
@@ -2288,7 +2310,15 @@ impl Editor {
                             p
                         }
                     }
-                    None => ray_origin + ray_dir * 64.0,
+                    None => {
+                        let p = ray_origin + ray_dir * 64.0;
+                        if self.game.snap_move && self.game.move_inc > 0.0 {
+                            let s = |v: f32| rustudio_core::math::snap(v, self.game.move_inc);
+                            Vec3::new(s(p.x), s(p.y), s(p.z))
+                        } else {
+                            p
+                        }
+                    }
                 };
                 let boxes = self.world_boxes();
                 let d = crate::toolbox::insert::move_to(lo, hi, to, &boxes);
@@ -2917,26 +2947,52 @@ impl Editor {
             egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
         };
         let ray = self.game.cam.ray(rect, rect.center());
-        let mut best: Option<f32> = None;
+        let mut best: Option<(f32, Option<f32>)> = None;
         self.game.scene.raycast_candidates(ray.origin, ray.dir, 500.0, |_idx, p, max_t| {
-            if let Some((t, _)) = self.ray_part(&ray, p) {
+            if let Some((t, n)) = self.ray_part(&ray, p) {
                 if t < max_t {
-                    best = Some(t);
+                    // When hitting a flat horizontal top/bottom face, compute
+                    // the exact face elevation from the part's CFrame/Size
+                    // instead of `ray.at(t).y` so f32 raycast error never
+                    // leaks into newly inserted parts' Y coordinate.
+                    let exact_y = if n.y.abs() > 0.999 {
+                        let half_y = (0..3)
+                            .map(|i| p.xf.rot.col(i).y.abs() * p.size[i] * 0.5)
+                            .sum::<f32>();
+                        Some(p.xf.pos.y + n.y.signum() * half_y)
+                    } else {
+                        None
+                    };
+                    best = Some((t, exact_y));
                     return t;
                 }
             }
             max_t
         });
-        let hit = match best {
-            Some(t) if t < 500.0 => ray.at(t),
-            _ => ray
-                .hit_plane(Vec3::ZERO, Vec3::Y)
-                .filter(|t| *t < 500.0)
-                .map(|t| ray.at(t))
-                .unwrap_or(self.game.cam.pos + self.game.cam.forward() * 20.0),
+        let snap_v = |v: f32| rustudio_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
+        let (hit, sky_fallback) = match best {
+            Some((t, exact_y)) if t < 500.0 => {
+                let mut h = ray.at(t);
+                if let Some(y) = exact_y {
+                    h.y = y;
+                }
+                (h, false)
+            }
+            _ => match ray.hit_plane(Vec3::ZERO, Vec3::Y).filter(|t| *t < 500.0) {
+                Some(t) => {
+                    let mut h = ray.at(t);
+                    h.y = 0.0;
+                    (h, false)
+                }
+                None => (self.game.cam.pos + self.game.cam.forward() * 20.0, true),
+            },
         };
-        let snap = |v: f32| rustudio_core::math::snap(v, if self.game.snap_move { self.game.move_inc } else { 0.0 });
-        Vec3::new(snap(hit.x), hit.y + size.y / 2.0, snap(hit.z))
+        let y = if sky_fallback {
+            snap_v(hit.y) + size.y * 0.5
+        } else {
+            hit.y + size.y * 0.5
+        };
+        Vec3::new(snap_v(hit.x), y, snap_v(hit.z))
     }
 
     pub fn insert_class(&mut self, class: &str, parent: Ref) {
@@ -3669,7 +3725,19 @@ impl Editor {
 impl Editor {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.hud.status_drawn = true;
-        ui.horizontal(|ui| {
+        let compact = rustudio_core::rustudio_settings::touch_device();
+        if compact {
+            let style = ui.style_mut();
+            style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(9.5));
+            style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(9.5));
+            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(9.0));
+            style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(9.5));
+            style.spacing.interact_size.y = 12.0;
+            style.spacing.button_padding = egui::vec2(4.0, 0.0);
+            style.spacing.item_spacing = egui::vec2(4.0, 0.0);
+            ui.set_height(13.0);
+        }
+        ui.horizontal_centered(|ui| {
             self.live_status_ui(ui);
             let sel = self.game.doc.selection.len();
             if let Some(s) = self.game.play_status() {
@@ -3693,7 +3761,11 @@ impl Editor {
             ui.label(format!("Camera {:.1}, {:.1}, {:.1}", p.x, p.y, p.z));
             ui.separator();
             ui.label(if self.game.snap_move {
-                format!("Snap {} st / {}°", self.game.move_inc, self.game.rotate_inc)
+                format!(
+                    "Snap {} st / {}°",
+                    crate::properties::fmt_num(self.game.move_inc as f64),
+                    crate::properties::fmt_num(self.game.rotate_inc as f64),
+                )
             } else {
                 "Snap off".into()
             });
@@ -3707,7 +3779,8 @@ impl Editor {
                         ("check", theme::success())
                     };
                     ui.label(RichText::new(badge).color(col));
-                    let (ir, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    let icon_sz = if compact { 10.0 } else { 12.0 };
+                    let (ir, _) = ui.allocate_exact_size(egui::vec2(icon_sz, icon_sz), egui::Sense::hover());
                     rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
                 }
             });
@@ -4163,6 +4236,17 @@ impl TabViewer for Viewer<'_> {
                     }
                     os_focused && (already_focused || clicked_here || sole_tab_over_server)
                 };
+                if !in_popped_os && rect.is_positive() {
+                    let layer = ui.layer_id();
+                    vctx.data_mut(|d| {
+                        let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                        let mut zones = d
+                            .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                            .unwrap_or_default();
+                        zones.push((rect, layer));
+                        d.insert_temp(key, zones);
+                    });
+                }
                 self.ed.game.render_client_window_opts(
                     ui,
                     idx,
@@ -4218,15 +4302,23 @@ impl TabViewer for Viewer<'_> {
         *tab != Tab::Viewport
     }
 
-    // The button: its own OS window and back (dragging a tab out floats it
-    // inside rustudio instead).
-    fn pop_out_docks_back(&self, _tab: &Tab) -> bool {
-        self.window.is_some()
+    // The button: its own OS window and back on multi-viewport desktop; on
+    // single-viewport targets (Web / iOS / Android) floats/docks natively inside
+    // the main DockArea so floating panels never get a duplicate OS title bar
+    // and can be dragged right back onto any panel as a tab.
+    fn pop_out_docks_back(&self, tab: &Tab) -> bool {
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            self.window.is_some() || self.ed.ui.floating_tabs.contains(tab)
+        } else {
+            self.window.is_some()
+        }
     }
 
-    fn pop_out_tooltip(&self, _tab: &Tab) -> String {
-        if self.window.is_some() {
+    fn pop_out_tooltip(&self, tab: &Tab) -> String {
+        if self.pop_out_docks_back(tab) {
             "Dock back into the main window".into()
+        } else if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            "Float window".into()
         } else {
             "Pop out into its own window".into()
         }
@@ -4234,7 +4326,20 @@ impl TabViewer for Viewer<'_> {
 
     fn on_pop_out(&mut self, tab: &mut Tab) {
         use crate::panels::DockMove;
-        self.ed.ui.dock_moves.push(if self.window.is_some() { DockMove::DockBack(*tab) } else { DockMove::PopOut(*tab) });
+        let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            if self.window.is_some() {
+                DockMove::DockBack(*tab)
+            } else if self.ed.ui.floating_tabs.contains(tab) {
+                DockMove::Unfloat(*tab)
+            } else {
+                DockMove::Float(*tab)
+            }
+        } else if self.window.is_some() {
+            DockMove::DockBack(*tab)
+        } else {
+            DockMove::PopOut(*tab)
+        };
+        self.ed.ui.dock_moves.push(mv);
     }
 
     fn context_menu(&mut self, ui: &mut egui::Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
@@ -4242,10 +4347,11 @@ impl TabViewer for Viewer<'_> {
         if *tab == Tab::Viewport {
             return;
         }
+        let single_vp = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"));
         let alone = self.window.is_some()
             && self.ed.ui.popped.iter().find(|(k, _)| Some(k.as_str()) == self.window).is_some_and(|(_, t)| t.len() == 1);
         let floating = self.window.is_none() && self.ed.ui.floating_tabs.contains(tab);
-        if !alone && ui.button("Pop Out").clicked() {
+        if !single_vp && !alone && ui.button("Pop Out").clicked() {
             self.ed.ui.dock_moves.push(DockMove::PopOut(*tab));
         }
         if self.window.is_none() && !floating && ui.button("Float in Window").clicked() {
@@ -4441,6 +4547,56 @@ impl RustudioApp {
     /// dragged out of a dock into windows. `dock_rect`: the main dock's
     /// area (a popped tab's window opens over where it was).
     fn panel_windows(&mut self, ctx: &egui::Context, windows: &[(String, String)], dock_rect: egui::Rect) {
+        // Single-viewport platforms (Web / iOS / Android) cannot open native OS
+        // windows — `show_viewport_immediate` falls back to an embedded egui
+        // Window with a duplicate outer title bar ("Panel — rustudio") around
+        // the DockArea's own tab bar. Migrate any persisted/restored `popped`
+        // windows into native floating DockArea surfaces and clear `Home::Window`
+        // entries so saved layouts never resurrect duplicate title bars.
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            let had_window_homes = self
+                .panels
+                .homes
+                .values()
+                .any(|h| matches!(h, crate::panels::Home::Window(_)));
+            if had_window_homes {
+                self.panels
+                    .homes
+                    .retain(|_, h| !matches!(h, crate::panels::Home::Window(_)));
+                self.ed.ui.layout_dirty = true;
+            }
+            if !self.panels.popped.is_empty() {
+                let max_sz = (dock_rect.size() - egui::vec2(16.0, 16.0))
+                    .max(egui::vec2(180.0, 140.0));
+                let popped = std::mem::take(&mut self.panels.popped);
+                for w in popped {
+                    let tabs: Vec<Tab> = w
+                        .tabs()
+                        .into_iter()
+                        .filter(|t| self.dock.find_tab(t).is_none())
+                        .collect();
+                    if tabs.is_empty() {
+                        continue;
+                    }
+                    let raw_sz = w.open_size();
+                    let sz = egui::vec2(raw_sz[0].max(220.0), raw_sz[1].max(160.0)).min(max_sz);
+                    let pos = w
+                        .open_pos()
+                        .map(|p| egui::pos2(p[0], p[1]))
+                        .unwrap_or_else(|| dock_rect.center() - sz / 2.0)
+                        .clamp(
+                            dock_rect.min + egui::vec2(4.0, 4.0),
+                            (dock_rect.max - sz - egui::vec2(4.0, 4.0))
+                                .max(dock_rect.min + egui::vec2(4.0, 4.0)),
+                        );
+                    let surface = self.dock.add_window(tabs);
+                    if let Some(ws) = self.dock.get_window_state_mut(surface) {
+                        ws.set_position(pos).set_size(sz);
+                    }
+                }
+                self.ed.ui.layout_dirty = true;
+            }
+        }
         self.panels.remember_windows();
         if !self.panels.popped.is_empty() {
             crate::hypr::float_panel_windows();
@@ -4544,6 +4700,14 @@ impl RustudioApp {
         });
         // (Tabs dragged out of the main dock stay floating inside it.)
         for mv in std::mem::take(&mut self.ed.ui.dock_moves) {
+            let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+                match mv {
+                    crate::panels::DockMove::PopOut(t) => crate::panels::DockMove::Float(t),
+                    other => other,
+                }
+            } else {
+                mv
+            };
             match &mv {
                 crate::panels::DockMove::Float(t) => {
                     let Some(path) = self.dock.find_main_surface_tab(t).map(|(n, i)| (n, i)) else { continue };
@@ -4554,9 +4718,15 @@ impl RustudioApp {
                         .unwrap_or_else(|| egui::Rect::from_center_size(dock_rect.center(), egui::vec2(420.0, 320.0)));
                     let Some(found) = self.dock.find_tab(t) else { continue };
                     let Some(tab) = self.dock.remove_tab(found) else { continue };
+                    let max_sz = (dock_rect.size() - egui::vec2(16.0, 16.0)).max(egui::vec2(180.0, 140.0));
+                    let sz = rect.size().min(max_sz);
+                    let pos = (rect.min + egui::vec2(24.0, 24.0)).clamp(
+                        dock_rect.min + egui::vec2(4.0, 4.0),
+                        (dock_rect.max - sz - egui::vec2(4.0, 4.0)).max(dock_rect.min + egui::vec2(4.0, 4.0)),
+                    );
                     let surface = self.dock.add_window(vec![tab]);
                     if let Some(w) = self.dock.get_window_state_mut(surface) {
-                        w.set_position(rect.min + egui::vec2(24.0, 24.0)).set_size(rect.size());
+                        w.set_position(pos).set_size(sz);
                     }
                     continue;
                 }
@@ -4781,6 +4951,35 @@ impl eframe::App for RustudioApp {
                         egui::vec2(phys_w / ppp, phys_h / ppp),
                     ));
                 }
+                // eframe web's `touchcancel` listener pushes `TouchPhase::Cancel`
+                // without a `PointerButton` release, which can leave `primary_down()`
+                // stuck if iOS/Android Safari cancels a gesture mid-hold.
+                let web_cancelled_pos = raw.events.iter().rev().find_map(|event| match *event {
+                    egui::Event::Touch {
+                        phase: egui::TouchPhase::Cancel,
+                        pos,
+                        ..
+                    } => Some(pos),
+                    _ => None,
+                });
+                let web_has_primary_release = raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerButton {
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            ..
+                        }
+                    )
+                });
+                if let (Some(pos), false) = (web_cancelled_pos, web_has_primary_release) {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
                 // Drain raw HTML5 Pointer Lock mouse deltas (CSS px) and inject
                 // them as `Event::MouseMoved` so Shift Lock, first-person, and
                 // right-drag orbit camera receive unclamped motion.
@@ -4873,6 +5072,20 @@ impl eframe::App for RustudioApp {
                 raw.events = normalized;
             }
         }
+        // Coalesce 90Hz/120Hz touch-move and consecutive pointer-move storms
+        // before virtual mouse, touch scroll, and egui dispatch so a slow
+        // frame never stalls on dozens of queued intermediate Move events.
+        coalesce_touch_moves(&mut raw.events);
+        // Process Virtual Mouse touchpad touches (and desktop mouse fallback)
+        // BEFORE touch_scroll.process and normal egui dispatch so pad touches
+        // never leak into touch scroll, the 3D viewport, or UI widgets.
+        let vm_hide = crate::android_bridge::is_ime_visible()
+            || self.ed.ui.setup_open
+            || self.ed.start.visible
+            || self.ed.mobile_ui.customize_mode
+            || self.ed.mobile_ui.desktop_fly_customize;
+        self.ed.virtual_mouse.process_touches(ctx, raw, vm_hide);
+        coalesce_pointer_moves(&mut raw.events);
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             // egui-winit 0.36 populates `raw.safe_area_insets` from UIKit's
@@ -4938,7 +5151,7 @@ impl eframe::App for RustudioApp {
             let ribbon_layer = self.ed.hud.ribbon_layer;
             let stick_zone = self.ed.mobile_ui.joystick_zone_rect;
             let alt_zone = self.ed.mobile_ui.altitude_zone_rect;
-            let vc_pill = self.ed.mobile_ui.virtual_cursor.pill_rect;
+            let vm_rect = self.ed.virtual_mouse.active_rect();
             let vk_panel = self.ed.mobile_ui.virtual_keyboard.panel_rect;
             let assistant_select_rect = ctx.data(|d| {
                 d.get_temp::<egui::Rect>(egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_RECT_KEY))
@@ -4966,7 +5179,7 @@ impl eframe::App for RustudioApp {
                 if block_scroll
                     || stick_zone.contains(pos)
                     || alt_zone.contains(pos)
-                    || vc_pill.contains(pos)
+                    || vm_rect.is_some_and(|r| r.contains(pos))
                     || vk_panel.contains(pos)
                     || self.ed.plugin_ui.open_widget_contains(pos)
                     || self.ed.plugin_ui.core_gui_at(pos)
@@ -4980,11 +5193,22 @@ impl eframe::App for RustudioApp {
                     || mcp_no_scroll_rects
                         .as_ref()
                         .is_some_and(|rs| rs.iter().any(|r| r.contains(pos)))
-                    || (desktop_dock && dock_separator_contains(&self.dock, pos))
+                    || (desktop_dock
+                        && (dock_separator_contains(&self.dock, pos)
+                            || dock_tab_bar_contains(&self.dock, pos)))
+                    || (desktop_dock && ribbon.is_some_and(|r| pos.y <= r.max.y))
                 {
                     return false;
                 }
                 let layer = ctx.layer_id_at(pos);
+                let on_color_picker = layer.is_some_and(|l| {
+                    l.id == egui::Id::new("color_dialog")
+                        || l.id == egui::Id::new("color_dialog_modern")
+                        || l.id == egui::Id::new("brickcolor_popup")
+                });
+                if on_color_picker {
+                    return false;
+                }
                 let on_ribbon = ribbon.is_some_and(|r| r.contains(pos))
                     && (ribbon_layer.is_none() || layer == ribbon_layer);
                 if on_ribbon {
@@ -5071,10 +5295,9 @@ impl eframe::App for RustudioApp {
             .mobile_ui
             .virtual_keyboard
             .inject_into_raw_input(raw, vk_text_focus);
-        self.ed
-            .mobile_ui
-            .virtual_cursor
-            .inject_into_raw_input(raw);
+        // Drain queued virtual mouse operations (touchpad + Android hardware
+        // pointer capture) into `raw.events` on the exact same frame.
+        crate::virtual_mouse::before_frame(ctx, raw);
         let game_owns_tab = self.ed.game.play_game_input()
             || (self.ed.game.is_multi_window() && self.ed.game.focused_play_client().is_some());
         if game_owns_tab && ctx.memory(|m| m.focused().is_none()) {
@@ -5206,8 +5429,10 @@ impl RustudioApp {
         #[cfg(target_os = "android")]
         {
             // Android's `suspended()` evicts loose textures to avoid LMK kills;
-            // re-mark the document so the 3D scene and thumbnails re-upload cleanly.
-            self.ed.game.doc.mark_all();
+            // rebuild only render readers so the 3D scene and thumbnails re-upload
+            // cleanly without overflowing `Reader::TeamCreate` (which would mark
+            // the live session `sync_failed` and block auto-reconnect / saving).
+            self.ed.game.doc.mark_render_readers();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if rustudio_core::default_scripts::studio_dir().is_none() {
@@ -5705,12 +5930,23 @@ impl RustudioApp {
         }
 
         self.reset_document_tabs();
+        ctx.data_mut(|d| {
+            d.remove_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
+                crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
+            ));
+        });
         let ed = &mut self.ed;
+        let mobile_mode = rustudio_core::rustudio_settings::mobile_ui();
+        if ed.ui.sync_zoom_for_mode(mobile_mode) {
+            ed.virtual_mouse.sync_mode(mobile_mode);
+            ed.mobile_ui.virtual_keyboard.sync_mode(mobile_mode);
+        }
         if (ctx.zoom_factor() - ed.ui.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(ed.ui.zoom);
         }
         // First-run / quick Setup Screen (theme, layout, perf, haptics).
         if ed.setup_screen_ui(ui) {
+            ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true);
             ed.account_window(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
             self.watchdog.complete();
@@ -5718,6 +5954,7 @@ impl RustudioApp {
         }
         // The Start Page replaces the editor's chrome until something opens.
         if ed.start_page_ui(ui) {
+            ed.virtual_mouse.show(&ctx, egui::Rect::NOTHING, true);
             if !ed.harness.ui_due.is_empty() {
                 for a in std::mem::take(&mut ed.harness.ui_due) {
                     ed.ui_action(&ctx, &a);
@@ -5790,7 +6027,9 @@ impl RustudioApp {
             ed.mcp_windows(&ctx);
             ed.file_sync_popover_ui(&ctx);
             if let Some(s) = self.layout.as_mut() {
-                if std::mem::take(&mut self.ed.ui.layout_dirty) {
+                if std::mem::take(&mut self.ed.ui.layout_dirty)
+                    || ctx.input(|i| i.pointer.any_released())
+                {
                     s.save(&self.dock, &self.panels, &self.ed);
                 } else {
                     s.tick(&ctx, &self.dock, &self.panels, &self.ed);
@@ -5834,7 +6073,6 @@ impl RustudioApp {
             let bot_pad = if touch_dev { insets[3] } else { 0.0 };
             let bot_corner = if touch_dev && portrait { 10.0 } else { 0.0 };
 
-            let mut menu_touch_hits = Vec::new();
             egui::Panel::top("menu")
                 .frame(
                     egui::Frame::new()
@@ -5842,13 +6080,13 @@ impl RustudioApp {
                         .inner_margin(egui::Margin {
                             left: to_i8(6.0 + side_l),
                             right: to_i8(6.0 + side_r),
-                            top: to_i8(2.0 + top_pad),
-                            bottom: 2,
+                            top: to_i8(if touch_dev { 4.0 } else { 2.0 } + top_pad),
+                            bottom: if touch_dev { 4 } else { 2 },
                         }),
                 )
                 .show(ui, |ui| {
                     let _p = rustudio_core::bench::scope("menu_bar");
-                    menu_touch_hits = ed.studio_menu_bar(ui);
+                    let _ = ed.studio_menu_bar(ui);
                 });
             if ed.start.visible {
                 ctx.request_repaint();
@@ -5868,47 +6106,6 @@ impl RustudioApp {
                     let _p = rustudio_core::bench::scope("test_toolbar");
                     ed.studio_top_row(ui);
                 });
-            // On touch devices, keep the menu bar visually slim while extending
-            // each menu button's hitbox slightly upward/sideways (clamped to +2px
-            // downward so it never overlaps Play/Pause/Stop or Ribbon Tabs below).
-            if touch_dev && !menu_touch_hits.is_empty() {
-                let mut bounds = egui::Rect::NOTHING;
-                for &(rect, _, _) in &menu_touch_hits {
-                    let hit_rect = egui::Rect::from_min_max(
-                        egui::pos2(rect.min.x - 1.5, (rect.min.y - 4.0).max(0.0)),
-                        egui::pos2(rect.max.x + 1.5, rect.max.y + 2.0),
-                    );
-                    bounds = bounds.union(hit_rect);
-                }
-                if bounds.is_positive() {
-                    egui::Area::new(egui::Id::new("menu_bar_touch_hits"))
-                        .order(egui::Order::Background)
-                        .fixed_pos(bounds.min)
-                        .constrain(false)
-                        .show(&ctx, |ui| {
-                            for &(rect, popup_id, was_open) in &menu_touch_hits {
-                                let hit_rect = egui::Rect::from_min_max(
-                                    egui::pos2(rect.min.x - 1.5, (rect.min.y - 4.0).max(0.0)),
-                                    egui::pos2(rect.max.x + 1.5, rect.max.y + 2.0),
-                                );
-                                ui.expand_to_include_rect(hit_rect);
-                                let hit = ui.interact(
-                                    hit_rect,
-                                    popup_id.with("touch_hit"),
-                                    egui::Sense::click(),
-                                );
-                                if hit.clicked() {
-                                    if was_open {
-                                        egui::Popup::close_id(&ctx, popup_id);
-                                    } else {
-                                        egui::Popup::open_id(&ctx, popup_id);
-                                    }
-                                    ctx.request_repaint();
-                                }
-                            }
-                        });
-                }
-            }
             egui::Panel::top("toolbar")
                 .frame(
                     egui::Frame::new()
@@ -5925,18 +6122,32 @@ impl RustudioApp {
                     ed.studio_ribbon(ui);
                 });
             if ed.ui.show_status_bar {
-                egui::Panel::bottom("status")
-                    .frame(
-                        egui::Frame::new()
-                            .fill(theme::panel_dark())
-                            .inner_margin(egui::Margin {
-                                left: to_i8(8.0 + side_l.max(bot_corner)),
-                                right: to_i8(8.0 + side_r.max(bot_corner)),
-                                top: 3,
-                                bottom: to_i8(3.0 + bot_pad),
-                            }),
-                    )
-                    .show(ui, |ui| ed.status_bar(ui));
+                let status_margin = if touch_dev {
+                    // Keep the bottom status strip razor-thin on mobile instead of
+                    // adding the full home-indicator inset (21-34dp) as dead space.
+                    egui::Margin {
+                        left: to_i8(6.0 + side_l.max(bot_corner)),
+                        right: to_i8(6.0 + side_r.max(bot_corner)),
+                        top: 1,
+                        bottom: if portrait { 3 } else { 1 },
+                    }
+                } else {
+                    egui::Margin {
+                        left: to_i8(8.0 + side_l.max(bot_corner)),
+                        right: to_i8(8.0 + side_r.max(bot_corner)),
+                        top: 3,
+                        bottom: to_i8(3.0 + bot_pad),
+                    }
+                };
+                let mut bar = egui::Panel::bottom("status").frame(
+                    egui::Frame::new()
+                        .fill(theme::panel_dark())
+                        .inner_margin(status_margin),
+                );
+                if touch_dev {
+                    bar = bar.min_size(0.0);
+                }
+                bar.show(ui, |ui| ed.status_bar(ui));
             }
             ed.native_plugins_bottom_bars(ui);
         }
@@ -6053,9 +6264,27 @@ impl RustudioApp {
                     } else if tab == Tab::Profiler {
                         // (the mockup's size, smaller on a small screen)
                         let size = egui::vec2(1440.0, 900.0).min(ctx.content_rect().size() * 0.92);
-                        self.panels.pop_out(tab, [size.x, size.y], None);
+                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+                            let sz = size.min((dock_rect.size() - egui::vec2(12.0, 12.0)).max(egui::vec2(180.0, 140.0)));
+                            let at = dock_rect.center() - sz / 2.0;
+                            let surface = self.dock.add_window(vec![tab]);
+                            if let Some(w) = self.dock.get_window_state_mut(surface) {
+                                w.set_position(at).set_size(sz);
+                            }
+                        } else {
+                            self.panels.pop_out(tab, [size.x, size.y], None);
+                        }
                     } else if crate::panels::placement(tab.key()).floats {
-                        self.panels.pop_out(tab, [420.0, 520.0], None);
+                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+                            let sz = egui::vec2(420.0, 520.0).min((dock_rect.size() - egui::vec2(12.0, 12.0)).max(egui::vec2(180.0, 140.0)));
+                            let at = dock_rect.center() - sz / 2.0;
+                            let surface = self.dock.add_window(vec![tab]);
+                            if let Some(w) = self.dock.get_window_state_mut(surface) {
+                                w.set_position(at).set_size(sz);
+                            }
+                        } else {
+                            self.panels.pop_out(tab, [420.0, 520.0], None);
+                        }
                     } else {
                         crate::panels::place(&mut self.dock, tab, &self.panels.homes);
                     }
@@ -6144,7 +6373,9 @@ impl RustudioApp {
                 if self.ed.viewport_fullscreen.take_save_layout() {
                     s.save(&self.dock, &self.panels, &self.ed);
                 }
-            } else if std::mem::take(&mut self.ed.ui.layout_dirty) {
+            } else if std::mem::take(&mut self.ed.ui.layout_dirty)
+                || ctx.input(|i| i.pointer.any_released())
+            {
                 s.save(&self.dock, &self.panels, &self.ed);
             } else {
                 s.tick(&ctx, &self.dock, &self.panels, &self.ed);
@@ -6152,7 +6383,6 @@ impl RustudioApp {
         }
         let ed = &mut self.ed;
         ed.draw_edit_fly_pad(&ctx);
-        ed.desktop_virtual_keyboard_ui(&ctx);
         ed.number_sequence_editor_ui(&ctx);
         ed.color_sequence_editor_ui(&ctx);
         ed.insert_popup_ui(&ctx);
@@ -6178,6 +6408,7 @@ impl RustudioApp {
         ed.cloud_windows(&ctx);
         ed.mcp_windows(&ctx);
         ed.file_sync_popover_ui(&ctx);
+        ed.desktop_virtual_keyboard_ui(&ctx);
         self.watchdog.stage("dock UI", "harness and screenshot readback");
         self.finish_frame(&ctx, frame_start, dt);
     }
@@ -6428,6 +6659,10 @@ impl RustudioApp {
         self.sync_web_unsaved_guard();
         let ctx = ctx.clone();
         let ed = &mut self.ed;
+        let vm_kb_open = crate::android_bridge::is_ime_visible()
+            || ed.mobile_ui.customize_mode
+            || ed.mobile_ui.desktop_fly_customize;
+        ed.virtual_mouse.show(&ctx, ctx.content_rect(), vm_kb_open);
         // Handle external OS soft-keyboard dismiss (e.g. iOS Safari Done ✓)
         // for focused Roblox TextBoxes and Edit-mode inline GUI text edits,
         // without interfering with egui TextEdits inside panels/drawers.
@@ -6498,6 +6733,7 @@ impl RustudioApp {
                 || ed.game.memory_detail(),
             );
         }
+        crate::script_editor::web_dom::end_frame(&ctx, ed.start.visible || ed.ui.setup_open);
         if rustudio_core::profiler::active() {
             rustudio_player::profiler_counters::sample(&ed.game);
             #[cfg(not(target_arch = "wasm32"))]
@@ -6540,6 +6776,7 @@ impl RustudioApp {
             || ed.game.assets.busy()
             || ed.game.textures.decoding()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
+            || ed.virtual_mouse.has_active_touch()
             || ed.harness.run.screenshot.is_some()
             || ed.harness.selftest.is_some()
             || ed.game.account.busy()
@@ -7511,6 +7748,33 @@ fn dock_separator_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) ->
     false
 }
 
+#[cfg(any(target_os = "ios", target_os = "android"))]
+fn dock_tab_bar_contains(dock: &egui_dock::DockState<Tab>, pos: egui::Pos2) -> bool {
+    const TAB_BAR_HIT_H: f32 = 30.0;
+    for surface in dock.iter_surfaces() {
+        let Some(tree) = surface.node_tree() else {
+            continue;
+        };
+        for node in tree.iter() {
+            if let egui_dock::Node::Leaf(leaf) = node {
+                if leaf.rect.is_positive() {
+                    let bar = egui::Rect::from_min_max(
+                        leaf.rect.min,
+                        egui::Pos2::new(
+                            leaf.rect.max.x,
+                            (leaf.rect.min.y + TAB_BAR_HIT_H).min(leaf.rect.max.y),
+                        ),
+                    );
+                    if bar.contains(pos) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Global mobile keyboard-avoidance fallback: if the focused caret (or single-line
 /// input) still sits below the visible area above the virtual keyboard after
 /// per-panel Mobile UI layout, smoothly translates egui layers upward just
@@ -8015,5 +8279,159 @@ mod selection_ungroup_tests {
         // Workspace service -> false
         doc.selection = vec![ws];
         assert!(!selection_should_ungroup_doc(&doc));
+    }
+}
+
+/// Coalesces multiple `TouchPhase::Move` events per `TouchId` within a single
+/// frame while preserving relative ordering around `Start` / `End` / `Cancel`.
+pub(crate) fn coalesce_touch_moves(events: &mut Vec<egui::Event>) {
+    if events.len() <= 1
+        || !events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Move, .. }))
+    {
+        return;
+    }
+    let mut out: Vec<egui::Event> = Vec::with_capacity(events.len());
+    let mut last_move: std::collections::HashMap<u64, usize> =
+        std::collections::HashMap::new();
+    for ev in events.drain(..) {
+        match ev {
+            egui::Event::Touch { id, phase: egui::TouchPhase::Move, .. } => {
+                if let Some(&idx) = last_move.get(&id.0) {
+                    out[idx] = ev;
+                } else {
+                    last_move.insert(id.0, out.len());
+                    out.push(ev);
+                }
+            }
+            egui::Event::Touch { id, .. } => {
+                last_move.remove(&id.0);
+                out.push(ev);
+            }
+            other => out.push(other),
+        }
+    }
+    *events = out;
+}
+
+/// Coalesces adjacent `PointerMoved` events within a single frame.
+pub(crate) fn coalesce_pointer_moves(events: &mut Vec<egui::Event>) {
+    if events.len() <= 1
+        || !events.windows(2).any(|w| {
+            matches!(w[0], egui::Event::PointerMoved(_))
+                && matches!(w[1], egui::Event::PointerMoved(_))
+        })
+    {
+        return;
+    }
+    let mut out: Vec<egui::Event> = Vec::with_capacity(events.len());
+    for ev in events.drain(..) {
+        if matches!(ev, egui::Event::PointerMoved(_))
+            && matches!(out.last(), Some(egui::Event::PointerMoved(_)))
+        {
+            *out.last_mut().unwrap() = ev;
+        } else {
+            out.push(ev);
+        }
+    }
+    *events = out;
+}
+
+#[cfg(test)]
+mod input_coalesce_tests {
+    use super::{coalesce_pointer_moves, coalesce_touch_moves};
+    use egui::{Event, Pos2, TouchDeviceId, TouchId, TouchPhase};
+
+    fn touch(id: u64, phase: TouchPhase, x: f32, y: f32) -> Event {
+        Event::Touch {
+            device_id: TouchDeviceId(0),
+            id: TouchId(id),
+            phase,
+            pos: Pos2::new(x, y),
+            force: None,
+        }
+    }
+
+    #[test]
+    fn coalesces_90hz_touch_move_storms_per_touch_id() {
+        let mut events = vec![
+            touch(1, TouchPhase::Start, 10.0, 10.0),
+            touch(1, TouchPhase::Move, 12.0, 10.0),
+            touch(2, TouchPhase::Start, 500.0, 200.0),
+            touch(1, TouchPhase::Move, 15.0, 10.0),
+            touch(2, TouchPhase::Move, 510.0, 200.0),
+            touch(1, TouchPhase::Move, 20.0, 10.0),
+            touch(2, TouchPhase::Move, 530.0, 200.0),
+            touch(2, TouchPhase::Move, 560.0, 200.0),
+            touch(1, TouchPhase::End, 20.0, 10.0),
+        ];
+        coalesce_touch_moves(&mut events);
+        let summary: Vec<(u64, TouchPhase, f32)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Touch { id, phase, pos, .. } => Some((id.0, *phase, pos.x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, TouchPhase::Start, 10.0),
+                (1, TouchPhase::Move, 20.0),
+                (2, TouchPhase::Start, 500.0),
+                (2, TouchPhase::Move, 560.0),
+                (1, TouchPhase::End, 20.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn does_not_reorder_touch_moves_across_end_and_start() {
+        let mut events = vec![
+            touch(1, TouchPhase::Move, 10.0, 0.0),
+            touch(1, TouchPhase::Move, 20.0, 0.0),
+            touch(1, TouchPhase::End, 20.0, 0.0),
+            touch(1, TouchPhase::Start, 30.0, 0.0),
+            touch(1, TouchPhase::Move, 40.0, 0.0),
+            touch(1, TouchPhase::Move, 50.0, 0.0),
+        ];
+        coalesce_touch_moves(&mut events);
+        let summary: Vec<(TouchPhase, f32)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Touch { phase, pos, .. } => Some((*phase, pos.x)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (TouchPhase::Move, 20.0),
+                (TouchPhase::End, 20.0),
+                (TouchPhase::Start, 30.0),
+                (TouchPhase::Move, 50.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn coalesces_adjacent_pointer_moves_only() {
+        let mut events = vec![
+            Event::PointerMoved(Pos2::new(1.0, 0.0)),
+            Event::PointerMoved(Pos2::new(2.0, 0.0)),
+            Event::PointerGone,
+            Event::PointerMoved(Pos2::new(3.0, 0.0)),
+            Event::PointerMoved(Pos2::new(4.0, 0.0)),
+        ];
+        coalesce_pointer_moves(&mut events);
+        assert_eq!(
+            events,
+            vec![
+                Event::PointerMoved(Pos2::new(2.0, 0.0)),
+                Event::PointerGone,
+                Event::PointerMoved(Pos2::new(4.0, 0.0)),
+            ]
+        );
     }
 }

@@ -139,6 +139,23 @@ pub fn button_dropdown_active(lua: &Lua, r: Ref) -> bool {
     dropdown_active_table(lua).and_then(|t| t.raw_get::<bool>(format!("{r:?}"))).unwrap_or(false)
 }
 
+/// Removes active/dropdown state entries for unloaded plugin buttons.
+pub fn clear_buttons(lua: &Lua, refs: &[Ref]) {
+    if refs.is_empty() {
+        return;
+    }
+    if let Ok(t) = active_table(lua) {
+        for r in refs {
+            let _ = t.raw_set(format!("{r:?}"), Value::Nil);
+        }
+    }
+    if let Ok(t) = dropdown_active_table(lua) {
+        for r in refs {
+            let _ = t.raw_set(format!("{r:?}"), Value::Nil);
+        }
+    }
+}
+
 fn active_table(lua: &Lua) -> mlua::Result<mlua::Table> {
     match lua.named_registry_value::<mlua::Table>("rs_plugin_button_active") {
         Ok(t) => Ok(t),

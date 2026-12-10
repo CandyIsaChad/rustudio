@@ -84,7 +84,10 @@ impl Editor {
             )),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
-            "team_create_status" => Ok(ToolResult::json(&self.mcp_live_status()).into()),
+            "team_create_status" => {
+                self.mcp_flush_live_edits();
+                Ok(ToolResult::json(&self.mcp_live_status()).into())
+            }
             "capture_profile" => self.mcp_capture_profile(a),
             #[cfg(not(target_arch = "wasm32"))]
             "profile_diff" => self.mcp_profile_diff(a).map(Into::into),
@@ -736,6 +739,7 @@ impl Editor {
         }
         if let Some(src) = source {
             self.mcp_sync_buffer(r, src);
+            self.mcp_flush_live_edits();
         }
         if let Some(name) = &rename {
             self.game.doc.rename(r, name);
@@ -760,7 +764,16 @@ impl Editor {
         let lines = src.lines().count();
         self.game.doc.set_props("Edit script (MCP)", vec![(r, ustr("Source"), Variant::String(src.clone()))], None);
         self.mcp_sync_buffer(r, src);
-        let live = if self.live_team_create_ids().is_some() { " (a live draft: team_create_commit_drafts sends it)" } else { "" };
+        self.mcp_flush_live_edits();
+        let live = if self.live_team_create_ids().is_some() {
+            if self.live_collab_editing_enabled() {
+                " (a live draft: team_create_commit_drafts sends it)"
+            } else {
+                " (synced live via Live Scripting; no draft commit needed)"
+            }
+        } else {
+            ""
+        };
         Ok(ToolResult::text(format!("Wrote {lines} lines to {}{live}", tree::path(&self.game.doc, r))))
     }
 
@@ -874,9 +887,14 @@ impl Editor {
                     buf.text = src;
                 }
             }
+            self.mcp_flush_live_edits();
             report["applied"] = json!({ "instances_created": made, "properties_set": set, "instances_deleted": gone });
             if self.live_team_create_ids().is_some() {
-                report["next"] = json!("Script Source changes are live drafts: team_create_commit_drafts, then team_create_wait.");
+                report["next"] = if self.live_collab_editing_enabled() {
+                    json!("Script Source changes are live drafts: team_create_commit_drafts, then team_create_wait.")
+                } else {
+                    json!("Live Scripting is active (script edits sync automatically without drafts): call team_create_wait to verify sync.")
+                };
             }
         }
         Ok(ToolResult::json(&report))
@@ -1035,13 +1053,14 @@ impl Editor {
 
     // ---------------------------------------------------------------- places
 
-    fn mcp_may_replace(&self, a: &J) -> R<()> {
+    fn mcp_may_replace(&mut self, a: &J) -> R<()> {
         if flag(a, "discard_changes", false) {
             return Ok(());
         }
         if self.game.doc.dirty() && self.live_team_create_ids().is_none() {
             return Err("The open place has unsaved changes. Save them (save_place / ui_action \"save\") or pass discard_changes: true.".into());
         }
+        self.mcp_flush_live_edits();
         if let Some(l) = self.mcp_live_activity() {
             if l.pending_commits > 0 || !self.mcp_live_drafts().is_empty() || l.unsynced > 0 || l.sync_failed {
                 return Err("The live Team Create session has drafts, commits in flight or edits that didn't reach the server (team_create_status). Commit or discard them, or pass discard_changes: true.".into());
@@ -1426,36 +1445,59 @@ impl Editor {
         if self.live_team_create_ids().is_none() {
             return Err("This window isn't in a live Team Create session".into());
         }
+        self.mcp_flush_live_edits();
+        let collab = self.live_collab_editing_enabled();
         let refs: Vec<Ref> = match a.get("paths").and_then(|p| p.as_array()) {
             Some(v) => v.iter().filter_map(|x| x.as_str()).map(|p| self.mcp_resolve(p)).collect::<R<Vec<_>>>()?,
             None => self.mcp_live_drafts(),
         };
         if refs.is_empty() {
-            return Ok(ToolResult::text("No script drafts"));
+            return Ok(ToolResult::text(if collab {
+                "No script drafts"
+            } else if commit {
+                "Live Scripting is active: script edits sync automatically without drafts (no drafts to commit)."
+            } else {
+                "Live Scripting is active: script edits sync automatically without drafts (no drafts to discard)."
+            }));
         }
+        let live_drafts = (!commit).then(|| self.mcp_live_drafts());
         let mut results = Vec::new();
+        let mut any_ok = false;
         let mut failed = false;
         for r in refs {
             let p = tree::path(&self.game.doc, r);
             if commit {
                 match self.mcp_commit_draft(r) {
-                    Ok(m) => results.push(json!({ "path": p, "result": m })),
+                    Ok(m) => {
+                        any_ok = true;
+                        results.push(json!({ "path": p, "result": m }));
+                    }
                     Err(e) => {
                         failed = true;
                         results.push(json!({ "path": p, "error": e }));
                     }
                 }
-            } else {
+            } else if live_drafts.as_ref().is_some_and(|ds| ds.contains(&r)) {
                 self.discard_live_draft(r);
+                any_ok = true;
                 results.push(json!({ "path": p, "result": "discarded; the server's Source is back" }));
+            } else if !collab {
+                results.push(json!({ "path": p, "result": "Live Scripting is active; no draft to discard" }));
+            } else {
+                failed = true;
+                results.push(json!({ "path": p, "error": "That script has no draft" }));
             }
         }
-        let mut r = ToolResult::json(&json!({ "scripts": results, "next": if commit { "team_create_wait, then team_create_status" } else { "" } }));
+        let mut r = ToolResult::json(&json!({
+            "scripts": results,
+            "next": if commit && any_ok { "team_create_wait, then team_create_status" } else { "" },
+        }));
         r.is_error = failed;
         Ok(r)
     }
 
     fn mcp_tc_wait(&mut self, a: &J) -> R<Step> {
+        self.mcp_flush_live_edits();
         let Some(l) = self.mcp_live_activity() else {
             return Err("This window isn't in a live Team Create session".into());
         };

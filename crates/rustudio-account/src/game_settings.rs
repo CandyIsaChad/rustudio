@@ -462,10 +462,22 @@ fn parse_configuration(universe_id: u64, cfg: &Value, univ: Option<&Value>) -> U
     let perms = cfg.get("permissions");
     let allow_third_party_sales = perms
         .and_then(|p| p.get("IsThirdPartyPurchaseAllowed").or_else(|| p.get("isThirdPartyPurchaseAllowed")))
+        .or_else(|| cfg.get("isThirdPartyPurchaseAllowed"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let allow_third_party_teleports = perms
         .and_then(|p| p.get("IsThirdPartyTeleportAllowed").or_else(|| p.get("isThirdPartyTeleportAllowed")))
+        .or_else(|| cfg.get("isThirdPartyTeleportAllowed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let studio_access_to_apis_allowed = cfg
+        .get("studioAccessToApisAllowed")
+        .or_else(|| cfg.get("isStudioAccessToApisAllowed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let allow_mesh_texture_apis = cfg
+        .get("isMeshTextureApiAccessAllowed")
+        .or_else(|| cfg.get("meshTextureApiAccessAllowed"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
@@ -526,13 +538,99 @@ fn parse_configuration(universe_id: u64, cfg: &Value, univ: Option<&Value>) -> U
         price: u64_field(cfg, "price"),
         allow_private_servers: bool_field(cfg, "allowPrivateServers"),
         private_server_price: u64_field(cfg, "privateServerPrice"),
-        studio_access_to_apis_allowed: bool_field(cfg, "studioAccessToApisAllowed"),
+        studio_access_to_apis_allowed,
         allow_third_party_sales,
         allow_third_party_teleports,
-        allow_mesh_texture_apis: bool_field(cfg, "isMeshTextureApiAccessAllowed"),
+        allow_mesh_texture_apis,
         allow_rewarded_ads: bool_field(cfg, "isRewardedOnDemandAdsAllowed"),
         universe_avatar_type: str_field(cfg, "universeAvatarType"),
         opt_in_regions,
+    }
+}
+
+impl UniverseConfiguration {
+    /// Overlays any fields explicitly present in a `PATCH /v2/universes/{id}/configuration`
+    /// response JSON onto this configuration.
+    ///
+    /// Roblox's `PATCH` endpoint returns the authoritative updated configuration;
+    /// applying it over an immediate post-save `GET` avoids read-after-write replica
+    /// lag and preserves v2-only fields when `GET` falls back to `v1`.
+    pub fn apply_patch_response(&mut self, cfg: &Value) {
+        if let Some(v) = cfg.get("name").and_then(Value::as_str) {
+            self.name = v.to_string();
+        }
+        if let Some(v) = cfg.get("description").and_then(Value::as_str) {
+            self.description = v.to_string();
+        }
+        if let Some(v) = cfg.get("genre").and_then(Value::as_str) {
+            self.genre = v.to_string();
+        }
+        if let Some(arr) = cfg.get("playableDevices").and_then(Value::as_array) {
+            self.playable_devices = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(v) = cfg.get("isFriendsOnly").and_then(Value::as_bool) {
+            self.is_friends_only = v;
+        }
+        if let Some(v) = cfg.get("isForSale").and_then(Value::as_bool) {
+            self.is_for_sale = v;
+        }
+        if let Some(v) = cfg.get("price") {
+            self.price = v.as_u64();
+        }
+        if let Some(v) = cfg.get("allowPrivateServers").and_then(Value::as_bool) {
+            self.allow_private_servers = v;
+        }
+        if let Some(v) = cfg.get("privateServerPrice") {
+            self.private_server_price = v.as_u64();
+        }
+        if let Some(v) = cfg
+            .get("studioAccessToApisAllowed")
+            .or_else(|| cfg.get("isStudioAccessToApisAllowed"))
+            .and_then(Value::as_bool)
+        {
+            self.studio_access_to_apis_allowed = v;
+        }
+        let perms = cfg.get("permissions");
+        if let Some(v) = perms
+            .and_then(|p| p.get("IsThirdPartyPurchaseAllowed").or_else(|| p.get("isThirdPartyPurchaseAllowed")))
+            .or_else(|| cfg.get("isThirdPartyPurchaseAllowed"))
+            .and_then(Value::as_bool)
+        {
+            self.allow_third_party_sales = v;
+        }
+        if let Some(v) = perms
+            .and_then(|p| p.get("IsThirdPartyTeleportAllowed").or_else(|| p.get("isThirdPartyTeleportAllowed")))
+            .or_else(|| cfg.get("isThirdPartyTeleportAllowed"))
+            .and_then(Value::as_bool)
+        {
+            self.allow_third_party_teleports = v;
+        }
+        if let Some(v) = cfg
+            .get("isMeshTextureApiAccessAllowed")
+            .or_else(|| cfg.get("meshTextureApiAccessAllowed"))
+            .and_then(Value::as_bool)
+        {
+            self.allow_mesh_texture_apis = v;
+        }
+        if let Some(v) = cfg.get("isRewardedOnDemandAdsAllowed").and_then(Value::as_bool) {
+            self.allow_rewarded_ads = v;
+        }
+        if let Some(v) = cfg.get("universeAvatarType").and_then(Value::as_str) {
+            self.universe_avatar_type = v.to_string();
+        }
+        if let Some(arr) = cfg.get("optInRegions").and_then(Value::as_array) {
+            self.opt_in_regions = arr
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("region").and_then(Value::as_str))
+                        .map(str::to_string)
+                })
+                .collect();
+        }
     }
 }
 
@@ -873,9 +971,9 @@ impl CloudApi {
         &self,
         universe_id: u64,
         patch: &ConfigurationPatch,
-    ) -> std::result::Result<(), ConfigSaveError> {
+    ) -> std::result::Result<Option<Value>, ConfigSaveError> {
         if patch.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let url = format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop);
         let body = patch.to_json().to_string();
@@ -889,7 +987,7 @@ impl CloudApi {
                 vip_price_cooldown: None,
             })?;
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(parse_json(&text));
         }
         let mut name_moderated = false;
         let mut description_moderated = false;
@@ -1566,9 +1664,9 @@ impl CloudApi {
         &self,
         universe_id: u64,
         patch: &ConfigurationPatch,
-    ) -> std::result::Result<(), ConfigSaveError> {
+    ) -> std::result::Result<Option<Value>, ConfigSaveError> {
         if patch.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let url = format!("{}/v2/universes/{universe_id}/configuration", self.ep.develop);
         let body = patch.to_json().to_string();
@@ -1583,7 +1681,7 @@ impl CloudApi {
                 vip_price_cooldown: None,
             })?;
         if (200..300).contains(&status) {
-            return Ok(());
+            return Ok(parse_json(&text));
         }
         let mut name_moderated = false;
         let mut description_moderated = false;
@@ -2194,5 +2292,102 @@ mod tests {
         assert_eq!(snap.config.description, "Collab world");
         assert_eq!(snap.config.playability(), Playability::Public);
         assert_eq!(snap.icon.image_id, Some(1234));
+    }
+
+    #[test]
+    fn fetch_game_settings_v1_fallback_parses_is_studio_access_to_apis_allowed() {
+        let srv = MockServer::start(Arc::new(|req: &MockRequest| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/develop/v2/universes/778/configuration") => {
+                MockReply::json(403, r#"{"errors":[{"code":0,"message":"Request Context Failure"}]}"#)
+            }
+            ("GET", "/develop/v1/universes/778/configuration") => MockReply::json(
+                200,
+                r#"{
+                    "id": 778,
+                    "name": "API Place",
+                    "description": "",
+                    "genre": "All",
+                    "playableDevices": ["Computer", "Phone"],
+                    "isFriendsOnly": false,
+                    "isForSale": false,
+                    "price": null,
+                    "allowPrivateServers": false,
+                    "privateServerPrice": null,
+                    "isStudioAccessToApisAllowed": true,
+                    "permissions": {
+                        "IsThirdPartyPurchaseAllowed": false,
+                        "IsThirdPartyTeleportAllowed": true
+                    }
+                }"#,
+            ),
+            ("GET", "/develop/v1/universes/778") => MockReply::json(
+                200,
+                r#"{"id":778,"rootPlaceId":779,"creatorType":"User","creatorTargetId":1,"creatorName":"Dev","isActive":false}"#,
+            ),
+            _ => MockReply::json(404, "{}"),
+        }))
+        .expect("mock server");
+
+        let api = test_api(&srv);
+        let snap = api.fetch_game_settings(778, 779).expect("v1 fallback succeeded");
+        assert!(snap.can_manage_config);
+        assert!(snap.config.studio_access_to_apis_allowed);
+        assert!(!snap.config.allow_third_party_sales);
+        assert!(snap.config.allow_third_party_teleports);
+    }
+
+    #[test]
+    fn patch_configuration_response_overlay_overrides_stale_get() {
+        let srv = MockServer::start(Arc::new(|req: &MockRequest| match (req.method.as_str(), req.path.as_str()) {
+            ("PATCH", "/develop/v2/universes/780/configuration") => MockReply::json(
+                200,
+                r#"{
+                    "id": 780,
+                    "studioAccessToApisAllowed": true,
+                    "isMeshTextureApiAccessAllowed": true,
+                    "permissions": {
+                        "IsThirdPartyPurchaseAllowed": true
+                    }
+                }"#,
+            ),
+            _ => MockReply::json(404, "{}"),
+        }))
+        .expect("mock server");
+
+        let api = test_api(&srv);
+        let resp = api
+            .patch_universe_configuration(
+                780,
+                &ConfigurationPatch {
+                    studio_access_to_apis_allowed: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("patch ok")
+            .expect("patch returned json");
+
+        let mut cfg = UniverseConfiguration {
+            universe_id: 780,
+            root_place_id: 781,
+            name: "Keep Me".into(),
+            is_active: true,
+            studio_access_to_apis_allowed: false,
+            allow_third_party_sales: false,
+            allow_third_party_teleports: true,
+            allow_mesh_texture_apis: false,
+            ..Default::default()
+        };
+        cfg.apply_patch_response(&resp);
+        assert!(cfg.studio_access_to_apis_allowed);
+        assert!(cfg.allow_third_party_sales);
+        assert!(cfg.allow_third_party_teleports);
+        assert!(cfg.allow_mesh_texture_apis);
+        assert_eq!(cfg.name, "Keep Me");
+        assert!(cfg.is_active);
+
+        // Empty JSON response leaves existing fields intact.
+        cfg.apply_patch_response(&json!({}));
+        assert!(cfg.studio_access_to_apis_allowed);
+        assert_eq!(cfg.name, "Keep Me");
     }
 }

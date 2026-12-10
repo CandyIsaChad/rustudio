@@ -20,7 +20,7 @@ use rustudio_account::code_assist::{
     DEFAULT_RELATED_TRAILING_TOKENS, DEFAULT_REQUIRED_FILES, DEFAULT_REQUIRED_TOKENS,
     DEFAULT_TRAILING_TOKENS, slice_leading_tokens, slice_trailing_tokens,
 };
-use rustudio_core::time::{Duration, Instant};
+use rustudio_core::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rustudio_engine::theme;
 
 use super::edit_ops;
@@ -338,8 +338,8 @@ pub struct RelatedTabSnapshot<'a> {
 /// Generates a UUIDv4-formatted request ID matching Studio's `request_id` format.
 pub fn generate_request_id() -> String {
     let seq = NEXT_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(seq as u128);
     let hi = ((nanos as u64) ^ (seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))) as u64;

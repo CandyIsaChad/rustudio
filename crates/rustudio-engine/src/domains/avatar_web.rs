@@ -147,6 +147,10 @@ pub fn start_asset(id: u64, format: Option<String>) -> u64 {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some(cached) = prefetch::cached_asset(id, format.as_deref()) {
+                g.1.insert(j, Some(Ok((*cached).clone())));
+                return j;
+            }
             g.1.insert(j, None);
             j
         }
@@ -208,4 +212,254 @@ pub fn poll_asset(job: u64) -> Option<Bytes> {
         Some(None) => None,
         None => Some(Err("request not found".into())),
     }
+}
+
+// ------------------------------------------------------------------ non-blocking prefetch & short cache
+
+#[cfg(not(target_arch = "wasm32"))]
+mod prefetch {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use rustudio_core::time::{Duration, Instant};
+
+    const HIT_TTL: Duration = Duration::from_secs(60);
+    const MISS_TTL: Duration = Duration::from_secs(5);
+    const MAX_AVATAR_ENTRIES: usize = 128;
+    const MAX_ASSET_ENTRIES: usize = 256;
+
+    type AvatarEntry = (Instant, Option<rustudio_account::avatar::AvatarInfo>);
+
+    static USER_AVATARS: LazyLock<Mutex<HashMap<u64, AvatarEntry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static OUTFIT_AVATARS: LazyLock<Mutex<HashMap<u64, AvatarEntry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ASSET_CACHE: LazyLock<Mutex<HashMap<(u64, Option<String>), Option<Arc<Vec<u8>>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static PREFETCH_JOBS: LazyLock<Mutex<(u64, HashMap<u64, Arc<AtomicBool>>)>> =
+        LazyLock::new(|| Mutex::new((1, HashMap::new())));
+
+    fn fresh(at: Instant, hit: bool) -> bool {
+        at.elapsed() < if hit { HIT_TTL } else { MISS_TTL }
+    }
+
+    pub fn cached_user_avatar(uid: u64) -> Option<Option<rustudio_account::avatar::AvatarInfo>> {
+        let g = USER_AVATARS.lock().ok()?;
+        let (at, info) = g.get(&uid)?;
+        fresh(*at, info.is_some()).then(|| info.clone())
+    }
+
+    pub fn fetch_user_avatar_cached(uid: u64) -> Option<rustudio_account::avatar::AvatarInfo> {
+        if let Some(hit) = cached_user_avatar(uid) {
+            return hit;
+        }
+        let info = {
+            let json = super::session()
+                .and_then(|s| rustudio_account::characters::user_avatar(&s, uid).ok());
+            match json {
+                Some(v) => Some(crate::avatar::info_from_json(uid, &v)),
+                None => rustudio_account::avatar::fetch_avatar(uid).ok(),
+            }
+        };
+        if let Ok(mut g) = USER_AVATARS.lock() {
+            if g.len() >= MAX_AVATAR_ENTRIES {
+                g.retain(|_, (at, v)| fresh(*at, v.is_some()));
+                if g.len() >= MAX_AVATAR_ENTRIES {
+                    g.clear();
+                }
+            }
+            g.insert(uid, (Instant::now(), info.clone()));
+        }
+        info
+    }
+
+    pub fn cached_outfit_avatar(oid: u64) -> Option<Option<rustudio_account::avatar::AvatarInfo>> {
+        let g = OUTFIT_AVATARS.lock().ok()?;
+        let (at, info) = g.get(&oid)?;
+        fresh(*at, info.is_some()).then(|| info.clone())
+    }
+
+    pub fn fetch_outfit_avatar_cached(oid: u64) -> Option<rustudio_account::avatar::AvatarInfo> {
+        if let Some(hit) = cached_outfit_avatar(oid) {
+            return hit;
+        }
+        let info = super::session()
+            .and_then(|s| rustudio_account::characters::outfit_details(&s, oid).ok())
+            .map(|json| crate::avatar::info_from_json(0, &json));
+        if let Ok(mut g) = OUTFIT_AVATARS.lock() {
+            if g.len() >= MAX_AVATAR_ENTRIES {
+                g.retain(|_, (at, v)| fresh(*at, v.is_some()));
+                if g.len() >= MAX_AVATAR_ENTRIES {
+                    g.clear();
+                }
+            }
+            g.insert(oid, (Instant::now(), info.clone()));
+        }
+        info
+    }
+
+    pub fn fetch_asset_format_cached(id: u64, format: Option<&str>) -> Option<Arc<Vec<u8>>> {
+        let key = (id, format.map(str::to_string));
+        if let Ok(g) = ASSET_CACHE.lock() {
+            if let Some(hit) = g.get(&key) {
+                return hit.clone();
+            }
+        }
+        let bytes = match format {
+            Some(fmt) => crate::avatar::asset_in_format(id, fmt),
+            None => {
+                // Local-only / ledger / disk cache / network fetch (same order as load_asset).
+                rustudio_core::assets::local_only_asset_path(id)
+                    .and_then(|p| std::fs::read(p).ok())
+                    .or_else(|| rustudio_core::assets::upload_ledger_path(id).and_then(|p| std::fs::read(p).ok()))
+                    .or_else(|| {
+                        let p = rustudio_core::assets::cache_dir().join(format!("assets/{id}_vlatest.bin"));
+                        std::fs::read(p).ok().filter(|b| !b.is_empty())
+                    })
+                    .or_else(|| crate::runtime::domains::assets_cloud::web::load::asset_bytes(id).ok())
+            }
+        };
+        let val = bytes.map(Arc::new);
+        if let Ok(mut g) = ASSET_CACHE.lock() {
+            if g.len() >= MAX_ASSET_ENTRIES {
+                g.clear();
+            }
+            g.insert(key, val.clone());
+        }
+        val
+    }
+
+    pub fn cached_asset(id: u64, format: Option<&str>) -> Option<Arc<Vec<u8>>> {
+        let key = (id, format.map(str::to_string));
+        ASSET_CACHE.lock().ok()?.get(&key)?.clone()
+    }
+
+    /// Seeds the in-memory asset cache for offline unit tests (no disk or network I/O).
+    pub fn seed_asset_for_test(id: u64, bytes: Vec<u8>) {
+        if let Ok(mut g) = ASSET_CACHE.lock() {
+            g.insert((id, None), Some(Arc::new(bytes)));
+        }
+    }
+
+    fn alloc_job() -> (u64, Arc<AtomicBool>) {
+        let done = Arc::new(AtomicBool::new(false));
+        let mut g = PREFETCH_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let id = g.0;
+        g.0 = g.0.wrapping_add(1).max(1);
+        g.1.insert(id, done.clone());
+        (id, done)
+    }
+
+    pub fn start_user_avatar(uid: u64) -> u64 {
+        if uid == 0 || cached_user_avatar(uid).is_some() {
+            return 0;
+        }
+        let (job, done) = alloc_job();
+        crate::runtime::domains::spawn_io(move || {
+            let _ = fetch_user_avatar_cached(uid);
+            done.store(true, Ordering::Release);
+        });
+        job
+    }
+
+    pub fn start_outfit_avatar(oid: u64) -> u64 {
+        if oid == 0 || cached_outfit_avatar(oid).is_some() {
+            return 0;
+        }
+        let (job, done) = alloc_job();
+        crate::runtime::domains::spawn_io(move || {
+            let _ = fetch_outfit_avatar_cached(oid);
+            done.store(true, Ordering::Release);
+        });
+        job
+    }
+
+    pub fn start_assets(reqs: Vec<(u64, Option<String>)>) -> u64 {
+        let mut todo: Vec<(u64, Option<String>)> = Vec::new();
+        {
+            let g = ASSET_CACHE.lock().ok();
+            for req in reqs {
+                if req.0 == 0 {
+                    continue;
+                }
+                if g.as_ref().is_some_and(|m| m.contains_key(&req)) {
+                    continue;
+                }
+                if !todo.contains(&req) {
+                    todo.push(req);
+                }
+            }
+        }
+        if todo.is_empty() {
+            return 0;
+        }
+        let (job, done) = alloc_job();
+        let workers = todo.len().min(4);
+        let queue = Arc::new(todo);
+        let next = Arc::new(AtomicUsize::new(0));
+        let remaining = Arc::new(AtomicUsize::new(workers));
+        for _ in 0..workers {
+            let queue = queue.clone();
+            let next = next.clone();
+            let remaining = remaining.clone();
+            let done = done.clone();
+            crate::runtime::domains::spawn_io(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((id, fmt)) = queue.get(i) else { break };
+                    let _ = fetch_asset_format_cached(*id, fmt.as_deref());
+                }
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    done.store(true, Ordering::Release);
+                }
+            });
+        }
+        job
+    }
+
+    pub fn poll(job: u64) -> bool {
+        if job == 0 {
+            return true;
+        }
+        let mut g = PREFETCH_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        match g.1.get(&job) {
+            Some(done) if done.load(Ordering::Acquire) => {
+                g.1.remove(&job);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use prefetch::seed_asset_for_test;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use prefetch::{
+    cached_user_avatar, fetch_asset_format_cached, fetch_outfit_avatar_cached,
+    fetch_user_avatar_cached, poll as poll_prefetch, start_assets as start_prefetch_assets,
+    start_outfit_avatar as start_prefetch_outfit_avatar,
+    start_user_avatar as start_prefetch_user_avatar,
+};
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn poll_prefetch(_job: u64) -> bool {
+    true
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn start_prefetch_user_avatar(_uid: u64) -> u64 {
+    0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn start_prefetch_outfit_avatar(_oid: u64) -> u64 {
+    0
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn start_prefetch_assets(_reqs: Vec<(u64, Option<String>)>) -> u64 {
+    0
 }

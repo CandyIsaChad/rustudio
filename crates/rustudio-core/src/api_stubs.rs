@@ -15,7 +15,7 @@ pub struct Stub {
     pub default: &'static str,
 }
 
-pub static STUBS: [Stub; 6962] = [
+pub static STUBS: [Stub; 6967] = [
     Stub { class: "Object", member: "ClassName", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "className", kind: Kind::Property, read_only: true, default: "\"\"" },
     Stub { class: "Object", member: "GetPropertyChangedSignal", kind: Kind::Function, read_only: false, default: "@signal" },
@@ -222,6 +222,8 @@ pub static STUBS: [Stub; 6962] = [
     Stub { class: "AccessoryDescription", member: "Rotation", kind: Kind::Property, read_only: false, default: "Vector3.new()" },
     Stub { class: "AccessoryDescription", member: "Scale", kind: Kind::Property, read_only: false, default: "Vector3.new()" },
     Stub { class: "AccessoryDescription", member: "GetAppliedInstance", kind: Kind::Function, read_only: false, default: "nil" },
+    Stub { class: "AvatarEffectDescription", member: "AssetId", kind: Kind::Property, read_only: false, default: "0" },
+    Stub { class: "AvatarEffectDescription", member: "EffectType", kind: Kind::Property, read_only: false, default: "Enum.AvatarEffectType.None" },
     Stub { class: "AccountService", member: "DeviceAccessTokenAvailable", kind: Kind::Function, read_only: false, default: "false" },
     Stub { class: "AccountService", member: "DeviceIntegrityAvailable", kind: Kind::Function, read_only: false, default: "false" },
     Stub { class: "AccountService", member: "GetDeviceIntegrityToken", kind: Kind::Function, read_only: false, default: "\"\"" },
@@ -972,6 +974,7 @@ pub static STUBS: [Stub; 6962] = [
     Stub { class: "AvatarAccessoryRules", member: "ShoulderAccessoryOverride", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "AvatarAccessoryRules", member: "WaistAccessoryOverride", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "AvatarAccessoryRules", member: "willRemoveAccessory", kind: Kind::Function, read_only: false, default: "false" },
+    Stub { class: "AvatarAccessoryRules", member: "EnableSpawnEffects", kind: Kind::Property, read_only: false, default: "true" },
     Stub { class: "AvatarAnimationRules", member: "AnimationClipsMode", kind: Kind::Property, read_only: false, default: "Enum.AvatarSettingsAnimationClipsMode.PlayerChoice" },
     Stub { class: "AvatarAnimationRules", member: "AnimationPacksMode", kind: Kind::Property, read_only: false, default: "Enum.AvatarSettingsAnimationPacksMode.PlayerChoice" },
     Stub { class: "AvatarAnimationRules", member: "ClimbAnimationOverride", kind: Kind::Property, read_only: false, default: "0" },
@@ -3333,6 +3336,7 @@ pub static STUBS: [Stub; 6962] = [
     Stub { class: "Humanoid", member: "Strafing", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "Humanoid", member: "Swimming", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "Humanoid", member: "Touched", kind: Kind::Event, read_only: false, default: "" },
+    Stub { class: "Humanoid", member: "PlayAvatarEffectAsync", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "HumanoidDescription", member: "BackAccessory", kind: Kind::Property, read_only: false, default: "\"\"" },
     Stub { class: "HumanoidDescription", member: "BodyTypeScale", kind: Kind::Property, read_only: false, default: "0" },
     Stub { class: "HumanoidDescription", member: "ClimbAnimation", kind: Kind::Property, read_only: false, default: "0" },
@@ -4939,6 +4943,7 @@ pub static STUBS: [Stub; 6962] = [
     Stub { class: "Player", member: "OnTeleport", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "Player", member: "SimulationRadiusChanged", kind: Kind::Event, read_only: false, default: "" },
     Stub { class: "Player", member: "StreamingPinComplete", kind: Kind::Event, read_only: false, default: "" },
+    Stub { class: "Player", member: "HasSpawnEffectPlayed", kind: Kind::Function, read_only: false, default: "false" },
     Stub { class: "PlayerData", member: "GetPlayer", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "PlayerData", member: "GetRecordAsync", kind: Kind::Function, read_only: false, default: "nil" },
     Stub { class: "PlayerDataRecord", member: "CreatedTime", kind: Kind::Property, read_only: true, default: "0" },

@@ -3119,4 +3119,12 @@ friction (T10).
 | `Smoke` emitter | Single lit soft emitter (`smoke_main.dds`, `ParticleCurveModulateFS`, `SRC_ALPHA, ONE_MINUS_SRC_ALPHA`, `LightInfluence = 1.0`, `ModulateColor = (Color, Opacity)`, rate `7`, life `5 s`, speed `(0.9·rise, rise)`, spread `30°`, world accel `(0, 0, 0.4)`, wind drag `0.1`, spawn box `1³`, size `size` with `+2.0/s` growth, rot `±90°`, rot speed `±20°/s`) | Studio lines 1237–1410, `shaders_glsl3.pack` |
 | `:FastForward(n)` | Available on `ParticleEmitter`, `Fire`, `Smoke`, `Sparkles`; steps `n` frames at fixed `0.01667 s` (`FX_FAST_FORWARD_DT`, capped at `FX_FAST_FORWARD_MAX_FRAMES = 10 000`), ignoring `TimeScale` | Studio ( = 0.01667f`) |
 
+## Avatar Spawn Effects
+
+| What | Value / Rule | Source |
+|---|---|---|
+| Asset type & description | `Enum.AssetType.SpawnEffect = 97`, `Enum.AvatarAssetType.SpawnEffect = 97` (web API name `AvatarSpawnEffect`); `AvatarEffectDescription` (`AssetId: int64 = 0`, `EffectType: Enum.AvatarEffectType = None`, `Spawn = 1`) | Studio 0.750 |
+| Validation & attachment | Top-level `ParticleEmitter` (0 children) or `Attachment` (≥1 child, all leaf `ParticleEmitter`s), or unwrapped 1 level from a non-emitter/non-attachment container (`Folder`/`Model`). Attached to `HumanoidRootPart` with attribute `RBX_spawnEffect = true` and `Enabled = false` during `ApplyDescription` | Studio 0.750 |
+| Emission & cleanup timing | On spawn (non-`StarterCharacter`, `AvatarAccessoryRules.EnableSpawnEffects == true`, and no `ForceField` / `SpawnLocation.Duration <= 0`): sets `Enabled = true`, disables after `SPAWN_EFFECT_LIFETIME_S = 0.25 s` (live `FIntSpawnEffectLifetimeMs = 250`), and destroys via Debris after `0.25 + 5.0 = 5.25 s` (`FIntSpawnEffectDestroyDelayMs = 5000`); latches `Player:HasSpawnEffectPlayed() = true`. If suppressed by `ForceField` or `EnableSpawnEffects == false`, clears `RBX_spawnEffect` children | Studio 0.750 |
+
 

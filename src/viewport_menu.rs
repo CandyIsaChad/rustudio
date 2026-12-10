@@ -52,6 +52,7 @@ impl Editor {
         // Open (or cleanly reposition) on a non-drag secondary click release on the viewport.
         if response.clicked_by(PointerButton::Secondary)
             && self.game.look_grab.is_none()
+            && !self.game.look_grab_ended
             && self.drag.is_none()
             && self.part_drag.is_none()
         {

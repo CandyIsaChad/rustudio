@@ -24,6 +24,18 @@ pub fn root_surface_uses_mailbox() -> bool {
     ROOT_SURFACE_MAILBOX.load(Ordering::Relaxed)
 }
 
+#[cfg(target_os = "windows")]
+fn is_windows_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    let lower = info.name.to_ascii_lowercase();
+    info.device_type == wgpu::DeviceType::Cpu
+        || lower.contains("microsoft basic render driver")
+        || lower.contains("gdi generic")
+        || lower.contains("llvmpipe")
+        || lower.contains("lavapipe")
+        || lower.contains("swiftshader")
+        || lower.contains("softpipe")
+}
+
 struct SurfaceState {
     surface: wgpu::Surface<'static>,
     alpha_mode: wgpu::CompositeAlphaMode,
@@ -115,7 +127,7 @@ impl Painter {
         surface_state: &mut SurfaceState,
         render_state: &RenderState,
         config: &SurfaceConfig,
-    ) {
+    ) -> bool {
         profiling::function_scope!();
 
         let SurfaceConfig {
@@ -173,20 +185,54 @@ impl Painter {
             present_mode,
             alpha_mode: surface_state.alpha_mode,
             view_formats: vec![render_state.target_format],
-            ..surface_state
+            ..match surface_state
                 .surface
                 .get_default_config(&render_state.adapter, width, height)
-                .expect("The surface isn't supported by this adapter")
+            {
+                Some(cfg) => cfg,
+                None => {
+                    log::warn!("The surface isn't supported by this adapter; scheduling recreate");
+                    surface_state.needs_recreate = true;
+                    return false;
+                }
+            }
         };
 
         if let Some(desired_maximum_frame_latency) = desired_maximum_frame_latency {
             surf_config.desired_maximum_frame_latency = desired_maximum_frame_latency;
         }
 
-        surface_state
-            .surface
-            .configure(&render_state.device, &surf_config);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let val_scope = render_state
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Validation);
+            let oom_scope = render_state
+                .device
+                .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let int_scope = render_state
+                .device
+                .push_error_scope(wgpu::ErrorFilter::Internal);
+            surface_state
+                .surface
+                .configure(&render_state.device, &surf_config);
+            let int_err = pop_error_scope_sync(int_scope);
+            let oom_err = pop_error_scope_sync(oom_scope);
+            let val_err = pop_error_scope_sync(val_scope);
+            if let Some(err) = int_err.or(oom_err).or(val_err) {
+                log::warn!("Surface::configure failed ({err}); scheduling surface recreate");
+                surface_state.needs_recreate = true;
+                return false;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            surface_state
+                .surface
+                .configure(&render_state.device, &surf_config);
+        }
         surface_state.painted_frames = 0;
+        true
     }
 
     /// Drop the existing [`wgpu::Surface`] for `viewport_id` and create a fresh one for the
@@ -262,12 +308,189 @@ impl Painter {
         if let Some(window) = window {
             let size = window.inner_size();
             if !self.surfaces.contains_key(&viewport_id) {
+                #[cfg(target_os = "android")]
+                let can_fallback_to_gl = self.render_state.is_none()
+                    && wgpu::Backends::from_env().is_none()
+                    && matches!(
+                        &self.config.wgpu_setup,
+                        crate::WgpuSetup::CreateNew(setup)
+                            if setup.instance_descriptor.backends == wgpu::Backends::VULKAN
+                    );
+                #[cfg(target_os = "android")]
+                if can_fallback_to_gl {
+                    let vk_res: Result<(), crate::WgpuError> = match self
+                        .instance
+                        .create_surface(Arc::clone(&window))
+                    {
+                        Ok(surface) => self.add_surface(surface, viewport_id, size).await,
+                        Err(err) => Err(err.into()),
+                    };
+                    let configure_failed = self
+                        .surfaces
+                        .get(&viewport_id)
+                        .is_some_and(|s| s.needs_recreate);
+                    if vk_res.is_ok() && !configure_failed {
+                        return Ok(());
+                    }
+                    let reason = match &vk_res {
+                        Err(err) => err.to_string(),
+                        Ok(()) => "Surface::configure failed".to_owned(),
+                    };
+                    log::warn!(
+                        target: "rustudio::gpu",
+                        "Android Vulkan initialization failed ({reason}); falling back to GLES"
+                    );
+                    // Drop the Vulkan surface & device before creating a GLES-only
+                    // instance so the ANativeWindow is released cleanly.
+                    self.surfaces.clear();
+                    self.depth_texture_view.clear();
+                    self.msaa_texture_view.clear();
+                    self.render_state = None;
+                    if let crate::WgpuSetup::CreateNew(setup) = &mut self.config.wgpu_setup {
+                        setup.instance_descriptor.backends = wgpu::Backends::GL;
+                    }
+                    self.instance = self.config.wgpu_setup.new_instance().await;
+                    let surface = self.instance.create_surface(window)?;
+                    self.add_surface(surface, viewport_id, size).await?;
+                    return Ok(());
+                }
+                #[cfg(target_os = "windows")]
+                let can_fallback_windows = self.render_state.is_none()
+                    && wgpu::Backends::from_env().is_none()
+                    && matches!(
+                        &self.config.wgpu_setup,
+                        crate::WgpuSetup::CreateNew(setup)
+                            if setup.instance_descriptor.backends == wgpu::Backends::DX12
+                    );
+                #[cfg(target_os = "windows")]
+                if can_fallback_windows {
+                    let force_fallback = matches!(
+                        std::env::var("WGPU_FORCE_FALLBACK_ADAPTER").ok().as_deref(),
+                        Some("1" | "true")
+                    );
+                    if force_fallback {
+                        let surface = self.instance.create_surface(window)?;
+                        self.add_surface(surface, viewport_id, size).await?;
+                        return Ok(());
+                    }
+                    // 1. DX12 hardware GPU (avoids eager WGL 256 KiB thread stack overflow
+                    //    on Windows 11 and broken third-party implicit Vulkan layers).
+                    match self
+                        .try_windows_backend(
+                            viewport_id,
+                            &window,
+                            size,
+                            wgpu::Backends::DX12,
+                            false,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => log::warn!(
+                            target: "rustudio::gpu",
+                            "Windows DX12 hardware init failed ({err}); trying Vulkan"
+                        ),
+                    }
+                    // 2. Vulkan hardware GPU.
+                    match self
+                        .try_windows_backend(
+                            viewport_id,
+                            &window,
+                            size,
+                            wgpu::Backends::VULKAN,
+                            true,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => log::warn!(
+                            target: "rustudio::gpu",
+                            "Windows Vulkan hardware init failed ({err}); trying OpenGL"
+                        ),
+                    }
+                    // 3. OpenGL hardware GPU (e.g. legacy Intel HD 4600 without DX12/Vulkan).
+                    match self
+                        .try_windows_backend(
+                            viewport_id,
+                            &window,
+                            size,
+                            wgpu::Backends::GL,
+                            true,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(err) => log::warn!(
+                            target: "rustudio::gpu",
+                            "Windows OpenGL hardware init failed ({err}); falling back to DX12 software adapter"
+                        ),
+                    }
+                    // 4. Last resort: DX12 software rasterizer (WARP) for VMs / RDP / driverless PCs.
+                    self.try_windows_backend(
+                        viewport_id,
+                        &window,
+                        size,
+                        wgpu::Backends::DX12,
+                        true,
+                        false,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 let surface = self.instance.create_surface(window)?;
                 self.add_surface(surface, viewport_id, size).await?;
             }
         } else {
             log::warn!("No window - clearing all surfaces");
             self.surfaces.clear();
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn try_windows_backend(
+        &mut self,
+        viewport_id: ViewportId,
+        window: &Arc<winit::window::Window>,
+        size: winit::dpi::PhysicalSize<u32>,
+        backend: wgpu::Backends,
+        recreate_instance: bool,
+        require_hw: bool,
+    ) -> Result<(), crate::WgpuError> {
+        if recreate_instance {
+            self.surfaces.clear();
+            self.depth_texture_view.clear();
+            self.msaa_texture_view.clear();
+            self.render_state = None;
+            if let crate::WgpuSetup::CreateNew(setup) = &mut self.config.wgpu_setup {
+                setup.instance_descriptor.backends = backend;
+            }
+            self.instance = self.config.wgpu_setup.new_instance().await;
+        }
+        let surface = self.instance.create_surface(Arc::clone(window))?;
+        if require_hw {
+            let adapters = self.instance.enumerate_adapters(backend).await;
+            let has_hw = adapters
+                .iter()
+                .any(|a| a.is_surface_supported(&surface) && !is_windows_software_adapter(&a.get_info()));
+            if !has_hw {
+                return Err(crate::WgpuError::CustomNativeAdapterSelectionError(format!(
+                    "no hardware adapter on {backend:?}"
+                )));
+            }
+        }
+        self.add_surface(surface, viewport_id, size).await?;
+        if self
+            .surfaces
+            .get(&viewport_id)
+            .is_some_and(|s| s.needs_recreate)
+        {
+            return Err(crate::WgpuError::CustomNativeAdapterSelectionError(format!(
+                "Surface::configure failed on {backend:?}"
+            )));
         }
         Ok(())
     }
@@ -690,6 +913,12 @@ impl Painter {
             return vsync_sec;
         };
 
+        if surface_state.needs_recreate {
+            self.context
+                .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
+            return vsync_sec;
+        }
+
         if surface_state.width == 0 || surface_state.height == 0 {
             let size = window.inner_size();
             if size.width > 0 && size.height > 0 {
@@ -739,7 +968,11 @@ impl Painter {
         };
 
         if surface_state.needs_reconfigure {
-            Self::configure_surface(surface_state, render_state, &self.config.surface);
+            if !Self::configure_surface(surface_state, render_state, &self.config.surface) {
+                self.context
+                    .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
+                return vsync_sec;
+            }
             surface_state.needs_reconfigure = false;
         }
 
@@ -755,13 +988,26 @@ impl Painter {
         let output_frame = match output_frame {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                surface_state.needs_reconfigure = true;
+                // On Android Vulkan, `wgpu-hal` leaves `preTransform = IDENTITY` while
+                // landscape displays use `ROTATE_90`/`ROTATE_270`, causing
+                // `vkAcquireNextImageKHR` to return `VK_SUBOPTIMAL_KHR` on every frame.
+                // Reconfiguring here tears down and recreates the swapchain on every
+                // touch/drag repaint, flashing black frames through SurfaceFlinger.
+                // Real resizes still reconfigure via `on_window_resized` and `Outdated`/`Lost`.
+                #[cfg(not(target_os = "android"))]
+                {
+                    surface_state.needs_reconfigure = true;
+                }
                 frame
             }
             other => {
                 match (*self.config.on_surface_status)(&other) {
                     SurfaceErrorAction::Reconfigure => {
-                        Self::configure_surface(surface_state, render_state, &self.config.surface);
+                        let _ = Self::configure_surface(
+                            surface_state,
+                            render_state,
+                            &self.config.surface,
+                        );
                         self.context.request_repaint_of(viewport_id);
                     }
                     SurfaceErrorAction::RecreateSurface => {
@@ -965,5 +1211,17 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pop_error_scope_sync(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    let mut fut = std::pin::pin!(scope.pop());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(err) = std::future::Future::poll(fut.as_mut(), &mut cx) {
+            return err;
+        }
+        std::thread::yield_now();
     }
 }

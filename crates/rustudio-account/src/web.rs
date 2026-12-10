@@ -161,6 +161,201 @@ pub mod web_http {
         })
     }
 
+    pub async fn asset_cache_get(key: &str) -> Option<Vec<u8>> {
+        let win = web_sys::window()?;
+        let fn_val = js_sys::Reflect::get(&win, &JsValue::from_str("__rswAssetCacheGet")).ok()?;
+        let func = fn_val.dyn_into::<js_sys::Function>().ok()?;
+        let p = func.call1(&JsValue::NULL, &JsValue::from_str(key)).ok()?;
+        let promise = p.dyn_into::<js_sys::Promise>().ok()?;
+        let val = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+        if val.is_null() || val.is_undefined() {
+            return None;
+        }
+        let arr = val.dyn_into::<js_sys::Uint8Array>().ok()?;
+        if arr.length() == 0 {
+            return None;
+        }
+        let mut out = vec![0u8; arr.length() as usize];
+        arr.copy_to(&mut out);
+        Some(out)
+    }
+
+    pub async fn asset_cache_put(key: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let Some(win) = web_sys::window() else { return };
+        let Ok(fn_val) = js_sys::Reflect::get(&win, &JsValue::from_str("__rswAssetCachePut")) else { return };
+        let Ok(func) = fn_val.dyn_into::<js_sys::Function>() else { return };
+        let arr = js_sys::Uint8Array::from(bytes);
+        if let Ok(p) = func.call2(&JsValue::NULL, &JsValue::from_str(key), &arr.into()) {
+            if let Ok(promise) = p.dyn_into::<js_sys::Promise>() {
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+            }
+        }
+    }
+
+    /// Coalesces concurrent `assetdelivery` lookups into a single
+    /// `POST https://assetdelivery.roblox.com/v2/assets/batch` (up to 100 items)
+    /// so opening a place sends 1–2 Worker requests instead of 50–200+.
+    pub async fn resolve_asset_location_batched(
+        asset_id: u64,
+        version: Option<u64>,
+        cookie: Option<&str>,
+        place_id: u64,
+    ) -> Option<String> {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        const BATCH_URL: &str = "https://assetdelivery.roblox.com/v2/assets/batch";
+        const MAX_BATCH: usize = 100;
+
+        type Slot = Rc<RefCell<Option<Option<String>>>>;
+        type BucketKey = (String, u64);
+        struct Pending {
+            asset_id: u64,
+            version: Option<u64>,
+            slot: Slot,
+        }
+
+        thread_local! {
+            static QUEUES: RefCell<HashMap<BucketKey, Vec<Pending>>> = RefCell::new(HashMap::new());
+            static SCHEDULED: RefCell<std::collections::HashSet<BucketKey>> =
+                RefCell::new(std::collections::HashSet::new());
+        }
+
+        let bucket_key: BucketKey = (cookie.unwrap_or("").to_string(), place_id);
+        let slot: Slot = Rc::new(RefCell::new(None));
+        let is_leader = QUEUES.with(|q| {
+            let mut map = q.borrow_mut();
+            map.entry(bucket_key.clone()).or_default().push(Pending {
+                asset_id,
+                version,
+                slot: slot.clone(),
+            });
+            SCHEDULED.with(|s| s.borrow_mut().insert(bucket_key.clone()))
+        });
+
+        if is_leader {
+            // Brief coalescing window so concurrent workers from the same frame
+            // land in a single batch POST.
+            sleep_ms(20).await;
+            loop {
+                let batch: Vec<Pending> = QUEUES.with(|q| {
+                    let mut map = q.borrow_mut();
+                    let Some(list) = map.get_mut(&bucket_key) else {
+                        return Vec::new();
+                    };
+                    if list.is_empty() {
+                        map.remove(&bucket_key);
+                        return Vec::new();
+                    }
+                    let take = list.len().min(MAX_BATCH);
+                    let drained: Vec<Pending> = list.drain(..take).collect();
+                    if list.is_empty() {
+                        map.remove(&bucket_key);
+                    }
+                    drained
+                });
+                if batch.is_empty() {
+                    SCHEDULED.with(|s| {
+                        s.borrow_mut().remove(&bucket_key);
+                    });
+                    break;
+                }
+
+                let mut body = String::with_capacity(batch.len() * 48 + 2);
+                body.push('[');
+                for (i, item) in batch.iter().enumerate() {
+                    if i > 0 {
+                        body.push(',');
+                    }
+                    use std::fmt::Write as _;
+                    match item.version {
+                        Some(v) => {
+                            let _ = write!(
+                                body,
+                                r#"{{"requestId":"{i}","assetId":{},"version":{v}}}"#,
+                                item.asset_id
+                            );
+                        }
+                        None => {
+                            let _ = write!(
+                                body,
+                                r#"{{"requestId":"{i}","assetId":{}}}"#,
+                                item.asset_id
+                            );
+                        }
+                    }
+                }
+                body.push(']');
+
+                let place_s = bucket_key.1.to_string();
+                let extra: Vec<(&str, &str)> = if bucket_key.1 != 0 {
+                    vec![("Roblox-Place-Id", place_s.as_str())]
+                } else {
+                    Vec::new()
+                };
+                let ck = (!bucket_key.0.is_empty()).then_some(bucket_key.0.as_str());
+                let resp = if ck.is_some() {
+                    post_csrf_with_headers(BATCH_URL, "application/json", body.as_bytes(), ck, &extra).await
+                } else {
+                    rbx_fetch_with_headers(
+                        "POST",
+                        BATCH_URL,
+                        None,
+                        None,
+                        Some("application/json"),
+                        Some(body.as_bytes()),
+                        &extra,
+                    )
+                    .await
+                };
+
+                let mut resolved: Vec<Option<String>> = vec![None; batch.len()];
+                if let Ok(r) = resp {
+                    if (200..300).contains(&r.status) {
+                        if let Ok(serde_json::Value::Array(arr)) = r.json() {
+                            for (pos, entry) in arr.iter().enumerate() {
+                                let idx = entry
+                                    .get("requestId")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| s.parse::<usize>().ok())
+                                    .filter(|&i| i < batch.len())
+                                    .unwrap_or(pos);
+                                if idx < batch.len() {
+                                    if let Some(loc) = entry
+                                        .pointer("/locations/0/location")
+                                        .and_then(|l| l.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        resolved[idx] = Some(loc.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (item, loc) in batch.into_iter().zip(resolved.into_iter()) {
+                    *item.slot.borrow_mut() = Some(loc);
+                }
+            }
+        } else {
+            for _ in 0..2000 {
+                if let Some(res) = slot.borrow_mut().take() {
+                    return res;
+                }
+                sleep_ms(5).await;
+            }
+            return None;
+        }
+
+        let out = slot.borrow_mut().take().flatten();
+        out
+    }
+
     pub async fn send_csrf_with_headers(
         method: &str,
         url: &str,
@@ -169,12 +364,33 @@ pub mod web_http {
         cookie: Option<&str>,
         extra_headers: &[(&str, &str)],
     ) -> Result<WebResp> {
+        use std::cell::RefCell;
+        thread_local! {
+            static CACHED_CSRF: RefCell<Option<String>> = const { RefCell::new(None) };
+        }
         let body_opt = (!body.is_empty()).then_some(body);
         let ct_opt = (!content_type.is_empty()).then_some(content_type);
-        let r = rbx_fetch_with_headers(method, url, cookie, None, ct_opt, body_opt, extra_headers).await?;
+        let cached = if cookie.is_some() {
+            CACHED_CSRF.with(|c| c.borrow().clone())
+        } else {
+            None
+        };
+        let r = rbx_fetch_with_headers(
+            method,
+            url,
+            cookie,
+            cached.as_deref(),
+            ct_opt,
+            body_opt,
+            extra_headers,
+        )
+        .await?;
+        if let Some(tok) = r.csrf.as_deref() {
+            CACHED_CSRF.with(|c| *c.borrow_mut() = Some(tok.to_string()));
+        }
         if r.status == 403 {
             if let Some(tok) = r.csrf.as_deref() {
-                return rbx_fetch_with_headers(
+                let r2 = rbx_fetch_with_headers(
                     method,
                     url,
                     cookie,
@@ -183,7 +399,11 @@ pub mod web_http {
                     body_opt,
                     extra_headers,
                 )
-                .await;
+                .await?;
+                if let Some(next_tok) = r2.csrf.as_deref() {
+                    CACHED_CSRF.with(|c| *c.borrow_mut() = Some(next_tok.to_string()));
+                }
+                return Ok(r2);
             }
         }
         Ok(r)
@@ -479,14 +699,22 @@ pub mod session {
         pub async fn download_asset_async(&self, asset_id: u64, version: Option<u64>) -> Result<Vec<u8>> {
             let cookie = self.cookie_value();
             let place = place_context();
+            if let Some(loc) =
+                web_http::resolve_asset_location_batched(asset_id, version, Some(&cookie), place).await
+            {
+                if let Ok(br) = web_http::rbx_fetch("GET", &loc, None, None, None, None).await {
+                    if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                        return web_http::maybe_gunzip(br.bytes);
+                    }
+                }
+            }
             let place_s = place.to_string();
             let extra: Vec<(&str, &str)> = if place != 0 {
                 vec![("Roblox-Place-Id", place_s.as_str())]
             } else {
                 Vec::new()
             };
-            // Match desktop session.rs: ask assetdelivery v2 first to obtain the
-            // signed CDN download location, then fetch bytes without Cookie.
+            // Fallback to single-item assetdelivery v2.
             let v2_url = match version {
                 Some(v) => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}/version/{v}"),
                 None => format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}"),
@@ -990,6 +1218,13 @@ pub mod api {
     }
 
     pub async fn public_asset_async(asset_id: u64) -> Result<Vec<u8>> {
+        if let Some(loc) = web_http::resolve_asset_location_batched(asset_id, None, None, 0).await {
+            if let Ok(br) = web_http::rbx_fetch("GET", &loc, None, None, None, None).await {
+                if (200..300).contains(&br.status) && !br.bytes.is_empty() {
+                    return web_http::maybe_gunzip(br.bytes);
+                }
+            }
+        }
         let v2_url = format!("https://assetdelivery.roblox.com/v2/assetId/{asset_id}");
         if let Ok(r) = web_http::rbx_fetch("GET", &v2_url, None, None, None, None).await {
             if let Ok(v) = r.json() {

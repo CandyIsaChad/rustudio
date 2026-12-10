@@ -107,6 +107,7 @@ impl crate::app::Editor {
             return json!({ "state": "none", "note": "This window has no Team Create session (join_team_create opens one)." });
         };
         let joined = live.document_id == Some(self.game.doc.id);
+        let collab_editing = self.live_collab_editing_enabled();
         let state = match live.document_id {
             None => "joining",
             Some(_) if joined => "connected",
@@ -133,6 +134,8 @@ impl crate::app::Editor {
             "universe_id": live.universe,
             "place_id": live.place,
             "place_name": live.origin.as_ref().map(|o| o.name.clone()),
+            "script_editing_mode": if collab_editing { "drafts" } else { "live" },
+            "collaborative_editing": collab_editing,
             "instances": live.model.instance_count(),
             "sync_failed": live.sync_failed,
             "unsynced": live.unsynced.iter().map(|u| &u.message).collect::<Vec<_>>(),
@@ -154,9 +157,30 @@ impl crate::app::Editor {
     /// to the person and the conflict is committed as the toolbar does).
     fn live_commit(&mut self, reference: Ref, replace: bool) -> Result<String, String> {
         let doc_id = self.game.doc.id;
+        let collab_editing = self.live_collab_editing_enabled();
+        let is_script = self
+            .game
+            .doc
+            .class_of(reference)
+            .is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
         let live = self.cloud.live.as_mut().filter(|l| l.document_id == Some(doc_id)).ok_or("This window isn't in a live Team Create session")?;
+        if !is_script {
+            return Err("That instance isn't a script".into());
+        }
         let id = live.model.server_id(reference).ok_or("That script isn't on the Team Create server yet")?;
-        let draft = live.drafts.get(id).cloned().ok_or("That script has no draft")?;
+        let Some(draft) = live.drafts.get(id).cloned() else {
+            if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+                return Ok(if collab_editing {
+                    "a commit is already waiting for the server".into()
+                } else {
+                    "Live Scripting is active; update already sent and waiting for the server".into()
+                });
+            }
+            if !collab_editing {
+                return Ok("Live Scripting is active; script edits sync automatically without drafts".into());
+            }
+            return Err("That script has no draft".into());
+        };
         if draft.submitted {
             return Ok("already sent".into());
         }

@@ -390,18 +390,22 @@ pub fn move_to(lo: Vec3, hi: Vec3, to: Vec3, world: &[(Vec3, Vec3)]) -> Vec3 {
     d
 }
 
-/// Snaps a horizontal position to the Move increment (drag inserts).
+/// Snaps a horizontal position to the Move increment (drag inserts) in `f64`.
 pub fn snap(p: Vec3, inc: f32) -> Vec3 {
     if !(inc > 0.0) {
         return p;
     }
-    Vec3::new((p.x / inc).round() * inc, p.y, (p.z / inc).round() * inc)
+    Vec3::new(
+        rustudio_core::math::snap(p.x, inc),
+        p.y,
+        rustudio_core::math::snap(p.z, inc),
+    )
 }
 
 /// The face (Enum.NormalId value: Right 0, Top 1, Back 2, Left 3, Bottom 4,
 /// Front 5) of a box hit at world point `p`.
 pub fn face_of(xf: &Xform, size: Vec3, p: Vec3) -> u32 {
-    let l = xf.inverse().apply(p);
+    let l = xf.to_local_point(p);
     let n = l / (size * 0.5).max(Vec3::splat(1e-4));
     let a = n.abs();
     if a.x >= a.y && a.x >= a.z {

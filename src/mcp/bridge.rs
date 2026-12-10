@@ -123,7 +123,7 @@ impl Bridge {
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "rustudio", "title": "Rustudio", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only / most recent). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits become drafts (team_create_commit_drafts, then team_create_wait).",
+                    "instructions": "Drives open Rustudio windows (a native Roblox Studio) live: the place tree, properties, scripts, Luau in edit / Play, Output, screenshots, MicroProfiler & Luau script profiling, Play / Stop, place files, asset uploading and Team Create. Calls go to one window: rustudio_windows lists them, rustudio_use_window picks one (else the only / most recent). Paths are GetFullName paths. On a live Team Create place writes reach every collaborator; script edits sync automatically in Live Scripting mode or become drafts when Collaborative Editing is enabled (team_create_commit_drafts, then team_create_wait).",
                 }))
             }
             "ping" => result(&id, json!({})),

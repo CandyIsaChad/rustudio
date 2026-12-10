@@ -539,7 +539,7 @@ pub fn build_font_definitions(overrides: &FontPackOverrides) -> egui::FontDefini
 pub fn install_with_overrides(ctx: &egui::Context, overrides: &FontPackOverrides) {
     let defs = build_font_definitions(overrides);
     ctx.set_fonts(defs);
-    crate::gui::text_fonts_changed();
+    crate::gui::text_fonts_reset();
     FONT_PACK_REV.fetch_add(1, Ordering::Relaxed);
 }
 

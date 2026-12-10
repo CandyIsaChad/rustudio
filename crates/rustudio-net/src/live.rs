@@ -176,6 +176,10 @@ pub(crate) enum LiveEdit {
         id: u64,
         parent: u64,
     },
+    Terrain {
+        id: u64,
+        chunks: Vec<crate::replicator::TerrainChunk>,
+    },
 }
 
 impl LiveEdit {
@@ -191,7 +195,23 @@ impl LiveEdit {
             LiveEdit::Delete(id) => format!("delete {id:#x}"),
             LiveEdit::ChangeAttribute { id, name, .. } => format!("set attribute {name} on {id:#x}"),
             LiveEdit::Reparent { id, parent } => format!("move {id:#x} under {parent:#x}"),
+            LiveEdit::Terrain { id, chunks } => format!("terrain {} chunks on {id:#x}", chunks.len()),
         }
+    }
+}
+
+fn now_wall_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
     }
 }
 
@@ -201,6 +221,12 @@ pub struct LiveSession {
     pub(crate) commands: mpsc::Sender<LiveEdit>,
     pub(crate) next_id: Arc<AtomicU64>,
     pub(crate) rtt_ms: Arc<std::sync::atomic::AtomicU32>,
+    /// Wall-clock epoch milliseconds when the last packet/frame arrived from
+    /// the Team Create server (0 until connected / first packet received).
+    pub(crate) last_rx_wall_ms: Arc<AtomicU64>,
+    /// Set once the underlying QUIC transport reports closure or a send/recv
+    /// disconnect, so `on_app_resumed` knows immediately whether the socket died.
+    pub(crate) transport_closed: Arc<AtomicBool>,
 }
 
 impl LiveSession {
@@ -251,6 +277,10 @@ impl LiveSession {
         let worker_id = next_id.clone();
         let rtt_ms = Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX));
         let worker_rtt = rtt_ms.clone();
+        let last_rx_wall_ms = Arc::new(AtomicU64::new(0));
+        let worker_last_rx = last_rx_wall_ms.clone();
+        let transport_closed = Arc::new(AtomicBool::new(false));
+        let worker_closed = transport_closed.clone();
         std::thread::Builder::new()
             .name("rustudio-team-create".into())
             .spawn(move || {
@@ -265,8 +295,11 @@ impl LiveSession {
                     command_rx,
                     worker_id,
                     worker_rtt,
+                    worker_last_rx,
+                    worker_closed.clone(),
                 );
                 if let Err(error) = result {
+                    worker_closed.store(true, Ordering::Release);
                     if !worker_cancel.load(Ordering::Acquire) {
                         // Errors created by this module contain fixed context,
                         // never response bodies or secret-bearing packet bytes.
@@ -282,6 +315,8 @@ impl LiveSession {
             commands,
             next_id,
             rtt_ms,
+            last_rx_wall_ms,
+            transport_closed,
         })
     }
     #[cfg(target_arch = "wasm32")]
@@ -293,6 +328,23 @@ impl LiveSession {
     pub fn rtt_ms(&self) -> Option<u32> {
         let v = self.rtt_ms.load(Ordering::Relaxed);
         (v != u32::MAX).then_some(v)
+    }
+
+    /// Wall-clock duration elapsed since the last packet/frame arrived from the
+    /// Team Create server, or `None` before the first server packet arrives.
+    /// Uses wall-clock time so deep mobile CPU sleep is still counted accurately.
+    pub fn time_since_last_rx(&self) -> Option<Duration> {
+        let last = self.last_rx_wall_ms.load(Ordering::Relaxed);
+        if last == 0 {
+            return None;
+        }
+        let now = now_wall_ms();
+        Some(Duration::from_millis(now.saturating_sub(last)))
+    }
+
+    /// True once the underlying transport closed or errored out.
+    pub fn is_transport_closed(&self) -> bool {
+        self.transport_closed.load(Ordering::Acquire)
     }
     pub fn send_property(
         &self,
@@ -350,6 +402,13 @@ impl LiveSession {
     pub fn send_reparent(&self, id: u64, parent: u64) -> Result<()> {
         self.send_edit(LiveEdit::Reparent { id, parent })
     }
+
+    pub fn send_terrain(&self, id: u64, chunks: Vec<crate::replicator::TerrainChunk>) -> Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        self.send_edit(LiveEdit::Terrain { id, chunks })
+    }
 }
 
 impl Drop for LiveSession {
@@ -382,6 +441,8 @@ fn prepare_and_run(
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
+    last_rx_wall_ms: Arc<AtomicU64>,
+    transport_closed: Arc<AtomicBool>,
 ) -> Result<()> {
     if cancel.load(Ordering::Acquire) {
         return Ok(());
@@ -468,7 +529,7 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, session.profile.id))
+        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, last_rx_wall_ms, transport_closed, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
 }
 
@@ -739,6 +800,7 @@ pub(crate) fn sync_received_shared(decoder: &mut crate::replicator::Decoder, kno
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 async fn receive_lane(
     place: u64,
     mut stream: quinn::RecvStream,
@@ -752,6 +814,8 @@ async fn receive_lane(
     shared_known: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
     ping_back_tx: tokio::sync::mpsc::UnboundedSender<crate::replicator::PingData>,
+    last_rx_wall_ms: Arc<AtomicU64>,
+    transport_closed: Arc<AtomicBool>,
 ) {
     let Some((channel, tag)) = rtcio::read_header(&mut stream).await else {
         return;
@@ -806,6 +870,7 @@ async fn receive_lane(
             Ok(frame) => frame,
             Err(error) => {
                 if primary {
+                    transport_closed.store(true, Ordering::Release);
                     if !pending.is_empty() {
                         let _ = emit(&tx, &cancel, LiveEvent::Batch(std::mem::take(&mut pending))).await;
                     }
@@ -815,6 +880,7 @@ async fn receive_lane(
                 return;
             }
         };
+        last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
         if cancel.load(Ordering::Acquire) {
             return;
         }
@@ -1113,6 +1179,7 @@ async fn wait_cancelled(cancel: &AtomicBool) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 async fn run(
     place: u64,
     targets: Vec<QuicTarget>,
@@ -1123,6 +1190,8 @@ async fn run(
     commands: mpsc::Receiver<LiveEdit>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
+    last_rx_wall_ms: Arc<AtomicU64>,
+    transport_closed: Arc<AtomicBool>,
     local_user: u64,
 ) -> Result<()> {
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
@@ -1225,11 +1294,14 @@ async fn run(
     let mut dgram_ping_backs: u64 = 0;
     let mut reliable_ping_backs: u64 = 0;
     let mut dgram_closed = false;
-    loop {
+    let mut last_rx_dgrams = connection.stats().udp_rx.datagrams;
+    last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
+    'session: loop {
         tokio::select! {
             dgram = connection.read_datagram(), if !dgram_closed => {
                 match dgram {
                     Ok(d) => {
+                        last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
                         if let Some(f) = dgram_capture.as_mut() {
                             use std::io::Write;
                             let _ = f.write_all(&rtcio::frame(&d));
@@ -1259,7 +1331,11 @@ async fn run(
             }
             Some(ping) = ping_back_rx.recv() => {
                 let body = crate::writer::ping_back(&ping);
-                rtcio::send(&mut replication, &body).await?;
+                if let Err(error) = rtcio::send(&mut replication, &body).await {
+                    transport_closed.store(true, Ordering::Release);
+                    emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                    break 'session;
+                }
                 reliable_ping_backs += 1;
                 if reliable_ping_backs == 1 {
                     log::info!(
@@ -1271,18 +1347,33 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone(), ping_back_tx.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone(), ping_back_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
                     }
                     Err(_) => {
+                        transport_closed.store(true, Ordering::Release);
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
-                        break;
+                        break 'session;
                     }
                 }
             }
             _ = interval.tick() => {
-                if cancel.load(Ordering::Acquire) || lane_ended.load(Ordering::Acquire) { break; }
+                if cancel.load(Ordering::Acquire) || lane_ended.load(Ordering::Acquire) { break 'session; }
+                let rx_dgrams = connection.stats().udp_rx.datagrams;
+                if rx_dgrams != last_rx_dgrams {
+                    last_rx_dgrams = rx_dgrams;
+                    last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
+                }
+                if connection.close_reason().is_some() {
+                    transport_closed.store(true, Ordering::Release);
+                    emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
+                    break 'session;
+                }
                 if seen_sync.swap(false, Ordering::AcqRel) {
-                    rtcio::send(&mut replication, &REP_CONTROL).await?;
+                    if let Err(error) = rtcio::send(&mut replication, &REP_CONTROL).await {
+                        transport_closed.store(true, Ordering::Release);
+                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                        break 'session;
+                    }
                     control_started = true;
                 }
                 let streaming_player = {
@@ -1298,7 +1389,11 @@ async fn run(
                         .map(|schema| initial_stream_request(schema, player));
                     match request {
                         Some(Ok(frame)) => {
-                            rtcio::send(&mut replication, &frame).await?;
+                            if let Err(error) = rtcio::send(&mut replication, &frame).await {
+                                transport_closed.store(true, Ordering::Release);
+                                emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                                break 'session;
+                            }
                             log::info!("Team Create requested initial terrain streaming (place={place})");
                         }
                         Some(Err(error)) => log::warn!("Team Create initial streaming request: {error}"),
@@ -1335,6 +1430,8 @@ async fn run(
                         continue;
                     }
                     let what = edit.describe();
+                    let streaming = initial.lock().unwrap().streaming;
+                    gate.set_terrain_streaming(streaming);
                     let outcomes = {
                         let schema = shared_schema.lock().unwrap();
                         gate.encode(schema.as_ref(), edit)
@@ -1346,7 +1443,11 @@ async fn run(
                                 if recent.len() == RECENT_EDITS { recent.pop_front(); }
                                 recent.push_back((Instant::now(), format!("{what} ({} bytes)", frame.len())));
                                 log::debug!("Team Create wrote {what} ({} bytes)", frame.len());
-                                rtcio::send(&mut replication, &frame).await?;
+                                if let Err(error) = rtcio::send(&mut replication, &frame).await {
+                                    transport_closed.store(true, Ordering::Release);
+                                    emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                                    break 'session;
+                                }
                             }
                             Outcome::Failed { id, error } => {
                                 rejected_document_edit = true;
@@ -1363,8 +1464,18 @@ async fn run(
                 }
                 if last_ping.elapsed() >= Duration::from_secs(1) {
                     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
-                    rtcio::send(&mut ping, &rtcio::ping_message(timestamp)).await?;
-                    if control_started { rtcio::send(&mut replication, &REP_CONTROL).await?; }
+                    if let Err(error) = rtcio::send(&mut ping, &rtcio::ping_message(timestamp)).await {
+                        transport_closed.store(true, Ordering::Release);
+                        emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                        break 'session;
+                    }
+                    if control_started {
+                        if let Err(error) = rtcio::send(&mut replication, &REP_CONTROL).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                    }
                     last_ping = Instant::now();
                 }
                 if let Some(rx) = finish_rx.as_ref() {
@@ -1390,16 +1501,17 @@ async fn run(
                             finish_rx = Some(done_rx);
                         } else {
                             ready_done.store(true, Ordering::Release);
-                            break;
+                            break 'session;
                         }
                     } else {
-                        if !emit(&tx, &cancel, LiveEvent::Ready).await { break; }
+                        if !emit(&tx, &cancel, LiveEvent::Ready).await { break 'session; }
                         ready = true;
                     }
                 }
             }
         }
     }
+    transport_closed.store(true, Ordering::Release);
     if !cancel.load(Ordering::Acquire) {
         log::info!(
             "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs})"
@@ -1438,6 +1550,8 @@ pub(crate) struct EditGate {
     /// Shared strings (script Source, Tags, etc.) already received from or sent
     /// to the server on this connection.
     shared: Arc<Mutex<crate::writer::SharedSent>>,
+    /// Mirrors `SET_GLOBALS` byte 0 (streaming enabled): gates the `0x8d` mode byte.
+    terrain_streaming: bool,
 }
 
 impl EditGate {
@@ -1446,7 +1560,12 @@ impl EditGate {
         Self {
             failed: std::collections::HashSet::new(),
             shared,
+            terrain_streaming: false,
         }
+    }
+
+    pub(crate) fn set_terrain_streaming(&mut self, streaming: bool) {
+        self.terrain_streaming = streaming;
     }
 
     pub(crate) fn encode(&mut self, schema: Option<&Schema>, edit: LiveEdit) -> Vec<Outcome> {
@@ -1459,7 +1578,8 @@ impl EditGate {
                 | LiveEdit::Create { id, .. }
                 | LiveEdit::Reparent { id, .. }
                 | LiveEdit::Delete(id)
-                | LiveEdit::ChangeAttribute { id, .. } => {
+                | LiveEdit::ChangeAttribute { id, .. }
+                | LiveEdit::Terrain { id, .. } => {
                     self.failed.insert(id);
                     Outcome::Failed { id, error }
                 }
@@ -1533,6 +1653,15 @@ impl EditGate {
                     return vec![Outcome::Failed { id, error: "The move was not sent because the instance or its new parent was not created on the server".into() }];
                 }
                 vec![match crate::writer::reparent(schema, id, parent) {
+                    Ok(frame) => Outcome::Frame(frame),
+                    Err(error) => Outcome::Failed { id, error },
+                }]
+            }
+            LiveEdit::Terrain { id, chunks } => {
+                if self.failed.contains(&id) {
+                    return vec![Outcome::Failed { id, error: "Terrain edit refers to an instance that was not created on the server".into() }];
+                }
+                vec![match crate::writer::terrain(id, self.terrain_streaming, &chunks) {
                     Ok(frame) => Outcome::Frame(frame),
                     Err(error) => Outcome::Failed { id, error },
                 }]

@@ -89,8 +89,8 @@ impl SurfaceConfig {
     pub const LOW_LATENCY: Self = Self {
         present_mode: wgpu::PresentMode::AutoVsync,
 
-        desired_maximum_frame_latency: if cfg!(target_os = "ios") {
-            None // The default is good on iOS, while `Some(1)` cuts FPS in half
+        desired_maximum_frame_latency: if cfg!(any(target_os = "ios", target_os = "android")) {
+            None // Let wgpu pick default (2); `Some(1)` cuts FPS on iOS and forces 2-image swapchains on Android
         } else {
             Some(1)
         },

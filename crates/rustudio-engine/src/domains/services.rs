@@ -2569,231 +2569,17 @@ fn chat_filter_string(lua: &Lua, args: &MultiValue, kind: ChatFilterKind) -> mlu
 // 1000-byte ceiling (with zstd level-1 buffer compression), and RemoteFunction
 // InvokeServer/InvokeClient pre-validation.
 
-const REMOTE_STACK_LIMIT: usize = 300;
-const REMOTE_COPY_VALUES: u64 = 1 << 22;
-const UNRELIABLE_LIMIT: usize = 1000;
 fn none() -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
 }
 
-fn varint_len(mut v: u64) -> usize {
-    let mut n = 1;
-    v >>= 7;
-    while v > 0 {
-        n += 1;
-        v >>= 7;
-    }
-    n
-}
-
-fn buffer_wire_size(bytes: &[u8]) -> usize {
-    let raw = 2 + varint_len(bytes.len() as u64) + bytes.len();
-    if bytes.is_empty() {
-        return raw;
-    }
-    match zstd::bulk::compress(bytes, 1) {
-        Ok(frame) => {
-            let comp = 1 + varint_len(bytes.len() as u64) + varint_len(frame.len() as u64) + frame.len();
-            if comp < raw { comp } else { raw }
-        }
-        Err(_) => raw,
-    }
-}
-
-fn xfer_size(x: &Xfer, compress: bool) -> usize {
-    match x {
-        Xfer::Nil => 1,
-        Xfer::Bool(_) => 2,
-        Xfer::Num(_) => 9,
-        Xfer::Str(s) => 1 + varint_len(s.len() as u64) + s.len(),
-        Xfer::Buffer(b) if compress => buffer_wire_size(b),
-        Xfer::Buffer(b) => 2 + varint_len(b.len() as u64) + b.len(),
-        Xfer::Inst(_) => 6,
-        Xfer::V3(_) => 13,
-        Xfer::V2(_) => 9,
-        Xfer::CF(_) => 1 + 4 * 12,
-        Xfer::C3(_) => 13,
-        Xfer::Brick(_) => 1 + 4 * 4,
-        Xfer::UDim(_) => 9,
-        Xfer::UDim2(_) => 17,
-        Xfer::EnumItem(_) => 5,
-        Xfer::Table(entries) => {
-            let mut total = 1 + varint_len(entries.len() as u64);
-            for (k, v) in entries {
-                match k {
-                    Xfer::Num(_) => total += xfer_size(v, compress),
-                    Xfer::Str(name) => total += 1 + varint_len(name.len() as u64) + name.len() + xfer_size(v, compress),
-                    _ => total += xfer_size(k, compress) + xfer_size(v, compress),
-                }
-            }
-            total
-        }
-    }
-}
-
-fn encoded_remote_size(args: &[Xfer]) -> usize {
-    let raw: usize = args.iter().map(|x| xfer_size(x, false)).sum();
-    if raw <= UNRELIABLE_LIMIT {
-        raw
-    } else {
-        args.iter().map(|x| xfer_size(x, true)).sum()
-    }
-}
-
-fn export_remote_value(
-    lua: &Lua,
-    v: &Value,
+fn capture_remote_payload(
+    _lua: &Lua,
+    args: &MultiValue,
+    skip: usize,
     height: usize,
-    is_root: bool,
-    path: &mut Vec<*const std::ffi::c_void>,
-    tally: &mut u64,
-) -> mlua::Result<Xfer> {
-    *tally += 1;
-    if *tally > REMOTE_COPY_VALUES {
-        return Err(rt_err("table too large"));
-    }
-    Ok(match v {
-        Value::Nil | Value::Function(_) | Value::Thread(_) | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => Xfer::Nil,
-        Value::Boolean(b) => Xfer::Bool(*b),
-        Value::Integer(i) => Xfer::Num(*i as f64),
-        Value::Number(n) => Xfer::Num(*n),
-        Value::String(s) => Xfer::Str(s.as_bytes().to_vec()),
-        Value::Buffer(b) => Xfer::Buffer(b.to_vec()),
-        Value::Vector(_) => Xfer::V3(crate::ltypes::v3_opt(v).map(|x| x.0).unwrap_or_default()),
-        Value::Table(t) => {
-            if !is_root && height > REMOTE_STACK_LIMIT {
-                return Err(rt_err("Max lua stack size reached"));
-            }
-            let ptr = t.to_pointer();
-            if path.contains(&ptr) {
-                return Err(rt_err("tables cannot be cyclic"));
-            }
-            path.push(ptr);
-            let n = t.raw_len();
-            let mut entries = Vec::new();
-            if n > 0 {
-                entries.reserve(n.min(65536));
-                for i in 1..=n {
-                    let elem: Value = match t.raw_get(i) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            path.pop();
-                            return Err(e);
-                        }
-                    };
-                    if elem.is_nil() {
-                        *tally += 1;
-                        continue;
-                    }
-                    let x = match export_remote_value(lua, &elem, height + 1, false, path, tally) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            path.pop();
-                            return Err(e);
-                        }
-                    };
-                    if !matches!(x, Xfer::Nil) {
-                        entries.push((Xfer::Num(i as f64), x));
-                    }
-                }
-            } else {
-                let tostring: Function = lua.globals().get("tostring")?;
-                let next_fn: Function = lua.globals().get("next")?;
-                let mut cur_key = Value::Nil;
-                loop {
-                    let (k, val): (Value, Value) = match next_fn.call((t.clone(), cur_key)) {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            path.pop();
-                            return Err(e);
-                        }
-                    };
-                    if k.is_nil() {
-                        break;
-                    }
-                    cur_key = k.clone();
-                    let key_bytes: Vec<u8> = match &k {
-                        Value::String(s) => s.as_bytes().to_vec(),
-                        Value::Integer(i) => i.to_string().into_bytes(),
-                        Value::Number(n) => {
-                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n < 9223372036854775808.0 {
-                                n.trunc() as i64
-                            } else {
-                                i64::MIN
-                            };
-                            i.to_string().into_bytes()
-                        }
-                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
-                            path.pop();
-                            return Err(rt_err("Invalid table key type used"));
-                        }
-                        _ => {
-                            let text: mlua::String = match tostring.call(k.clone()) {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    path.pop();
-                                    return Err(e);
-                                }
-                            };
-                            let tag = crate::runtime::ext::table_key_type_tag(&k);
-                            let mut out = Vec::with_capacity(tag.len() + 4 + text.as_bytes().len());
-                            out.push(b'<');
-                            out.extend_from_slice(tag.as_bytes());
-                            out.extend_from_slice(b"> (");
-                            out.extend_from_slice(&text.as_bytes());
-                            out.push(b')');
-                            out
-                        }
-                    };
-                    let x = match export_remote_value(lua, &val, height + 2, false, path, tally) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            path.pop();
-                            return Err(e);
-                        }
-                    };
-                    if !matches!(x, Xfer::Nil) {
-                        entries.push((Xfer::Str(key_bytes), x));
-                    }
-                }
-            }
-            path.pop();
-            Xfer::Table(entries)
-        }
-        Value::UserData(_) => {
-            if let Some(r) = opt_inst(v) {
-                Xfer::Inst(r)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LVector3>(v) {
-                Xfer::V3(x.0)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LVector2>(v) {
-                Xfer::V2(x.0)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LCFrame>(v) {
-                Xfer::CF(x.0)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LColor3>(v) {
-                Xfer::C3(x.0)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LBrickColor>(v) {
-                Xfer::Brick(x.0)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LUDim>(v) {
-                Xfer::UDim(x)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LUDim2>(v) {
-                Xfer::UDim2(x)
-            } else if let Some(x) = opt_ud::<crate::ltypes::LEnumItem>(v) {
-                Xfer::EnumItem(x)
-            } else {
-                Xfer::Nil
-            }
-        }
-    })
-}
-
-fn capture_remote_payload(lua: &Lua, args: &MultiValue, skip: usize, height: usize) -> mlua::Result<Vec<Xfer>> {
-    let mut out = Vec::with_capacity(args.len().saturating_sub(skip));
-    let mut path = Vec::new();
-    let mut tally = 0u64;
-    for v in args.iter().skip(skip) {
-        out.push(export_remote_value(lua, v, height, true, &mut path, &mut tally)?);
-    }
-    Ok(out)
+) -> mlua::Result<Vec<Xfer>> {
+    crate::runtime::remote_xfer::export_args_with_depth(args.iter().skip(skip), height)
 }
 
 fn remote_is_parentless(lua: &Lua, r: Ref) -> mlua::Result<bool> {
@@ -2801,7 +2587,13 @@ fn remote_is_parentless(lua: &Lua, r: Ref) -> mlua::Result<bool> {
     Ok(w.d().dom.get_by_ref(r).is_none_or(|i| i.parent().is_none()))
 }
 
-fn push_remote_event(lua: &Lua, this: Ref, target: Option<Ref>, payload: Vec<Xfer>, check_recipients: bool) -> mlua::Result<MultiValue> {
+fn push_remote_event(
+    lua: &Lua,
+    this: Ref,
+    target: Option<Ref>,
+    payload: Vec<Xfer>,
+    check_recipients: bool,
+) -> mlua::Result<MultiValue> {
     let mut w = world(lua)?;
     if !w.has_peer {
         return none();
@@ -2818,18 +2610,8 @@ fn push_remote_event(lua: &Lua, this: Ref, target: Option<Ref>, payload: Vec<Xfe
         }
     }
     let unreliable = w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent");
-    if unreliable {
-        let size = encoded_remote_size(&payload);
-        if size > UNRELIABLE_LIMIT {
-            w.output.push((
-                rustudio_core::log::Level::Warn,
-                format!(
-                    "Unreliable Event dropped as its payload is too large. Consider reducing the total size of the arguments. Payload went over by: {} bytes",
-                    size - UNRELIABLE_LIMIT
-                ),
-            ));
-            return none();
-        }
+    if unreliable && !crate::runtime::remote_xfer::check_unreliable_send(&mut w, target, &payload) {
+        return none();
     }
     w.outbox.push(RemoteMsg {
         inst: this,
@@ -3193,23 +2975,7 @@ pub mod perf {
     }
 
     fn xfer_bytes(x: &crate::runtime::Xfer) -> u64 {
-        use crate::runtime::Xfer as X;
-        match x {
-            X::Nil => 1,
-            X::Bool(_) => 2,
-            X::Num(_) => 9,
-            X::Str(s) => s.len() as u64 + 3,
-            X::Buffer(b) => b.len() as u64 + 5,
-            X::Table(t) => 3 + t.iter().map(|(k, v)| xfer_bytes(k) + xfer_bytes(v)).sum::<u64>(),
-            X::Inst(_) => 5,
-            X::V3(_) => 13,
-            X::V2(_) => 9,
-            X::CF(_) => 14,
-            X::C3(_) => 13,
-            X::Brick(_) | X::EnumItem(_) => 5,
-            X::UDim(_) => 9,
-            X::UDim2(_) => 17,
-        }
+        crate::runtime::wire_xfer_bytes(x) as u64
     }
 
     /// Remote calls crossing between the session's DataModels: the remote's
@@ -3277,7 +3043,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         } else if raw_f64.is_nan() || raw_f64.abs() > 9223372036854775808.0 {
             0
         } else {
-            raw_f64.trunc() as i64
+            raw_f64.round() as i64
         };
         let old = match world(lua)?.d().prop(r, "Value") {
             Some(Variant::Int64(n)) => n,

@@ -64,6 +64,10 @@ pub struct Member {
     /// Raw `(Category, Name)` from `ValueType` in the API dump
     /// (e.g. `("DataType", "Color3")`, `("Primitive", "bool")`, `("Enum", "Material")`).
     pub value_type: Option<(String, String)>,
+    /// For Function / Event / Callback members: `(param_name, type_name)` from `Parameters`.
+    pub parameters: Vec<(String, String)>,
+    /// For Function / Callback members: `(Category, Name)` from `ReturnType`.
+    pub return_type: Option<(String, String)>,
     /// `"SimulationAccess": true`: usable inside BindToSimulation /
     /// BindToAnimation callbacks under Server Authority.
     pub simulation_access: bool,
@@ -233,6 +237,30 @@ pub fn parse(text: &str) -> Option<Api> {
                         let name = vt.get("Name").and_then(|n| n.as_str())?;
                         Some((cat.to_string(), name.to_string()))
                     }),
+                    parameters: m
+                        .get("Parameters")
+                        .and_then(|p| p.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|param| {
+                                    let pname = param.get("Name")?.as_str()?.to_string();
+                                    let ptype = param
+                                        .get("Type")
+                                        .and_then(|t| t.get("Name"))
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or("any")
+                                        .to_string();
+                                    Some((pname, ptype))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    return_type: m.get("ReturnType").and_then(|rt| {
+                        let obj = if rt.is_array() { rt.as_array()?.first()? } else { rt };
+                        let cat = obj.get("Category").and_then(|c| c.as_str())?;
+                        let name = obj.get("Name").and_then(|n| n.as_str())?;
+                        Some((cat.to_string(), name.to_string()))
+                    }),
                     simulation_access: m.get("SimulationAccess").and_then(|b| b.as_bool()).unwrap_or(false),
                     thread_safety: match m.get("ThreadSafety").and_then(|t| t.as_str()) {
                         Some("Safe") => ThreadSafety::Safe,
@@ -374,17 +402,20 @@ mod tests {
     fn dump_counts_match_studio() {
         let Some(api) = super::get() else { return };
         use super::Kind::*;
-        // Studio 0.744.0.7441077's own `-API` dump.
-        assert_eq!(api.classes.len(), 942);
-        // (+1: DataModel.ServerRegion, from Studio's current dump.)
-        assert_eq!(api.count(Property, false), 3797);
-        assert_eq!(api.count(Function, false), 3374);
+        // Studio 0.744.0.7441077's own `-API` dump, plus Studio 0.750.0.7502041
+        // spawn effects (+1 class AvatarEffectDescription, +3 properties, +2 functions,
+        // +1 enum AvatarEffectType, +SpawnEffect on AssetType/AvatarAssetType).
+        assert_eq!(api.classes.len(), 943);
+        // (+1: DataModel.ServerRegion; +3: AvatarEffectDescription.{AssetId,EffectType}, AvatarAccessoryRules.EnableSpawnEffects.)
+        assert_eq!(api.count(Property, false), 3800);
+        // (+2: Humanoid.PlayAvatarEffectAsync, Player.HasSpawnEffectPlayed.)
+        assert_eq!(api.count(Function, false), 3376);
         assert_eq!(api.count(Event, false), 849);
         let (decl, m) = api.lookup("Part", "Anchored").unwrap();
         assert_eq!(decl, "BasePart");
         assert_eq!(m.kind, Property);
         assert!(api.lookup("Part", "Destroy").is_some());
-        assert_eq!(api.enums.len(), 652);
+        assert_eq!(api.enums.len(), 653);
         assert!(api.lookup("UserInputService", "IsWindowFocused").is_none());
     }
 

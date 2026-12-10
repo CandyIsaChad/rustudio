@@ -258,28 +258,60 @@ async fn fetch_cached_zip(url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Extracts a single file from a remote ZIP archive using HTTP Range requests,
-/// caching the extracted payload in CacheStorage for instant repeat loads.
-async fn fetch_one_from_remote_zip(url: &str, target_file: &str, cache_key: &str) -> Result<Vec<u8>, String> {
-    if let Some(hit) = cache_get_bytes(cache_key).await {
-        return Ok(hit);
+/// Extracts multiple files from a single remote ZIP archive using HTTP Range
+/// requests, fetching the EOCD and Central Directory at most once for all
+/// uncached targets.
+async fn fetch_many_from_remote_zip(
+    url: &str,
+    targets: &[(&str, String)],
+) -> Vec<Result<Vec<u8>, String>> {
+    let mut results: Vec<Option<Result<Vec<u8>, String>>> = vec![None; targets.len()];
+    let mut missing: Vec<usize> = Vec::new();
+    for (i, &(_, ref cache_key)) in targets.iter().enumerate() {
+        if let Some(hit) = cache_get_bytes(cache_key).await {
+            results[i] = Some(Ok(hit));
+        } else {
+            missing.push(i);
+        }
     }
-    let total = fetch_head_length(url).await?;
-    let tail_size = total.min(65557);
-    let (tail, _) = fetch_cors(url, Some((total - tail_size, total - 1))).await?;
-    let eocd = tail
-        .windows(4)
-        .rposition(|w| w == b"PK\x05\x06")
-        .ok_or_else(|| format!("{url}: ZIP EOCD not found"))?;
-    if eocd + 22 > tail.len() {
-        return Err(format!("{url}: truncated ZIP EOCD"));
+    if missing.is_empty() {
+        return results.into_iter().map(|r| r.unwrap()).collect();
     }
-    let cd_size = u32::from_le_bytes(tail[eocd + 12..eocd + 16].try_into().unwrap()) as u64;
-    let cd_off = u32::from_le_bytes(tail[eocd + 16..eocd + 20].try_into().unwrap()) as u64;
-    let (cd, _) = fetch_cors(url, Some((cd_off, cd_off + cd_size - 1))).await?;
 
-    let wanted = target_file.to_ascii_lowercase();
-    let wanted_suffix = format!("/{wanted}");
+    let cd = match async {
+        let total = fetch_head_length(url).await?;
+        let tail_size = total.min(65557);
+        let (tail, _) = fetch_cors(url, Some((total - tail_size, total - 1))).await?;
+        let eocd = tail
+            .windows(4)
+            .rposition(|w| w == b"PK\x05\x06")
+            .ok_or_else(|| format!("{url}: ZIP EOCD not found"))?;
+        if eocd + 22 > tail.len() {
+            return Err(format!("{url}: truncated ZIP EOCD"));
+        }
+        let cd_size = u32::from_le_bytes(tail[eocd + 12..eocd + 16].try_into().unwrap()) as u64;
+        let cd_off = u32::from_le_bytes(tail[eocd + 16..eocd + 20].try_into().unwrap()) as u64;
+        let (cd, _) = fetch_cors(url, Some((cd_off, cd_off + cd_size - 1))).await?;
+        Ok::<Vec<u8>, String>(cd)
+    }
+    .await
+    {
+        Ok(cd) => cd,
+        Err(e) => {
+            for i in missing {
+                results[i] = Some(Err(e.clone()));
+            }
+            return results.into_iter().map(|r| r.unwrap()).collect();
+        }
+    };
+
+    struct EntryLoc {
+        method: u16,
+        comp_size: u64,
+        uncomp_size: usize,
+        local_off: u64,
+    }
+    let mut entries: Vec<(String, EntryLoc)> = Vec::new();
     let mut pos = 0usize;
     while pos + 46 <= cd.len() {
         if &cd[pos..pos + 4] != b"PK\x01\x02" {
@@ -292,7 +324,6 @@ async fn fetch_one_from_remote_zip(url: &str, target_file: &str, cache_key: &str
         let extra_len = u16::from_le_bytes(cd[pos + 30..pos + 32].try_into().unwrap()) as usize;
         let comment_len = u16::from_le_bytes(cd[pos + 32..pos + 34].try_into().unwrap()) as usize;
         let local_off = u32::from_le_bytes(cd[pos + 42..pos + 46].try_into().unwrap()) as u64;
-
         let name_end = pos + 46 + name_len;
         if name_end > cd.len() {
             break;
@@ -301,20 +332,42 @@ async fn fetch_one_from_remote_zip(url: &str, target_file: &str, cache_key: &str
             .replace('\\', "/")
             .to_ascii_lowercase();
         pos = name_end + extra_len + comment_len;
+        entries.push((
+            name,
+            EntryLoc {
+                method,
+                comp_size,
+                uncomp_size,
+                local_off,
+            },
+        ));
+    }
 
-        if name == wanted || name.ends_with(&wanted_suffix) {
-            let (lfh, _) = fetch_cors(url, Some((local_off, local_off + 29))).await?;
+    for i in missing {
+        let (target_file, ref cache_key) = targets[i];
+        let wanted = target_file.to_ascii_lowercase();
+        let wanted_suffix = format!("/{wanted}");
+        let found = entries
+            .iter()
+            .find(|(name, _)| *name == wanted || name.ends_with(&wanted_suffix))
+            .map(|(_, loc)| loc);
+        let Some(loc) = found else {
+            results[i] = Some(Err(format!("{url}: {target_file} not found")));
+            continue;
+        };
+        let res = async {
+            let (lfh, _) = fetch_cors(url, Some((loc.local_off, loc.local_off + 29))).await?;
             if lfh.len() < 30 {
                 return Err(format!("{url}: short local file header"));
             }
             let l_name = u16::from_le_bytes(lfh[26..28].try_into().unwrap()) as u64;
             let l_extra = u16::from_le_bytes(lfh[28..30].try_into().unwrap()) as u64;
-            let data_start = local_off + 30 + l_name + l_extra;
-            let (raw, _) = fetch_cors(url, Some((data_start, data_start + comp_size - 1))).await?;
-            let out = match method {
+            let data_start = loc.local_off + 30 + l_name + l_extra;
+            let (raw, _) = fetch_cors(url, Some((data_start, data_start + loc.comp_size - 1))).await?;
+            let out = match loc.method {
                 0 => raw,
                 8 => {
-                    let mut buf = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
+                    let mut buf = Vec::with_capacity(loc.uncomp_size.min(64 * 1024 * 1024));
                     let mut dec = flate2::read::DeflateDecoder::new(&raw[..]);
                     dec.read_to_end(&mut buf)
                         .map_err(|e| format!("{url}: inflate {target_file}: {e}"))?;
@@ -323,10 +376,20 @@ async fn fetch_one_from_remote_zip(url: &str, target_file: &str, cache_key: &str
                 other => return Err(format!("{url}: unsupported ZIP method {other}")),
             };
             cache_put_bytes(cache_key, &out).await;
-            return Ok(out);
+            Ok(out)
         }
+        .await;
+        results[i] = Some(res);
     }
-    Err(format!("{url}: {target_file} not found"))
+
+    results.into_iter().map(|r| r.unwrap()).collect()
+}
+
+/// Extracts a single file from a remote ZIP archive using HTTP Range requests,
+/// caching the extracted payload in CacheStorage for instant repeat loads.
+async fn fetch_one_from_remote_zip(url: &str, target_file: &str, cache_key: &str) -> Result<Vec<u8>, String> {
+    let mut res = fetch_many_from_remote_zip(url, &[(target_file, cache_key.to_string())]).await;
+    res.pop().unwrap_or_else(|| Err(format!("{url}: {target_file} missing")))
 }
 
 /// Resolves and memoizes the current public WindowsStudio64 upload version.
@@ -531,29 +594,39 @@ pub async fn load_svg_textures_from_cdn() -> Result<usize, String> {
 }
 
 /// Stage 3b (`DataModelPatch.rbxm` + sibling CoreScript models extracted via
-/// HTTP Range from `extracontent-models.zip`).
+/// HTTP Range from `extracontent-models.zip` in a single Central Directory pass).
 pub async fn load_core_patch_from_cdn() -> Result<Vec<u8>, String> {
     let ver = studio_version().await?;
     let url = format!("{STUDIO_CDN}/{ver}-extracontent-models.zip");
-    for (target, vfs_path) in [
+    let specs: [(&str, Option<&str>); 4] = [
         (
             "AvatarContextMenu/AvatarContextArrow.rbxm",
-            "ExtraContent/models/AvatarContextMenu/AvatarContextArrow.rbxm",
+            Some("ExtraContent/models/AvatarContextMenu/AvatarContextArrow.rbxm"),
         ),
         (
             "AccessoryAdjustment/Ring.rbxm",
-            "ExtraContent/models/AccessoryAdjustment/Ring.rbxm",
+            Some("ExtraContent/models/AccessoryAdjustment/Ring.rbxm"),
         ),
         (
             "ServerCoreScripts.rbxm",
-            "ExtraContent/models/ServerCoreScripts.rbxm",
+            Some("ExtraContent/models/ServerCoreScripts.rbxm"),
         ),
-    ] {
-        let key = format!("{STUDIO_CDN}/__extracted/{ver}/{target}");
-        if let Ok(bytes) = fetch_one_from_remote_zip(&url, target, &key).await {
-            let _ = super::insert_studio_file(vfs_path, bytes);
+        ("DataModelPatch.rbxm", None),
+    ];
+    let targets: Vec<(&str, String)> = specs
+        .iter()
+        .map(|&(target, _)| (target, format!("{STUDIO_CDN}/__extracted/{ver}/{target}")))
+        .collect();
+    let results = fetch_many_from_remote_zip(&url, &targets).await;
+    let mut patch_res = Err(format!("{url}: DataModelPatch.rbxm missing"));
+    for ((_, vfs_path), res) in specs.iter().zip(results.into_iter()) {
+        if let Some(vfs) = vfs_path {
+            if let Ok(bytes) = res {
+                let _ = super::insert_studio_file(vfs, bytes);
+            }
+        } else {
+            patch_res = res;
         }
     }
-    let key = format!("{STUDIO_CDN}/__extracted/{ver}/DataModelPatch.rbxm");
-    fetch_one_from_remote_zip(&url, "DataModelPatch.rbxm", &key).await
+    patch_res
 }

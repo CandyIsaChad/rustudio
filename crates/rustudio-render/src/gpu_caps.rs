@@ -29,11 +29,25 @@ pub fn rgba16f_format_flags() -> Option<wgpu::TextureFormatFeatureFlags> {
         .then(|| wgpu::TextureFormatFeatureFlags::from_bits_truncate(RGBA16F_FORMAT_FLAGS.load(Ordering::Relaxed)))
 }
 
-/// True when `name` identifies an Imagination PowerVR Rogue / GE8xxx mobile GPU
-/// (e.g. PowerVR Rogue GE8320 on budget MediaTek Helio devices).
+/// True when `name` identifies an Imagination PowerVR mobile GPU (legacy
+/// PowerVR Rogue / GE8xxx on budget MediaTek Helio devices, or newer
+/// Imagination DXT/B-Series GPUs such as Google Tensor G5/G6).
 pub fn is_powervr_gpu(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains("powervr") || lower.contains("rogue") || lower.contains("ge8")
+}
+
+/// True when `name` identifies a legacy Imagination PowerVR Rogue / GE8xxx /
+/// GM9xxx / GX6xxx / SGX mobile GPU (e.g. PowerVR Rogue GE8320 on budget
+/// MediaTek Helio devices), as opposed to modern flagship Imagination GPUs
+/// such as Google Tensor G5/G6 (PowerVR DXT / E-Series).
+pub fn is_powervr_rogue_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("rogue")
+        || lower.contains("ge8")
+        || lower.contains("gm9")
+        || lower.contains("gx6")
+        || lower.contains("sgx")
 }
 
 /// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
@@ -223,6 +237,18 @@ pub fn adapter_vram_bytes(adapter: &wgpu::Adapter) -> Option<u64> {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if info.backend == wgpu::Backend::Dx12 {
+        // SAFETY: read-only DXGI adapter descriptor query through the live
+        // wgpu-hal DX12 adapter.
+        if let Some(hal) = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() } {
+            if let Ok(desc) = unsafe { hal.as_raw().GetDesc2() } {
+                if desc.DedicatedVideoMemory > 0 {
+                    return Some(desc.DedicatedVideoMemory as u64);
+                }
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if !info.device_pci_bus_id.is_empty() {
         let path = format!("/sys/bus/pci/devices/{}/mem_info_vram_total", info.device_pci_bus_id);
@@ -304,7 +330,8 @@ impl GpuCaps {
     /// snapshots so the main part shader fits in 11 fragment texture units.
     pub fn tight_bindings(&self) -> bool {
         self.limits.max_sampled_textures_per_shader_stage < 16
-            || is_powervr_gpu(&self.name)
+            || is_powervr_rogue_gpu(&self.name)
+            || (self.backend == wgpu::Backend::Gl && is_powervr_gpu(&self.name))
             || (self.backend != wgpu::Backend::Gl
                 && self.limits.max_sampled_textures_per_shader_stage <= 16)
     }
@@ -753,13 +780,7 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
         wgpu::DeviceType::Other => 3,
         wgpu::DeviceType::Cpu => 4,
     };
-    let api = if info.backend == wgpu::Backend::Vulkan && is_powervr_gpu(&info.name) {
-        2
-    } else if info.backend == wgpu::Backend::Gl {
-        1
-    } else {
-        0
-    };
+    let api = if info.backend == wgpu::Backend::Gl { 1 } else { 0 };
     let soft = if cpu != force_fallback { 1 } else { 0 };
     soft * 100 + api * 10 + device
 }
@@ -836,32 +857,46 @@ pub fn compact_mat_params(device: &wgpu::Device) -> bool {
 pub fn shader_for(device: &wgpu::Device, src: &str) -> String {
     let mut out = if depth_loads_as_float(device) { gl_shader(src) } else { src.to_owned() };
     if device.limits().max_storage_buffers_per_shader_stage == 0 {
-        out = out
-            .replace(
-                "f32(textureNumLevels(sky_tex))",
-                "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
-            )
-            .replace(
-                "f32(textureNumLevels(indoor_tex))",
-                "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
-            );
+        out = rewrite_texture_num_levels(out);
     }
     out
 }
 
+fn rewrite_texture_num_levels(src: String) -> String {
+    src.replace(
+        "f32(textureNumLevels(sky_tex))",
+        "(floor(log2(max(f32(textureDimensions(sky_tex).x), 1.0))) + 1.0)",
+    )
+    .replace(
+        "f32(textureNumLevels(indoor_tex))",
+        "(floor(log2(max(f32(textureDimensions(indoor_tex).x), 1.0))) + 1.0)",
+    )
+}
+
 /// [`shader_for`]'s OpenGL rewrite: depth textures become float textures,
-/// low-quality material sampling reuses `studs_sampler`, and multisampled
-/// textures / `@builtin(sample_index)` are lowered to single-sample because
-/// OpenGL / WebGL2 devices never use sampled MSAA (`sampled_msaa() == false`)
-/// and WebGL2 contexts often lack `MULTISAMPLED_SHADING`.
+/// low-quality material sampling reuses `studs_sampler`, `textureNumLevels`
+/// is lowered to `floor(log2(textureDimensions(...).x)) + 1` (naga rejects
+/// `Features::TEXTURE_LEVELS` on all OpenGL ES versions including ES 3.2,
+/// even when SSBOs are supported), `@invariant` is stripped (OpenGL/GLES
+/// never uses a depth prepass, and naga emits illegal `invariant gl_FragCoord;`
+/// in fragment shaders sharing a vertex output struct, which PowerVR GLES 3.2
+/// rejects), and multisampled textures / `@builtin(sample_index)` are lowered
+/// to single-sample because OpenGL / WebGL2 devices never use sampled MSAA
+/// (`sampled_msaa() == false`) and WebGL2 contexts often lack
+/// `MULTISAMPLED_SHADING`.
 pub fn gl_shader(src: &str) -> String {
-    depth_as_float(src)
-        .replace(", low_material_sampler,", ", studs_sampler,")
-        .replace("texture_multisampled_2d<f32>", "texture_2d<f32>")
-        .replace(", @builtin(sample_index) s: u32", "")
-        .replace("vec2<i32>(p.xy), i32(s)", "vec2<i32>(p.xy), 0")
-        .replace("textureLoad(ssao_depth_ms, pixel, i)", "textureLoad(ssao_depth_ms, pixel, 0)")
-        .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
+    rewrite_texture_num_levels(
+        depth_as_float(src)
+            .replace("@invariant ", "")
+            .replace(" @invariant", "")
+            .replace("@invariant", "")
+            .replace(", low_material_sampler,", ", studs_sampler,")
+            .replace("texture_multisampled_2d<f32>", "texture_2d<f32>")
+            .replace(", @builtin(sample_index) s: u32", "")
+            .replace("vec2<i32>(p.xy), i32(s)", "vec2<i32>(p.xy), 0")
+            .replace("textureLoad(ssao_depth_ms, pixel, i)", "textureLoad(ssao_depth_ms, pixel, 0)")
+            .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)"),
+    )
 }
 
 /// Rewrite WGSL's depth textures as float textures: `texture_depth_2d` ->
@@ -1227,22 +1262,32 @@ mod tests {
     }
 
     #[test]
-    fn powervr_vulkan_demoted_behind_gles_and_uses_tight_bindings() {
+    fn powervr_vulkan_preferred_over_gles_and_rogue_uses_tight_bindings() {
         use wgpu::{Backend as B, DeviceType as D};
         let pvr_vk = info("PowerVR Rogue GE8320", B::Vulkan, D::IntegratedGpu);
         let pvr_gl = info("PowerVR Rogue GE8320", B::Gl, D::IntegratedGpu);
+        let dxt_vk = info("PowerVR DXT-48-1536", B::Vulkan, D::IntegratedGpu);
+        let dxt_gl = info("PowerVR DXT-48-1536", B::Gl, D::IntegratedGpu);
         let sw = info("llvmpipe", B::Vulkan, D::Cpu);
-        assert!(adapter_rank(&pvr_gl, false) < adapter_rank(&pvr_vk, false));
-        assert!(adapter_rank(&pvr_vk, false) < adapter_rank(&sw, false));
+        // Vulkan must always beat GLES, including on PowerVR (Android EGL
+        // `create_window_surface` fails with BadSurface/BadAlloc on PowerVR).
+        assert!(adapter_rank(&pvr_vk, false) < adapter_rank(&pvr_gl, false));
+        assert!(adapter_rank(&dxt_vk, false) < adapter_rank(&dxt_gl, false));
+        assert!(adapter_rank(&pvr_gl, false) < adapter_rank(&sw, false));
         assert!(is_powervr_gpu("PowerVR Rogue GE8320"));
+        assert!(is_powervr_gpu("PowerVR DXT-48-1536"));
         assert!(is_powervr_gpu("Imagination GE8300"));
         assert!(!is_powervr_gpu("Mali-G57 MC2"));
+        assert!(is_powervr_rogue_gpu("PowerVR Rogue GE8320"));
+        assert!(is_powervr_rogue_gpu("Imagination GE8300"));
+        assert!(!is_powervr_rogue_gpu("PowerVR DXT-48-1536"));
 
         let vk_limits = wgpu::Limits {
             max_sampled_textures_per_shader_stage: 16,
             ..wgpu::Limits::downlevel_defaults()
         };
         assert!(skip_pipeline_cache(&pvr_vk, &vk_limits));
+        assert!(skip_pipeline_cache(&dxt_vk, &wgpu::Limits::default()));
         assert!(!skip_pipeline_cache(&pvr_gl, &vk_limits));
 
         let pvr_vk_caps = GpuCaps {
@@ -1257,6 +1302,16 @@ mod tests {
             vram_bytes: None,
         };
         assert!(pvr_vk_caps.tight_bindings());
+
+        let dxt_vk_caps = GpuCaps {
+            name: "PowerVR DXT-48-1536".into(),
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 64,
+                ..wgpu::Limits::default()
+            },
+            ..pvr_vk_caps.clone()
+        };
+        assert!(!dxt_vk_caps.tight_bindings());
 
         let low_vk_caps = GpuCaps {
             name: "Mali-G52".into(),

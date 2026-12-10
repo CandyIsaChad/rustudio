@@ -759,7 +759,7 @@ fn fx_transmit(p: vec3<f32>, list: vec2<u32>) -> f32 {
 }
 
 fn fx_clip(p: vec3<f32>) -> vec4<f32> {
-    var c = tone.vp * vec4<f32>(p, 1.0);
+    var c = tone.vp * vec4<f32>(p - tone.cam.xyz, 1.0);
     if (c.w == 0.0) { c.w = -1e-6; }
     return c;
 }
@@ -866,7 +866,7 @@ fn vs_particle(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     var z = c.z;
     if (v.zoffset != 0.0) {
         // ParticleCustomVS: offset along CB0[10] (camera +Z = -view.forward).
-        let q = p + tone.cam_back.xyz * v.zoffset;
+        let q = (p - tone.cam.xyz) + tone.cam_back.xyz * v.zoffset;
         let cz = tone.vp * vec4<f32>(q, 1.0);
         if (abs(cz.w) > 1e-6) { z = cz.z * c.w / cz.w; }
     }
@@ -912,7 +912,7 @@ fn vs_sparkles(v: ParticleIn, @builtin(vertex_index) vi: u32) -> VOut {
     let c = fx_clip(p);
     var z = c.z;
     if (v.zoffset != 0.0) {
-        let q = p + tone.cam_back.xyz * v.zoffset;
+        let q = (p - tone.cam.xyz) + tone.cam_back.xyz * v.zoffset;
         let cz = tone.vp * vec4<f32>(q, 1.0);
         if (abs(cz.w) > 1e-6) { z = cz.z * c.w / cz.w; }
     }
@@ -1040,7 +1040,7 @@ fn beam_light(in: VOut) -> vec3<f32> {
         } else if (dot(d2, d2) < tone.sphere[2].w) {
             i = 2;
         }
-        let p = tone.casc[i] * vec4<f32>(in.world, 1.0);
+        let p = tone.casc[i] * vec4<f32>(in.world - tone.sphere[i].xyz, 1.0);
         if (all(p.xy > vec2<f32>(0.0)) && all(p.xy < vec2<f32>(1.0))) {
             let r = tone.rect[i];
             let m = textureSampleLevel(sun_atlas, sun_sampler, r.xy + p.xy * r.zw, 0.0);
@@ -1802,8 +1802,14 @@ fn mip_dirty_rect(rect: [u32; 4], source: [u32; 2], target: [u32; 2]) -> [u32; 4
 }
 
 impl WorldGuiPass {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target: wgpu::TextureFormat, samples: u32) -> Self {
-        let storage_buffers = device.limits().max_storage_buffers_per_shader_stage > 0;
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: wgpu::TextureFormat,
+        samples: u32,
+        storage_buffers: bool,
+    ) -> Self {
+        let storage_buffers = storage_buffers && device.limits().max_storage_buffers_per_shader_stage >= 4;
         let mut source = if samples == 1 { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d") } else { SHADER.to_owned() };
         if !storage_buffers {
             source = source

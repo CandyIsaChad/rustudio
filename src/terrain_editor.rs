@@ -291,6 +291,9 @@ pub struct TerrainEditor {
     gen_job: Option<GenJob>,
     /// Its share done (0..1) while it runs, for the button.
     pub gen_progress: Option<f32>,
+    /// Inclusive voxel bounds dirtied mid-stroke so Team Create streams `0x8d`
+    /// chunks continuously at 20 Hz while dragging (matching Roblox Studio).
+    pub live_dirty_box: Option<([i32; 3], [i32; 3])>,
 }
 
 /// A Generate on a worker thread: it decodes the grid, generates the box
@@ -353,6 +356,7 @@ impl Default for TerrainEditor {
             pending_turn: None,
             gen_job: None,
             gen_progress: None,
+            live_dirty_box: None,
         }
     }
 }
@@ -865,6 +869,13 @@ impl Editor {
                     }
                     if let Some((lo, hi)) = changed {
                         stroke.applied = true;
+                        self.terrain_ed.live_dirty_box = Some(match self.terrain_ed.live_dirty_box {
+                            None => (lo, hi),
+                            Some((a, b)) => (
+                                [0, 1, 2].map(|k| a[k].min(lo[k])),
+                                [0, 1, 2].map(|k| b[k].max(hi[k])),
+                            ),
+                        });
                         let water = prev_water || params.material == WATER || !params.ignore_water;
                         for chunk in rustudio_core::terrain::dirty_box(lo, hi) {
                             if !prev_dirty.contains(&chunk) {
@@ -888,6 +899,13 @@ impl Editor {
                     }
                     if let Some((lo, hi)) = changed {
                         stroke.applied = true;
+                        self.terrain_ed.live_dirty_box = Some(match self.terrain_ed.live_dirty_box {
+                            None => (lo, hi),
+                            Some((a, b)) => (
+                                [0, 1, 2].map(|k| a[k].min(lo[k])),
+                                [0, 1, 2].map(|k| b[k].max(hi[k])),
+                            ),
+                        });
                         let water = params.material == WATER || !params.ignore_water;
                         self.game.terrain_brushed = Some((v, rustudio_core::terrain::dirty_box(lo, hi), water));
                         self.game.terrain_drawn = Some((id, r, Voxels::empty()));
@@ -904,6 +922,7 @@ impl Editor {
         }
         // Released (or single-frame tap completed): the stroke becomes one undo
         // step (the operation's OnFinish waypoint: "Draw", "Sculpt", …).
+        self.terrain_ed.live_dirty_box = None;
         let stroke = self.terrain_ed.stroke.take().expect("stroke");
         if stroke.applied {
             let voxels = self

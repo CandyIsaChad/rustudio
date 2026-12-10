@@ -26,6 +26,48 @@ impl Xform {
         self.pos + self.rot * p
     }
 
+    /// World point → this transform's local space (`rotᵀ * (p - pos)`).
+    /// Subtracts `self.pos` before rotating to avoid world-origin cancellation
+    /// at large coordinates (unlike `self.inverse().apply(p)`).
+    #[inline]
+    pub fn to_local_point(&self, p: Vec3) -> Vec3 {
+        self.rot.transpose() * (p - self.pos)
+    }
+
+    /// Relative transform `self⁻¹ * other` without world-origin cancellation.
+    #[inline]
+    pub fn to_local(&self, other: &Xform) -> Xform {
+        let rt = self.rot.transpose();
+        Xform {
+            pos: rt * (other.pos - self.pos),
+            rot: rt * other.rot,
+        }
+    }
+
+    /// Applies a rigid motion that moves `pivot_old` to `pivot_new` with
+    /// rotation `rot`, without constructing a world-origin `pivot_new - rot * pivot_old`
+    /// offset that suffers catastrophic cancellation far from the origin.
+    #[inline]
+    pub fn apply_about(&self, pivot_old: Vec3, pivot_new: Vec3, rot: Mat3) -> Xform {
+        Xform {
+            pos: pivot_new + rot * (self.pos - pivot_old),
+            rot: rot * self.rot,
+        }
+    }
+
+    /// Snaps an axis-aligned rotation matrix whose entries are within `1e-6` of
+    /// `0 / ±1` to exact integers, eliminating trig noise (e.g. `cos(90°) = -4.37e-8`).
+    #[inline]
+    pub fn round_rotation_if_exact(m: Mat3) -> Mat3 {
+        let close = |v: Vec3| (v - Vec3::new(v.x.round(), v.y.round(), v.z.round())).abs().max_element() < 1e-6;
+        if close(m.x_axis) && close(m.y_axis) && close(m.z_axis) {
+            let r = |v: Vec3| Vec3::new(v.x.round(), v.y.round(), v.z.round());
+            Mat3::from_cols(r(m.x_axis), r(m.y_axis), r(m.z_axis))
+        } else {
+            m
+        }
+    }
+
     /// The inverse transform (world → this space), in Roblox's float32 order.
     pub fn inverse(&self) -> Xform {
         cf_inv(self)
@@ -60,7 +102,8 @@ impl Xform {
     /// Orientation in degrees, Roblox order (applied Y, then X, then Z).
     pub fn orientation_deg(&self) -> Vec3 {
         let (x, y, z) = cf32::to_euler("YXZ", &cf32::rot_of(&self.rot));
-        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+        let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
+        Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_orientation_deg(pos: Vec3, deg: Vec3) -> Self {
@@ -72,7 +115,8 @@ impl Xform {
     /// Rotation in degrees, Roblox XYZ Euler order (`BasePart.Rotation`, `Attachment.Rotation`).
     pub fn rotation_deg(&self) -> Vec3 {
         let (x, y, z) = cf32::to_euler("XYZ", &cf32::rot_of(&self.rot));
-        Vec3::new(x.to_degrees(), y.to_degrees(), z.to_degrees())
+        let clean = |a: f32| if a == 0.0 { 0.0 } else { a };
+        Vec3::new(clean(x.to_degrees()), clean(y.to_degrees()), clean(z.to_degrees()))
     }
 
     pub fn from_rotation_deg(pos: Vec3, deg: Vec3) -> Self {
@@ -720,18 +764,23 @@ impl Ray {
     }
 
     /// Parameter `s` of the point on the line `p + s*axis` closest to this ray.
+    /// Computed in `f64` to prevent cancellation for nearly-parallel rays or
+    /// long camera-to-gizmo distances.
     pub fn closest_on_line(&self, p: Vec3, axis: Vec3) -> Option<f32> {
-        let w0 = p - self.origin;
-        let a = axis.dot(axis);
-        let b = axis.dot(self.dir);
-        let c = self.dir.dot(self.dir);
-        let d = axis.dot(w0);
-        let e = self.dir.dot(w0);
+        let w0 = p.as_dvec3() - self.origin.as_dvec3();
+        let ax = axis.as_dvec3();
+        let rd = self.dir.as_dvec3();
+        let a = ax.dot(ax);
+        let b = ax.dot(rd);
+        let c = rd.dot(rd);
+        let d = ax.dot(w0);
+        let e = rd.dot(w0);
         let denom = a * c - b * b;
-        if denom.abs() < 1e-6 {
+        if denom.abs() < 1e-10 {
             return None;
         }
-        Some((b * e - c * d) / denom)
+        let s = (b * e - c * d) / denom;
+        s.is_finite().then_some(s as f32)
     }
 }
 
@@ -793,5 +842,40 @@ mod tests {
         };
         let t = outside.enter_obb(&xf, Vec3::splat(4.0)).unwrap();
         assert!((t - 8.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn relative_xform_and_ray_math_stay_exact_far_from_origin() {
+        let base = Vec3::new(100_000.0, 50_000.0, -100_000.0);
+        let parent = Xform { pos: base, rot: Mat3::from_rotation_y(0.7) };
+        let child_local = Xform {
+            pos: Vec3::new(1.25, -0.5, 2.75),
+            rot: Mat3::from_rotation_x(0.4),
+        };
+        let child_world = cf_mul(&parent, &child_local);
+        let recovered = parent.to_local(&child_world);
+        assert!(
+            (recovered.pos - child_local.pos).length() < 1e-2,
+            "to_local pos drift at 100k studs: got {:?}, want {:?}",
+            recovered.pos,
+            child_local.pos
+        );
+        // Apply 90° rotation about `base` to a part 2 studs away: no world-origin cancellation.
+        let part = Xform { pos: base + Vec3::new(2.0, 0.0, 0.0), rot: Mat3::IDENTITY };
+        let rot90 = Xform::round_rotation_if_exact(Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        assert_eq!(rot90.x_axis, Vec3::new(0.0, 0.0, -1.0));
+        assert_eq!(rot90.y_axis, Vec3::Y);
+        assert_eq!(rot90.z_axis, Vec3::new(1.0, 0.0, 0.0));
+        let turned = part.apply_about(base, base, rot90);
+        let want = base + Vec3::new(0.0, 0.0, -2.0);
+        assert!((turned.pos - want).length() < 1e-4, "apply_about drift: {:?} vs {:?}", turned.pos, want);
+
+        // Closest point on axis at 100k studs stays exact in f64.
+        let ray = Ray {
+            origin: base + Vec3::new(0.0, 5.0, 20.0),
+            dir: Vec3::new(0.125, -0.25, -1.0).normalize(),
+        };
+        let s = ray.closest_on_line(base, Vec3::X).expect("closest_on_line");
+        assert!((s - 2.5).abs() < 1e-3, "expected s≈2.5, got {s}");
     }
 }

@@ -64,6 +64,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("ApplyDescriptionAsync", "Humanoid"),
     ("ApplyDescriptionReset", "Humanoid"),
     ("ApplyDescriptionResetAsync", "Humanoid"),
+    ("PlayAvatarEffectAsync", "Humanoid"),
     ("GetAppliedInstance", "AccessoryDescription"),
     ("GetAppliedInstance", "MakeupDescription"),
     ("SetCageMeshContent", "WrapDeformer"),
@@ -332,9 +333,27 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             "Humanoid::ApplyDescription() can only be called by the backend server"
         }))
     })?;
+    let spawn_effect_played = lua.create_function(|lua, plr: Value| {
+        let Some(r) = opt_inst(&plr) else { return Ok(()) };
+        store_prop(lua, r, "InternalSpawnEffectPlayed", rbx_dom_weak::types::Variant::Bool(true))
+    })?;
+    let spawn_effects_enabled = lua.create_function(|lua, ()| {
+        Ok(world(lua)?.d().spawn_effects_enabled())
+    })?;
     lua.load(include_str!("avatar_apply.luau"))
         .set_name("=rustudio.avatar.apply")
-        .call::<()>((server_made, fire, load_start, load_poll, wrap_rbf, wrap_show))?;
+        .call::<()>((
+            server_made,
+            fire,
+            load_start,
+            load_poll,
+            wrap_rbf,
+            wrap_show,
+            spawn_effect_played,
+            spawn_effects_enabled,
+            rustudio_core::mech::SPAWN_EFFECT_LIFETIME_S,
+            rustudio_core::mech::SPAWN_EFFECT_DESTROY_DELAY_S,
+        ))?;
     Ok(())
 }
 

@@ -38,9 +38,9 @@ struct Ses {
     docs: HashMap<Ref, Ref>,
     scripts: HashMap<Ref, Ref>,
     cmdbar: Option<Ref>,
-    /// (name, priority, callback), Studio's order: priority, then name.
-    autocomplete: Vec<(String, i64, Function)>,
-    analysis: Vec<(String, i64, Function)>,
+    /// (name, priority, callback, security_ident, script_slot), Studio's order: priority, then name.
+    autocomplete: Vec<(String, i64, Function, u8, u32)>,
+    analysis: Vec<(String, i64, Function, u8, u32)>,
 }
 
 fn ses(lua: &Lua) -> mlua::AppDataRefMut<'_, Ses> {
@@ -276,10 +276,12 @@ fn service_call(lua: &Lua, name: &str, args: &MultiValue) -> Option<mlua::Result
                 Value::Function(f) => f,
                 v => return Err(rt_err(format!("Unable to cast {} to Function", v.type_name()))),
             };
+            let ident = rustudio_engine::runtime::security::current(lua);
+            let slot = rustudio_engine::runtime::security::current_script_slot(lua);
             let mut s = ses(lua);
             let list = if name == "RegisterAutocompleteCallback" { &mut s.autocomplete } else { &mut s.analysis };
             list.retain(|c| c.0 != n);
-            list.push((n, prio, f));
+            list.push((n, prio, f, ident, slot));
             list.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
             ret0()
         })(),
@@ -583,11 +585,24 @@ pub fn fire_events(lua: &Lua) -> mlua::Result<bool> {
 
 // ------------------------------------------- the editor's callbacks
 
+fn with_registered_ctx<R>(lua: &Lua, ident: u8, slot: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a Lua, u8, u32);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            rustudio_engine::runtime::security::restore_current_ctx(self.0, self.1, self.2);
+        }
+    }
+    let (prev_id, prev_slot) = rustudio_engine::runtime::security::set_current_ctx(lua, ident, slot);
+    let _restore = Restore(lua, prev_id, prev_slot);
+    f()
+}
+
 /// Calls the registered autocomplete callbacks in order (each gets the
 /// previous one's response), as Studio's script editor does; returns the
 /// final items' labels (with what each inserts).
 pub fn autocomplete(lua: &Lua, script: Ref, line: i64, character: i64) -> mlua::Result<Vec<(String, String)>> {
-    let cbs: Vec<(String, Function)> = ses(lua).autocomplete.iter().map(|c| (c.0.clone(), c.2.clone())).collect();
+    let cbs: Vec<(String, Function, u8, u32)> =
+        ses(lua).autocomplete.iter().map(|c| (c.0.clone(), c.2.clone(), c.3, c.4)).collect();
     if cbs.is_empty() {
         return Ok(Vec::new());
     }
@@ -603,8 +618,8 @@ pub fn autocomplete(lua: &Lua, script: Ref, line: i64, character: i64) -> mlua::
     req.set("textDocument", td)?;
     let mut resp = lua.create_table()?;
     resp.set("items", lua.create_table()?)?;
-    for (name, f) in cbs {
-        match f.call::<MultiValue>((req.clone(), resp.clone())) {
+    for (name, f, ident, slot) in cbs {
+        match with_registered_ctx(lua, ident, slot, || f.call::<MultiValue>((req.clone(), resp.clone()))) {
             Ok(r) if r.len() == 1 => {
                 if let Some(Value::Table(t)) = r.into_iter().next() {
                     resp = t;
@@ -639,12 +654,13 @@ pub fn autocomplete(lua: &Lua, script: Ref, line: i64, character: i64) -> mlua::
 /// Calls the registered script analysis callbacks; their diagnostics as
 /// (line, message).
 pub fn analyze(lua: &Lua, script: Ref) -> mlua::Result<Vec<(i64, String)>> {
-    let cbs: Vec<(String, Function)> = ses(lua).analysis.iter().map(|c| (c.0.clone(), c.2.clone())).collect();
+    let cbs: Vec<(String, Function, u8, u32)> =
+        ses(lua).analysis.iter().map(|c| (c.0.clone(), c.2.clone(), c.3, c.4)).collect();
     let mut out = Vec::new();
-    for (name, f) in cbs {
+    for (name, f, ident, slot) in cbs {
         let req = lua.create_table()?;
         req.set("script", inst_value(lua, script)?)?;
-        match f.call::<MultiValue>(req) {
+        match with_registered_ctx(lua, ident, slot, || f.call::<MultiValue>(req)) {
             Ok(r) if r.len() == 1 => {
                 let Some(Value::Table(t)) = r.into_iter().next() else { continue };
                 let Ok(diags) = t.get::<Table>("diagnostics") else { continue };

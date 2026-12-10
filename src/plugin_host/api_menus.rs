@@ -237,6 +237,18 @@ pub fn close_plugin_menus(lua: &Lua, plugin: crate::plugin_host::PluginId) {
     }
 }
 
+/// Drops stored menu entries for unloaded plugin menus.
+pub fn clear_menus(lua: &Lua, refs: &[Ref]) {
+    if refs.is_empty() {
+        return;
+    }
+    if let Some(mut m) = lua.app_data_mut::<Menus>() {
+        for r in refs {
+            m.0.remove(r);
+        }
+    }
+}
+
 fn poll(lua: &Lua, token: u64) -> (bool, Option<Ref>) {
     let Some(mut s) = state(lua) else { return (true, None) };
     if let Some(c) = s.done.remove(&token) {

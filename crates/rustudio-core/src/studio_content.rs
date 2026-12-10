@@ -178,10 +178,15 @@ pub fn spawn_background_install_if_missing() {
 fn agent() -> ureq::Agent {
     use std::time::Duration;
     let config = ureq::Agent::config_builder()
-        .timeout_resolve(Some(Duration::from_secs(15)))
-        .timeout_connect(Some(Duration::from_secs(15)))
-        .timeout_recv_response(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_secs(60)))
+        .timeout_resolve(Some(Duration::from_secs(20)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        // Bound per-read stalls instead of capping total body transfer to a
+        // short window, so slow Wi-Fi downloads of large archives (such as
+        // `content-platform-fonts.zip`) keep progressing without timing out.
+        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_per_write(Some(Duration::from_secs(30)))
+        .timeout_recv_body(Some(Duration::from_secs(1800)))
         .user_agent(concat!("rustudio/", env!("CARGO_PKG_VERSION")))
         .build();
     rustudio_account::http::agent_with_config(config)
@@ -198,41 +203,154 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Streams `url` straight to `dest` on disk with bounded retries, avoiding
-/// buffering multi-megabyte deployment zips in RAM (important on iOS Jetsam).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+enum ContentRange {
+    Range { start: u64, end: u64, total: Option<u64> },
+    Unsatisfied { total: u64 },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_content_range(header: &str) -> Option<ContentRange> {
+    let rest = header.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    if range_part.trim() == "*" {
+        let total = total_part.trim().parse::<u64>().ok()?;
+        return Some(ContentRange::Unsatisfied { total });
+    }
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some(ContentRange::Range { start, end, total })
+}
+
+/// Streams `url` straight to `dest` on disk with HTTP Range resume and bounded
+/// retries, avoiding buffering multi-megabyte deployment zips in RAM (important
+/// on iOS Jetsam) and preserving partial progress across flaky Wi-Fi drops.
 #[cfg(not(target_arch = "wasm32"))]
 fn download_to_file(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<(), String> {
+    const MAX_STALLED_ATTEMPTS: u32 = 3;
+    const MAX_TOTAL_ATTEMPTS: u32 = 8;
+
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let mut last_err = String::new();
-    for attempt in 0..3u32 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt)));
+    let mut stalled_attempts: u32 = 0;
+    for total_attempt in 0..MAX_TOTAL_ATTEMPTS {
+        if stalled_attempts >= MAX_STALLED_ATTEMPTS {
+            break;
         }
-        let _ = std::fs::remove_file(dest);
-        match agent.get(url).call() {
+        if total_attempt > 0 {
+            let delay = u64::from(stalled_attempts.clamp(1, 4));
+            std::thread::sleep(std::time::Duration::from_secs(delay));
+        }
+        let existing = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        let mut req = agent.get(url);
+        if existing > 0 {
+            req = req.header("Range", &format!("bytes={existing}-"));
+        }
+        let req = req.config().http_status_as_error(false).build();
+        match req.call() {
             Ok(mut resp) => {
-                if !resp.status().is_success() {
-                    last_err = format!("{url}: HTTP {}", resp.status());
+                let status = resp.status().as_u16();
+                let header_content_length = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let header_content_range = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range);
+
+                let (append, expected_total) = if status == 206 && existing > 0 {
+                    match header_content_range {
+                        Some(ContentRange::Range { start, total, .. }) if start == existing => {
+                            let expected = total.or_else(|| {
+                                header_content_length.and_then(|len| existing.checked_add(len))
+                            });
+                            (true, expected)
+                        }
+                        _ => {
+                            let _ = std::fs::remove_file(dest);
+                            last_err = format!("{url}: unexpected Content-Range on resume");
+                            stalled_attempts += 1;
+                            continue;
+                        }
+                    }
+                } else if status == 200 {
+                    (false, header_content_length)
+                } else if status == 416 && existing > 0 {
+                    if let Some(ContentRange::Unsatisfied { total }) = header_content_range {
+                        if total == existing {
+                            return Ok(());
+                        }
+                    }
+                    let _ = std::fs::remove_file(dest);
+                    last_err = format!("{url}: HTTP 416 (restarting from byte 0)");
                     continue;
-                }
+                } else {
+                    last_err = format!("{url}: HTTP {}", resp.status());
+                    stalled_attempts += 1;
+                    continue;
+                };
+
                 let copy_res = (|| -> std::io::Result<()> {
-                    let mut out = std::fs::File::create(dest)?;
+                    let mut out = if append {
+                        std::fs::OpenOptions::new().append(true).open(dest)?
+                    } else {
+                        std::fs::File::create(dest)?
+                    };
                     let mut reader = resp.body_mut().with_config().limit(1 << 30).reader();
                     std::io::copy(&mut reader, &mut out)?;
                     out.sync_data()?;
                     Ok(())
                 })();
+
+                let new_len = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
                 match copy_res {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if let Some(expected) = expected_total {
+                            if new_len == expected {
+                                return Ok(());
+                            }
+                            if new_len > expected {
+                                let _ = std::fs::remove_file(dest);
+                                last_err = format!("{url}: size mismatch ({new_len} > {expected})");
+                                stalled_attempts += 1;
+                                continue;
+                            }
+                            last_err = format!("{url}: truncated download ({new_len}/{expected} bytes)");
+                            if new_len > existing {
+                                stalled_attempts = 0;
+                            } else {
+                                stalled_attempts += 1;
+                            }
+                        } else {
+                            return Ok(());
+                        }
+                    }
                     Err(e) => {
-                        let _ = std::fs::remove_file(dest);
                         last_err = format!("{url}: {e}");
+                        if new_len > existing {
+                            stalled_attempts = 0;
+                        } else {
+                            stalled_attempts += 1;
+                        }
                     }
                 }
             }
-            Err(e) => last_err = format!("{url}: {e}"),
+            Err(e) => {
+                last_err = format!("{url}: {e}");
+                stalled_attempts += 1;
+            }
         }
     }
     Err(last_err)
@@ -244,13 +362,19 @@ fn extract_remote_zip<F>(
     url: &str,
     tmp_path: PathBuf,
     label: &str,
+    keep_partial_on_error: bool,
     mut on_entry: F,
 ) -> Result<(), String>
 where
     F: FnMut(&Entry, &mut std::fs::File) -> Result<(), String>,
 {
+    if let Err(e) = download_to_file(agent, url, &tmp_path) {
+        if !keep_partial_on_error {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        return Err(e);
+    }
     let _guard = RemoveOnDrop(tmp_path.clone());
-    download_to_file(agent, url, &tmp_path)?;
     let mut file = std::fs::File::open(&tmp_path).map_err(|e| format!("{label}: {e}"))?;
     let zip = Zip::from_file(&mut file).map_err(|e| format!("{label}: {e}"))?;
     for entry in &zip.entries {
@@ -392,7 +516,7 @@ fn install_view_selector(agent: &ureq::Agent, version: &str, root: &Path) -> Res
     for kind in ["textures", "models"] {
         let url = format!("{CDN}/{version}-studiocontent-{kind}.zip");
         let tmp = root.join(format!(".studiocontent-{kind}-{}.zip.part", std::process::id()));
-        extract_remote_zip(agent, &url, tmp, &url, |entry, file| {
+        extract_remote_zip(agent, &url, tmp, &url, false, |entry, file| {
             let Some((dir, fname)) = entry.name.split_once(['\\', '/']) else { return Ok(()) };
             if dir != "ViewSelector" || fname.is_empty() || fname.contains(['\\', '/']) {
                 return Ok(());
@@ -433,7 +557,7 @@ fn install_lua_package_assets(agent: &ureq::Agent, version: &str, root: &Path) -
     let url = format!("{CDN}/{version}-extracontent-luapackages.zip");
     let base = root.join("ExtraContent/LuaPackages");
     let tmp = root.join(format!(".extracontent-luapackages-{}.zip.part", std::process::id()));
-    extract_remote_zip(agent, &url, tmp, &url, |e, file| {
+    extract_remote_zip(agent, &url, tmp, &url, false, |e, file| {
         if e.name.ends_with(['/', '\\']) || !is_lua_package_asset(&e.name) {
             return Ok(());
         }
@@ -460,7 +584,7 @@ fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -
         let url = format!("{CDN}/{version}-{pkg}");
         let base = root.join(sub);
         let tmp = root.join(format!(".{pkg}-{}.part", std::process::id()));
-        extract_remote_zip(agent, &url, tmp, &url, |e, file| {
+        extract_remote_zip(agent, &url, tmp, &url, false, |e, file| {
             if e.name.ends_with(['/', '\\']) {
                 return Ok(());
             }
@@ -526,7 +650,7 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
         let url = format!("{CDN}/{version}-{pkg}");
         let tmp_zip = stage.join(format!(".{pkg}.part"));
         let target_dir = stage.join(sub);
-        extract_remote_zip(&agent, &url, tmp_zip, pkg, |e, file| {
+        extract_remote_zip(&agent, &url, tmp_zip, pkg, true, |e, file| {
             if e.name.ends_with(['/', '\\']) {
                 return Ok(());
             }
@@ -948,5 +1072,108 @@ mod tests {
             b"hello deflated repeated repeated repeated!"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parses_content_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/500"),
+            Some(ContentRange::Range { start: 100, end: 199, total: Some(500) })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-9/*"),
+            Some(ContentRange::Range { start: 0, end: 9, total: None })
+        );
+        assert_eq!(
+            parse_content_range("bytes */500"),
+            Some(ContentRange::Unsatisfied { total: 500 })
+        );
+        assert_eq!(parse_content_range("items 0-5/10"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_to_file_resumes_partial_body_via_range() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let split = 5_000usize;
+        let payload_srv = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // Request 1: send partial body and close early to simulate a Wi-Fi drop.
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(&payload_srv[..split]);
+            }
+            // Request 2: expect Range: bytes=<split>- and serve the remainder as 206.
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                let expected_range = format!("bytes={split}-");
+                assert!(
+                    req_str.to_ascii_lowercase().contains(&expected_range),
+                    "expected Range header `{expected_range}`, got:\n{req_str}"
+                );
+                let rem = &payload_srv[split..];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    split,
+                    payload_srv.len() - 1,
+                    payload_srv.len(),
+                    rem.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(rem);
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("rs-sc-resume-{}.part", std::process::id()));
+        let _ = std::fs::remove_file(&dest);
+        let url = format!("http://127.0.0.1:{port}/content-platform-fonts.zip");
+        download_to_file(&agent(), &url, &dest).unwrap();
+        srv.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_to_file_accepts_416_when_already_complete() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let payload = b"already-complete-zip-bytes".to_vec();
+        let total = payload.len();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let hdr = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(hdr.as_bytes());
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("rs-sc-416-{}.part", std::process::id()));
+        std::fs::write(&dest, &payload).unwrap();
+        let url = format!("http://127.0.0.1:{port}/done.zip");
+        download_to_file(&agent(), &url, &dest).unwrap();
+        srv.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_file(&dest);
     }
 }

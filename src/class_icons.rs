@@ -106,6 +106,7 @@ const TABLE: &[(&str, &str, Color32)] = &[
     // Humanoid / avatar
     ("Humanoid", "user-circle", AVATAR),
     ("HumanoidDescription", "id-badge", AVATAR),
+    ("AvatarEffectDescription", "sparkles", AVATAR),
     ("Animator", "player-play", ANIM),
     ("AnimationController", "adjustments-horizontal", ANIM),
     ("Animation", "movie", ANIM),

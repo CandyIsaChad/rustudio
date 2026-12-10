@@ -517,6 +517,12 @@ fn canvas_bg() -> Color32 { theme::panel() }
 
 impl Editor {
     fn assistant_status_dot(&self) -> (Color32, String) {
+        if let Some(retry) = &self.assistant.pending_retry {
+            return (
+                theme::warn(),
+                format!("Retrying ({}/{})…", retry.attempt, super::MAX_TRANSIENT_RETRIES),
+            );
+        }
         if self.assistant.is_busy() {
             return (theme::select(), "Working…".into());
         }
@@ -681,7 +687,13 @@ impl Editor {
         // ── 2. Optional error banner (human-readable) ────────────────────────
         if let Some(raw_err) = self.assistant.last_error.clone() {
             let clean = friendly_error_text(&raw_err);
+            let can_retry = !self.assistant.is_busy()
+                && self
+                    .assistant
+                    .active_thread()
+                    .is_some_and(|t| !t.messages.is_empty());
             let mut dismiss = false;
+            let mut do_retry = false;
             Frame::new()
                 .inner_margin(Margin {
                     left: 12,
@@ -701,8 +713,9 @@ impl Editor {
                                 let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                                 ti::paint(ui.painter(), ir, "alert-circle", theme::error());
                                 ui.add_space(4.0);
+                                let controls_w = if can_retry { 78.0 } else { 26.0 };
                                 ui.vertical(|ui| {
-                                    ui.set_width((ui.available_width() - 26.0).max(60.0));
+                                    ui.set_width((ui.available_width() - controls_w).max(60.0));
                                     ui.label(
                                         RichText::new(&clean)
                                             .size(12.0)
@@ -713,11 +726,26 @@ impl Editor {
                                     if icon_btn(ui, "x", 13.0, 20.0, text_muted(), "Dismiss").clicked() {
                                         dismiss = true;
                                     }
+                                    if can_retry {
+                                        if pill_button(
+                                            ui,
+                                            "Retry",
+                                            Color32::from_rgb(84, 38, 44),
+                                            Color32::from_rgb(252, 212, 212),
+                                        )
+                                        .on_hover_text("Retry the last assistant turn")
+                                        .clicked()
+                                        {
+                                            do_retry = true;
+                                        }
+                                    }
                                 });
                             });
                         });
                 });
-            if dismiss {
+            if do_retry {
+                self.assistant_retry_last_turn();
+            } else if dismiss {
                 self.assistant.last_error = None;
             }
         }
@@ -823,20 +851,35 @@ impl Editor {
         // is tight (e.g. mobile soft keyboard open): pushing the composer below
         // the drawer's clip rect causes egui::TextEdit to skip `o.ime`, which
         // immediately blurs the hidden input and dismisses the mobile keyboard.
+        // Also bound the composer input with a vertical ScrollArea matching the
+        // reserved height so wrapped or multi-line drafts can never push the
+        // bottom action row (Send / Stop, Agent, model picker) below the clip edge.
         let max_lines = if compact_ime { 2 } else { 5 };
-        let line_est = (self.assistant.input.lines().count().max(1)).min(max_lines) as f32;
-        let composer_card_h = 84.0 + (line_est - 1.0) * 18.0;
+        let input_font = FontId::proportional(13.0);
+        let row_h = ui.fonts_mut(|f| f.row_height(&input_font))
+            + ui.spacing().extra_text_line_spacing;
+        let item_spacing_y = ui.spacing().item_spacing.y;
+        let outer_pad_h = if compact_ime { 4.0 } else { 12.0 };
+        let card_pad_h = if compact_ime { 12.0 } else { 18.0 };
+        let card_chrome_h = card_pad_h + item_spacing_y * 2.0 + 6.0 + 28.0 + 2.0;
         let hide_footer_caption = compact_ime || ime_open;
         let has_footer_caption =
             !hide_footer_caption && self.assistant_footer_caption().is_some();
-        let footer_h = if has_footer_caption {
-            composer_card_h + 38.0
-        } else if hide_footer_caption {
-            composer_card_h + 10.0
-        } else {
-            composer_card_h + 16.0
-        };
+        let caption_h = if has_footer_caption { 22.0 } else { 0.0 };
+        let non_input_footer_h = item_spacing_y + outer_pad_h + card_chrome_h + caption_h;
         let avail_h = ui.available_height();
+        let max_input_h = ((max_lines as f32) * row_h)
+            .min((avail_h - non_input_footer_h).max(row_h));
+        let input_wrap_w = (panel_rect.width() - if compact_ime { 34.0 } else { 46.0 }).max(80.0);
+        let composer_input_h = estimate_composer_input_height(
+            ui,
+            &self.assistant.input,
+            input_font,
+            input_wrap_w,
+            row_h,
+            max_input_h,
+        );
+        let footer_h = non_input_footer_h + composer_input_h;
         let transcript_h = (avail_h - footer_h).max(0.0);
 
         let is_empty = self
@@ -1054,6 +1097,24 @@ impl Editor {
                                 }
                             }
                         }
+                        if let Some(retry) = &self.assistant.pending_retry {
+                            if retry.thread_id == self.assistant.active_thread_id {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Upstream hiccup ({}) — retrying ({}/{})…",
+                                            retry.reason,
+                                            retry.attempt,
+                                            super::MAX_TRANSIENT_RETRIES,
+                                        ))
+                                        .size(12.0)
+                                        .color(theme::warn()),
+                                    );
+                                });
+                            }
+                        }
                         // Bottom breathing room inside scroll content so the last message
                         // can scroll cleanly above the floating selection/context strip.
                         ui.add_space(28.0);
@@ -1066,7 +1127,7 @@ impl Editor {
         }
 
         // ── 6. Unified rounded bottom composer (Studio-style) ────────────────
-        self.assistant_composer_ui(ui, compact_ime, &mut send_prompt);
+        self.assistant_composer_ui(ui, compact_ime, composer_input_h, &mut send_prompt);
 
         // Apply deferred actions cleanly outside borrows
         if let Some((mi, ti, allow, always)) = tool_decision {
@@ -1584,6 +1645,7 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         compact_ime: bool,
+        input_max_h: f32,
         send_prompt: &mut Option<String>,
     ) {
         let busy = self.assistant.is_busy();
@@ -1632,18 +1694,27 @@ impl Editor {
                                     && !i.modifiers.alt
                                     && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
                             });
-                        let input_resp = ui.add(
-                            egui::TextEdit::multiline(&mut self.assistant.input)
-                                .id(composer_id)
-                                .frame(Frame::NONE)
-                                .font(FontId::proportional(13.0))
-                                .text_color(text_bright())
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(1)
-                                .hint_text(
-                                    RichText::new("Ask Assistant").color(text_faint()).size(13.0),
-                                ),
-                        );
+                        let mut input_clip = ui.clip_rect();
+                        let input_resp = egui::ScrollArea::vertical()
+                            .id_salt("assistant_composer_input_scroll")
+                            .max_height(input_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                input_clip = ui.clip_rect();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.assistant.input)
+                                        .id(composer_id)
+                                        .frame(Frame::NONE)
+                                        .font(FontId::proportional(13.0))
+                                        .text_color(text_bright())
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(1)
+                                        .hint_text(
+                                            RichText::new("Ask Assistant").color(text_faint()).size(13.0),
+                                        ),
+                                )
+                            })
+                            .inner;
                         assistant_text_edit_long_press_menu(
                             ui,
                             &input_resp,
@@ -1652,9 +1723,13 @@ impl Editor {
                             false,
                         );
                         let focused = input_resp.has_focus();
+                        let visible_input_rect = input_resp.rect.intersect(input_clip);
                         ui.ctx().data_mut(|d| {
-                            if focused {
-                                d.insert_temp(egui::Id::new(ASSISTANT_INPUT_RECT_KEY), input_resp.rect);
+                            if focused && visible_input_rect.is_positive() {
+                                d.insert_temp(
+                                    egui::Id::new(ASSISTANT_INPUT_RECT_KEY),
+                                    visible_input_rect,
+                                );
                             } else {
                                 d.remove::<Rect>(egui::Id::new(ASSISTANT_INPUT_RECT_KEY));
                             }
@@ -1668,7 +1743,7 @@ impl Editor {
                             });
                         }
                         if focused {
-                            ensure_assistant_ime_output(ui.ctx(), input_resp.rect, ui.clip_rect());
+                            ensure_assistant_ime_output(ui.ctx(), input_resp.rect, input_clip);
                         }
                         ui.data_mut(|d| d.insert_temp(focus_id, focused));
 
@@ -4245,6 +4320,7 @@ mod tests {
                 text: "inspect".into(),
                 thinking: String::new(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![],
                 model_name: None,
                 context_note: None,
@@ -4256,6 +4332,7 @@ mod tests {
                 text: "I'll inspect the place.".into(),
                 thinking: String::new(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![mk_tool("t1"), mk_tool("t2")],
                 model_name: None,
                 context_note: None,
@@ -4267,6 +4344,7 @@ mod tests {
                 text: String::new(),
                 thinking: "checking workspace".into(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![mk_tool("t3")],
                 model_name: None,
                 context_note: None,
@@ -4278,6 +4356,7 @@ mod tests {
                 text: "Done!".into(),
                 thinking: "summarizing".into(),
                 thinking_signature: None,
+                thinking_blocks: Vec::new(),
                 tool_calls: vec![],
                 model_name: None,
                 context_note: None,
@@ -4338,6 +4417,73 @@ mod tests {
         assert!(roblox_footer_caption(&ConnState::Disconnected).is_some());
         assert!(roblox_footer_caption(&ConnState::Error("net".into())).is_some());
     }
+
+    #[test]
+    fn composer_input_height_grows_for_wrapped_text_and_caps_at_max() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = FontId::proportional(13.0);
+            let row_h = ui.fonts_mut(|f| f.row_height(&font))
+                + ui.spacing().extra_text_line_spacing;
+            let max_h = row_h * 5.0;
+
+            let empty_h = estimate_composer_input_height(ui, "", font.clone(), 200.0, row_h, max_h);
+            assert!((empty_h - row_h).abs() < 0.5);
+
+            // Long single line with no `\n` must still grow beyond 1 row when wrapped.
+            let wrapped = "word ".repeat(30);
+            let wrapped_h =
+                estimate_composer_input_height(ui, &wrapped, font.clone(), 160.0, row_h, max_h);
+            assert!(wrapped_h > row_h * 1.5, "wrapped_h={wrapped_h} row_h={row_h}");
+            assert!(wrapped_h <= max_h + 0.01);
+
+            // Huge multiline input must clamp cleanly to max_h so the Stop/Send row never clips.
+            let huge = "\n".repeat(40);
+            let huge_h =
+                estimate_composer_input_height(ui, &huge, font, 200.0, row_h, max_h);
+            assert!((huge_h - max_h).abs() < 0.01);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn assistant_is_busy_while_pending_turn_after_tools() {
+        let mut a = super::super::Assistant::default();
+        assert!(!a.is_busy());
+        a.pending_turn_after_tools = Some(("thr1".into(), 0));
+        assert!(a.is_busy());
+        a.cancel_active();
+        assert!(!a.is_busy());
+    }
+}
+
+fn estimate_composer_input_height(
+    ui: &egui::Ui,
+    text: &str,
+    font_id: FontId,
+    wrap_width: f32,
+    row_h: f32,
+    max_h: f32,
+) -> f32 {
+    let max_h = max_h.max(row_h);
+    if text.is_empty() {
+        return row_h;
+    }
+    if text.len() > 8192 {
+        return max_h;
+    }
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        font_id,
+        Color32::WHITE,
+        wrap_width.max(40.0),
+    );
+    job.keep_trailing_whitespace = true;
+    for section in &mut job.sections {
+        section.format.line_height = Some(row_h);
+    }
+    let h = ui.fonts_mut(|f| f.layout_job(job)).size().y;
+    h.clamp(row_h, max_h)
 }
 
 fn roblox_footer_caption(state: &ConnState) -> Option<String> {

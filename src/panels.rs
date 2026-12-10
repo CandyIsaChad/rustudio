@@ -712,6 +712,11 @@ impl Panels {
     }
 
     pub fn restore_window(&mut self, main: &DockState<Tab>, tab: Tab) -> bool {
+        // Single-viewport platforms (Web / iOS / Android) use native in-dock
+        // floating surfaces instead of secondary OS windows.
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            return false;
+        }
         let saved = self.homes.values().find_map(|h| {
             let Home::Window(json) = h else { return None };
             let w = serde_json::from_str::<crate::layout_store::SavedPopped>(json).ok()?;

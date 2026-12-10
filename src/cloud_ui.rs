@@ -296,6 +296,11 @@ struct LiveView {
     saved_terrain: Option<std::sync::mpsc::Receiver<SavedPlaceTerrain>>,
     terrain_lods: HashMap<[i32; 3], u8>,
     terrain_shared: Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
+    /// Last server-synced snapshot of `Terrain.SmoothGrid` voxels so local
+    /// terrain edits send only the dirty 16×16×16 `0x8d` chunks.
+    terrain_synced: Option<rustudio_core::terrain::Voxels>,
+    /// Last mid-stroke 20 Hz (`50 ms`) terrain brush flush timestamp.
+    last_terrain_flush: Option<std::time::Instant>,
 }
 
 pub struct CloudUi {
@@ -388,11 +393,31 @@ pub struct CloudUi {
 }
 
 const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
-/// On iOS/Android, backgrounding longer than this puts the QUIC connection
-/// past both the iOS ~25–30 s background keepalive window and the 30 s QUIC
-/// idle timeout; proactively reconnect on resume only past this threshold so
-/// short tab-outs keep their healthy live socket untouched.
+/// Fallback suspend duration when the transport hasn't recorded a server RX
+/// timestamp yet (e.g. still connecting). Past ~55 s exceeds both the iOS
+/// ~25–30 s background keepalive window and the 30 s QUIC idle timeout.
 const RESUME_RECONNECT_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(55);
+/// If no packet/frame arrived from the Team Create server for at least this
+/// long (measured via wall clock so deep mobile CPU sleep counts), the 30 s
+/// QUIC idle timeout has likely expired or is about to — proactively reconnect
+/// on resume. If Android's `KeepAliveService` kept 1-second server pings flowing
+/// while backgrounded, `time_since_last_rx()` stays ~1 s and the healthy live
+/// session is kept untouched.
+const RESUME_RX_STALE_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(25);
+
+fn should_proactive_reconnect_on_resume(
+    suspended_for: Option<std::time::Duration>,
+    rx_idle: Option<std::time::Duration>,
+    transport_closed: bool,
+) -> bool {
+    if transport_closed {
+        return true;
+    }
+    match rx_idle {
+        Some(idle) => idle >= RESUME_RX_STALE_THRESHOLD,
+        None => suspended_for.is_some_and(|d| d >= RESUME_RECONNECT_THRESHOLD),
+    }
+}
 
 pub(super) struct LiveReconnect {
     pub(super) universe: u64,
@@ -426,7 +451,8 @@ fn disconnect_code(error: &str) -> Option<u64> {
 /// Fatal protocol / session-displacement disconnect codes where automatic
 /// reconnect would loop or kick another active Studio session.
 fn disconnect_allows_auto_reconnect(error: &str) -> bool {
-    !matches!(disconnect_code(error), Some(0x101 | 0x102 | 0x103 | 0x104 | 0x114))
+    !error.contains("could not be decoded")
+        && !matches!(disconnect_code(error), Some(0x101 | 0x102 | 0x103 | 0x104 | 0x114))
 }
 
 // The MCP server's view of the live session (src/mcp).
@@ -442,8 +468,28 @@ fn live_source_text(value:&rustudio_net::replicator::PropValue)->Option<String> 
     match value {P::String(text)=>Some(text.clone()),P::SharedString(bytes)|P::CachedSharedString{bytes,..}=>String::from_utf8(bytes.clone()).ok(),_=>None}
 }
 
-/// How long after an edit is sent a disconnect still leaves it in doubt.
+/// How long after an edit is sent a disconnect still leaves it in doubt when
+/// the server is actively responding to pings.
 const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Effective unconfirmed window for `live.sent`: while the server has gone
+/// silent (e.g. during a 30 s QUIC idle stall before disconnect fires), keep
+/// every edit sent since the last server packet in doubt so auto-reconnect
+/// never silently overwrites unsynced work and the disconnect report lists it.
+pub(super) fn effective_unconfirmed_window(rx_idle: Option<std::time::Duration>) -> std::time::Duration {
+    match rx_idle {
+        Some(idle) if idle > std::time::Duration::from_secs(5) => {
+            UNCONFIRMED_WINDOW.max(idle.saturating_add(std::time::Duration::from_secs(2)))
+        }
+        _ => UNCONFIRMED_WINDOW,
+    }
+}
+
+impl LiveView {
+    pub(super) fn unconfirmed_window(&self) -> std::time::Duration {
+        effective_unconfirmed_window(self.session.time_since_last_rx())
+    }
+}
 
 fn tc_warning_marker_path() -> std::path::PathBuf {
     dirs::config_dir()
@@ -494,7 +540,61 @@ fn disconnect_codes_name_the_server_reason() {
     assert_eq!(disconnect_reason("The Team Create connection ended"), "The Team Create connection ended");
     assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628036")); // 0x104
     assert!(!disconnect_allows_auto_reconnect("stream reset by peer: error 1099511628052")); // 0x114 joined elsewhere
+    assert!(!disconnect_allows_auto_reconnect("Some live place data could not be decoded; the session was stopped"));
     assert!(disconnect_allows_auto_reconnect("The replication stream ended: connection lost"));
+}
+
+#[cfg(test)]
+#[test]
+fn resume_reconnect_keeps_healthy_background_session_and_restarts_stale_one() {
+    use std::time::Duration;
+    // Healthy Android KeepAliveService session: backgrounded 2 minutes, last server ping 1s ago -> keep!
+    assert!(!should_proactive_reconnect_on_resume(
+        Some(Duration::from_secs(120)),
+        Some(Duration::from_secs(1)),
+        false,
+    ));
+    // Transport already closed -> reconnect even after a brief tab-out.
+    assert!(should_proactive_reconnect_on_resume(
+        Some(Duration::from_secs(3)),
+        Some(Duration::from_secs(1)),
+        true,
+    ));
+    // Process was frozen / background UDP dropped for >= 25s -> reconnect even if <55s.
+    assert!(should_proactive_reconnect_on_resume(
+        Some(Duration::from_secs(35)),
+        Some(Duration::from_secs(30)),
+        false,
+    ));
+    // Fallback when no RX timestamp is known yet.
+    assert!(!should_proactive_reconnect_on_resume(
+        Some(Duration::from_secs(10)),
+        None,
+        false,
+    ));
+    assert!(should_proactive_reconnect_on_resume(
+        Some(Duration::from_secs(60)),
+        None,
+        false,
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn unconfirmed_window_expands_during_server_rx_stall() {
+    use std::time::Duration;
+    // Healthy connection (server responding every ~1s): normal 10s window.
+    assert_eq!(
+        effective_unconfirmed_window(Some(Duration::from_secs(1))),
+        UNCONFIRMED_WINDOW
+    );
+    assert_eq!(effective_unconfirmed_window(None), UNCONFIRMED_WINDOW);
+    // Stalled/half-dead socket (no packets for 28s): keeps all edits from the
+    // entire stall window in doubt so auto-reconnect never overwrites them.
+    assert_eq!(
+        effective_unconfirmed_window(Some(Duration::from_secs(28))),
+        Duration::from_secs(30)
+    );
 }
 
 impl CloudUi {
@@ -1153,7 +1253,7 @@ impl Editor {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, document_id: None, requested_document_id: requested_doc_id,
                     owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, script_configuration_sent: false, next_script_request: 1, script_commits: HashMap::new(), live_ot_sessions: HashMap::new(), ot_by_session_id: HashMap::new(), next_ot_session_id: 1, remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
-                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None,
+                    last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: Default::default(), unsynced: Vec::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
                 });
                 if !auto_reconnect {
                     self.info(format!("Joining live Team Create place {place}…"));
@@ -1180,12 +1280,13 @@ impl Editor {
         };
         let matches_doc = doc_id == self.game.doc.id
             || self.game.play_saved_doc().is_some_and(|d| d.id == doc_id);
+        let window = live.unconfirmed_window();
         matches_doc
             && !live.drafts.has_unsubmitted()
             && live.script_commits.is_empty()
             && !live.sync_failed
             && live.unsynced.is_empty()
-            && live.sent.iter().all(|(at, _)| at.elapsed() > UNCONFIRMED_WINDOW)
+            && live.sent.iter().all(|(at, _)| at.elapsed() > window)
     }
 
     fn handle_auto_reconnect_failure(&mut self, reason: &str) {
@@ -1213,10 +1314,11 @@ impl Editor {
     }
 
     /// Called when iOS/Android brings the app back to the foreground after being
-    /// suspended. If the app was backgrounded long enough for the QUIC idle
-    /// timeout (~30 s) to drop the Team Create stream, proactively reconnect
-    /// right away (when no local edits are unpushed) instead of letting edits
-    /// go into a half-dead socket for 10–30 s before disconnect fires.
+    /// suspended. Checks actual Team Create transport liveness: if Android's
+    /// `KeepAliveService` kept server pings flowing in the background, the live
+    /// socket is left untouched; if the transport closed or went silent past
+    /// `RESUME_RX_STALE_THRESHOLD`, proactively reconnect right away (when no
+    /// local edits are unpushed) instead of letting edits hit a half-dead socket.
     pub(crate) fn on_app_resumed(&mut self, suspended_for: Option<std::time::Duration>) {
         if let Some(rec) = self.cloud.live_reconnect.as_mut() {
             if !rec.in_flight {
@@ -1226,15 +1328,18 @@ impl Editor {
                 }
             }
         }
-        let Some(elapsed) = suspended_for.filter(|&d| d >= RESUME_RECONNECT_THRESHOLD) else {
+        let stale_info = self.cloud.live.as_ref().and_then(|live| {
+            let rx_idle = live.session.time_since_last_rx();
+            let closed = live.session.is_transport_closed();
+            if !should_proactive_reconnect_on_resume(suspended_for, rx_idle, closed) {
+                return None;
+            }
+            self.can_auto_reconnect_live(live, "app resumed after background suspend")
+                .then_some((rx_idle, closed))
+        });
+        let Some((rx_idle, closed)) = stale_info else {
             return;
         };
-        let should_proactive = self.cloud.live.as_ref().is_some_and(|live| {
-            self.can_auto_reconnect_live(live, "app resumed after background suspend")
-        });
-        if !should_proactive {
-            return;
-        }
         let Some(live) = self.cloud.live.take() else {
             return;
         };
@@ -1248,7 +1353,16 @@ impl Editor {
             .filter(|d| d.id == doc_id)
             .unwrap_or(&self.game.doc)
             .place_revision;
-        let reason = format!("app resumed after {}s in background", elapsed.as_secs());
+        let reason = if closed {
+            "connection closed while app was in background".to_string()
+        } else if let Some(idle) = rx_idle {
+            format!("no server traffic for {}s while in background", idle.as_secs())
+        } else {
+            format!(
+                "app resumed after {}s in background",
+                suspended_for.unwrap_or_default().as_secs()
+            )
+        };
         log::info!(
             "Team Create: {reason}; proactively reconnecting live session (place={})",
             live.place
@@ -2563,6 +2677,102 @@ impl Editor {
         }
     }
 
+    /// Streams in-progress terrain brush chunks at 20 Hz (50 ms) matching
+    /// Roblox Studio's `ReplicationSend` `0x8d mode 2` cadence, without
+    /// re-encoding `SmoothGrid` or splitting the single undo step on release.
+    fn flush_live_terrain_brush(&mut self, live: &mut LiveView) {
+        let Some((lo, hi)) = self.terrain_ed.live_dirty_box else {
+            return;
+        };
+        if live
+            .last_terrain_flush
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(50))
+        {
+            return;
+        }
+        let Some(terrain_ref) = self.terrain_ref() else {
+            return;
+        };
+        let Some(id) = live.model.server_id(terrain_ref) else {
+            return;
+        };
+        let Some((after, _, _)) = self.game.terrain_brushed.as_ref() else {
+            return;
+        };
+        self.terrain_ed.live_dirty_box = None;
+        live.last_terrain_flush = Some(std::time::Instant::now());
+        let before = live.terrain_synced.get_or_insert_with(|| {
+            live.terrain_shared
+                .as_ref()
+                .map(|s| s.snapshot().0)
+                .unwrap_or_else(|| match self.game.doc.prop(terrain_ref, "SmoothGrid") {
+                    Some(rbx_types::Variant::BinaryString(b)) => {
+                        rustudio_core::terrain::Voxels::decode(b.as_ref())
+                            .unwrap_or_else(|_| rustudio_core::terrain::Voxels::empty())
+                    }
+                    _ => rustudio_core::terrain::Voxels::empty(),
+                })
+        });
+        let chunks = crate::live_sync::diff_terrain_chunks_in_box(before, after, lo, hi);
+        if chunks.is_empty() {
+            return;
+        }
+        for chunk in &chunks {
+            live.terrain_lods.insert(chunk.origin, chunk.lod);
+        }
+        let k_lo = lo.map(|c| c >> 5);
+        let k_hi = hi.map(|c| c >> 5);
+        for kz in k_lo[2]..=k_hi[2] {
+            for ky in k_lo[1]..=k_hi[1] {
+                for kx in k_lo[0]..=k_hi[0] {
+                    before.copy_chunk_from(after, [kx, ky, kz]);
+                }
+            }
+        }
+        for batch in chunks.chunks(64) {
+            if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                live.sync_failed = true;
+                self.error(format!("Team Create: {e}"));
+                break;
+            }
+        }
+    }
+
+    /// Flushes any pending Team Create journal marks immediately (for example,
+    /// between back-to-back MCP calls or while backgrounded on mobile).
+    pub(crate) fn mcp_flush_live_edits(&mut self) {
+        let Some(mut live) = self.cloud.live.take() else { return };
+        if live.document_id == Some(self.game.doc.id) {
+            self.flush_live_marks(&mut live);
+        }
+        self.cloud.live = Some(live);
+    }
+
+    fn flush_live_marks(&mut self, live: &mut LiveView) {
+        self.flush_live_terrain_brush(live);
+        match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
+            rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
+                self.send_live_edits(live, &marks);
+            }
+            rustudio_core::doc::Marks::Some(_) => {
+                let window = live.unconfirmed_window();
+                while live.sent.front().is_some_and(|(at, _)| at.elapsed() > window) {
+                    live.sent.pop_front();
+                }
+            }
+            // The journal overflowed: which edits were made is unknown.
+            rustudio_core::doc::Marks::All => {
+                live.sync_failed = true;
+                live.unsynced.push(UnsyncedEdit {
+                    reference: None,
+                    path: None,
+                    message: "a burst of edits too large for the change journal".into(),
+                });
+                self.error("Team Create: too many edits at once to synchronize; keep a local copy and reopen the live place");
+            }
+        }
+    }
+
     /// Sends one frame's journal marks, planned by [`crate::live_sync`].
     fn send_live_edits(&mut self, live: &mut LiveView, marks: &[rustudio_core::doc::Mark]) {
         use crate::live_sync::LiveOp;
@@ -2642,6 +2852,10 @@ impl Editor {
                         continue;
                     }
                     // Live Scripting mode (Roblox Studio default): sync edits straight to the server!
+                    let path = reference
+                        .map(|r| crate::live_sync::path(&self.game.doc, r))
+                        .or_else(|| live.labels.get(&id).cloned())
+                        .unwrap_or_else(|| format!("server #{id}"));
                     let mut synced_via_ot = false;
                     if let (Some(r), Some(service)) = (reference, live.script_service) {
                         if let Some(client) = live.live_ot_sessions.get_mut(&r) {
@@ -2660,6 +2874,7 @@ impl Editor {
                                         self.warn(format!("Live Scripting: failed to send edit: {error}"));
                                     } else {
                                         live.drafts.receive(id, text.clone());
+                                        live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
                                         synced_via_ot = true;
                                     }
                                 } else {
@@ -2697,6 +2912,7 @@ impl Editor {
                                             (id, std::time::Instant::now(), text.clone(), true),
                                         );
                                         live.drafts.receive(id, text);
+                                        live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
                                     }
                                     Err(error) => {
                                         self.warn(format!("Live Scripting: atomic update failed: {error}"));
@@ -2713,6 +2929,7 @@ impl Editor {
                                 self.warn(format!("Live Scripting: source property update failed: {error}"));
                             } else {
                                 live.drafts.receive(id, text);
+                                live.sent.push_back((std::time::Instant::now(), format!("edited {path}")));
                             }
                         }
                     }
@@ -2729,6 +2946,48 @@ impl Editor {
                     let res = live.session.send_delete(id);
                     (reference, path, label, res)
                 }
+                LiveOp::Terrain { reference, id } => {
+                    let path = crate::live_sync::path(&self.game.doc, reference);
+                    let after = match self.game.doc.prop(reference, "SmoothGrid") {
+                        Some(rbx_types::Variant::BinaryString(bytes)) => {
+                            rustudio_core::terrain::Voxels::decode(bytes.as_ref())
+                        }
+                        None => Ok(rustudio_core::terrain::Voxels::empty()),
+                        _ => Err("SmoothGrid is not a BinaryString".into()),
+                    };
+                    let after = match after {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let msg = format!("edited {path} terrain: {e}");
+                            live.sync_failed = true;
+                            self.warn(format!("Team Create: not synchronized: {msg}"));
+                            live.unsynced.push(UnsyncedEdit { reference: Some(reference), path: Some(path), message: msg });
+                            continue;
+                        }
+                    };
+                    let before = live
+                        .terrain_synced
+                        .clone()
+                        .or_else(|| live.terrain_shared.as_ref().map(|s| s.snapshot().0))
+                        .unwrap_or_else(rustudio_core::terrain::Voxels::empty);
+                    let chunks = diff_terrain_chunks(&before, &after);
+                    if chunks.is_empty() {
+                        live.terrain_synced = Some(after);
+                        continue;
+                    }
+                    for chunk in &chunks {
+                        live.terrain_lods.insert(chunk.origin, chunk.lod);
+                    }
+                    live.terrain_synced = Some(after);
+                    let mut send_res = Ok(());
+                    for batch in chunks.chunks(64) {
+                        if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                            send_res = Err(e);
+                            break;
+                        }
+                    }
+                    (reference, path.clone(), format!("edited {path} terrain"), send_res)
+                }
             };
             match result {
                 Ok(()) => live.sent.push_back((std::time::Instant::now(), label)),
@@ -2740,7 +2999,8 @@ impl Editor {
             }
         }
         // Kept for the disconnect report only.
-        while live.sent.front().is_some_and(|(at, _)| at.elapsed() > UNCONFIRMED_WINDOW) { live.sent.pop_front(); }
+        let window = live.unconfirmed_window();
+        while live.sent.front().is_some_and(|(at, _)| at.elapsed() > window) { live.sent.pop_front(); }
     }
 
     /// Instances the server sent under one referent: rustudio can't name
@@ -2758,7 +3018,8 @@ impl Editor {
     /// before it that the server may not have applied (it doesn't confirm
     /// edits; a reset drops whatever it had not processed).
     fn report_live_loss(&mut self, live: &LiveView) {
-        let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| l).collect();
+        let window = live.unconfirmed_window();
+        let recent: Vec<&String> = live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| l).collect();
         if live.unsynced.is_empty() && recent.is_empty() { return; }
         let list = |items: &[&String]| {
             let mut text = items.iter().take(12).map(|l| format!("\n  • {l}")).collect::<String>();
@@ -2771,7 +3032,7 @@ impl Editor {
             message += &format!("\n{} local edit(s) never reached the server:{}", items.len(), list(&items));
         }
         if !recent.is_empty() {
-            message += &format!("\n{} edit(s) sent in the last {} s before the disconnect may not have been applied:{}", recent.len(), UNCONFIRMED_WINDOW.as_secs(), list(&recent));
+            message += &format!("\n{} edit(s) sent in the last {} s before the disconnect may not have been applied:{}", recent.len(), window.as_secs(), list(&recent));
         }
         message += "\nKeep a local copy (File > Save As), then reopen the live place and compare.";
         for label in live.unsynced.iter().map(|u| &u.message).chain(recent.iter().copied()) { log::warn!("Team Create edit possibly not on the server (place={}): {label}", live.place); }
@@ -2825,19 +3086,7 @@ impl Editor {
             return;
         }
         if live.document_id.is_some() {
-            match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
-                rustudio_core::doc::Marks::Some(marks) => self.send_live_edits(&mut live, &marks),
-                // The journal overflowed: which edits were made is unknown.
-                rustudio_core::doc::Marks::All => {
-                    live.sync_failed = true;
-                    live.unsynced.push(UnsyncedEdit {
-                        reference: None,
-                        path: None,
-                        message: "a burst of edits too large for the change journal".into(),
-                    });
-                    self.error("Team Create: too many edits at once to synchronize; keep a local copy and reopen the live place");
-                }
-            }
+            self.flush_live_marks(&mut live);
         }
         if live.sync_failed {
             self.fail_live_save(&mut live, "Save blocked because some local edits have not synchronized; retain a local copy and reopen the live place");
@@ -2881,6 +3130,9 @@ impl Editor {
                         if let Some(inst) = self.game.doc.dom.get_by_ref_mut(terrain) {
                             if need_voxels {
                                 if let Some(grid) = saved.smooth_grid {
+                                    if let Ok(voxels) = rustudio_core::terrain::Voxels::decode(&grid) {
+                                        live.terrain_synced = Some(voxels);
+                                    }
                                     inst.properties.insert("SmoothGrid".into(), rbx_types::Variant::BinaryString(grid.into()));
                                     live_marks.push(rustudio_core::doc::Mark::Prop(terrain, "SmoothGrid".into()));
                                     loaded_voxels = true;
@@ -3683,8 +3935,41 @@ impl Editor {
                         break;
                     }
                     self.cloud.live_reconnect_manual = false;
-                    if live.document_id.is_none() { if let Some(j) = self.cloud.join.as_mut() { j.fail(e.clone()); } }
-                    self.error(format!("Team Create: {e}")); self.note_live_ended(&live, &e); self.cloud.live_banner_dismissed = false; self.cloud.live_reconnected_at = None; self.cloud.open_error = Some(e); self.report_live_loss(&live); keep = false; break;
+                    if live.document_id.is_none() {
+                        if let Some(j) = self.cloud.join.as_mut() {
+                            j.fail(e.clone());
+                        }
+                    }
+                    self.note_live_ended(&live, &e);
+                    self.cloud.live_banner_dismissed = false;
+                    self.cloud.live_reconnected_at = None;
+                    if self.can_auto_reconnect_live(&live, &e) {
+                        let doc_id = live.document_id.unwrap_or(self.game.doc.id);
+                        let edit_rev = self
+                            .game
+                            .play_saved_doc()
+                            .filter(|d| d.id == doc_id)
+                            .unwrap_or(&self.game.doc)
+                            .place_revision;
+                        self.cloud.live_reconnect = Some(LiveReconnect {
+                            universe: live.universe,
+                            place: live.place,
+                            origin: live.origin.clone().or_else(|| self.game.doc.cloud.clone()),
+                            doc_id,
+                            disconnect_revision: edit_rev,
+                            attempt: 0,
+                            next_at: std::time::Instant::now() + auto_reconnect_backoff(0),
+                            in_flight: false,
+                        });
+                        self.warn(format!("Team Create disconnected ({e}); reconnecting automatically…"));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                    } else {
+                        self.error(format!("Team Create: {e}"));
+                        self.cloud.open_error = Some(e);
+                        self.report_live_loss(&live);
+                    }
+                    keep = false;
+                    break;
                 }
                 LiveEvent::Disconnected(e) => {
                     let reason = disconnect_reason(&e);
@@ -3752,6 +4037,9 @@ impl Editor {
                         }
                         log::debug!("Team Create applied {applied} terrain chunks (place={})", live.place);
                         live.saved_terrain = None;
+                        if let Some(shared) = live.terrain_shared.as_ref() {
+                            live.terrain_synced = Some(shared.snapshot().0);
+                        }
                         if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
                             live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
                             changed = true;
@@ -6205,6 +6493,104 @@ fn collect_live_terrain_boxes(
     applied
 }
 
+/// Diffs two `Voxels` grids into the minimal set of changed 16×16×16 (`size_log2 = 4`,
+/// `lod = 0`) Roblox `TerrainChunk`s for outgoing `0x8d ClusterItem` replication.
+///
+/// Chunks are emitted in sorted origin order (so coordinate deltas stay small)
+/// with SmoothGrid RLE runs in X-fastest, Z, Y order; all-Air chunks emit an
+/// empty `runs` vector (`is_empty = 1`) to clear prior voxels on the server.
+fn diff_terrain_chunks(
+    before: &rustudio_core::terrain::Voxels,
+    after: &rustudio_core::terrain::Voxels,
+) -> Vec<rustudio_net::replicator::TerrainChunk> {
+    use rustudio_net::replicator::{TerrainChunk, TerrainRun};
+    use std::collections::BTreeSet;
+
+    let mut keys: BTreeSet<[i32; 3]> = BTreeSet::new();
+    keys.extend(before.chunk_keys());
+    keys.extend(after.chunk_keys());
+
+    let mut out = Vec::new();
+    for key in keys {
+        if before.chunk_same_raw(after, key) {
+            continue;
+        }
+        let base = key.map(|c| c << 5);
+        for sy in 0..2 {
+            for sz in 0..2 {
+                for sx in 0..2 {
+                    let origin = [base[0] + sx * 16, base[1] + sy * 16, base[2] + sz * 16];
+                    let mut dirty = false;
+                    let mut all_air = true;
+                    let mut cells = [(0u8, 0u8, 0u16); 16 * 16 * 16];
+                    let mut idx = 0usize;
+                    for y in 0..16 {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                let v = [origin[0] + x, origin[1] + y, origin[2] + z];
+                                let a = after.get_raw(v);
+                                let b = before.get_raw(v);
+                                if a != b {
+                                    dirty = true;
+                                }
+                                if a.0 != 0 {
+                                    all_air = false;
+                                }
+                                cells[idx] = a;
+                                idx += 1;
+                            }
+                        }
+                    }
+                    if !dirty {
+                        continue;
+                    }
+                    let runs = if all_air {
+                        Vec::new()
+                    } else {
+                        let mut runs: Vec<TerrainRun> = Vec::new();
+                        let mut i = 0usize;
+                        while i < cells.len() {
+                            let (mat, occ, water) = cells[i];
+                            let (m, o, w) = if mat == 0 { (0, 0, 0) } else { (mat, occ, water) };
+                            if w > 0 {
+                                runs.push(TerrainRun { length: 1, material: m, occupancy: o, water: w });
+                                i += 1;
+                                continue;
+                            }
+                            let mut len = 1usize;
+                            while i + len < cells.len() && len < 256 {
+                                let (nm, no, nw) = cells[i + len];
+                                let next = if nm == 0 { (0, 0, 0) } else { (nm, no, nw) };
+                                if next != (m, o, 0) {
+                                    break;
+                                }
+                                len += 1;
+                            }
+                            runs.push(TerrainRun {
+                                length: len as u16,
+                                material: m,
+                                occupancy: o,
+                                water: 0,
+                            });
+                            i += len;
+                        }
+                        runs
+                    };
+                    out.push(TerrainChunk {
+                        mode: None,
+                        origin,
+                        size_log2: 4,
+                        lod: 0,
+                        runs,
+                        boxes: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Workspace.Terrain when it has no voxels yet (no SmoothGrid, or an empty one).
 fn live_terrain_without_voxels(doc: &Document) -> Option<rbx_types::Ref> {
     let ws = doc.workspace()?;
@@ -6585,5 +6971,52 @@ mod saved_terrain_tests {
             super::format_cloud_save_failed(VT::Saved, "Lobby"),
             "Lobby save failed."
         );
+    }
+
+    #[test]
+    fn diff_terrain_chunks_round_trips_through_wire_and_apply() {
+        use rustudio_core::terrain::Voxels;
+        use rustudio_net::replicator::{Decoder, RepOp};
+
+        let mut before = Voxels::empty();
+        before.set([5, 2, 7], 2, 1.0); // Grass in (0,0,0) chunk
+        let mut after = before.clone();
+        after.set([20, 3, -5], 8, 0.5); // Rock in (16,0,-16) chunk
+        after.set([5, 2, 7], 0, 0.0); // Clear Grass in (0,0,0) chunk
+
+        let chunks = super::diff_terrain_chunks(&before, &after);
+        assert_eq!(chunks.len(), 2, "only the 2 modified 16^3 chunks should be emitted");
+        let frame = rustudio_net::writer::terrain(0x2f86, true, &chunks).unwrap();
+
+        let mut dec = Decoder::new();
+        dec.terrain_streaming = true;
+        let ops = dec.decode_frame(frame[0], &frame[1..]);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        let [RepOp::Terrain { chunks: decoded, .. }] = ops.as_slice() else {
+            panic!("expected RepOp::Terrain");
+        };
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let ws = dom.insert(dom.root_ref(), InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let t = dom.insert(
+            ws,
+            InstanceBuilder::new("Terrain")
+                .with_name("Terrain")
+                .with_property("SmoothGrid", rbx_types::Variant::BinaryString(before.encode().into())),
+        );
+        let mut lods = std::collections::HashMap::new();
+        let mut shared = None;
+        let applied = super::write_live_terrain(
+            dom.get_by_ref_mut(t).unwrap(),
+            &mut lods,
+            &mut shared,
+            decoded.clone(),
+        );
+        assert_eq!(applied, 2);
+        let grid = shared.expect("shared terrain").snapshot().0;
+        assert_eq!(grid.get(5, 2, 7), (0, 0.0), "cleared cell must become Air");
+        let (mat, occ) = grid.get(20, 3, -5);
+        assert_eq!(mat, 8, "new Rock cell must replicate");
+        assert!((occ - 0.5).abs() < 0.02, "occupancy should round-trip: {occ}");
     }
 }

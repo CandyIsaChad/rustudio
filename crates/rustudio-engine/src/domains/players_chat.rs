@@ -68,13 +68,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("getPlayerFromCharacter", "Players"),
     ("playerFromCharacter", "Players"),
     ("GetUserThumbnailAsync", "Players"),
-    ("GetCharacterAppearanceAsync", "Players"),
-    ("GetCharacterAppearanceInfoAsync", "Players"),
     ("GetProfileConfigurationFromUserIdAsync", "Players"),
-    ("GetHumanoidDescriptionFromUserIdAsync", "Players"),
-    ("GetHumanoidDescriptionFromOutfitIdAsync", "Players"),
-    ("CreateHumanoidModelFromDescriptionAsync", "Players"),
-    ("CreateHumanoidModelFromUserIdAsync", "Players"),
     // Teams
     ("RebalanceTeams", "Teams"),
     // PlayerViewService
@@ -109,6 +103,7 @@ pub const METHODS: &[(&str, &str)] = &[
     // Player / Players CoreScript members
     ("GetFriendStatus", "Player"),
     ("HasBlockedPlayer", "Player"),
+    ("HasSpawnEffectPlayed", "Player"),
     ("GetBlockListInitialized", "Player"),
     ("SetBlockListInitialized", "Player"),
     ("AddToBlockList", "Player"),
@@ -188,6 +183,16 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("GetUserIdFromNameAsync", "Players"),
     ("GetNameFromUserIdAsync", "Players"),
     ("GetFriendsAsync", "Players"),
+    ("GetCharacterAppearanceAsync", "Players"),
+    ("GetCharacterAppearanceInfoAsync", "Players"),
+    ("GetHumanoidDescriptionFromUserId", "Players"),
+    ("GetHumanoidDescriptionFromUserIdAsync", "Players"),
+    ("GetHumanoidDescriptionFromOutfitId", "Players"),
+    ("GetHumanoidDescriptionFromOutfitIdAsync", "Players"),
+    ("CreateHumanoidModelFromDescription", "Players"),
+    ("CreateHumanoidModelFromDescriptionAsync", "Players"),
+    ("CreateHumanoidModelFromUserId", "Players"),
+    ("CreateHumanoidModelFromUserIdAsync", "Players"),
     ("BanAsync", "Players"),
     ("UnbanAsync", "Players"),
     ("GetBanHistoryAsync", "Players"),
@@ -559,6 +564,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
         "HasAllocatedUniverseChatContext" | "IsProtectedChatEnabled" | "setModerationModeEnabled" => {
             one(Value::Boolean(false))
         }
+        "HasSpawnEffectPlayed" => {
+            let played = world(lua)
+                .ok()
+                .and_then(|w| w.d().prop(this, "InternalSpawnEffectPlayed"))
+                .is_some_and(|v| matches!(v, Variant::Bool(true)));
+            one(Value::Boolean(played))
+        }
         "CanUsersWhisperAsync" | "OnUserChatSettingUpdateAsync" => one(Value::Boolean(true)),
         "GetChatableUserCountAsync" => {
             let n = {
@@ -641,12 +653,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             let fetched_info: Option<rustudio_account::avatar::AvatarInfo> = if uid >= 1 {
                 let u = uid as u64;
                 crate::runtime::outside_budget(lua, || {
-                    let json = crate::runtime::domains::avatar::web::session()
-                        .and_then(|s| rustudio_account::characters::user_avatar(&s, u).ok());
-                    match json {
-                        Some(v) => Some(crate::avatar::info_from_json(u, &v)),
-                        None => rustudio_account::avatar::fetch_avatar(u).ok(),
-                    }
+                    crate::runtime::domains::avatar::web::fetch_user_avatar_cached(u)
                 })
             } else {
                 None
@@ -826,21 +833,7 @@ fn character_appearance_model(lua: &Lua, uid: u64) -> mlua::Result<Ref> {
     #[cfg(not(target_arch = "wasm32"))]
     if uid >= 1 {
         let info_opt = crate::runtime::outside_budget(lua, || -> Option<rustudio_account::avatar::AvatarInfo> {
-            let json = if let Some(s) = crate::runtime::domains::avatar::web::session() {
-                rustudio_account::characters::user_avatar(&s, uid).ok()
-            } else {
-                None
-            }
-            .or_else(|| {
-                let url = format!("https://avatar.roblox.com/v2/avatar/users/{uid}/avatar");
-                let mut resp = rustudio_account::api::agent().get(&url).call().ok()?;
-                if resp.status().as_u16() != 200 {
-                    return None;
-                }
-                let text = resp.body_mut().read_to_string().ok()?;
-                serde_json::from_str::<serde_json::Value>(&text).ok()
-            })?;
-            Some(crate::avatar::info_from_json(uid, &json))
+            crate::runtime::domains::avatar::web::fetch_user_avatar_cached(uid)
         });
         if let Some(info) = info_opt {
             r15 = info.r15;
@@ -868,7 +861,7 @@ fn character_appearance_model(lua: &Lua, uid: u64) -> mlua::Result<Ref> {
             fetched_assets = crate::runtime::outside_budget(lua, || {
                 let mut out = Vec::new();
                 for (kind, id) in wanted {
-                    if let Ok(bytes) = rustudio_core::assets::remote_cached(id) {
+                    if let Some(bytes) = crate::runtime::domains::avatar::web::fetch_asset_format_cached(id, None) {
                         out.push((kind, (*bytes).clone()));
                     }
                 }
@@ -1792,6 +1785,156 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|_, ()| {
             crate::gui::share().toggle_emotes_req = true;
             Ok(())
+        })?,
+    )?;
+    r.set(
+        "emote_notice",
+        lua.create_function(|_, msg: String| {
+            crate::gui::share().emote_notice = Some(msg);
+            Ok(())
+        })?,
+    )?;
+    // Non-blocking background prefetch helpers for Players avatar/character APIs
+    // so InspectAndBuy / scripts never freeze the gameplay worker on HTTP or disk I/O.
+    r.set(
+        "prefetch_user",
+        lua.create_function(|lua, (uid, skip_own): (Value, bool)| {
+            let Some(u) = num(&uid).filter(|n| *n >= 1.0).map(|n| n as u64) else {
+                return Ok(0.0f64);
+            };
+            if skip_own && world(lua)?.avatar.as_ref().is_some_and(|l| l.user_id == u) {
+                return Ok(0.0f64);
+            }
+            Ok(crate::runtime::domains::avatar::web::start_prefetch_user_avatar(u) as f64)
+        })?,
+    )?;
+    r.set(
+        "prefetch_outfit",
+        lua.create_function(|_, oid: Value| {
+            let Some(o) = num(&oid).filter(|n| *n >= 1.0).map(|n| n as u64) else {
+                return Ok(0.0f64);
+            };
+            Ok(crate::runtime::domains::avatar::web::start_prefetch_outfit_avatar(o) as f64)
+        })?,
+    )?;
+    r.set(
+        "prefetch_desc_assets",
+        lua.create_function(|lua, (desc_v, rig_v): (Value, Value)| {
+            let Some(desc) = opt_inst(&desc_v) else {
+                return Ok(0.0f64);
+            };
+            let r15 = match rig_v {
+                v @ Value::UserData(_) => opt_ud::<LEnumItem>(&v).is_none_or(|e| e.name != "R6"),
+                _ => true,
+            };
+            let mut reqs: Vec<(u64, Option<String>)> = Vec::new();
+            {
+                use crate::runtime::domains::avatar::desc::{body_part_id, BODY_PARTS};
+                let w = world(lua)?;
+                let d = w.d();
+                for part in BODY_PARTS {
+                    let id = body_part_id(&d.dom, desc, part);
+                    if id > 0 {
+                        if part == "Head" && r15 {
+                            reqs.push((id as u64, Some("avatar_meshpart_head".to_string())));
+                        }
+                        reqs.push((id as u64, None));
+                    }
+                }
+            }
+            if let Ok(accs) = crate::runtime::domains::avatar::desc::accessories(lua, desc) {
+                for a in accs {
+                    if a.asset_id > 0 {
+                        if r15 {
+                            reqs.push((a.asset_id as u64, Some("avatar_meshpart_accessory".to_string())));
+                        }
+                        reqs.push((a.asset_id as u64, None));
+                    }
+                }
+            }
+            Ok(crate::runtime::domains::avatar::web::start_prefetch_assets(reqs) as f64)
+        })?,
+    )?;
+    r.set(
+        "prefetch_user_assets",
+        lua.create_function(|lua, (uid_v, appearance_only): (Value, bool)| {
+            let Some(u) = num(&uid_v).filter(|n| *n >= 1.0).map(|n| n as u64) else {
+                return Ok(0.0f64);
+            };
+            let mut reqs: Vec<(u64, Option<String>)> = Vec::new();
+            let own = (!appearance_only)
+                .then(|| world(lua).ok()?.avatar.clone().filter(|l| l.user_id == u))
+                .flatten();
+            if let Some(look) = own {
+                let r15 = look.r15;
+                if let Some(hid) = look.head_id.filter(|&id| id > 0) {
+                    if r15 {
+                        reqs.push((hid, Some("avatar_meshpart_head".to_string())));
+                    }
+                    reqs.push((hid, None));
+                }
+                for (_, id) in &look.body_part_ids {
+                    if *id > 0 {
+                        reqs.push((*id, None));
+                    }
+                }
+                for (_, id) in &look.accessory_ids {
+                    if *id > 0 {
+                        if r15 {
+                            reqs.push((*id, Some("avatar_meshpart_accessory".to_string())));
+                        }
+                        reqs.push((*id, None));
+                    }
+                }
+            } else {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(Some(info)) = crate::runtime::domains::avatar::web::cached_user_avatar(u) {
+                    let r15 = info.r15;
+                    for a in &info.assets {
+                        if a.id == 0 {
+                            continue;
+                        }
+                        let kind = crate::avatar::asset_type_name(&a.type_name, a.type_id);
+                        if crate::avatar::is_animation_pack(&kind) {
+                            continue;
+                        }
+                        if !appearance_only && r15 {
+                            if kind == "Head" || kind == "DynamicHead" {
+                                reqs.push((a.id, Some("avatar_meshpart_head".to_string())));
+                            } else if !matches!(kind.as_str(), "Torso" | "LeftArm" | "RightArm" | "LeftLeg" | "RightLeg" | "Shirt" | "Pants" | "ShirtGraphic" | "TShirt" | "Face") {
+                                reqs.push((a.id, Some("avatar_meshpart_accessory".to_string())));
+                            }
+                        }
+                        reqs.push((a.id, None));
+                    }
+                }
+            }
+            Ok(crate::runtime::domains::avatar::web::start_prefetch_assets(reqs) as f64)
+        })?,
+    )?;
+    r.set(
+        "prefetch_poll",
+        lua.create_function(|_, job: f64| {
+            Ok(crate::runtime::domains::avatar::web::poll_prefetch(job as u64))
+        })?,
+    )?;
+    r.set(
+        "call_players",
+        lua.create_function(|lua, (this, name, rest): (Value, String, MultiValue)| {
+            let Some(r) = opt_inst(&this) else {
+                return Err(rt_err("Expected ':' not '.' calling member function"));
+            };
+            let mut argv: Vec<Value> = Vec::with_capacity(1 + rest.len());
+            argv.push(this);
+            argv.extend(rest);
+            let mv = MultiValue::from_vec(argv);
+            if let Some(res) = call(lua, &name, r, &mv) {
+                res
+            } else if let Some(res) = crate::runtime::ext::call(lua, &name, r, &mv) {
+                res
+            } else {
+                Err(rt_err(format!("{name} is not available")))
+            }
         })?,
     )?;
     let r_ui = r.clone();

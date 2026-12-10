@@ -833,7 +833,26 @@ impl Gui {
                     if let Some(parent) = parent {
                         self.invalidate_billboard_archive(parent);
                     }
-                    (self.cache_owner.get(&r).map(|o| (o.0, o.1)), parent.and_then(|p| self.cache_kids.get(&p).map(|g| (*g, p))))
+                    // Direct parent hit, or an enclosing skipped Folder whose
+                    // subtree previously had no GuiObjects (gui_walk.rs `gui_children`).
+                    let mut listed = None;
+                    let mut cur = parent;
+                    let mut first = true;
+                    while let Some(p) = cur.filter(|p| !p.is_none()) {
+                        if let Some(g) = self.cache_kids.get(&p) {
+                            listed = Some((*g, p));
+                            break;
+                        }
+                        if !first && d.class_of(p).as_deref() != Some("Folder") {
+                            break;
+                        }
+                        first = false;
+                        if d.class_of(p).as_deref() != Some("Folder") {
+                            break;
+                        }
+                        cur = d.dom.get_by_ref(p).map(|i| i.parent());
+                    }
+                    (self.cache_owner.get(&r).map(|o| (o.0, o.1)), listed)
                 }
             };
             // The objects whose memos it touches: itself and up, the one that
@@ -2194,6 +2213,7 @@ impl Gui {
                     self.walk_waits.clear();
                     self.walk_cur = Some(g);
                     self.walk_vfs.clear();
+                    self.walk_vf_meta.clear();
                     self.walk_reads.clear();
                     self.walk_kids.clear();
                     // Its old entries make way for what this walk writes.
@@ -2266,7 +2286,7 @@ impl Gui {
                     self.walk_sizes.insert(g, [items.len(), hits.len(), boxes.len()]);
                     if verify {
                         // The same walk without memos must give the same.
-                        let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len());
+                        let saved = (self.no_cache, self.walk_reads.len(), self.walk_kids.len(), self.walk_vfs.len(), self.walk_vf_meta.len());
                         self.memo_off = true;
                         let mut w = Walk {
                             gui: self,
@@ -2295,6 +2315,7 @@ impl Gui {
                         self.walk_reads.truncate(saved.1);
                         self.walk_kids.truncate(saved.2);
                         self.walk_vfs.truncate(saved.3);
+                        self.walk_vf_meta.truncate(saved.4);
                         let tess_of = |tess: &mut GuiTessellator, it: &walk::Item| {
                             let mut m = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut m);
@@ -2868,6 +2889,16 @@ impl Gui {
                 (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
                     && point_in_hit(h, p)
             })
+    }
+
+    /// Whether screen point `p` lands on a GUI object that sinks pointer clicks
+    /// (`Active`, GuiButton, or TextBox).
+    pub fn sinks_pointer_at(&self, p: Pos2) -> bool {
+        let p = self.pointer_map.map_or(p, |m| m * p);
+        self.hits
+            .iter()
+            .rev()
+            .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
     /// A drag from elsewhere (Explorer instances) let go at `p` over this

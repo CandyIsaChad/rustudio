@@ -172,19 +172,26 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
 }
 
 impl Cascade {
-    fn matrix(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+    fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
         let r = self.radius;
         let depth = 2.0 * r + toward_sun;
         let x = self.right * (sx / r);
         let y = self.up * (sy / r);
         let z = self.travel / depth;
-        let c = self.centre;
         Mat4::from_cols(
             Vec4::new(x.x, y.x, z.x, 0.0),
             Vec4::new(x.y, y.y, z.y, 0.0),
             Vec4::new(x.z, y.z, z.z, 0.0),
             Vec4::new(ox - x.dot(c), oy - y.dot(c), (r + toward_sun) / depth - z.dot(c), 1.0),
         )
+    }
+
+    fn matrix(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(toward_sun, sx, sy, ox, oy, self.centre)
+    }
+
+    fn matrix_rel(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(toward_sun, sx, sy, ox, oy, Vec3::ZERO)
     }
 
     /// World to clip space: the box reaches SUN_CASCADE_PANCAKE studs
@@ -194,15 +201,31 @@ impl Cascade {
         self.matrix(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
     }
 
+    /// Cascade-relative (`p - self.centre`) to clip space, avoiding `f32`
+    /// cancellation far from the world origin.
+    pub fn view_proj_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
+    }
+
     /// The same box reaching SUN_CASCADE_CASTER_DEPTH toward the sun: what
     /// can cast into the cascade.
     pub fn caster_view_proj(&self) -> Mat4 {
         self.matrix(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
     }
 
+    /// Cascade-relative caster frustum matrix (`p - self.centre`).
+    pub fn caster_view_proj_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
+    }
+
     /// World to the tile's own (u, v, depth), 0..1 with v down.
     pub fn local(&self) -> Mat4 {
         self.matrix(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
+    }
+
+    /// Cascade-relative (`p - self.centre`) to the tile's own (u, v, depth).
+    pub fn local_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
     }
 
     /// The tile in the atlas: corner and size in UV.
@@ -214,9 +237,11 @@ impl Cascade {
 }
 
 /// What the shaders read (Globals / the beams' constants).
+/// `sun_casc` is cascade-relative (`p - cascade.centre`) so sampling remains
+/// exact far from the world origin.
 pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4]; CASCADES], [[f32; 4]; CASCADES]) {
     (
-        c.map(|c| c.local().to_cols_array_2d()),
+        c.map(|c| c.local_rel().to_cols_array_2d()),
         c.map(|c| c.centre.extend(c.test_radius * c.test_radius).to_array()),
         c.map(|c| c.rect()),
     )
@@ -621,7 +646,7 @@ impl SunShadows {
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
             let mut raw = PassRaw {
-                vp: c.view_proj().to_cols_array_2d(),
+                vp: c.view_proj_rel().to_cols_array_2d(),
                 rect: [tile as f32, 0.0, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
@@ -732,5 +757,20 @@ mod tests {
             let v = EVSM_V_WEIGHTS[k][0] + 2.0 * EVSM_V_WEIGHTS[k][1..].iter().sum::<f32>();
             assert!((h - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "level {}", k + 1);
         }
+    }
+
+    #[test]
+    fn cascade_relative_projection_stays_exact_at_one_million_studs() {
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882).normalize();
+        let cam = Vec3::new(1_000_000.0, 100.0, -1_000_000.0);
+        let c = cascades(cam, Vec3::NEG_Z, [0.9, 0.5], sun, 0.2);
+        let rel_m = c[0].local_rel();
+        let at_centre = rel_m.project_point3(Vec3::ZERO);
+        assert!((at_centre.x - 0.5).abs() < 1e-6 && (at_centre.y - 0.5).abs() < 1e-6, "centre UV drifted: {at_centre:?}");
+        // Offset by 5 studs along cascade right: exact UV shift 5 * 0.5 / radius.
+        let p_rel = c[0].right * 5.0;
+        let uv = rel_m.project_point3(p_rel);
+        let want_u = 0.5 + 5.0 * 0.5 / c[0].radius;
+        assert!((uv.x - want_u).abs() < 1e-6, "UV error at 1M studs: got {}, want {want_u}", uv.x);
     }
 }

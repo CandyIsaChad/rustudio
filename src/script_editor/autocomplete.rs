@@ -9,11 +9,12 @@
 //!   `Primary Text Color`, `Secondary Text Color`, `Selected Text Color`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use egui::text::{CCursor, CCursorRange};
 use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
-use rbx_dom_weak::types::Ref;
-use rbx_dom_weak::WeakDom;
+use rbx_dom_weak::types::{BrickColor, Ref, Variant};
+use rbx_dom_weak::{ustr, WeakDom};
 use rustudio_core::api::{self, Api, Kind as ApiKind};
 use rustudio_engine::theme;
 
@@ -334,6 +335,9 @@ pub struct Item {
     pub detail: String,
     pub deprecated: bool,
     pub sort_boost: i32,
+    /// Optional byte offset overriding `CompletionSpan::replace_start`
+    /// (used for `.` → `:` method conversion and `.` → `["..."]` bracket access).
+    pub replace_start: Option<usize>,
 }
 
 impl Item {
@@ -346,6 +350,7 @@ impl Item {
             detail: detail.into(),
             deprecated: false,
             sort_boost: 0,
+            replace_start: None,
         }
     }
 }
@@ -470,6 +475,7 @@ impl State {
                 detail: ai.detail.clone(),
                 deprecated: false,
                 sort_boost: ai.sort_boost + 10,
+                replace_start: None,
             });
             added = true;
         }
@@ -498,12 +504,45 @@ pub enum AccessOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CompletionCtx {
-    Identifier,
-    Member { op: AccessOp, receiver_end: usize },
+    Identifier {
+        typed_table_alias: Option<String>,
+    },
+    Member {
+        op: AccessOp,
+        receiver_end: usize,
+        op_pos: usize,
+    },
     ServiceString,
     CreatableClassString,
     ClassString,
+    BrickColorString,
+    ChildNameString {
+        receiver_end: usize,
+    },
+    AttributeNameString {
+        receiver_end: usize,
+    },
+    PropertyNameString {
+        receiver_end: usize,
+    },
+    BracketKeyString {
+        receiver_end: usize,
+    },
+    RequirePathString {
+        dir_prefix: String,
+    },
+    StringUnion {
+        inline_options: Vec<String>,
+        alias_name: Option<String>,
+    },
+    HotComment,
+    CallbackArg {
+        receiver_end: usize,
+    },
     TypeAnnotation,
+    ModuleTypeAnnotation {
+        module_ident: String,
+    },
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -533,23 +572,54 @@ fn scan_significant(src: &str) -> Vec<ScanTok<'_>> {
         .collect()
 }
 
-/// Checks if a string literal starting at `quote_pos` is the first argument to
-/// `GetService`, `FindService`, `Instance.new`, `IsA`, `FindFirstChildOfClass`,
-/// `FindFirstChildWhichIsA`, `FindFirstAncestorOfClass`, or `FindFirstAncestorWhichIsA`.
+/// Checks if a string literal starting at `quote_pos` is in a known completion position:
+/// `require("...")`, `obj["..."]`, `GetService`, `FindService`, `Instance.new`, `BrickColor.new`,
+/// `IsA`, `FindFirstChild*`, `WaitForChild`, `GetAttribute`/`SetAttribute`/`GetAttributeChangedSignal`,
+/// `GetPropertyChangedSignal`, or a string-union typed assignment (`local x: Mode = "..."`).
 fn detect_string_call_ctx(src: &str, quote_pos: usize) -> Option<CompletionCtx> {
     let tokens = scan_significant(&src[..quote_pos]);
     let last = tokens.last()?;
-    // Must be directly inside `(` (e.g. `GetService("...`).
-    if last.text != "(" {
+
+    // Bracket string indexing: `obj["..."]` / `tbl["..."]`.
+    if last.text == "[" {
+        let prev = tokens.get(tokens.len().checked_sub(2)?)?;
+        return Some(CompletionCtx::BracketKeyString {
+            receiver_end: prev.range.end,
+        });
+    }
+
+    // String-union typed assignment: `local x: Mode = "..."` or `local x: "a" | "b" = "..."`.
+    if last.text == "=" {
+        if let Some(ctx) = detect_assigned_string_union(&tokens) {
+            return Some(ctx);
+        }
         return None;
     }
-    let fn_tok = tokens.get(tokens.len().checked_sub(2)?)?;
-    let sep_tok = tokens.get(tokens.len().checked_sub(3)?);
-    let obj_tok = tokens.get(tokens.len().checked_sub(4)?);
+
+    // Support both parenthesized calls `foo("...")` and paren-less Luau string calls `foo "..."`.
+    let (fn_idx, has_paren) = if last.text == "(" {
+        (tokens.len().checked_sub(2)?, true)
+    } else if matches!(last.tok, Tok::Plain | Tok::Global) {
+        (tokens.len() - 1, false)
+    } else {
+        return None;
+    };
+
+    let fn_tok = tokens.get(fn_idx)?;
+    let sep_tok = fn_idx.checked_sub(1).and_then(|i| tokens.get(i));
+    let obj_tok = fn_idx.checked_sub(2).and_then(|i| tokens.get(i));
+
+    // `require("...")` or `require "..."` (not `obj.require` / `obj:require`).
+    if fn_tok.text == "require" && !matches!(sep_tok.map(|t| t.text), Some("." | ":")) {
+        return Some(CompletionCtx::RequirePathString {
+            dir_prefix: String::new(),
+        });
+    }
 
     match (obj_tok.map(|t| t.text), sep_tok.map(|t| t.text), fn_tok.text) {
         (_, Some(":"), "GetService" | "FindService") => Some(CompletionCtx::ServiceString),
         (Some("Instance"), Some("."), "new") => Some(CompletionCtx::CreatableClassString),
+        (Some("BrickColor"), Some("."), "new") => Some(CompletionCtx::BrickColorString),
         (
             _,
             Some(":"),
@@ -559,8 +629,186 @@ fn detect_string_call_ctx(src: &str, quote_pos: usize) -> Option<CompletionCtx> 
             | "FindFirstAncestorOfClass"
             | "FindFirstAncestorWhichIsA",
         ) => Some(CompletionCtx::ClassString),
-        _ => None,
+        (_, Some(":"), "FindFirstChild" | "WaitForChild") => {
+            let recv_end = obj_tok?.range.end;
+            Some(CompletionCtx::ChildNameString {
+                receiver_end: recv_end,
+            })
+        }
+        (
+            _,
+            Some(":"),
+            "GetAttribute" | "SetAttribute" | "GetAttributeChangedSignal",
+        ) => {
+            let recv_end = obj_tok?.range.end;
+            Some(CompletionCtx::AttributeNameString {
+                receiver_end: recv_end,
+            })
+        }
+        (_, Some(":"), "GetPropertyChangedSignal") => {
+            let recv_end = obj_tok?.range.end;
+            Some(CompletionCtx::PropertyNameString {
+                receiver_end: recv_end,
+            })
+        }
+        _ => {
+            let _ = has_paren;
+            None
+        }
     }
+}
+
+/// Detects `local x: Mode = "..."` or `local x: "fast" | "slow" = "..."` right before `=`.
+fn detect_assigned_string_union(tokens: &[ScanTok<'_>]) -> Option<CompletionCtx> {
+    let eq_idx = tokens.len().checked_sub(1)?;
+    if tokens[eq_idx].text != "=" {
+        return None;
+    }
+    // Walk back to the `:` introducing the type annotation on the same statement.
+    let mut colon_idx = None;
+    let mut depth = 0i32;
+    for j in (0..eq_idx).rev() {
+        match tokens[j].text {
+            ")" | "}" | "]" => depth += 1,
+            "(" | "{" | "[" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            ":" if depth == 0 => {
+                colon_idx = Some(j);
+                break;
+            }
+            "local" | "const" | ";" | "end" | "do" | "then" | "=" if depth == 0 => break,
+            _ => {}
+        }
+    }
+    let colon = colon_idx?;
+    let ann = &tokens[colon + 1..eq_idx];
+    if ann.is_empty() {
+        return None;
+    }
+    // Check inline string literal union: `"a" | "b"`.
+    let mut inline_opts = Vec::new();
+    let mut all_str_union = true;
+    for tk in ann {
+        if tk.tok == Tok::Str {
+            if let Some(u) = unquote_string(tk.text) {
+                inline_opts.push(u.to_string());
+            }
+        } else if tk.text == "|" || tk.text == "?" {
+            continue;
+        } else {
+            all_str_union = false;
+            break;
+        }
+    }
+    if all_str_union && !inline_opts.is_empty() {
+        return Some(CompletionCtx::StringUnion {
+            inline_options: inline_opts,
+            alias_name: None,
+        });
+    }
+    // Named type alias: `local m: Mode = "..."`.
+    if ann.len() == 1 && matches!(ann[0].tok, Tok::Plain | Tok::Global) {
+        return Some(CompletionCtx::StringUnion {
+            inline_options: Vec::new(),
+            alias_name: Some(ann[0].text.to_string()),
+        });
+    }
+    None
+}
+
+/// Checks if a `.` at `dot_pos` is inside a Luau type annotation (`local x: Mod.` /
+/// `function f(a: Mod.)` / `type T = Mod.`), returning the module identifier before `.`.
+fn detect_module_type_annotation(src: &str, dot_pos: usize) -> Option<String> {
+    let tokens = scan_significant(&src[..dot_pos]);
+    let mod_tok = tokens.last()?;
+    if !matches!(mod_tok.tok, Tok::Plain | Tok::Global) {
+        return None;
+    }
+    let prev = tokens.len().checked_sub(2).and_then(|i| tokens.get(i))?;
+    if prev.text == ":" {
+        if is_type_annotation_colon(src, prev.range.start) {
+            return Some(mod_tok.text.to_string());
+        }
+    } else if prev.text == "::" {
+        return Some(mod_tok.text.to_string());
+    } else if matches!(prev.text, "=" | "|" | "&" | "<" | ",") {
+        // Check if inside `type Alias = Mod.` or `local x: A | Mod.` or `function f(): Mod.`
+        for j in (0..tokens.len() - 1).rev().take(12) {
+            let tk = &tokens[j];
+            if matches!(tk.tok, Tok::Keyword | Tok::TypeKeyword) && tk.text == "type" {
+                return Some(mod_tok.text.to_string());
+            }
+            if tk.text == ":" && is_type_annotation_colon(src, tk.range.start) {
+                return Some(mod_tok.text.to_string());
+            }
+            if tk.text == "::" {
+                return Some(mod_tok.text.to_string());
+            }
+            if matches!(tk.text, ";" | "end" | "do" | "then" | "return") {
+                break;
+            }
+        }
+    }
+    None
+}
+
+/// Checks if cursor is directly inside a typed table literal at key position, e.g.
+/// `local cfg: MyConfig = { | }` or `local cfg: MyConfig = { Speed = 10, | }`.
+fn detect_typed_table_literal_alias(src: &str, replace_start: usize) -> Option<String> {
+    let tokens = scan_significant(&src[..replace_start]);
+    // Must be right after `{`, `,`, or `;` at the enclosing `{` depth.
+    let last = tokens.last()?;
+    if !matches!(last.text, "{" | "," | ";") {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut brace_idx = None;
+    for j in (0..tokens.len()).rev() {
+        match tokens[j].text {
+            "}" => depth += 1,
+            "{" => {
+                if depth == 0 {
+                    brace_idx = Some(j);
+                    break;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    let bi = brace_idx?;
+    // Expect `local name: TypeAlias = {` right before `{`.
+    if bi < 3 || tokens[bi - 1].text != "=" {
+        return None;
+    }
+    let ty_tok = &tokens[bi - 2];
+    if !matches!(ty_tok.tok, Tok::Plain | Tok::Global) {
+        return None;
+    }
+    if tokens[bi - 3].text != ":" {
+        return None;
+    }
+    Some(ty_tok.text.to_string())
+}
+
+/// Checks if cursor is inside a `:Connect(` / `:Once(` / `:ConnectParallel(` argument list.
+fn detect_callback_arg_ctx(src: &str, replace_start: usize) -> Option<usize> {
+    let tokens = scan_significant(&src[..replace_start]);
+    let last = tokens.last()?;
+    if last.text != "(" {
+        return None;
+    }
+    let fn_tok = tokens.get(tokens.len().checked_sub(2)?)?;
+    let sep_tok = tokens.get(tokens.len().checked_sub(3)?)?;
+    let recv_tok = tokens.get(tokens.len().checked_sub(4)?)?;
+    if sep_tok.text == ":" && matches!(fn_tok.text, "Connect" | "Once" | "ConnectParallel") {
+        return Some(recv_tok.range.end);
+    }
+    None
 }
 
 /// Heuristic: determines whether a `:` at `colon_pos` introduces a Luau type
@@ -646,7 +894,30 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
     }
 
     match pairs::cursor_context(src, cursor) {
-        CursorContext::Comment | CursorContext::String { quote: None } => return None,
+        CursorContext::Comment => {
+            // Support Luau hotcomment directives (`--!strict`, `--!nonstrict`, `--!native`, etc.).
+            let line_start = src[..cursor].rfind('\n').map_or(0, |p| p + 1);
+            let before_cursor = &src[line_start..cursor];
+            let trimmed = before_cursor.trim_start();
+            if let Some(after_bang) = trimmed.strip_prefix("--!") {
+                let replace_start = cursor - after_bang.len();
+                let mut word_end = cursor;
+                while word_end < b.len() && b[word_end] != b'\n' && b[word_end] != b'\r' {
+                    word_end += 1;
+                }
+                return Some((
+                    CompletionSpan {
+                        replace_start,
+                        cursor,
+                        word_end,
+                        prefix: after_bang.to_string(),
+                    },
+                    CompletionCtx::HotComment,
+                ));
+            }
+            return None;
+        }
+        CursorContext::String { quote: None } => return None,
         CursorContext::String { quote: Some(q) } => {
             // Find opening quote on the current line, tracking all quote types
             // so earlier strings containing `q` don't confuse the scan.
@@ -675,13 +946,27 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
                 Some((aq, pos)) if aq == q as u8 => pos,
                 _ => return None,
             };
-            let ctx = detect_string_call_ctx(src, quote_pos)?;
-            let replace_start = quote_pos + 1;
+            let mut ctx = detect_string_call_ctx(src, quote_pos)?;
+            let mut replace_start = quote_pos + 1;
             let mut word_end = cursor;
             while word_end < b.len() && b[word_end] != q as u8 && b[word_end] != b'\n' {
+                if matches!(ctx, CompletionCtx::RequirePathString { .. }) && b[word_end] == b'/' {
+                    break;
+                }
                 word_end += 1;
             }
-            let prefix = src[replace_start..cursor].to_string();
+            let full_prefix = &src[replace_start..cursor];
+            let prefix = if let CompletionCtx::RequirePathString { ref mut dir_prefix } = ctx {
+                if let Some(slash) = full_prefix.rfind('/') {
+                    *dir_prefix = full_prefix[..=slash].to_string();
+                    replace_start = quote_pos + 1 + slash + 1;
+                    full_prefix[slash + 1..].to_string()
+                } else {
+                    full_prefix.to_string()
+                }
+            } else {
+                full_prefix.to_string()
+            };
             return Some((
                 CompletionSpan {
                     replace_start,
@@ -729,13 +1014,27 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
                     word_end,
                     prefix,
                 },
-                CompletionCtx::Identifier,
+                CompletionCtx::Identifier {
+                    typed_table_alias: None,
+                },
             ));
         }
         // Ignore float literals like `12.` or `3.14`.
         let before_dot = scan_significant(&src[..p - 1]);
         if before_dot.last().is_some_and(|t| t.tok == Tok::Num) {
             return None;
+        }
+        // Check for module-exported type annotation (`local x: StateModule.`).
+        if let Some(module_ident) = detect_module_type_annotation(src, p - 1) {
+            return Some((
+                CompletionSpan {
+                    replace_start,
+                    cursor,
+                    word_end,
+                    prefix,
+                },
+                CompletionCtx::ModuleTypeAnnotation { module_ident },
+            ));
         }
         return Some((
             CompletionSpan {
@@ -747,6 +1046,7 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
             CompletionCtx::Member {
                 op: AccessOp::Dot,
                 receiver_end: p - 1,
+                op_pos: p - 1,
             },
         ));
     }
@@ -785,12 +1085,30 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
             CompletionCtx::Member {
                 op: AccessOp::Colon,
                 receiver_end: p - 1,
+                op_pos: p - 1,
             },
         ));
     }
 
-    // Bare identifier: only auto-trigger on-type once at least 1 char is typed.
-    if !manual && prefix.is_empty() {
+    // Callback autofill inside `:Connect(` / `:Once(` / `:ConnectParallel(`.
+    if let Some(receiver_end) = detect_callback_arg_ctx(src, replace_start) {
+        return Some((
+            CompletionSpan {
+                replace_start,
+                cursor,
+                word_end,
+                prefix,
+            },
+            CompletionCtx::CallbackArg { receiver_end },
+        ));
+    }
+
+    // Typed table literal key completion (`local cfg: MyConfig = { | }`).
+    let typed_table_alias = detect_typed_table_literal_alias(src, replace_start);
+
+    // Bare identifier: only auto-trigger on-type once at least 1 char is typed
+    // (or inside a typed table literal when manually triggered).
+    if !manual && prefix.is_empty() && typed_table_alias.is_none() {
         return None;
     }
 
@@ -801,7 +1119,7 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
             word_end,
             prefix,
         },
-        CompletionCtx::Identifier,
+        CompletionCtx::Identifier { typed_table_alias },
     ))
 }
 
@@ -812,11 +1130,16 @@ pub enum InferredType {
     Class(String),
     DomInstance(Ref, String),
     Datatype(String),
-    Signal,
+    /// Event signal with optional `(owner_class, event_name)` for callback autofill.
+    Signal(Option<(String, String)>),
     Library(String),
     EnumRoot,
     EnumType(String),
     Table(String),
+    /// Exported value of a required `ModuleScript` (by DOM `Ref`), with optional nested subtable path.
+    Module(Ref, Option<String>),
+    /// Array/list whose elements have the inner type (e.g. `GetPlayers()` -> `Array(Class("Player"))`).
+    Array(Box<InferredType>),
 }
 
 impl InferredType {
@@ -825,11 +1148,14 @@ impl InferredType {
             InferredType::Class(c) => c.clone(),
             InferredType::DomInstance(_, c) => c.clone(),
             InferredType::Datatype(d) => d.clone(),
-            InferredType::Signal => "RBXScriptSignal".to_string(),
+            InferredType::Signal(_) => "RBXScriptSignal".to_string(),
             InferredType::Library(l) => l.clone(),
             InferredType::EnumRoot => "Enums".to_string(),
             InferredType::EnumType(e) => format!("Enum.{e}"),
             InferredType::Table(_) => "table".to_string(),
+            InferredType::Module(_, Some(sub)) => format!("module.{sub}"),
+            InferredType::Module(_, None) => "module".to_string(),
+            InferredType::Array(inner) => format!("{{{}}}", inner.display_name()),
         }
     }
 }
@@ -847,6 +1173,19 @@ struct TableMember {
     name: String,
     kind: ItemKind,
     detail: String,
+    value_type: Option<InferredType>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ModuleExports {
+    /// Exported table fields/functions/methods on the module root.
+    members: Vec<TableMember>,
+    /// Nested sub-tables exported by the module (keyed by synthetic subtable name).
+    nested_tables: HashMap<String, Vec<TableMember>>,
+    /// `export type Foo = ...` type alias names declared in the module.
+    exported_types: Vec<String>,
+    /// When the module directly returns a non-table value (e.g. re-exported module or service/class).
+    direct_type: Option<InferredType>,
 }
 
 #[derive(Debug, Default)]
@@ -854,7 +1193,19 @@ struct ScriptIndex {
     symbols: Vec<LocalSym>,
     var_types: HashMap<String, InferredType>,
     table_members: HashMap<String, Vec<TableMember>>,
+    /// Metatable `__index` / prototype parent tables: `child_table -> [parent_table, ...]`.
+    table_parents: HashMap<String, Vec<String>>,
+    /// Return types for top-level / local functions (`function foo(): ReturnType`).
+    fn_return_types: HashMap<String, InferredType>,
     type_aliases: Vec<String>,
+    /// `export type Name = ...` names (used when this script is required as a ModuleScript).
+    exported_types: Vec<String>,
+    /// String-literal union aliases (`type Mode = "fast" | "slow"`).
+    string_union_types: HashMap<String, Vec<String>>,
+    /// Object type alias fields (`type Config = { Speed: number, Enabled: boolean }`).
+    type_alias_fields: HashMap<String, Vec<(String, String)>>,
+    /// Lazily populated cache of parsed `ModuleScript` exports.
+    module_cache: HashMap<Ref, ModuleExports>,
 }
 
 fn unquote_string(s: &str) -> Option<&str> {
@@ -867,9 +1218,121 @@ fn unquote_string(s: &str) -> Option<&str> {
     None
 }
 
+fn escape_luau_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Extracts a concise leading `--` doc comment immediately above `decl_byte_pos`.
+fn leading_doc_comment(src: &str, decl_byte_pos: usize) -> Option<String> {
+    let pos = decl_byte_pos.min(src.len());
+    let line_start = src[..pos].rfind('\n').map_or(0, |p| p + 1);
+    if line_start == 0 {
+        return None;
+    }
+    let mut end = line_start.saturating_sub(1); // right before '\n'
+    let mut lines: Vec<&str> = Vec::new();
+    for _ in 0..3 {
+        let prev_start = src[..end].rfind('\n').map_or(0, |p| p + 1);
+        let raw = src[prev_start..end].trim();
+        let Some(rest) = raw.strip_prefix("--") else {
+            break;
+        };
+        if rest.starts_with('!') || rest.starts_with("[[") {
+            break;
+        }
+        let cleaned = rest.trim_start_matches('-').trim();
+        if !cleaned.is_empty() {
+            lines.push(cleaned);
+        }
+        if prev_start == 0 {
+            break;
+        }
+        end = prev_start - 1;
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.reverse();
+    let joined = lines.join(" ");
+    let truncated: String = joined.chars().take(72).collect();
+    if truncated.len() < joined.len() {
+        Some(format!("{truncated}…"))
+    } else {
+        Some(truncated)
+    }
+}
+
+fn append_doc(base: String, doc: Option<String>) -> String {
+    match doc {
+        Some(d) if !d.is_empty() => format!("{base} — {d}"),
+        _ => base,
+    }
+}
+
+/// Resolves a Luau string-based `require` path (`./Mod`, `../Shared/Mod`, `@self/Sub`)
+/// relative to `script_ref` in `dom`.
+fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Option<Ref> {
+    let mut cur: Ref;
+    let rest: &str;
+    if let Some(after) = path.strip_prefix("@self/") {
+        cur = script_ref;
+        rest = after;
+    } else if path == "@self" {
+        return Some(script_ref);
+    } else if let Some(after) = path.strip_prefix("./") {
+        cur = dom.get_by_ref(script_ref)?.parent();
+        rest = after;
+    } else if path.starts_with("../") || path == ".." {
+        cur = dom.get_by_ref(script_ref)?.parent();
+        rest = path;
+    } else {
+        return None;
+    }
+
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            let inst = dom.get_by_ref(cur)?;
+            let parent = inst.parent();
+            if parent.is_none() {
+                return None;
+            }
+            cur = parent;
+        } else {
+            let (child_ref, _) = find_dom_child_by_name(dom, cur, seg)?;
+            cur = child_ref;
+        }
+    }
+    Some(cur)
+}
+
+/// Maps an API dump `(Category, Name)` pair into an `InferredType`.
+fn api_type_to_inferred(cat: &str, name: &str) -> Option<InferredType> {
+    match cat {
+        "Class" => Some(InferredType::Class(name.to_string())),
+        "Enum" => Some(InferredType::EnumType(name.to_string())),
+        "DataType" if is_known_datatype(name) => Some(InferredType::Datatype(name.to_string())),
+        "Primitive" if name == "string" => Some(InferredType::Datatype("string".to_string())),
+        _ => None,
+    }
+}
+
 fn resolve_type_name(name: &str, api_db: Option<&Api>) -> Option<InferredType> {
     if name == "RBXScriptSignal" {
-        return Some(InferredType::Signal);
+        return Some(InferredType::Signal(None));
     }
     if is_known_datatype(name) || name == "string" {
         return Some(InferredType::Datatype(name.to_string()));
@@ -878,8 +1341,46 @@ fn resolve_type_name(name: &str, api_db: Option<&Api>) -> Option<InferredType> {
         if api_db.classes.contains_key(name) {
             return Some(InferredType::Class(name.to_string()));
         }
+        if api_db.enums.contains_key(name) {
+            return Some(InferredType::EnumType(name.to_string()));
+        }
     } else if COMMON_CLASSES.contains(&name) || COMMON_SERVICES.contains(&name) {
         return Some(InferredType::Class(name.to_string()));
+    }
+    None
+}
+
+/// Resolves a Luau type annotation starting at `tokens[start]` (handling `TypeName`,
+/// `Module.Type`, `Enum.X`, and `{ElemType}`).
+fn resolve_type_tokens(
+    tokens: &[ScanTok<'_>],
+    start: usize,
+    idx: &ScriptIndex,
+    api_db: Option<&Api>,
+) -> Option<InferredType> {
+    let first = tokens.get(start)?;
+    if first.text == "{" {
+        // Array type `{Player}` -> `Array(Class("Player"))`.
+        if let Some(inner_tok) = tokens.get(start + 1) {
+            if tokens.get(start + 2).is_some_and(|tk| tk.text == "}") {
+                if let Some(inner_ty) = resolve_type_name(inner_tok.text, api_db) {
+                    return Some(InferredType::Array(Box::new(inner_ty)));
+                }
+            }
+        }
+        return None;
+    }
+    if first.text == "Enum"
+        && tokens.get(start + 1).is_some_and(|tk| tk.text == ".")
+        && tokens.get(start + 2).is_some()
+    {
+        return Some(InferredType::EnumType(tokens[start + 2].text.to_string()));
+    }
+    if let Some(ty) = resolve_type_name(first.text, api_db) {
+        return Some(ty);
+    }
+    if idx.table_members.contains_key(first.text) {
+        return Some(InferredType::Table(first.text.to_string()));
     }
     None
 }
@@ -950,18 +1451,389 @@ fn is_service_class(name: &str, api_db: Option<&Api>) -> bool {
     }
 }
 
+/// Collects all `TableMember`s for `table_name` in `index`, walking metatable
+/// `__index` parent links with cycle protection.
+fn collect_table_members_with_parents(index: &ScriptIndex, table_name: &str) -> Vec<TableMember> {
+    let mut out = Vec::new();
+    let mut seen_tables = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut stack = vec![table_name.to_string()];
+    while let Some(cur) = stack.pop() {
+        if !seen_tables.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(members) = index.table_members.get(&cur) {
+            for m in members {
+                if seen_names.insert(m.name.clone()) {
+                    out.push(m.clone());
+                }
+            }
+        }
+        if let Some(parents) = index.table_parents.get(&cur) {
+            for p in parents {
+                if !seen_tables.contains(p) {
+                    stack.push(p.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lazily parses and caches a `ModuleScript`'s exported members, nested tables,
+/// and `export type` aliases. Guards against cyclic `require()` graphs.
+fn get_or_extract_module_exports(
+    module_ref: Ref,
+    index: &mut ScriptIndex,
+    dom: Option<&WeakDom>,
+    api_db: Option<&Api>,
+    depth: usize,
+    visited: &mut HashSet<Ref>,
+) -> Option<ModuleExports> {
+    if let Some(cached) = index.module_cache.get(&module_ref) {
+        return Some(cached.clone());
+    }
+    if depth >= 4 || !visited.insert(module_ref) {
+        return None;
+    }
+    let dom = dom?;
+    let inst = dom.get_by_ref(module_ref)?;
+    if inst.class.as_str() != "ModuleScript" {
+        return None;
+    }
+    let Some(Variant::String(source)) = inst.properties.get(&ustr("Source")) else {
+        return None;
+    };
+
+    let exports = parse_module_exports(source, dom, module_ref, api_db, depth + 1, visited);
+    index.module_cache.insert(module_ref, exports.clone());
+    Some(exports)
+}
+
+/// Rewrites references to the module's own returned table name (`Table(ret_ident)`)
+/// into `Module(module_ref, ...)` so cross-script callers can keep stepping into
+/// returned objects (e.g. `local obj = Enemy.new(); obj:TakeDamage()`).
+fn rewrite_module_self_type(
+    ty: InferredType,
+    module_ref: Ref,
+    ret_ident: Option<&str>,
+    nested_keys: &HashSet<String>,
+) -> InferredType {
+    match ty {
+        InferredType::Table(ref tname) => {
+            if ret_ident.is_some_and(|r| r == tname) {
+                InferredType::Module(module_ref, None)
+            } else if nested_keys.contains(tname) {
+                InferredType::Module(module_ref, Some(tname.clone()))
+            } else {
+                ty
+            }
+        }
+        InferredType::Array(inner) => InferredType::Array(Box::new(rewrite_module_self_type(
+            *inner,
+            module_ref,
+            ret_ident,
+            nested_keys,
+        ))),
+        other => other,
+    }
+}
+
+/// Parses a `ModuleScript`'s source to extract its returned table members,
+/// nested sub-tables, direct re-exported type, and `export type` aliases.
+fn parse_module_exports(
+    source: &str,
+    dom: &WeakDom,
+    module_ref: Ref,
+    api_db: Option<&Api>,
+    depth: usize,
+    visited: &mut HashSet<Ref>,
+) -> ModuleExports {
+    let mut mod_idx = build_script_index_inner(source, source.len(), Some(dom), Some(module_ref), api_db);
+    let tokens = scan_significant(source);
+
+    // Find the top-level `return <expr>` statement (depth 0 block nesting).
+    let mut block_depth = 0i32;
+    let mut paren_depth = 0i32;
+    let mut top_return: Option<usize> = None;
+    let mut last_return: Option<usize> = None;
+    for (ti, tk) in tokens.iter().enumerate() {
+        match tk.text {
+            "(" | "{" | "[" => paren_depth += 1,
+            ")" | "}" | "]" => paren_depth = (paren_depth - 1).max(0),
+            _ if tk.tok == Tok::Keyword => match tk.text {
+                "function" | "if" | "for" | "while" | "repeat" => block_depth += 1,
+                "do" => {
+                    // Standalone `do ... end` (not `for ... do` or `while ... do`) is rare at top level;
+                    // `for`/`while` already incremented block_depth.
+                }
+                "end" | "until" => block_depth = (block_depth - 1).max(0),
+                "return" => {
+                    last_return = Some(ti);
+                    if block_depth == 0 && paren_depth == 0 {
+                        top_return = Some(ti);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let mut exports = ModuleExports {
+        exported_types: mod_idx.exported_types.clone(),
+        ..Default::default()
+    };
+
+    let Some(ret_idx) = top_return.or(last_return) else {
+        return exports;
+    };
+    let expr_start = ret_idx + 1;
+    if expr_start >= tokens.len() {
+        return exports;
+    }
+
+    // 1. `return { ... }` inline table literal.
+    if tokens[expr_start].text == "{" {
+        let mut nested = HashMap::new();
+        let members = scan_table_literal_fields_rich(
+            source,
+            &tokens[expr_start..],
+            "__return",
+            &mut mod_idx,
+            Some(dom),
+            Some(module_ref),
+            api_db,
+            &mut nested,
+        );
+        let nested_keys: HashSet<String> = nested.keys().cloned().collect();
+        exports.members = members
+            .into_iter()
+            .map(|mut m| {
+                m.value_type = m
+                    .value_type
+                    .map(|t| rewrite_module_self_type(t, module_ref, None, &nested_keys));
+                m
+            })
+            .collect();
+        for (k, v) in nested {
+            let rewritten = v
+                .into_iter()
+                .map(|mut m| {
+                    m.value_type = m
+                        .value_type
+                        .map(|t| rewrite_module_self_type(t, module_ref, None, &nested_keys));
+                    m
+                })
+                .collect();
+            exports.nested_tables.insert(k, rewritten);
+        }
+        return exports;
+    }
+
+    // 2. `return setmetatable({ ... }, Mt)`
+    if tokens[expr_start].text == "setmetatable"
+        && tokens.get(expr_start + 1).is_some_and(|t| t.text == "(")
+    {
+        let close = skip_balanced(&tokens, expr_start + 1, "(", ")");
+        if close > expr_start + 2 {
+            let inner = &tokens[expr_start + 2..close - 1];
+            let (arg1, arg2) = split_first_top_level_arg(inner);
+            let mut combined = Vec::new();
+            let mut nested = HashMap::new();
+            if arg1.first().is_some_and(|t| t.text == "{") {
+                combined.extend(scan_table_literal_fields_rich(
+                    source,
+                    arg1,
+                    "__return",
+                    &mut mod_idx,
+                    Some(dom),
+                    Some(module_ref),
+                    api_db,
+                    &mut nested,
+                ));
+            } else if arg1.len() == 1 {
+                combined.extend(collect_table_members_with_parents(&mod_idx, arg1[0].text));
+            }
+            if let Some(mt_name) = extract_metatable_index_target(arg2) {
+                for m in collect_table_members_with_parents(&mod_idx, &mt_name) {
+                    if !combined.iter().any(|e| e.name == m.name) {
+                        combined.push(m);
+                    }
+                }
+            }
+            exports.members = combined;
+            exports.nested_tables = nested;
+            return exports;
+        }
+    }
+
+    // 3. `return Ident` (e.g. `local M = {} ... return M`).
+    let expr_end = find_expr_end(&tokens, expr_start);
+    let ret_expr = &tokens[expr_start..expr_end];
+    if ret_expr.len() == 1 && matches!(ret_expr[0].tok, Tok::Plain | Tok::Global) {
+        let ret_name = ret_expr[0].text;
+        // If `ret_name` is itself a re-exported Module or non-Table type:
+        if let Some(ty) = mod_idx.var_types.get(ret_name).cloned() {
+            match ty {
+                InferredType::Module(other_ref, sub) => {
+                    if let Some(other_exp) =
+                        get_or_extract_module_exports(other_ref, &mut mod_idx, Some(dom), api_db, depth, visited)
+                    {
+                        if let Some(sub_key) = sub {
+                            if let Some(sub_m) = other_exp.nested_tables.get(&sub_key) {
+                                exports.members = sub_m.clone();
+                                exports.nested_tables = other_exp.nested_tables;
+                                return exports;
+                            }
+                        } else {
+                            let mut merged = other_exp;
+                            for et in mod_idx.exported_types {
+                                if !merged.exported_types.contains(&et) {
+                                    merged.exported_types.push(et);
+                                }
+                            }
+                            return merged;
+                        }
+                    }
+                }
+                InferredType::Table(_) => {}
+                other => {
+                    exports.direct_type = Some(other);
+                    return exports;
+                }
+            }
+        }
+
+        let raw_members = collect_table_members_with_parents(&mod_idx, ret_name);
+        // Gather any nested sub-tables referenced by `raw_members` (or prefixed with `ret_name.`).
+        let mut nested_keys: HashSet<String> = HashSet::new();
+        let prefix_dot = format!("{ret_name}.");
+        for k in mod_idx.table_members.keys() {
+            if k.starts_with(&prefix_dot) {
+                nested_keys.insert(k.clone());
+            }
+        }
+        for m in &raw_members {
+            if let Some(InferredType::Table(ref t)) = m.value_type {
+                if t != ret_name && mod_idx.table_members.contains_key(t) {
+                    nested_keys.insert(t.clone());
+                }
+            }
+        }
+        exports.members = raw_members
+            .into_iter()
+            .map(|mut m| {
+                m.value_type = m
+                    .value_type
+                    .map(|t| rewrite_module_self_type(t, module_ref, Some(ret_name), &nested_keys));
+                m
+            })
+            .collect();
+        for nk in &nested_keys {
+            let sub_members = collect_table_members_with_parents(&mod_idx, nk)
+                .into_iter()
+                .map(|mut m| {
+                    m.value_type = m
+                        .value_type
+                        .map(|t| rewrite_module_self_type(t, module_ref, Some(ret_name), &nested_keys));
+                    m
+                })
+                .collect();
+            exports.nested_tables.insert(nk.clone(), sub_members);
+        }
+        return exports;
+    }
+
+    // 4. General expression return (`return require(...)`, `return game:GetService(...)`, etc.).
+    if let Some(ret_ty) = eval_chain_inner(ret_expr, &mut mod_idx, Some(dom), Some(module_ref), api_db, depth, visited) {
+        if let InferredType::Module(other_ref, None) = ret_ty {
+            if let Some(mut other_exp) =
+                get_or_extract_module_exports(other_ref, &mut mod_idx, Some(dom), api_db, depth, visited)
+            {
+                for et in mod_idx.exported_types {
+                    if !other_exp.exported_types.contains(&et) {
+                        other_exp.exported_types.push(et);
+                    }
+                }
+                return other_exp;
+            }
+        }
+        exports.direct_type = Some(ret_ty);
+    }
+
+    exports
+}
+
+/// Splits a token slice inside `(...)` at the first top-level comma into `(arg1, arg2)`.
+fn split_first_top_level_arg<'a>(tokens: &'a [ScanTok<'a>]) -> (&'a [ScanTok<'a>], &'a [ScanTok<'a>]) {
+    let mut depth = 0usize;
+    for (i, tk) in tokens.iter().enumerate() {
+        match tk.text {
+            "(" | "{" | "[" => depth += 1,
+            ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            "," if depth == 0 => return (&tokens[..i], &tokens[i + 1..]),
+            _ => {}
+        }
+    }
+    (tokens, &[])
+}
+
+/// Given the second argument tokens of `setmetatable(t, mt)`, extracts the base
+/// table identifier if `mt` is `Class` or `{ __index = Class }`.
+fn extract_metatable_index_target(mt_tokens: &[ScanTok<'_>]) -> Option<String> {
+    if mt_tokens.is_empty() {
+        return None;
+    }
+    if mt_tokens.len() == 1 && matches!(mt_tokens[0].tok, Tok::Plain | Tok::Global) {
+        return Some(mt_tokens[0].text.to_string());
+    }
+    if mt_tokens[0].text == "{" {
+        let mut depth = 0usize;
+        for (i, tk) in mt_tokens.iter().enumerate() {
+            match tk.text {
+                "{" | "(" | "[" => depth += 1,
+                "}" | ")" | "]" => depth = depth.saturating_sub(1),
+                "__index" if depth == 1 => {
+                    if mt_tokens.get(i + 1).is_some_and(|t| t.text == "=") {
+                        if let Some(target) = mt_tokens.get(i + 2) {
+                            if matches!(target.tok, Tok::Plain | Tok::Global) {
+                                return Some(target.text.to_string());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 /// Resolves a single member step (`base.member` or `base:method(arg)`).
 fn step_type(
     base: &InferredType,
     op: AccessOp,
     member: &str,
     first_str_arg: Option<&str>,
+    index: &mut ScriptIndex,
     dom: Option<&WeakDom>,
     api_db: Option<&Api>,
+    depth: usize,
+    visited: &mut HashSet<Ref>,
 ) -> Option<InferredType> {
+    // Unwrap a Module whose return value is a direct non-table type (e.g. a service or class).
+    if let InferredType::Module(mref, None) = base {
+        if let Some(exp) = get_or_extract_module_exports(*mref, index, dom, api_db, depth, visited) {
+            if let Some(direct) = exp.direct_type {
+                return step_type(&direct, op, member, first_str_arg, index, dom, api_db, depth, visited);
+            }
+        }
+    }
+
     match op {
         AccessOp::Colon => {
-            // Method calls on DataModel / Instance / Signal / Datatypes.
+            // Method calls on DataModel / Instance / Signal / Datatypes / Tables / Modules.
             match base {
                 InferredType::DomInstance(r, class) => match member {
                     "GetService" | "FindService" if class == "DataModel" => {
@@ -982,6 +1854,15 @@ fn step_type(
                     | "FindFirstAncestorWhichIsA" => {
                         first_str_arg.map(|c| InferredType::Class(c.to_string()))
                     }
+                    "GetPlayers" if class == "Players" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Player".to_string()))))
+                    }
+                    "GetChildren" | "GetDescendants" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Instance".to_string()))))
+                    }
+                    "GetTagged" if class == "CollectionService" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Instance".to_string()))))
+                    }
                     "Create" if class == "TweenService" => {
                         Some(InferredType::Class("Tween".to_string()))
                     }
@@ -989,9 +1870,12 @@ fn step_type(
                         Some(InferredType::Datatype("RaycastResult".to_string()))
                     }
                     "GetPropertyChangedSignal" | "GetAttributeChangedSignal" => {
-                        Some(InferredType::Signal)
+                        Some(InferredType::Signal(None))
                     }
-                    _ => None,
+                    _ => api_db
+                        .and_then(|db| db.lookup(class, member))
+                        .and_then(|(_, m)| m.return_type.as_ref())
+                        .and_then(|(cat, name)| api_type_to_inferred(cat, name)),
                 },
                 InferredType::Class(class) => match member {
                     "GetService" | "FindService" if class == "DataModel" => {
@@ -1007,6 +1891,15 @@ fn step_type(
                     | "FindFirstAncestorWhichIsA" => {
                         first_str_arg.map(|c| InferredType::Class(c.to_string()))
                     }
+                    "GetPlayers" if class == "Players" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Player".to_string()))))
+                    }
+                    "GetChildren" | "GetDescendants" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Instance".to_string()))))
+                    }
+                    "GetTagged" if class == "CollectionService" => {
+                        Some(InferredType::Array(Box::new(InferredType::Class("Instance".to_string()))))
+                    }
                     "Create" if class == "TweenService" => {
                         Some(InferredType::Class("Tween".to_string()))
                     }
@@ -1014,11 +1907,14 @@ fn step_type(
                         Some(InferredType::Datatype("RaycastResult".to_string()))
                     }
                     "GetPropertyChangedSignal" | "GetAttributeChangedSignal" => {
-                        Some(InferredType::Signal)
+                        Some(InferredType::Signal(None))
                     }
-                    _ => None,
+                    _ => api_db
+                        .and_then(|db| db.lookup(class, member))
+                        .and_then(|(_, m)| m.return_type.as_ref())
+                        .and_then(|(cat, name)| api_type_to_inferred(cat, name)),
                 },
-                InferredType::Signal => match member {
+                InferredType::Signal(_) => match member {
                     "Connect" | "Once" | "ConnectParallel" => {
                         Some(InferredType::Datatype("RBXScriptConnection".to_string()))
                     }
@@ -1043,6 +1939,18 @@ fn step_type(
                     ("Random", "Clone") => Some(InferredType::Datatype("Random".to_string())),
                     _ => None,
                 },
+                InferredType::Table(tname) => collect_table_members_with_parents(index, tname)
+                    .into_iter()
+                    .find(|m| m.name == member)
+                    .and_then(|m| m.value_type),
+                InferredType::Module(mref, sub) => {
+                    let exp = get_or_extract_module_exports(*mref, index, dom, api_db, depth, visited)?;
+                    let list = match sub {
+                        Some(sk) => exp.nested_tables.get(sk)?,
+                        None => &exp.members,
+                    };
+                    list.iter().find(|m| m.name == member).and_then(|m| m.value_type.clone())
+                }
                 _ => None,
             }
         }
@@ -1073,10 +1981,20 @@ fn step_type(
                 if let Some(api_db) = api_db {
                     if let Some((_, m)) = api_db.lookup(class, member) {
                         match m.kind {
-                            ApiKind::Event => return Some(InferredType::Signal),
+                            ApiKind::Event => {
+                                return Some(InferredType::Signal(Some((
+                                    class.clone(),
+                                    member.to_string(),
+                                ))));
+                            }
                             ApiKind::Property => {
                                 if let Some(vc) = &m.value_class {
                                     return Some(InferredType::Class(vc.clone()));
+                                }
+                                if let Some((cat, name)) = &m.value_type {
+                                    if let Some(inferred) = api_type_to_inferred(cat, name) {
+                                        return Some(inferred);
+                                    }
                                 }
                                 if let Some(dt) = known_property_datatype(class, member) {
                                     return Some(InferredType::Datatype(dt.to_string()));
@@ -1105,10 +2023,20 @@ fn step_type(
                 if let Some(api_db) = api_db {
                     if let Some((_, m)) = api_db.lookup(class, member) {
                         match m.kind {
-                            ApiKind::Event => return Some(InferredType::Signal),
+                            ApiKind::Event => {
+                                return Some(InferredType::Signal(Some((
+                                    class.clone(),
+                                    member.to_string(),
+                                ))));
+                            }
                             ApiKind::Property => {
                                 if let Some(vc) = &m.value_class {
                                     return Some(InferredType::Class(vc.clone()));
+                                }
+                                if let Some((cat, name)) = &m.value_type {
+                                    if let Some(inferred) = api_type_to_inferred(cat, name) {
+                                        return Some(inferred);
+                                    }
                                 }
                                 if let Some(dt) = known_property_datatype(class, member) {
                                     return Some(InferredType::Datatype(dt.to_string()));
@@ -1146,32 +2074,158 @@ fn step_type(
                 }
                 _ => None,
             },
+            InferredType::Table(tname) => {
+                let nested_key = format!("{tname}.{member}");
+                if index.table_members.contains_key(&nested_key) {
+                    return Some(InferredType::Table(nested_key));
+                }
+                collect_table_members_with_parents(index, tname)
+                    .into_iter()
+                    .find(|m| m.name == member)
+                    .and_then(|m| m.value_type)
+            }
+            InferredType::Module(mref, sub) => {
+                let exp = get_or_extract_module_exports(*mref, index, dom, api_db, depth, visited)?;
+                let list = match sub {
+                    Some(sk) => exp.nested_tables.get(sk)?,
+                    None => &exp.members,
+                };
+                list.iter().find(|m| m.name == member).and_then(|m| m.value_type.clone())
+            }
             _ => None,
         },
     }
 }
 
 /// Evaluates a postfix chain starting at `tokens[start..end]`, e.g.
-/// `game:GetService("TweenService")`, `script.Parent.Part.Touched`, `Instance.new("Part")`.
+/// `game:GetService("TweenService")`, `require(replicatedStorage.modules.stateModule)`,
+/// `setmetatable({}, Enemy)`, `script.Parent.Part.Touched`, `Instance.new("Part")`.
 fn eval_chain(
     tokens: &[ScanTok<'_>],
-    index: &ScriptIndex,
+    index: &mut ScriptIndex,
     dom: Option<&WeakDom>,
     script_ref: Option<Ref>,
     api_db: Option<&Api>,
 ) -> Option<InferredType> {
+    let mut visited = HashSet::new();
+    eval_chain_inner(tokens, index, dom, script_ref, api_db, 0, &mut visited)
+}
+
+fn eval_chain_inner(
+    tokens: &[ScanTok<'_>],
+    index: &mut ScriptIndex,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    api_db: Option<&Api>,
+    depth: usize,
+    visited: &mut HashSet<Ref>,
+) -> Option<InferredType> {
     if tokens.is_empty() {
         return None;
     }
-    // Literal string or table.
+    // Literal string.
     if tokens.len() == 1 && tokens[0].tok == Tok::Str {
         return Some(InferredType::Datatype("string".to_string()));
     }
 
-    // Resolve root identifier.
     let root = tokens[0].text;
+
+    // `require(...)` or `require "./Path"`.
+    if root == "require" {
+        let (mod_ty, next_i) = if tokens.get(1).is_some_and(|t| t.text == "(") {
+            let close = skip_balanced(tokens, 1, "(", ")");
+            if close <= 2 {
+                return None;
+            }
+            let inner = &tokens[2..close - 1];
+            let mty = if inner.len() == 1 && inner[0].tok == Tok::Str {
+                let path = unquote_string(inner[0].text)?;
+                let target_ref = resolve_string_require_ref(dom?, script_ref?, path)?;
+                InferredType::Module(target_ref, None)
+            } else {
+                match eval_chain_inner(inner, index, dom, script_ref, api_db, depth, visited)? {
+                    InferredType::DomInstance(r, _) => InferredType::Module(r, None),
+                    _ => return None,
+                }
+            };
+            (mty, close)
+        } else if tokens.get(1).is_some_and(|t| t.tok == Tok::Str) {
+            let path = unquote_string(tokens[1].text)?;
+            let target_ref = resolve_string_require_ref(dom?, script_ref?, path)?;
+            (InferredType::Module(target_ref, None), 2)
+        } else {
+            return None;
+        };
+
+        let mut cur = mod_ty;
+        let mut i = next_i;
+        while i < tokens.len() {
+            if let Some((next_cur, next_idx)) =
+                eval_chain_step(tokens, i, &cur, index, dom, api_db, depth, visited)
+            {
+                cur = next_cur;
+                i = next_idx;
+            } else {
+                return None;
+            }
+        }
+        return Some(cur);
+    }
+
+    // `setmetatable(tbl, mt)` -> resolve `mt` / `{ __index = Base }`.
+    if root == "setmetatable" && tokens.get(1).is_some_and(|t| t.text == "(") {
+        let close = skip_balanced(tokens, 1, "(", ")");
+        if close > 2 {
+            let inner = &tokens[2..close - 1];
+            let (_, arg2) = split_first_top_level_arg(inner);
+            if let Some(mt_name) = extract_metatable_index_target(arg2) {
+                let base_ty = index
+                    .var_types
+                    .get(&mt_name)
+                    .cloned()
+                    .unwrap_or_else(|| InferredType::Table(mt_name));
+                let mut cur = base_ty;
+                let mut i = close;
+                while i < tokens.len() {
+                    if let Some((next_cur, next_idx)) =
+                        eval_chain_step(tokens, i, &cur, index, dom, api_db, depth, visited)
+                    {
+                        cur = next_cur;
+                        i = next_idx;
+                    } else {
+                        return None;
+                    }
+                }
+                return Some(cur);
+            }
+        }
+        return None;
+    }
+
+    // Direct call to a local/top-level function with known return type: `getPart()`.
+    if tokens.get(1).is_some_and(|t| t.text == "(") {
+        if let Some(ret_ty) = index.fn_return_types.get(root).cloned() {
+            let mut cur = ret_ty;
+            let mut i = skip_balanced(tokens, 1, "(", ")");
+            while i < tokens.len() {
+                if let Some((next_cur, next_idx)) =
+                    eval_chain_step(tokens, i, &cur, index, dom, api_db, depth, visited)
+                {
+                    cur = next_cur;
+                    i = next_idx;
+                } else {
+                    return None;
+                }
+            }
+            return Some(cur);
+        }
+    }
+
+    // Resolve root identifier.
     let mut cur = if let Some(t) = index.var_types.get(root) {
         t.clone()
+    } else if index.table_members.contains_key(root) {
+        InferredType::Table(root.to_string())
     } else {
         match root {
             "game" => game_type(dom),
@@ -1185,41 +2239,72 @@ fn eval_chain(
 
     let mut i = 1usize;
     while i < tokens.len() {
-        let sep = tokens[i].text;
-        let op = match sep {
-            "." => AccessOp::Dot,
-            ":" => AccessOp::Colon,
-            "(" => {
-                // Skip call args directly on root (not expected here).
-                i = skip_balanced(tokens, i, "(", ")");
-                continue;
-            }
-            _ => break,
-        };
-        let Some(member_tok) = tokens.get(i + 1) else {
-            break;
-        };
-        let member = member_tok.text;
-        i += 2;
-
-        // Check for immediate call arguments `("Arg", ...)`.
-        let mut first_str_arg = None;
-        if i < tokens.len() && tokens[i].text == "(" {
-            if let Some(arg_tok) = tokens.get(i + 1) {
-                if arg_tok.tok == Tok::Str {
-                    first_str_arg = unquote_string(arg_tok.text);
-                }
-            }
+        if tokens[i].text == "(" {
             i = skip_balanced(tokens, i, "(", ")");
-        } else if i < tokens.len() && tokens[i].tok == Tok::Str {
-            // Luau allows `game:GetService "TweenService"` without parens.
-            first_str_arg = unquote_string(tokens[i].text);
-            i += 1;
+            continue;
         }
-
-        cur = step_type(&cur, op, member, first_str_arg, dom, api_db)?;
+        let Some((next_cur, next_idx)) =
+            eval_chain_step(tokens, i, &cur, index, dom, api_db, depth, visited)
+        else {
+            return None;
+        };
+        cur = next_cur;
+        i = next_idx;
     }
     Some(cur)
+}
+
+/// Evaluates one postfix step (`.member`, `:method(...)`, or `["key"]`) starting at `tokens[i]`.
+fn eval_chain_step(
+    tokens: &[ScanTok<'_>],
+    mut i: usize,
+    cur: &InferredType,
+    index: &mut ScriptIndex,
+    dom: Option<&WeakDom>,
+    api_db: Option<&Api>,
+    depth: usize,
+    visited: &mut HashSet<Ref>,
+) -> Option<(InferredType, usize)> {
+    let sep = tokens[i].text;
+    // Bracket string index: `obj["Child Name"]`.
+    if sep == "[" {
+        if let Some(key_tok) = tokens.get(i + 1) {
+            if key_tok.tok == Tok::Str && tokens.get(i + 2).is_some_and(|t| t.text == "]") {
+                let member = unquote_string(key_tok.text)?;
+                let next_cur =
+                    step_type(cur, AccessOp::Dot, member, None, index, dom, api_db, depth, visited)?;
+                return Some((next_cur, i + 3));
+            }
+        }
+        return None;
+    }
+
+    let op = match sep {
+        "." => AccessOp::Dot,
+        ":" => AccessOp::Colon,
+        _ => return None,
+    };
+    let member_tok = tokens.get(i + 1)?;
+    let member = member_tok.text;
+    i += 2;
+
+    // Check for immediate call arguments `("Arg", ...)`.
+    let mut first_str_arg = None;
+    if i < tokens.len() && tokens[i].text == "(" {
+        if let Some(arg_tok) = tokens.get(i + 1) {
+            if arg_tok.tok == Tok::Str {
+                first_str_arg = unquote_string(arg_tok.text);
+            }
+        }
+        i = skip_balanced(tokens, i, "(", ")");
+    } else if i < tokens.len() && tokens[i].tok == Tok::Str {
+        // Luau allows `game:GetService "TweenService"` without parens.
+        first_str_arg = unquote_string(tokens[i].text);
+        i += 1;
+    }
+
+    let next_cur = step_type(cur, op, member, first_str_arg, index, dom, api_db, depth, visited)?;
+    Some((next_cur, i))
 }
 
 fn skip_balanced(tokens: &[ScanTok<'_>], open_idx: usize, open: &str, close: &str) -> usize {
@@ -1294,8 +2379,106 @@ fn extract_trailing_chain<'a>(tokens: &'a [ScanTok<'a>]) -> &'a [ScanTok<'a>] {
 }
 
 /// Scans `src` for local variables, functions, parameters, loop variables,
-/// type aliases, table fields, and inferred variable types.
+/// type aliases, table fields, metatable inheritance, and inferred variable types.
 fn build_script_index(
+    src: &str,
+    cursor: usize,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    api_db: Option<&Api>,
+) -> ScriptIndex {
+    build_script_index_inner(src, cursor, dom, script_ref, api_db)
+}
+
+/// Parses an optional `: ReturnType` right after a function's `)` parameter list.
+fn parse_fn_return_type(
+    tokens: &[ScanTok<'_>],
+    src: &str,
+    after_params: usize,
+    idx: &ScriptIndex,
+    api_db: Option<&Api>,
+) -> (Option<InferredType>, Option<String>, usize) {
+    if tokens.get(after_params).is_some_and(|tk| tk.text == ":") {
+        let ty_start = after_params + 1;
+        let ty_end = skip_scan_type(
+            tokens,
+            src,
+            ty_start,
+            &["local", "const", "return", "if", "for", "while", "repeat", "end", "function", ";"],
+        );
+        let inferred = resolve_type_tokens(tokens, ty_start, idx, api_db);
+        let raw_str = if ty_start < ty_end {
+            Some(
+                tokens[ty_start..ty_end]
+                    .iter()
+                    .map(|t| t.text)
+                    .collect::<Vec<_>>()
+                    .join(""),
+            )
+        } else {
+            None
+        };
+        return (inferred, raw_str, ty_end);
+    }
+    (None, None, after_params)
+}
+
+/// Lightweight lookahead inside a function body starting at `body_start` to detect
+/// `return setmetatable(..., Class)` or `return self` (when `self = setmetatable(..., Class)`).
+fn infer_constructor_return_table(tokens: &[ScanTok<'_>], body_start: usize, owner_table: &str) -> Option<String> {
+    let limit = (body_start + 80).min(tokens.len());
+    let mut depth = 1i32;
+    let mut self_class: Option<String> = None;
+    let mut j = body_start;
+    while j < limit && depth > 0 {
+        let tk = &tokens[j];
+        if tk.tok == Tok::Keyword {
+            match tk.text {
+                "function" | "if" | "for" | "while" | "repeat" => depth += 1,
+                "end" | "until" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                "return" if depth == 1 => {
+                    if let Some(next) = tokens.get(j + 1) {
+                        if next.text == "setmetatable"
+                            && tokens.get(j + 2).is_some_and(|t| t.text == "(")
+                        {
+                            let close = skip_balanced(tokens, j + 2, "(", ")");
+                            if close > j + 3 {
+                                let (_, arg2) = split_first_top_level_arg(&tokens[j + 3..close - 1]);
+                                if let Some(target) = extract_metatable_index_target(arg2) {
+                                    return Some(target);
+                                }
+                            }
+                        } else if next.text == "self" {
+                            return self_class.or_else(|| Some(owner_table.to_string()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if tk.text == "self"
+            && tokens.get(j + 1).is_some_and(|t| t.text == "=")
+            && tokens.get(j + 2).is_some_and(|t| t.text == "setmetatable")
+            && tokens.get(j + 3).is_some_and(|t| t.text == "(")
+        {
+            let close = skip_balanced(tokens, j + 3, "(", ")");
+            if close > j + 4 {
+                let (_, arg2) = split_first_top_level_arg(&tokens[j + 4..close - 1]);
+                if let Some(target) = extract_metatable_index_target(arg2) {
+                    self_class = Some(target);
+                }
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn build_script_index_inner(
     src: &str,
     cursor: usize,
     dom: Option<&WeakDom>,
@@ -1310,19 +2493,96 @@ fn build_script_index(
         let t = &tokens[i];
 
         // `export type Name = ...` or `type Name = ...`
-        if t.tok == Tok::Keyword && t.text == "type" {
+        if matches!(t.tok, Tok::Keyword | Tok::TypeKeyword) && t.text == "type" {
+            let is_exported = i > 0 && tokens[i - 1].text == "export";
             if let Some(name_tok) = tokens.get(i + 1) {
                 if matches!(name_tok.tok, Tok::Plain | Tok::Global)
                     && tokens.get(i + 2).is_some_and(|n| n.text == "=" || n.text == "<")
                 {
-                    idx.type_aliases.push(name_tok.text.to_string());
+                    let alias_name = name_tok.text.to_string();
+                    idx.type_aliases.push(alias_name.clone());
+                    if is_exported {
+                        idx.exported_types.push(alias_name.clone());
+                    }
+                    // Find `=` (skip optional `<T, ...>` generic params).
+                    let mut eq_idx = i + 2;
+                    if tokens[eq_idx].text == "<" {
+                        eq_idx = skip_balanced(&tokens, eq_idx, "<", ">");
+                    }
+                    if tokens.get(eq_idx).is_some_and(|tk| tk.text == "=") {
+                        let rhs_start = eq_idx + 1;
+                        let rhs_end = skip_scan_type(
+                            &tokens,
+                            src,
+                            rhs_start,
+                            &["local", "const", "function", "type", "export", "return", "if", "for", "while", "end", ";"],
+                        );
+                        let rhs = &tokens[rhs_start..rhs_end];
+                        // Check for string literal union: `type Mode = "fast" | "slow"`.
+                        if !rhs.is_empty() {
+                            let mut str_opts = Vec::new();
+                            let mut all_str = true;
+                            for tk in rhs {
+                                if tk.tok == Tok::Str {
+                                    if let Some(u) = unquote_string(tk.text) {
+                                        str_opts.push(u.to_string());
+                                    }
+                                } else if matches!(tk.text, "|" | "?") {
+                                    continue;
+                                } else {
+                                    all_str = false;
+                                    break;
+                                }
+                            }
+                            if all_str && !str_opts.is_empty() {
+                                idx.string_union_types.insert(alias_name.clone(), str_opts);
+                            } else if rhs.first().is_some_and(|tk| tk.text == "{") {
+                                // Object type alias: `type Config = { Speed: number, Enabled: boolean }`.
+                                let mut fields = Vec::new();
+                                let mut depth = 0usize;
+                                let mut k = 0usize;
+                                while k < rhs.len() {
+                                    match rhs[k].text {
+                                        "{" | "(" | "[" | "<" => depth += 1,
+                                        "}" | ")" | "]" => {
+                                            depth = depth.saturating_sub(1);
+                                            if depth == 0 {
+                                                break;
+                                            }
+                                        }
+                                        ">" if !is_scan_arrow_gt(rhs, k) => {
+                                            depth = depth.saturating_sub(1);
+                                        }
+                                        _ if depth == 1
+                                            && matches!(rhs[k].tok, Tok::Plain | Tok::Global)
+                                            && rhs.get(k + 1).is_some_and(|tk| tk.text == ":") =>
+                                        {
+                                            let fname = rhs[k].text.to_string();
+                                            let ftype = rhs
+                                                .get(k + 2)
+                                                .map(|tk| tk.text.to_string())
+                                                .unwrap_or_else(|| "any".to_string());
+                                            fields.push((fname, ftype));
+                                        }
+                                        _ => {}
+                                    }
+                                    k += 1;
+                                }
+                                if !fields.is_empty() {
+                                    idx.type_alias_fields.insert(alias_name, fields);
+                                }
+                            }
+                        }
+                        i = rhs_end.max(i + 2);
+                        continue;
+                    }
                     i += 2;
                     continue;
                 }
             }
         }
 
-        // `local function name(params...)` / `const function name(params...)`
+        // `local function name(params...): RetType` / `const function name(params...): RetType`
         if t.tok == Tok::Keyword
             && matches!(t.text, "local" | "const")
             && tokens
@@ -1330,17 +2590,27 @@ fn build_script_index(
                 .is_some_and(|n| n.tok == Tok::Keyword && n.text == "function")
         {
             let decl_kw = t.text;
+            let decl_pos = t.range.start;
             if let Some(name_tok) = tokens.get(i + 2) {
                 if matches!(name_tok.tok, Tok::Plain | Tok::Global) {
-                    let (params, next_i) = parse_param_list(&tokens, i + 3, api_db);
+                    let (params, after_params) = parse_param_list(&tokens, i + 3, api_db);
+                    let (ret_ty, ret_str, next_i) =
+                        parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                     let sig = format!(
                         "({})",
                         params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
                     );
+                    let base_detail = match &ret_str {
+                        Some(r) => format!("{decl_kw} function{sig} -> {r}"),
+                        None => format!("{decl_kw} function{sig}"),
+                    };
+                    if let Some(rty) = ret_ty {
+                        idx.fn_return_types.insert(name_tok.text.to_string(), rty);
+                    }
                     idx.symbols.push(LocalSym {
                         name: name_tok.text.to_string(),
                         kind: ItemKind::Function,
-                        detail: format!("{decl_kw} function{sig}"),
+                        detail: append_doc(base_detail, leading_doc_comment(src, decl_pos)),
                         pos: name_tok.range.start,
                     });
                     for (pname, pty) in params {
@@ -1366,67 +2636,112 @@ fn build_script_index(
             }
         }
 
-        // `function foo(...)` / `function T.foo(...)` / `function T:bar(...)`
+        // `function foo(...)` / `function T.foo(...)` / `function T:bar(...)` / `function A.B.foo(...)`
         if t.tok == Tok::Keyword && t.text == "function" {
+            let decl_pos = t.range.start;
             if let Some(first) = tokens.get(i + 1) {
                 if matches!(first.tok, Tok::Plain | Tok::Global) {
-                    if let (Some(sep), Some(member)) = (tokens.get(i + 2), tokens.get(i + 3)) {
-                        if matches!(sep.text, "." | ":")
-                            && matches!(member.tok, Tok::Plain | Tok::Global)
-                        {
-                            let (params, next_i) = parse_param_list(&tokens, i + 4, api_db);
-                            let sig = format!(
-                                "({})",
-                                params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
-                            );
-                            let mkind = if sep.text == ":" {
-                                ItemKind::Method
-                            } else {
-                                ItemKind::Function
-                            };
-                            idx.table_members
-                                .entry(first.text.to_string())
-                                .or_default()
-                                .push(TableMember {
-                                    name: member.text.to_string(),
-                                    kind: mkind,
-                                    detail: format!("{}{}{}{}", first.text, sep.text, member.text, sig),
-                                });
-                            if sep.text == ":" && first.range.start <= cursor {
-                                idx.var_types
-                                    .insert("self".to_string(), InferredType::Table(first.text.to_string()));
-                            }
-                            for (pname, pty) in params {
-                                let detail = match &pty {
-                                    Some(ty) => format!("param : {}", ty.display_name()),
-                                    None => "param".to_string(),
-                                };
-                                if first.range.start <= cursor {
-                                    if let Some(ty) = pty {
-                                        idx.var_types.insert(pname.clone(), ty);
-                                    }
-                                }
-                                idx.symbols.push(LocalSym {
-                                    name: pname,
-                                    kind: ItemKind::Local,
-                                    detail,
-                                    pos: first.range.start,
-                                });
-                            }
-                            i = next_i;
-                            continue;
+                    // Collect dotted/colon path segments: `A.B.foo` or `A.B:bar`.
+                    let mut segs: Vec<&str> = vec![first.text];
+                    let mut final_sep: Option<&str> = None;
+                    let mut k = i + 2;
+                    while k + 1 < tokens.len() {
+                        let sep = tokens[k].text;
+                        let nxt = &tokens[k + 1];
+                        if sep == "." && matches!(nxt.tok, Tok::Plain | Tok::Global) {
+                            segs.push(nxt.text);
+                            final_sep = Some(".");
+                            k += 2;
+                        } else if sep == ":" && matches!(nxt.tok, Tok::Plain | Tok::Global) {
+                            segs.push(nxt.text);
+                            final_sep = Some(":");
+                            k += 2;
+                            break;
+                        } else {
+                            break;
                         }
                     }
+
+                    if segs.len() >= 2 {
+                        let sep_str = final_sep.unwrap_or(".");
+                        let member_name = segs.pop().unwrap();
+                        let owner_key = segs.join(".");
+                        let (params, after_params) = parse_param_list(&tokens, k, api_db);
+                        let (mut ret_ty, ret_str, next_i) =
+                            parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
+                        if ret_ty.is_none() {
+                            if let Some(ctor_cls) =
+                                infer_constructor_return_table(&tokens, next_i, &owner_key)
+                            {
+                                ret_ty = Some(InferredType::Table(ctor_cls));
+                            }
+                        }
+                        let sig = format!(
+                            "({})",
+                            params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                        );
+                        let mkind = if sep_str == ":" {
+                            ItemKind::Method
+                        } else {
+                            ItemKind::Function
+                        };
+                        let base_detail = match &ret_str {
+                            Some(r) => format!("{owner_key}{sep_str}{member_name}{sig} -> {r}"),
+                            None => format!("{owner_key}{sep_str}{member_name}{sig}"),
+                        };
+                        idx.table_members
+                            .entry(owner_key.clone())
+                            .or_default()
+                            .push(TableMember {
+                                name: member_name.to_string(),
+                                kind: mkind,
+                                detail: append_doc(base_detail, leading_doc_comment(src, decl_pos)),
+                                value_type: ret_ty,
+                            });
+                        if sep_str == ":" && first.range.start <= cursor {
+                            idx.var_types
+                                .insert("self".to_string(), InferredType::Table(owner_key));
+                        }
+                        for (pname, pty) in params {
+                            let detail = match &pty {
+                                Some(ty) => format!("param : {}", ty.display_name()),
+                                None => "param".to_string(),
+                            };
+                            if first.range.start <= cursor {
+                                if let Some(ty) = pty {
+                                    idx.var_types.insert(pname.clone(), ty);
+                                }
+                            }
+                            idx.symbols.push(LocalSym {
+                                name: pname,
+                                kind: ItemKind::Local,
+                                detail,
+                                pos: first.range.start,
+                            });
+                        }
+                        i = next_i;
+                        continue;
+                    }
+
                     // Plain `function foo(...)`
-                    let (params, next_i) = parse_param_list(&tokens, i + 2, api_db);
+                    let (params, after_params) = parse_param_list(&tokens, i + 2, api_db);
+                    let (ret_ty, ret_str, next_i) =
+                        parse_fn_return_type(&tokens, src, after_params, &idx, api_db);
                     let sig = format!(
                         "({})",
                         params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
                     );
+                    let base_detail = match &ret_str {
+                        Some(r) => format!("function{sig} -> {r}"),
+                        None => format!("function{sig}"),
+                    };
+                    if let Some(rty) = ret_ty {
+                        idx.fn_return_types.insert(first.text.to_string(), rty);
+                    }
                     idx.symbols.push(LocalSym {
                         name: first.text.to_string(),
                         kind: ItemKind::Function,
-                        detail: format!("function{sig}"),
+                        detail: append_doc(base_detail, leading_doc_comment(src, decl_pos)),
                         pos: first.range.start,
                     });
                     for (pname, pty) in params {
@@ -1477,6 +2792,7 @@ fn build_script_index(
         // `local a[: Type], b[: Type] = rhs` / `const a[: Type], b[: Type] = rhs`
         if t.tok == Tok::Keyword && matches!(t.text, "local" | "const") {
             let decl_kw = t.text;
+            let decl_pos = t.range.start;
             let mut j = i + 1;
             let mut bindings: Vec<(String, Option<InferredType>, usize)> = Vec::new();
             while j < tokens.len() {
@@ -1489,9 +2805,7 @@ fn build_script_index(
                 let mut ann = None;
                 if tokens.get(j).is_some_and(|tk| tk.text == ":") {
                     j += 1;
-                    if let Some(type_tok) = tokens.get(j) {
-                        ann = resolve_type_name(type_tok.text, api_db);
-                    }
+                    ann = resolve_type_tokens(&tokens, j, &idx, api_db);
                     j = skip_scan_type(&tokens, src, j, &[",", "=", ";", "then", "do"]);
                 }
                 bindings.push((vname, ann, vpos));
@@ -1512,17 +2826,87 @@ fn build_script_index(
                     if let Some(first_tok) = rhs.first() {
                         if first_tok.tok == Tok::Keyword && first_tok.text == "function" {
                             first_is_fn = true;
+                            let (_, after_params) = parse_param_list(rhs, 1, api_db);
+                            let (ret_ty, _, _) =
+                                parse_fn_return_type(rhs, src, after_params, &idx, api_db);
+                            if let Some(rty) = ret_ty {
+                                idx.fn_return_types.insert(bindings[0].0.clone(), rty);
+                            }
                         } else if first_tok.text == "{" {
                             let tbl_name = bindings[0].0.clone();
-                            let fields = scan_table_literal_fields(rhs);
+                            let mut nested = HashMap::new();
+                            let fields = scan_table_literal_fields_rich(
+                                src,
+                                rhs,
+                                &tbl_name,
+                                &mut idx,
+                                dom,
+                                script_ref,
+                                api_db,
+                                &mut nested,
+                            );
                             idx.table_members.entry(tbl_name.clone()).or_default().extend(fields);
+                            for (nk, nv) in nested {
+                                idx.table_members.entry(nk).or_default().extend(nv);
+                            }
                             first_rhs_ty = Some(InferredType::Table(tbl_name));
+                        } else if first_tok.text == "setmetatable"
+                            && rhs.get(1).is_some_and(|tk| tk.text == "(")
+                        {
+                            let close = skip_balanced(rhs, 1, "(", ")");
+                            if close > 2 {
+                                let inner = &rhs[2..close - 1];
+                                let (arg1, arg2) = split_first_top_level_arg(inner);
+                                let tbl_name = bindings[0].0.clone();
+                                let mt_target = extract_metatable_index_target(arg2);
+                                if arg1.first().is_some_and(|tk| tk.text == "{") {
+                                    let mut nested = HashMap::new();
+                                    let fields = scan_table_literal_fields_rich(
+                                        src,
+                                        arg1,
+                                        &tbl_name,
+                                        &mut idx,
+                                        dom,
+                                        script_ref,
+                                        api_db,
+                                        &mut nested,
+                                    );
+                                    if !fields.is_empty() || tbl_name != "self" {
+                                        idx.table_members
+                                            .entry(tbl_name.clone())
+                                            .or_default()
+                                            .extend(fields);
+                                        for (nk, nv) in nested {
+                                            idx.table_members.entry(nk).or_default().extend(nv);
+                                        }
+                                        if let Some(ref mt) = mt_target {
+                                            idx.table_parents
+                                                .entry(tbl_name.clone())
+                                                .or_default()
+                                                .push(mt.clone());
+                                        }
+                                        first_rhs_ty = Some(if tbl_name == "self" {
+                                            mt_target
+                                                .map(InferredType::Table)
+                                                .unwrap_or_else(|| InferredType::Table(tbl_name))
+                                        } else {
+                                            InferredType::Table(tbl_name)
+                                        });
+                                    } else if let Some(mt) = mt_target {
+                                        first_rhs_ty = Some(InferredType::Table(mt));
+                                    }
+                                } else {
+                                    first_rhs_ty =
+                                        eval_chain(rhs, &mut idx, dom, script_ref, api_db);
+                                }
+                            }
                         } else {
-                            first_rhs_ty = eval_chain(rhs, &idx, dom, script_ref, api_db);
+                            first_rhs_ty = eval_chain(rhs, &mut idx, dom, script_ref, api_db);
                         }
                     }
                 }
 
+                let doc = leading_doc_comment(src, decl_pos);
                 for (bi, (vname, ann, vpos)) in bindings.into_iter().enumerate() {
                     let inferred = ann.or_else(|| if bi == 0 { first_rhs_ty.clone() } else { None });
                     let kind = if bi == 0 && first_is_fn {
@@ -1530,10 +2914,15 @@ fn build_script_index(
                     } else {
                         ItemKind::Local
                     };
-                    let detail = match (&inferred, kind) {
+                    let base_detail = match (&inferred, kind) {
                         (Some(ty), _) => format!("{decl_kw} : {}", ty.display_name()),
                         (None, ItemKind::Function) => format!("{decl_kw} function"),
                         (None, _) => decl_kw.to_string(),
+                    };
+                    let detail = if bi == 0 {
+                        append_doc(base_detail, doc.clone())
+                    } else {
+                        base_detail
                     };
                     if let Some(ty) = inferred {
                         if vpos <= cursor || !idx.var_types.contains_key(&vname) {
@@ -1552,56 +2941,202 @@ fn build_script_index(
             }
         }
 
-        // `for i = ...` or `for k, v in ...`
+        // `for i = ...` or `for k, v in expr do`
         if t.tok == Tok::Keyword && t.text == "for" {
             let mut j = i + 1;
+            let mut loop_vars: Vec<(String, Option<InferredType>, usize)> = Vec::new();
             while j < tokens.len() && matches!(tokens[j].tok, Tok::Plain | Tok::Global) {
                 let vname = tokens[j].text.to_string();
                 let vpos = tokens[j].range.start;
-                idx.symbols.push(LocalSym {
-                    name: vname,
-                    kind: ItemKind::Local,
-                    detail: "loop var".to_string(),
-                    pos: vpos,
-                });
                 j += 1;
+                let mut ann = None;
                 if tokens.get(j).is_some_and(|tk| tk.text == ":") {
+                    ann = resolve_type_tokens(&tokens, j + 1, &idx, api_db);
                     j = skip_scan_type(&tokens, src, j + 1, &[",", "=", "in", "do"]);
                 }
+                loop_vars.push((vname, ann, vpos));
                 if tokens.get(j).is_some_and(|tk| tk.text == ",") {
                     j += 1;
                 } else {
                     break;
                 }
             }
+            // Infer `for k, v in ipairs(expr)` / `for k, v in pairs(expr)` / `for k, v in expr`.
+            let mut val_inferred: Option<InferredType> = None;
+            if tokens.get(j).is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "in") {
+                let iter_start = j + 1;
+                let mut iter_end = iter_start;
+                let mut pdepth = 0usize;
+                while iter_end < tokens.len() {
+                    match tokens[iter_end].text {
+                        "(" | "[" | "{" => pdepth += 1,
+                        ")" | "]" | "}" => pdepth = pdepth.saturating_sub(1),
+                        "do" if pdepth == 0 && tokens[iter_end].tok == Tok::Keyword => break,
+                        _ => {}
+                    }
+                    iter_end += 1;
+                }
+                let mut iter_slice = &tokens[iter_start..iter_end];
+                if iter_slice.len() >= 3
+                    && matches!(iter_slice[0].text, "ipairs" | "pairs")
+                    && iter_slice[1].text == "("
+                {
+                    let close = skip_balanced(iter_slice, 1, "(", ")");
+                    if close > 2 {
+                        iter_slice = &iter_slice[2..close - 1];
+                    }
+                }
+                if let Some(InferredType::Array(elem)) =
+                    eval_chain(iter_slice, &mut idx, dom, script_ref, api_db)
+                {
+                    val_inferred = Some(*elem);
+                }
+            }
+            for (vi, (vname, ann, vpos)) in loop_vars.into_iter().enumerate() {
+                let inferred = ann.or_else(|| if vi == 1 { val_inferred.clone() } else { None });
+                let detail = match &inferred {
+                    Some(ty) => format!("loop var : {}", ty.display_name()),
+                    None => "loop var".to_string(),
+                };
+                if let Some(ty) = inferred {
+                    if vpos <= cursor {
+                        idx.var_types.insert(vname.clone(), ty);
+                    }
+                }
+                idx.symbols.push(LocalSym {
+                    name: vname,
+                    kind: ItemKind::Local,
+                    detail,
+                    pos: vpos,
+                });
+            }
             i = j;
             continue;
         }
 
-        // Table field assignment `T.field = ...`
+        // Standalone `setmetatable(t, mt)` links metatable parent for OOP inheritance.
+        if t.text == "setmetatable" && tokens.get(i + 1).is_some_and(|tk| tk.text == "(") {
+            let close = skip_balanced(&tokens, i + 1, "(", ")");
+            if close > i + 2 {
+                let (arg1, arg2) = split_first_top_level_arg(&tokens[i + 2..close - 1]);
+                if arg1.len() == 1 && matches!(arg1[0].tok, Tok::Plain | Tok::Global) {
+                    if let Some(mt_target) = extract_metatable_index_target(arg2) {
+                        idx.table_parents
+                            .entry(arg1[0].text.to_string())
+                            .or_default()
+                            .push(mt_target);
+                    }
+                }
+            }
+            i = close;
+            continue;
+        }
+
+        // Table field assignment `T.field = ...` / `A.B.field = ...` / `self.field = ...`
         if matches!(t.tok, Tok::Plain | Tok::Global)
             && tokens.get(i + 1).is_some_and(|tk| tk.text == ".")
-            && tokens
-                .get(i + 2)
-                .is_some_and(|tk| matches!(tk.tok, Tok::Plain | Tok::Global))
-            && tokens.get(i + 3).is_some_and(|tk| tk.text == "=")
         {
-            let tbl = t.text.to_string();
-            let field = tokens[i + 2].text.to_string();
-            let is_fn = tokens
-                .get(i + 4)
-                .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
-            idx.table_members.entry(tbl.clone()).or_default().push(TableMember {
-                name: field,
-                kind: if is_fn { ItemKind::Function } else { ItemKind::Field },
-                detail: if is_fn {
-                    format!("{tbl} function")
+            let mut segs: Vec<&str> = vec![t.text];
+            let mut k = i + 1;
+            while k + 1 < tokens.len()
+                && tokens[k].text == "."
+                && matches!(tokens[k + 1].tok, Tok::Plain | Tok::Global)
+            {
+                segs.push(tokens[k + 1].text);
+                k += 2;
+            }
+            if segs.len() >= 2 && tokens.get(k).is_some_and(|tk| tk.text == "=") {
+                let decl_pos = t.range.start;
+                let field = segs.pop().unwrap().to_string();
+                let mut tbl = segs.join(".");
+                if tbl == "self" {
+                    if let Some(InferredType::Table(owner)) = idx.var_types.get("self").cloned() {
+                        tbl = owner;
+                    }
+                }
+                let rhs_start = k + 1;
+                let rhs_end = find_expr_end(&tokens, rhs_start);
+                let rhs = &tokens[rhs_start..rhs_end];
+
+                // Track `Child.__index = Base` inheritance.
+                if field == "__index"
+                    && rhs.len() == 1
+                    && matches!(rhs[0].tok, Tok::Plain | Tok::Global)
+                    && rhs[0].text != tbl
+                {
+                    idx.table_parents
+                        .entry(tbl.clone())
+                        .or_default()
+                        .push(rhs[0].text.to_string());
+                }
+
+                let is_fn = rhs
+                    .first()
+                    .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
+                let (kind, detail, value_type) = if is_fn {
+                    let (params, after_params) = parse_param_list(rhs, 1, api_db);
+                    let (ret_ty, ret_str, _) =
+                        parse_fn_return_type(rhs, src, after_params, &idx, api_db);
+                    let sig = format!(
+                        "({})",
+                        params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                    );
+                    let base = match &ret_str {
+                        Some(r) => format!("{tbl}.{field}{sig} -> {r}"),
+                        None => format!("{tbl}.{field}{sig}"),
+                    };
+                    (
+                        ItemKind::Function,
+                        append_doc(base, leading_doc_comment(src, decl_pos)),
+                        ret_ty,
+                    )
+                } else if rhs.first().is_some_and(|tk| tk.text == "{") {
+                    let nested_key = format!("{tbl}.{field}");
+                    let mut nested = HashMap::new();
+                    let sub_fields = scan_table_literal_fields_rich(
+                        src,
+                        rhs,
+                        &nested_key,
+                        &mut idx,
+                        dom,
+                        script_ref,
+                        api_db,
+                        &mut nested,
+                    );
+                    idx.table_members
+                        .entry(nested_key.clone())
+                        .or_default()
+                        .extend(sub_fields);
+                    for (nk, nv) in nested {
+                        idx.table_members.entry(nk).or_default().extend(nv);
+                    }
+                    (
+                        ItemKind::Field,
+                        append_doc(format!("{tbl}.{field} : table"), leading_doc_comment(src, decl_pos)),
+                        Some(InferredType::Table(nested_key)),
+                    )
                 } else {
-                    format!("{tbl} field")
-                },
-            });
-            i += 4;
-            continue;
+                    let vty = eval_chain(rhs, &mut idx, dom, script_ref, api_db);
+                    let base = match &vty {
+                        Some(ty) => format!("{tbl} field : {}", ty.display_name()),
+                        None => format!("{tbl} field"),
+                    };
+                    (
+                        ItemKind::Field,
+                        append_doc(base, leading_doc_comment(src, decl_pos)),
+                        vty,
+                    )
+                };
+
+                idx.table_members.entry(tbl).or_default().push(TableMember {
+                    name: field,
+                    kind,
+                    detail,
+                    value_type,
+                });
+                i = k + 1;
+                continue;
+            }
         }
 
         i += 1;
@@ -1737,15 +3272,31 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
     while j < tokens.len() {
         let tk = &tokens[j];
         match tk.text {
-            "(" | "[" | "{" => depth += 1,
+            "(" | "[" | "{" => {
+                if depth == 0 && j > start {
+                    let prev = &tokens[j - 1];
+                    let attaches = matches!(
+                        prev.text,
+                        "." | ":" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | ".." | ")" | "]"
+                    ) || matches!(prev.tok, Tok::Plain | Tok::Global);
+                    if !attaches {
+                        break;
+                    }
+                }
+                depth += 1;
+                j += 1;
+                continue;
+            }
             ")" | "]" | "}" => {
                 if depth == 0 {
                     break;
                 }
                 depth -= 1;
+                j += 1;
+                continue;
             }
             "," | ";" if depth == 0 => break,
-            _ if depth == 0 && tk.tok == Tok::Keyword => {
+            _ if depth == 0 && matches!(tk.tok, Tok::Keyword | Tok::TypeKeyword) => {
                 if matches!(
                     tk.text,
                     "local" | "const" | "function" | "if" | "for" | "while" | "repeat" | "return"
@@ -1760,7 +3311,8 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
         if depth == 0 && j > start {
             let prev = &tokens[j - 1];
             let continues = matches!(prev.text, "." | ":" | "(" | "[" | "{" | "+" | "-" | "*" | "/" | "..")
-                || matches!(tk.text, "." | ":" | "(" | "[");
+                || matches!(tk.text, "." | ":")
+                || (tk.tok == Tok::Str && matches!(prev.tok, Tok::Plain | Tok::Global));
             if !continues {
                 break;
             }
@@ -1770,7 +3322,22 @@ fn find_expr_end(tokens: &[ScanTok<'_>], start: usize) -> usize {
     j
 }
 
-fn scan_table_literal_fields(tokens: &[ScanTok<'_>]) -> Vec<TableMember> {
+/// Scans a table literal `{ ... }` starting at `tokens[0] == "{"`, extracting:
+/// - identifier keys (`foo = ...`) and bracketed string keys (`["foo bar"] = ...`)
+/// - function parameter signatures & optional return types (`foo = function(a, b): Part ... end`)
+/// - nested table literals (`sub = { x = 1 }`) into `nested_out`
+/// - inferred field value types via `eval_chain` (e.g. `helper = require(...)`)
+/// - leading `--` doc comments above keys.
+fn scan_table_literal_fields_rich(
+    src: &str,
+    tokens: &[ScanTok<'_>],
+    owner_key: &str,
+    idx: &mut ScriptIndex,
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    api_db: Option<&Api>,
+    nested_out: &mut HashMap<String, Vec<TableMember>>,
+) -> Vec<TableMember> {
     let mut out = Vec::new();
     if tokens.first().is_none_or(|t| t.text != "{") {
         return out;
@@ -1778,26 +3345,91 @@ fn scan_table_literal_fields(tokens: &[ScanTok<'_>]) -> Vec<TableMember> {
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
-        match tokens[i].text {
+        let tok_txt = tokens[i].text;
+        if depth == 1 {
+            // Check for `ident = rhs` or `["str"] = rhs`.
+            let key_match: Option<(String, usize, usize)> = if matches!(
+                tokens[i].tok,
+                Tok::Plain | Tok::Global
+            ) && tokens.get(i + 1).is_some_and(|tk| tk.text == "=")
+            {
+                Some((tokens[i].text.to_string(), tokens[i].range.start, i + 2))
+            } else if tok_txt == "["
+                && tokens.get(i + 1).is_some_and(|tk| tk.tok == Tok::Str)
+                && tokens.get(i + 2).is_some_and(|tk| tk.text == "]")
+                && tokens.get(i + 3).is_some_and(|tk| tk.text == "=")
+            {
+                unquote_string(tokens[i + 1].text)
+                    .map(|k| (k.to_string(), tokens[i].range.start, i + 4))
+            } else {
+                None
+            };
+
+            if let Some((field_name, field_pos, rhs_start)) = key_match {
+                let doc = leading_doc_comment(src, field_pos);
+                let is_fn = tokens
+                    .get(rhs_start)
+                    .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
+                let (kind, detail, value_type) = if is_fn {
+                    let (params, after_params) = parse_param_list(tokens, rhs_start + 1, api_db);
+                    let (ret_ty, ret_str, _) =
+                        parse_fn_return_type(tokens, src, after_params, idx, api_db);
+                    let sig = format!(
+                        "({})",
+                        params.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join(", ")
+                    );
+                    let base = match &ret_str {
+                        Some(r) => format!("{field_name}{sig} -> {r}"),
+                        None => format!("{field_name}{sig}"),
+                    };
+                    (ItemKind::Function, append_doc(base, doc), ret_ty)
+                } else if tokens.get(rhs_start).is_some_and(|tk| tk.text == "{") {
+                    let sub_key = format!("{owner_key}.{field_name}");
+                    let sub_fields = scan_table_literal_fields_rich(
+                        src,
+                        &tokens[rhs_start..],
+                        &sub_key,
+                        idx,
+                        dom,
+                        script_ref,
+                        api_db,
+                        nested_out,
+                    );
+                    nested_out.entry(sub_key.clone()).or_default().extend(sub_fields);
+                    (
+                        ItemKind::Field,
+                        append_doc("table".to_string(), doc),
+                        Some(InferredType::Table(sub_key)),
+                    )
+                } else {
+                    let rhs_end = find_expr_end(tokens, rhs_start);
+                    let vty = eval_chain(&tokens[rhs_start..rhs_end], idx, dom, script_ref, api_db);
+                    let base = match &vty {
+                        Some(ty) => format!("table field : {}", ty.display_name()),
+                        None => "table field".to_string(),
+                    };
+                    (ItemKind::Field, append_doc(base, doc), vty)
+                };
+
+                out.push(TableMember {
+                    name: field_name,
+                    kind,
+                    detail,
+                    value_type,
+                });
+
+                // Advance past `["..."] =` or `ident =` so `[` doesn't disturb depth.
+                i = rhs_start;
+                continue;
+            }
+        }
+
+        match tok_txt {
             "{" | "(" | "[" => depth += 1,
             "}" | ")" | "]" => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     break;
-                }
-            }
-            _ if depth == 1 => {
-                if matches!(tokens[i].tok, Tok::Plain | Tok::Global)
-                    && tokens.get(i + 1).is_some_and(|tk| tk.text == "=")
-                {
-                    let is_fn = tokens
-                        .get(i + 2)
-                        .is_some_and(|tk| tk.tok == Tok::Keyword && tk.text == "function");
-                    out.push(TableMember {
-                        name: tokens[i].text.to_string(),
-                        kind: if is_fn { ItemKind::Function } else { ItemKind::Field },
-                        detail: if is_fn { "table function" } else { "table field" }.to_string(),
-                    });
                 }
             }
             _ => {}
@@ -1821,19 +3453,38 @@ pub fn complete(
 ) -> Option<(CompletionSpan, Vec<Item>)> {
     let (span, ctx) = analyze_context(src, cursor, manual)?;
     let api_db = api::get();
-    let index = build_script_index(src, cursor, dom, script_ref, api_db);
+    let mut index = build_script_index(src, cursor, dom, script_ref, api_db);
     let mut raw: Vec<Item> = Vec::new();
 
     match ctx {
-        CompletionCtx::Identifier => {
-            gather_identifier_candidates(&index, cursor, plugin_items, &mut raw);
+        CompletionCtx::Identifier { typed_table_alias } => {
+            if let Some(alias) = typed_table_alias {
+                if let Some(fields) = index.type_alias_fields.get(&alias) {
+                    for (fname, ftype) in fields {
+                        let mut item = Item::new(
+                            fname.clone(),
+                            ItemKind::Field,
+                            format!("{alias}.{fname} : {ftype}"),
+                        );
+                        item.sort_boost = 120;
+                        raw.push(item);
+                    }
+                }
+            }
+            if !span.prefix.is_empty() || manual || raw.is_empty() {
+                gather_identifier_candidates(&index, cursor, plugin_items, &mut raw);
+            }
         }
-        CompletionCtx::Member { op, receiver_end } => {
+        CompletionCtx::Member {
+            op,
+            receiver_end,
+            op_pos,
+        } => {
             let before = scan_significant(&src[..receiver_end]);
             let chain = extract_trailing_chain(&before);
-            let recv_ty = eval_chain(chain, &index, dom, script_ref, api_db);
+            let recv_ty = eval_chain(chain, &mut index, dom, script_ref, api_db);
             if let Some(ty) = recv_ty {
-                gather_member_candidates(&ty, op, &index, dom, api_db, cfg, &mut raw);
+                gather_member_candidates(&ty, op, op_pos, &mut index, dom, api_db, cfg, &mut raw);
             }
             add_plugin_items(plugin_items, &mut raw);
         }
@@ -1846,8 +3497,101 @@ pub fn complete(
         CompletionCtx::ClassString => {
             gather_class_candidates(api_db, false, &mut raw);
         }
+        CompletionCtx::BrickColorString => {
+            gather_brick_color_candidates(&mut raw);
+        }
+        CompletionCtx::ChildNameString { receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            if let Some(InferredType::DomInstance(r, _)) =
+                eval_chain(chain, &mut index, dom, script_ref, api_db)
+            {
+                gather_dom_child_strings(dom, r, &mut raw);
+            }
+        }
+        CompletionCtx::AttributeNameString { receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            if let Some(InferredType::DomInstance(r, _)) =
+                eval_chain(chain, &mut index, dom, script_ref, api_db)
+            {
+                gather_dom_attribute_strings(dom, r, &mut raw);
+            }
+        }
+        CompletionCtx::PropertyNameString { receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            if let Some(ty) = eval_chain(chain, &mut index, dom, script_ref, api_db) {
+                let class = match ty {
+                    InferredType::DomInstance(_, c) | InferredType::Class(c) => Some(c),
+                    _ => None,
+                };
+                if let Some(cls) = class {
+                    gather_class_property_strings(&cls, api_db, cfg, &mut raw);
+                }
+            }
+        }
+        CompletionCtx::BracketKeyString { receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            if let Some(ty) = eval_chain(chain, &mut index, dom, script_ref, api_db) {
+                gather_bracket_key_strings(&ty, &mut index, dom, api_db, &mut raw);
+            }
+        }
+        CompletionCtx::RequirePathString { dir_prefix } => {
+            gather_require_path_candidates(dom, script_ref, &dir_prefix, &mut raw);
+        }
+        CompletionCtx::StringUnion {
+            inline_options,
+            alias_name,
+        } => {
+            for opt in inline_options {
+                let mut item = Item::new(opt, ItemKind::EnumItem, "string literal");
+                item.sort_boost = 80;
+                raw.push(item);
+            }
+            if let Some(alias) = alias_name {
+                if let Some(opts) = index.string_union_types.get(&alias) {
+                    for opt in opts {
+                        let mut item = Item::new(opt.clone(), ItemKind::EnumItem, format!("type {alias}"));
+                        item.sort_boost = 80;
+                        raw.push(item);
+                    }
+                }
+            }
+        }
+        CompletionCtx::HotComment => {
+            gather_hot_comment_candidates(&mut raw);
+        }
+        CompletionCtx::CallbackArg { receiver_end } => {
+            let before = scan_significant(&src[..receiver_end]);
+            let chain = extract_trailing_chain(&before);
+            let recv_ty = eval_chain(chain, &mut index, dom, script_ref, api_db);
+            if let Some(InferredType::Signal(ev_info)) = recv_ty {
+                gather_callback_autofill(ev_info.as_ref(), api_db, &mut raw);
+            }
+            if !span.prefix.is_empty() || manual {
+                gather_identifier_candidates(&index, cursor, plugin_items, &mut raw);
+            }
+        }
         CompletionCtx::TypeAnnotation => {
             gather_type_candidates(&index, api_db, &mut raw);
+        }
+        CompletionCtx::ModuleTypeAnnotation { module_ident } => {
+            if let Some(InferredType::Module(mref, _)) = index.var_types.get(&module_ident).cloned()
+            {
+                let mut visited = HashSet::new();
+                if let Some(exp) =
+                    get_or_extract_module_exports(mref, &mut index, dom, api_db, 0, &mut visited)
+                {
+                    for et in exp.exported_types {
+                        let mut item =
+                            Item::new(et, ItemKind::Type, format!("export type · {module_ident}"));
+                        item.sort_boost = 35;
+                        raw.push(item);
+                    }
+                }
+            }
         }
     }
 
@@ -1904,15 +3648,31 @@ fn member_allowed(security: &str, cfg: &Cfg) -> bool {
     cfg.show_plugin_methods && security == "PluginSecurity"
 }
 
+fn format_api_method_detail(m: &api::Member, cname: &str) -> String {
+    let params = m
+        .parameters
+        .iter()
+        .map(|(n, ty)| format!("{n}: {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    match &m.return_type {
+        Some((_, rname)) if rname != "null" && rname != "void" => {
+            format!("({params}) -> {rname} · {cname}")
+        }
+        _ => format!("({params}) · {cname}"),
+    }
+}
+
 fn gather_class_members(
     class: &str,
     op: AccessOp,
+    op_pos: usize,
     api_db: Option<&Api>,
     cfg: &Cfg,
     out: &mut Vec<Item>,
 ) {
     let Some(api_db) = api_db else {
-        gather_fallback_instance_members(op, out);
+        gather_fallback_instance_members(op, op_pos, out);
         return;
     };
 
@@ -1936,23 +3696,53 @@ fn gather_class_members(
             if m.hidden || !member_allowed(&m.security, cfg) {
                 continue;
             }
-            let item_kind = match (op, m.kind) {
-                (AccessOp::Dot, ApiKind::Property) => ItemKind::Property,
-                (AccessOp::Dot, ApiKind::Event) => ItemKind::Event,
-                (AccessOp::Dot, ApiKind::Callback) => ItemKind::Property,
-                (AccessOp::Colon, ApiKind::Function) => ItemKind::Method,
+            match (op, m.kind) {
+                (AccessOp::Dot, ApiKind::Property) => {
+                    let mut item =
+                        Item::new(mname.clone(), ItemKind::Property, format!("Property · {cname}"));
+                    item.deprecated = m.deprecated;
+                    item.sort_boost = class_boost;
+                    out.push(item);
+                }
+                (AccessOp::Dot, ApiKind::Event) => {
+                    let mut item =
+                        Item::new(mname.clone(), ItemKind::Event, format!("Event · {cname}"));
+                    item.deprecated = m.deprecated;
+                    item.sort_boost = class_boost;
+                    out.push(item);
+                }
+                (AccessOp::Dot, ApiKind::Callback) => {
+                    let mut item =
+                        Item::new(mname.clone(), ItemKind::Property, format!("Callback · {cname}"));
+                    item.deprecated = m.deprecated;
+                    item.sort_boost = class_boost;
+                    out.push(item);
+                }
+                (AccessOp::Dot, ApiKind::Function) => {
+                    // Studio dot-to-colon method conversion: show methods on `.` and rewrite `.` -> `:`.
+                    let mut item = Item::new(
+                        mname.clone(),
+                        ItemKind::Method,
+                        format_api_method_detail(m, cname),
+                    );
+                    item.insert_text = format!(":{mname}");
+                    item.replace_start = Some(op_pos);
+                    item.deprecated = m.deprecated;
+                    item.sort_boost = class_boost - 12;
+                    out.push(item);
+                }
+                (AccessOp::Colon, ApiKind::Function) => {
+                    let mut item = Item::new(
+                        mname.clone(),
+                        ItemKind::Method,
+                        format_api_method_detail(m, cname),
+                    );
+                    item.deprecated = m.deprecated;
+                    item.sort_boost = class_boost;
+                    out.push(item);
+                }
                 _ => continue,
-            };
-            let kind_word = match m.kind {
-                ApiKind::Property => "Property",
-                ApiKind::Event => "Event",
-                ApiKind::Callback => "Callback",
-                ApiKind::Function => "Method",
-            };
-            let mut item = Item::new(mname.clone(), item_kind, format!("{kind_word} · {cname}"));
-            item.deprecated = m.deprecated;
-            item.sort_boost = class_boost;
-            out.push(item);
+            }
         }
         cur = cinfo.superclass.as_deref();
         depth += 1;
@@ -1962,10 +3752,48 @@ fn gather_class_members(
     }
 }
 
+fn push_table_members_as_items(
+    members: &[TableMember],
+    op: AccessOp,
+    op_pos: usize,
+    out: &mut Vec<Item>,
+) {
+    for m in members {
+        match (op, m.kind) {
+            (AccessOp::Dot, ItemKind::Method) => {
+                // Rewrite `.method` -> `:method` on accept.
+                let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                item.insert_text = format!(":{}", m.name);
+                item.replace_start = Some(op_pos);
+                item.sort_boost = 5;
+                out.push(item);
+            }
+            (AccessOp::Dot, _) => {
+                let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                if !is_valid_ident(&m.name) {
+                    item.insert_text = format!("[\"{}\"]", escape_luau_string(&m.name));
+                    item.replace_start = Some(op_pos);
+                    item.sort_boost = 16;
+                } else {
+                    item.sort_boost = 20;
+                }
+                out.push(item);
+            }
+            (AccessOp::Colon, ItemKind::Method | ItemKind::Function) => {
+                let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                item.sort_boost = if m.kind == ItemKind::Method { 25 } else { 5 };
+                out.push(item);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn gather_member_candidates(
     ty: &InferredType,
     op: AccessOp,
-    index: &ScriptIndex,
+    op_pos: usize,
+    index: &mut ScriptIndex,
     dom: Option<&WeakDom>,
     api_db: Option<&Api>,
     cfg: &Cfg,
@@ -1973,27 +3801,32 @@ fn gather_member_candidates(
 ) {
     match ty {
         InferredType::DomInstance(r, class) => {
-            // DOM children on `.` (valid Luau identifiers only).
+            // DOM children on `.` (valid identifiers directly; non-identifiers rewrite `.` -> `["..."]`).
             if op == AccessOp::Dot {
                 if let Some(dom) = dom {
                     if let Some(inst) = dom.get_by_ref(*r) {
                         for &cr in inst.children() {
                             if let Some(child) = dom.get_by_ref(cr) {
+                                let is_svc = class == "DataModel"
+                                    && is_service_class(child.class.as_str(), api_db);
+                                let mut item = Item::new(
+                                    child.name.clone(),
+                                    if is_svc {
+                                        ItemKind::Service
+                                    } else {
+                                        ItemKind::Instance
+                                    },
+                                    format!("Child · {}", child.class),
+                                );
                                 if is_valid_ident(&child.name) {
-                                    let is_svc = class == "DataModel"
-                                        && is_service_class(child.class.as_str(), api_db);
-                                    let mut item = Item::new(
-                                        child.name.clone(),
-                                        if is_svc {
-                                            ItemKind::Service
-                                        } else {
-                                            ItemKind::Instance
-                                        },
-                                        format!("Child · {}", child.class),
-                                    );
                                     item.sort_boost = 28;
-                                    out.push(item);
+                                } else {
+                                    item.insert_text =
+                                        format!("[\"{}\"]", escape_luau_string(&child.name));
+                                    item.replace_start = Some(op_pos);
+                                    item.sort_boost = 24;
                                 }
+                                out.push(item);
                             }
                         }
                     }
@@ -2002,19 +3835,22 @@ fn gather_member_candidates(
                     gather_service_candidates(api_db, out);
                 }
             }
-            gather_class_members(class, op, api_db, cfg, out);
+            gather_class_members(class, op, op_pos, api_db, cfg, out);
         }
         InferredType::Class(class) => {
             if op == AccessOp::Dot && class == "DataModel" {
                 gather_service_candidates(api_db, out);
             }
-            gather_class_members(class, op, api_db, cfg, out);
+            gather_class_members(class, op, op_pos, api_db, cfg, out);
         }
-        InferredType::Signal => {
-            if op == AccessOp::Colon {
-                for &(name, detail) in SIGNAL_METHODS {
-                    out.push(Item::new(name, ItemKind::Method, detail));
+        InferredType::Signal(_) => {
+            for &(name, detail) in SIGNAL_METHODS {
+                let mut item = Item::new(name, ItemKind::Method, detail);
+                if op == AccessOp::Dot {
+                    item.insert_text = format!(":{name}");
+                    item.replace_start = Some(op_pos);
                 }
+                out.push(item);
             }
         }
         InferredType::Library(lib) => {
@@ -2028,6 +3864,13 @@ fn gather_member_candidates(
             AccessOp::Dot => {
                 for &(name, detail) in datatype_properties(dt) {
                     out.push(Item::new(name, ItemKind::Property, detail));
+                }
+                for &(name, detail) in datatype_methods(dt) {
+                    let mut item = Item::new(name, ItemKind::Method, detail);
+                    item.insert_text = format!(":{name}");
+                    item.replace_start = Some(op_pos);
+                    item.sort_boost = -10;
+                    out.push(item);
                 }
             }
             AccessOp::Colon => {
@@ -2077,25 +3920,314 @@ fn gather_member_candidates(
             }
         },
         InferredType::Table(tname) => {
-            if let Some(members) = index.table_members.get(tname) {
-                for m in members {
-                    match (op, m.kind) {
-                        (AccessOp::Dot, _) => {
-                            let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
-                            item.sort_boost = if m.kind == ItemKind::Method { 0 } else { 20 };
-                            out.push(item);
-                        }
-                        (AccessOp::Colon, ItemKind::Method | ItemKind::Function) => {
-                            let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
-                            item.sort_boost = if m.kind == ItemKind::Method { 25 } else { 5 };
-                            out.push(item);
-                        }
-                        _ => {}
+            let members = collect_table_members_with_parents(index, tname);
+            push_table_members_as_items(&members, op, op_pos, out);
+        }
+        InferredType::Module(mref, sub) => {
+            let mut visited = HashSet::new();
+            if let Some(exp) =
+                get_or_extract_module_exports(*mref, index, dom, api_db, 0, &mut visited)
+            {
+                if sub.is_none() {
+                    if let Some(direct) = exp.direct_type {
+                        gather_member_candidates(&direct, op, op_pos, index, dom, api_db, cfg, out);
+                        return;
+                    }
+                }
+                let list = match sub {
+                    Some(sk) => exp.nested_tables.get(sk).map(Vec::as_slice).unwrap_or(&[]),
+                    None => exp.members.as_slice(),
+                };
+                push_table_members_as_items(list, op, op_pos, out);
+            }
+        }
+        InferredType::Array(_) => {}
+    }
+}
+
+fn all_brick_color_names() -> &'static [String] {
+    static NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut seen = HashSet::new();
+        let mut names = Vec::new();
+        for n in 1u16..=1032 {
+            if let Some(bc) = BrickColor::from_number(n) {
+                let s = bc.to_string();
+                if seen.insert(s.clone()) {
+                    names.push(s);
+                }
+            }
+        }
+        names
+    });
+    &NAMES
+}
+
+fn gather_brick_color_candidates(out: &mut Vec<Item>) {
+    for name in all_brick_color_names() {
+        out.push(Item::new(name.clone(), ItemKind::EnumItem, "BrickColor"));
+    }
+}
+
+fn gather_dom_child_strings(dom: Option<&WeakDom>, parent: Ref, out: &mut Vec<Item>) {
+    let Some(dom) = dom else { return };
+    let Some(inst) = dom.get_by_ref(parent) else {
+        return;
+    };
+    for &cr in inst.children() {
+        if let Some(child) = dom.get_by_ref(cr) {
+            let mut item = Item::new(
+                child.name.clone(),
+                ItemKind::Instance,
+                format!("Child · {}", child.class),
+            );
+            item.sort_boost = 30;
+            out.push(item);
+        }
+    }
+}
+
+fn gather_dom_attribute_strings(dom: Option<&WeakDom>, target: Ref, out: &mut Vec<Item>) {
+    let Some(dom) = dom else { return };
+    let Some(inst) = dom.get_by_ref(target) else {
+        return;
+    };
+    let Some(Variant::Attributes(attrs)) = inst.properties.get(&ustr("Attributes")) else {
+        return;
+    };
+    for (key, val) in attrs.iter() {
+        let mut item = Item::new(
+            key.clone(),
+            ItemKind::Property,
+            format!("Attribute · {:?}", val.ty()),
+        );
+        item.sort_boost = 30;
+        out.push(item);
+    }
+}
+
+fn gather_class_property_strings(
+    class: &str,
+    api_db: Option<&Api>,
+    cfg: &Cfg,
+    out: &mut Vec<Item>,
+) {
+    let Some(api_db) = api_db else {
+        for &p in &["Name", "Parent", "ClassName", "Archivable"] {
+            out.push(Item::new(p, ItemKind::Property, "Property · Instance"));
+        }
+        return;
+    };
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut cur = Some(class);
+    let mut depth = 0i32;
+    while let Some(cname) = cur {
+        let Some(cinfo) = api_db.classes.get(cname) else {
+            break;
+        };
+        let class_boost = (20 - depth * 4).max(0);
+        for mname in &cinfo.order {
+            if !seen.insert(mname.as_str()) {
+                continue;
+            }
+            let Some(m) = cinfo.members.get(mname) else {
+                continue;
+            };
+            if m.kind != ApiKind::Property || m.hidden || !member_allowed(&m.security, cfg) {
+                continue;
+            }
+            let mut item =
+                Item::new(mname.clone(), ItemKind::Property, format!("Property · {cname}"));
+            item.deprecated = m.deprecated;
+            item.sort_boost = class_boost;
+            out.push(item);
+        }
+        cur = cinfo.superclass.as_deref();
+        depth += 1;
+        if depth > 64 {
+            break;
+        }
+    }
+}
+
+fn gather_bracket_key_strings(
+    ty: &InferredType,
+    index: &mut ScriptIndex,
+    dom: Option<&WeakDom>,
+    api_db: Option<&Api>,
+    out: &mut Vec<Item>,
+) {
+    match ty {
+        InferredType::DomInstance(r, _) => {
+            gather_dom_child_strings(dom, *r, out);
+        }
+        InferredType::Table(tname) => {
+            for m in collect_table_members_with_parents(index, tname) {
+                let mut item = Item::new(m.name, m.kind, m.detail);
+                item.sort_boost = 25;
+                out.push(item);
+            }
+        }
+        InferredType::Module(mref, sub) => {
+            let mut visited = HashSet::new();
+            if let Some(exp) =
+                get_or_extract_module_exports(*mref, index, dom, api_db, 0, &mut visited)
+            {
+                let list = match sub {
+                    Some(sk) => exp.nested_tables.get(sk).map(Vec::as_slice).unwrap_or(&[]),
+                    None => exp.members.as_slice(),
+                };
+                for m in list {
+                    let mut item = Item::new(m.name.clone(), m.kind, m.detail.clone());
+                    item.sort_boost = 25;
+                    out.push(item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn gather_require_path_candidates(
+    dom: Option<&WeakDom>,
+    script_ref: Option<Ref>,
+    dir_prefix: &str,
+    out: &mut Vec<Item>,
+) {
+    let (Some(dom), Some(sref)) = (dom, script_ref) else {
+        return;
+    };
+    let Some(script_inst) = dom.get_by_ref(sref) else {
+        return;
+    };
+
+    if dir_prefix.is_empty() {
+        // Suggest prefixes and direct sibling modules/folders.
+        let mut dot_slash = Item::new("./", ItemKind::Instance, "Current parent directory");
+        dot_slash.sort_boost = 35;
+        out.push(dot_slash);
+
+        if let Some(parent) = dom.get_by_ref(script_inst.parent()) {
+            if !parent.parent().is_none() {
+                let mut up = Item::new("../", ItemKind::Instance, "Parent directory");
+                up.sort_boost = 30;
+                out.push(up);
+            }
+            for &cr in parent.children() {
+                if cr == sref {
+                    continue;
+                }
+                if let Some(child) = dom.get_by_ref(cr) {
+                    let is_mod = child.class.as_str() == "ModuleScript";
+                    let has_children = !child.children().is_empty();
+                    if is_mod || has_children || child.class.as_str() == "Folder" {
+                        let label = format!("./{}", child.name);
+                        let mut item = Item::new(
+                            label,
+                            ItemKind::Instance,
+                            format!("Require · {}", child.class),
+                        );
+                        item.sort_boost = if is_mod { 40 } else { 25 };
+                        out.push(item);
                     }
                 }
             }
         }
+        if !script_inst.children().is_empty() {
+            let mut self_item = Item::new("@self/", ItemKind::Instance, "Children of this script");
+            self_item.sort_boost = 32;
+            out.push(self_item);
+        }
+        return;
     }
+
+    // Resolve `dir_prefix` (e.g. `./`, `../`, `./Modules/`, `@self/`) to a container Ref.
+    let container_ref = if dir_prefix == "./" {
+        script_inst.parent()
+    } else if dir_prefix == "@self/" {
+        sref
+    } else {
+        let trimmed = dir_prefix.trim_end_matches('/');
+        let Some(r) = resolve_string_require_ref(dom, sref, trimmed) else {
+            return;
+        };
+        r
+    };
+
+    let Some(container) = dom.get_by_ref(container_ref) else {
+        return;
+    };
+    if !container.parent().is_none() && (dir_prefix == "./" || dir_prefix.starts_with("../")) {
+        let mut up = Item::new("../", ItemKind::Instance, "Parent directory");
+        up.sort_boost = 10;
+        out.push(up);
+    }
+    for &cr in container.children() {
+        if cr == sref {
+            continue;
+        }
+        if let Some(child) = dom.get_by_ref(cr) {
+            let is_mod = child.class.as_str() == "ModuleScript";
+            let has_children = !child.children().is_empty();
+            if is_mod || has_children || child.class.as_str() == "Folder" {
+                let mut item = Item::new(
+                    child.name.clone(),
+                    ItemKind::Instance,
+                    format!("Require · {}", child.class),
+                );
+                item.sort_boost = if is_mod { 40 } else { 25 };
+                out.push(item);
+            }
+        }
+    }
+}
+
+fn gather_hot_comment_candidates(out: &mut Vec<Item>) {
+    for &(label, detail) in &[
+        ("strict", "Enable strict Luau type checking"),
+        ("nonstrict", "Enable non-strict Luau type checking"),
+        ("nocheck", "Disable Luau type checking"),
+        ("native", "Enable native Luau code generation"),
+        ("optimize 0", "Disable Luau optimizations"),
+        ("optimize 1", "Enable baseline Luau optimizations"),
+        ("optimize 2", "Enable full Luau optimizations"),
+    ] {
+        let mut item = Item::new(label, ItemKind::Keyword, detail);
+        item.sort_boost = 50;
+        out.push(item);
+    }
+}
+
+fn gather_callback_autofill(
+    ev_info: Option<&(String, String)>,
+    api_db: Option<&Api>,
+    out: &mut Vec<Item>,
+) {
+    let params: Vec<(String, String)> = ev_info
+        .and_then(|(cls, ev)| api_db?.lookup(cls, ev))
+        .map(|(_, m)| m.parameters.clone())
+        .unwrap_or_default();
+
+    let params_typed = params
+        .iter()
+        .map(|(n, ty)| {
+            if ty.is_empty() || ty == "Variant" {
+                n.clone()
+            } else {
+                format!("{n}: {ty}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let label = format!("function({params_typed})");
+    let detail = match ev_info {
+        Some((cls, ev)) => format!("Callback · {cls}.{ev}"),
+        None => "Anonymous function callback".to_string(),
+    };
+    let mut item = Item::new(label, ItemKind::Snippet, detail);
+    item.insert_text = format!("function({params_typed})\n\t$0\nend");
+    item.sort_boost = 500;
+    out.push(item);
 }
 
 fn gather_service_candidates(api_db: Option<&Api>, out: &mut Vec<Item>) {
@@ -2315,7 +4447,10 @@ pub fn apply_completion_with_snippet(
     behavior: AcceptBehavior,
     indent_unit: &str,
 ) -> ((usize, usize), Option<super::snippets::SnippetSession>) {
-    let replace_start = span.replace_start.min(text.len());
+    let replace_start = item
+        .replace_start
+        .unwrap_or(span.replace_start)
+        .min(text.len());
     let replace_end = if behavior.should_replace_word(key) {
         span.word_end.min(text.len())
     } else {
@@ -2614,7 +4749,7 @@ pub fn paint_inline_ghost(
     let (Some(item), Some(span)) = (ac.selected_item(), &ac.span) else {
         return;
     };
-    if item.kind == ItemKind::Snippet {
+    if item.kind == ItemKind::Snippet || item.replace_start.is_some() {
         return;
     }
     if span.prefix.is_empty() || span.cursor > text.len() {
@@ -3481,7 +5616,22 @@ fn datatype_methods(dt: &str) -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn gather_fallback_instance_members(op: AccessOp, out: &mut Vec<Item>) {
+fn gather_fallback_instance_members(op: AccessOp, op_pos: usize, out: &mut Vec<Item>) {
+    const FALLBACK_METHODS: &[&str] = &[
+        "FindFirstChild",
+        "FindFirstChildOfClass",
+        "FindFirstChildWhichIsA",
+        "WaitForChild",
+        "GetChildren",
+        "GetDescendants",
+        "Clone",
+        "Destroy",
+        "IsA",
+        "IsDescendantOf",
+        "GetAttribute",
+        "SetAttribute",
+        "GetPropertyChangedSignal",
+    ];
     match op {
         AccessOp::Dot => {
             for &p in &["Name", "Parent", "ClassName", "Archivable"] {
@@ -3490,23 +5640,16 @@ fn gather_fallback_instance_members(op: AccessOp, out: &mut Vec<Item>) {
             for &e in &["Changed", "ChildAdded", "ChildRemoved", "Destroying", "AncestryChanged"] {
                 out.push(Item::new(e, ItemKind::Event, "Event · Instance"));
             }
+            for &m in FALLBACK_METHODS {
+                let mut item = Item::new(m, ItemKind::Method, "Method · Instance");
+                item.insert_text = format!(":{m}");
+                item.replace_start = Some(op_pos);
+                item.sort_boost = -12;
+                out.push(item);
+            }
         }
         AccessOp::Colon => {
-            for &m in &[
-                "FindFirstChild",
-                "FindFirstChildOfClass",
-                "FindFirstChildWhichIsA",
-                "WaitForChild",
-                "GetChildren",
-                "GetDescendants",
-                "Clone",
-                "Destroy",
-                "IsA",
-                "IsDescendantOf",
-                "GetAttribute",
-                "SetAttribute",
-                "GetPropertyChangedSignal",
-            ] {
+            for &m in FALLBACK_METHODS {
                 out.push(Item::new(m, ItemKind::Method, "Method · Instance"));
             }
         }
@@ -3686,17 +5829,29 @@ mod tests {
     fn dot_vs_colon_respects_properties_events_vs_methods() {
         // Instance.new("Part") inferred as Part.
         let dot_res = complete_at("local p = Instance.new(\"Part\")\np.|", None, None, &CFG, false);
-        let dot_items = &dot_res.as_ref().unwrap().1;
+        let (dot_span, dot_items) = dot_res.as_ref().unwrap();
         let dot_names: Vec<&str> = dot_items.iter().map(|i| i.label.as_str()).collect();
-        // Properties and events appear on `.`, methods do NOT.
+        // Properties and events appear on `.`.
         assert!(dot_names.contains(&"Name"), "{dot_names:?}");
         assert!(dot_names.contains(&"Parent"), "{dot_names:?}");
-        assert!(!dot_names.contains(&"Destroy"), "Method should not appear after `.`");
         if api::get().is_some() {
             assert!(dot_names.contains(&"Anchored"));
             assert!(dot_names.contains(&"Touched"));
-            assert!(!dot_names.contains(&"FindFirstChild"));
         }
+        // Typing a method after `.` suggests it with `.` -> `:` rewrite (Studio parity).
+        let dot_des = complete_at("local p = Instance.new(\"Part\")\np.Des|", None, None, &CFG, false);
+        let (des_span, des_items) = dot_des.as_ref().unwrap();
+        let destroy = des_items
+            .iter()
+            .find(|i| i.label == "Destroy")
+            .expect("Destroy method should appear via dot-to-colon conversion");
+        assert_eq!(destroy.insert_text, ":Destroy");
+        assert!(destroy.replace_start.is_some());
+        let mut src_des = "local p = Instance.new(\"Part\")\np.Des".to_string();
+        let caret = apply_completion(&mut src_des, des_span, destroy, AcceptKey::Tab, AcceptBehavior::Replace);
+        assert_eq!(src_des, "local p = Instance.new(\"Part\")\np:Destroy()");
+        assert_eq!(caret, src_des.len());
+        let _ = dot_span;
 
         let colon_res = complete_at("local p = Instance.new(\"Part\")\np:|", None, None, &CFG, false);
         let colon_items = &colon_res.as_ref().unwrap().1;
@@ -4247,5 +6402,356 @@ mod tests {
             names_vec.contains(&"create") && names_vec.contains(&"magnitude"),
             "expected vector library members, got: {names_vec:?}"
         );
+    }
+
+    #[test]
+    fn require_module_script_exports_nested_tables_oop_and_types() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(
+            root,
+            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
+        );
+        let modules = dom.insert(rs, InstanceBuilder::new("Folder").with_name("modules"));
+
+        let state_src = concat!(
+            "export type StunState = { Duration: number }\n",
+            "type PrivateState = { Internal: boolean }\n",
+            "local stateModule = {}\n",
+            "stateModule.DefaultDuration = 1.5\n",
+            "stateModule.Config = {\n",
+            "\tMaxStacks = 3,\n",
+            "}\n",
+            "-- Applies a stun effect to a character\n",
+            "function stateModule.createStun(chr, duration)\n",
+            "end\n",
+            "stateModule.clearStun = function(chr)\n",
+            "end\n",
+            "function stateModule:ApplyAll(chr)\n",
+            "end\n",
+            "return stateModule\n",
+        );
+        let _state_mod = dom.insert(
+            modules,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("stateModule")
+                .with_property("Source", Variant::String(state_src.to_string())),
+        );
+
+        let enemy_src = concat!(
+            "local Enemy = {}\n",
+            "Enemy.__index = Enemy\n",
+            "function Enemy.new(name: string)\n",
+            "\tlocal self = setmetatable({}, Enemy)\n",
+            "\tself.Name = name\n",
+            "\tself.Health = 100\n",
+            "\treturn self\n",
+            "end\n",
+            "function Enemy:TakeDamage(amount: number)\n",
+            "\tself.Health -= amount\n",
+            "end\n",
+            "return Enemy\n",
+        );
+        let _enemy_mod = dom.insert(
+            modules,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Enemy")
+                .with_property("Source", Variant::String(enemy_src.to_string())),
+        );
+
+        let inline_lit_src = concat!(
+            "return {\n",
+            "\tping = function(x) return x end,\n",
+            "\t[\"special key\"] = 42,\n",
+            "}\n",
+        );
+        let _lit_mod = dom.insert(
+            modules,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("InlineMod")
+                .with_property("Source", Variant::String(inline_lit_src.to_string())),
+        );
+
+        let caller_script = dom.insert(
+            modules,
+            InstanceBuilder::new("Script").with_name("server"),
+        );
+
+        // 1. Exact Discord user scenario:
+        //    `local replicatedStorage = game:GetService("ReplicatedStorage")`
+        //    `local stateModule = require(replicatedStorage.modules.stateModule)`
+        //    `stateModule.|`
+        let src = concat!(
+            "local replicatedStorage = game:GetService(\"ReplicatedStorage\")\n",
+            "local stateModule = require(replicatedStorage.modules.stateModule)\n",
+            "stateModule.|",
+        );
+        let res = complete_at(src, Some(&dom), Some(caller_script), &CFG, false);
+        let items = &res.as_ref().unwrap().1;
+        let names = labels(&res);
+        assert!(names.contains(&"createStun"), "{names:?}");
+        assert!(names.contains(&"clearStun"), "{names:?}");
+        assert!(names.contains(&"DefaultDuration"), "{names:?}");
+        assert!(names.contains(&"Config"), "{names:?}");
+        assert!(names.contains(&"ApplyAll"), "{names:?}");
+        // Doc comment attached to `createStun`.
+        let stun_item = items.iter().find(|i| i.label == "createStun").unwrap();
+        assert!(
+            stun_item.detail.contains("Applies a stun effect"),
+            "expected doc comment in detail, got: {}",
+            stun_item.detail
+        );
+        // Dot-to-colon conversion for `ApplyAll` method on `.`.
+        let apply_item = items.iter().find(|i| i.label == "ApplyAll").unwrap();
+        assert_eq!(apply_item.insert_text, ":ApplyAll");
+        assert!(apply_item.replace_start.is_some());
+
+        // 2. Nested table exported from ModuleScript: `stateModule.Config.|`
+        let nested_src = concat!(
+            "local replicatedStorage = game:GetService(\"ReplicatedStorage\")\n",
+            "local stateModule = require(replicatedStorage.modules.stateModule)\n",
+            "stateModule.Config.|",
+        );
+        let nested_res = complete_at(nested_src, Some(&dom), Some(caller_script), &CFG, false);
+        assert!(labels(&nested_res).contains(&"MaxStacks"), "{:?}", labels(&nested_res));
+
+        // 3. Inline chained require: `require(script.Parent.stateModule).|`
+        let inline_req = complete_at(
+            "require(script.Parent.stateModule).create|",
+            Some(&dom),
+            Some(caller_script),
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&inline_req).first().copied(), Some("createStun"));
+
+        // 4. String-path require: `local s = require("./stateModule")\ns.|`
+        let str_req = complete_at(
+            "local s = require(\"./stateModule\")\ns.create|",
+            Some(&dom),
+            Some(caller_script),
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&str_req).first().copied(), Some("createStun"));
+
+        // 5. ModuleScript returning inline table literal + bracket key rewrite for `"special key"`.
+        let lit_res = complete_at(
+            "local m = require(\"./InlineMod\")\nm.|",
+            Some(&dom),
+            Some(caller_script),
+            &CFG,
+            false,
+        );
+        let lit_names = labels(&lit_res);
+        assert!(lit_names.contains(&"ping"), "{lit_names:?}");
+        assert!(lit_names.contains(&"special key"), "{lit_names:?}");
+        let special = lit_res.as_ref().unwrap().1.iter().find(|i| i.label == "special key").unwrap();
+        assert_eq!(special.insert_text, "[\"special key\"]");
+
+        // 6. OOP ModuleScript constructor + metatable `__index` inheritance!
+        let oop_src = concat!(
+            "local Enemy = require(\"./Enemy\")\n",
+            "local e = Enemy.new(\"Goblin\")\n",
+            "e.|",
+        );
+        let oop_dot = complete_at(oop_src, Some(&dom), Some(caller_script), &CFG, false);
+        let oop_names = labels(&oop_dot);
+        assert!(oop_names.contains(&"Health"), "{oop_names:?}");
+        assert!(oop_names.contains(&"Name"), "{oop_names:?}");
+        assert!(oop_names.contains(&"TakeDamage"), "{oop_names:?}");
+
+        let oop_col = complete_at(
+            "local Enemy = require(\"./Enemy\")\nlocal e = Enemy.new(\"Goblin\")\ne:Take|",
+            Some(&dom),
+            Some(caller_script),
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&oop_col).first().copied(), Some("TakeDamage"));
+
+        // 7. Module exported types (`local x: stateModule.|`) only lists `export type`.
+        let mod_ty = complete_at(
+            "local stateModule = require(\"./stateModule\")\nlocal x: stateModule.|",
+            Some(&dom),
+            Some(caller_script),
+            &CFG,
+            false,
+        );
+        let mod_ty_names = labels(&mod_ty);
+        assert!(mod_ty_names.contains(&"StunState"), "{mod_ty_names:?}");
+        assert!(!mod_ty_names.contains(&"PrivateState"), "{mod_ty_names:?}");
+    }
+
+    #[test]
+    fn cyclic_require_does_not_loop() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(
+            root,
+            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
+        );
+        let a = dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("ModA")
+                .with_property("Source", Variant::String("local B = require('./ModB')\nreturn B".into())),
+        );
+        let _b = dom.insert(
+            rs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("ModB")
+                .with_property("Source", Variant::String("local A = require('./ModA')\nreturn A".into())),
+        );
+        // Must terminate cleanly without stack overflow.
+        let _ = complete_at(
+            "local m = require('./ModB')\nm.|",
+            Some(&dom),
+            Some(a),
+            &CFG,
+            false,
+        );
+    }
+
+    #[test]
+    fn roblox_string_completions_and_bracket_rewrites() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let mut attrs = rbx_dom_weak::types::Attributes::new();
+        attrs.insert("MaxHealth".to_string(), Variant::Float64(100.0));
+        attrs.insert("TeamTag".to_string(), Variant::String("Blue".to_string()));
+        let part = dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Hero Part")
+                .with_property("Attributes", Variant::Attributes(attrs)),
+        );
+        let _child = dom.insert(part, InstanceBuilder::new("PointLight").with_name("GlowLight"));
+        let script = dom.insert(ws, InstanceBuilder::new("Script").with_name("Main"));
+        let _mod_s = dom.insert(ws, InstanceBuilder::new("ModuleScript").with_name("Util"));
+
+        // 1. Non-identifier DOM child on `.` rewrites `.` -> `["Hero Part"]`.
+        let ws_dot = complete_at("workspace.Hero|", Some(&dom), Some(script), &CFG, false);
+        let (ws_span, ws_items) = ws_dot.as_ref().unwrap();
+        let hp = ws_items.iter().find(|i| i.label == "Hero Part").expect("Hero Part should complete");
+        assert_eq!(hp.insert_text, "[\"Hero Part\"]");
+        let mut txt = "workspace.Hero".to_string();
+        apply_completion(&mut txt, ws_span, hp, AcceptKey::Tab, AcceptBehavior::Replace);
+        assert_eq!(txt, "workspace[\"Hero Part\"]");
+
+        // 2. Bracket string key indexing `workspace["|"]`.
+        let brk = complete_at("workspace[\"Hero|\"]", Some(&dom), Some(script), &CFG, false);
+        assert_eq!(labels(&brk).first().copied(), Some("Hero Part"));
+
+        // 3. `:FindFirstChild("|")` / `:WaitForChild("|")` child names.
+        let ffc = complete_at(
+            "local h = workspace[\"Hero Part\"]\nh:FindFirstChild(\"Glow|\")",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&ffc).first().copied(), Some("GlowLight"));
+
+        // 4. `:GetAttribute("|")` / `:SetAttribute("|")` / `:GetAttributeChangedSignal("|")`.
+        let attr = complete_at(
+            "local h = workspace:WaitForChild(\"Hero Part\")\nh:GetAttribute(\"Max|\")",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&attr).first().copied(), Some("MaxHealth"));
+
+        // 5. `:GetPropertyChangedSignal("|")`.
+        let prop_sig = complete_at(
+            "local p = Instance.new(\"Part\")\np:GetPropertyChangedSignal(\"Anch|\")",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        if api::get().is_some() {
+            assert_eq!(labels(&prop_sig).first().copied(), Some("Anchored"));
+        }
+
+        // 6. `BrickColor.new("|")`.
+        let bc = complete_at("local c = BrickColor.new(\"Bright r|\")", None, None, &CFG, false);
+        assert!(labels(&bc).contains(&"Bright red"), "{:?}", labels(&bc));
+
+        // 7. String-path `require("./|")`.
+        let req_path = complete_at("local u = require(\"./Ut|\")", Some(&dom), Some(script), &CFG, false);
+        assert_eq!(labels(&req_path).first().copied(), Some("Util"));
+    }
+
+    #[test]
+    fn hotcomments_callback_autofill_loops_and_string_unions() {
+        // 1. Hotcomment directives `--!`.
+        let hc = complete_at("--!str|", None, None, &CFG, false);
+        assert_eq!(labels(&hc).first().copied(), Some("strict"));
+        // Regular comments still do not autocomplete.
+        assert!(complete_at("-- str|", None, None, &CFG, true).is_none());
+
+        // 2. Callback autofill inside `:Connect(|)`.
+        if api::get().is_some() {
+            let cb = complete_at(
+                "local p = Instance.new(\"Part\")\np.Touched:Connect(|)",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            let cb_items = &cb.as_ref().unwrap().1;
+            assert!(
+                cb_items
+                    .first()
+                    .is_some_and(|i| i.label.contains("function(otherPart: BasePart)")),
+                "{cb_items:?}"
+            );
+        }
+
+        // 3. `for _, v in Players:GetPlayers()` loop variable type inference.
+        if api::get().is_some() {
+            let lp = complete_at(
+                "local Players = game:GetService(\"Players\")\nfor _, p in Players:GetPlayers() do\n\tp.User|\nend",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            assert!(labels(&lp).contains(&"UserId"), "{:?}", labels(&lp));
+        }
+
+        // 4. Local function return type propagation.
+        if api::get().is_some() {
+            let ret = complete_at(
+                "local function makePart(): BasePart\n\treturn Instance.new(\"Part\")\nend\nlocal p = makePart()\np.Anch|",
+                None,
+                None,
+                &CFG,
+                false,
+            );
+            assert_eq!(labels(&ret).first().copied(), Some("Anchored"));
+        }
+
+        // 5. String-singleton union & typed table literal keys.
+        let su_src = "type Mode = \"fast\" | \"slow\"\nlocal m: Mode = \"fa\"";
+        let su_at = su_src.len() - 1;
+        let su = complete(su_src, su_at, None, None, &[], &CFG, false);
+        assert_eq!(labels(&su).first().copied(), Some("fast"));
+
+        let su_inline_src = "local m: \"fast\" | \"slow\" = \"sl\"";
+        let su_inline = complete(su_inline_src, su_inline_src.len() - 1, None, None, &[], &CFG, false);
+        assert_eq!(labels(&su_inline).first().copied(), Some("slow"));
+
+        let tk = complete_at(
+            "type Config = { Speed: number, Enabled: boolean }\nlocal cfg: Config = { Sp| }",
+            None,
+            None,
+            &CFG,
+            false,
+        );
+        assert_eq!(labels(&tk).first().copied(), Some("Speed"));
     }
 }

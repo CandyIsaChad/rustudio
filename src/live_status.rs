@@ -13,7 +13,7 @@
 
 use rustudio_engine::theme;
 
-use super::{LiveView, MAX_AUTO_RECONNECT_ATTEMPTS, UNCONFIRMED_WINDOW};
+use super::{LiveView, MAX_AUTO_RECONNECT_ATTEMPTS};
 
 const RECONNECTED_BANNER_HOLD_S: f32 = 3.5;
 const RECONNECTED_BANNER_FADE_S: f32 = 0.5;
@@ -586,8 +586,9 @@ impl crate::app::Editor {
     /// for leaving the document (what the server may lack).
     pub(super) fn note_live_ended(&mut self, live: &LiveView, reason: &str) {
         let Some(document_id) = live.document_id else { return };
+        let window = live.unconfirmed_window();
         let mut lost: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
-        lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= UNCONFIRMED_WINDOW).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
+        lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
         self.cloud.ended_live = Some(EndedLive {
             document_id,
             universe: live.universe,

@@ -191,6 +191,8 @@ pub struct GuiShare {
     pub toggle_pause_menu_req: bool,
     /// Fallback TopBar Emotes item clicked: toggle the emote wheel.
     pub toggle_emotes_req: bool,
+    /// Emote error toast message (e.g. "You can't use Emotes right now.").
+    pub emote_notice: Option<String>,
 }
 
 /// What the inspect menu shows: "<name>'s Avatar", the Robux total of
@@ -584,6 +586,8 @@ pub struct Gui {
     mips: HashMap<String, Vec<egui::TextureHandle>>,
     /// Font file → egui family name, once added to egui.
     fonts: HashMap<String, String>,
+    /// Last `FONT_RESET_GEN` observed by `self.fonts` (cleared when `set_fonts` wipes dynamic families).
+    fonts_reset_gen: u64,
     fonts_failed: HashSet<String>,
     /// The document `preload_faces` last ran for.
     faces_preloaded: Option<u64>,
@@ -776,6 +780,13 @@ pub struct Gui {
     cache_why: HashMap<Ref, String>,
     /// ViewportFrames the current walk drew.
     walk_vfs: Vec<Ref>,
+    /// Resolved ViewportFrame targets drawn in the current walk (for memo replay).
+    walk_vf_meta: Vec<(Ref, [u32; 2], egui::TextureId)>,
+    /// Cached per-Folder check for whether a Folder subtree contains any GuiObject,
+    /// keyed by `(doc.id, doc.tree_revision)`. Lets `gui_children` skip script-only
+    /// folders such as `CoreGui.RobloxGui.Modules` (2,250+ ModuleScripts) in O(1).
+    folder_has_gui_rev: (u64, u64),
+    folder_has_gui: rustc_hash::FxHashMap<Ref, bool>,
     messages: message::LegacyMessages,
     /// Last `GuiShare::pages_rev` seen by `cache_check`, and the active
     /// `UIPageLayout` refs from that revision.
@@ -2852,6 +2863,11 @@ impl Gui {
         };
         if !store.allows(&path) {
             return FontFamily::Proportional;
+        }
+        let reset_gen = FONT_RESET_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if self.fonts_reset_gen != reset_gen {
+            self.fonts.clear();
+            self.fonts_reset_gen = reset_gen;
         }
         if let Some(name) = self.fonts.get(&path) {
             let fam = FontFamily::Name(name.clone().into());
@@ -5192,8 +5208,24 @@ static MEASURE_PPP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 const MEASURED_MAX: usize = 4096;
 
 /// `ctx.fonts_mut(|f| f.layout_job(job))` for a read outside the walk.
-fn measured_layout(ctx: &egui::Context, job: egui::text::LayoutJob) -> Arc<egui::Galley> {
+fn measured_layout(ctx: &egui::Context, mut job: egui::text::LayoutJob) -> Arc<egui::Galley> {
     use std::sync::atomic::Ordering;
+    // Defense-in-depth: if `ctx.set_fonts(...)` replaced egui's font definitions
+    // before dynamically registered `rbx:*` families were re-added, never pass an
+    // unbound `FontFamily::Name` into epaint (which panics in `FontsImpl::font`).
+    let has_named = job.sections.iter().any(|s| matches!(s.format.font_id.family, FontFamily::Name(_)));
+    if has_named {
+        ctx.fonts(|f| {
+            let defs = f.definitions();
+            for sec in &mut job.sections {
+                if matches!(sec.format.font_id.family, FontFamily::Name(_))
+                    && !defs.families.contains_key(&sec.format.font_id.family)
+                {
+                    sec.format.font_id.family = FontFamily::Proportional;
+                }
+            }
+        });
+    }
     let key = egui::epaint::util::hash(&job);
     let generation = MEASURE_GEN.load(Ordering::Acquire);
     {
@@ -5223,11 +5255,30 @@ pub fn clear_measured_cache() {
     }
 }
 
+/// Bumped whenever `ctx.set_fonts(...)` replaces egui's font definitions and
+/// clears dynamically added `rbx:*` families.
+static FONT_RESET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fonts were added to the text context: what was measured before, and
 /// until its next pass puts them to use, is measured again.
 pub(super) fn text_fonts_changed() {
     MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Called after `ctx.set_fonts(...)` replaces all font definitions: drops cached
+/// `rbx:*` family references from `TEXT_FACES` and signals `Gui::family` to
+/// re-register dynamic Roblox fonts on the next frame.
+pub(super) fn text_fonts_reset() {
+    FONT_RESET_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    {
+        let mut m = TEXT_FACES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = m.as_mut() {
+            map.retain(|_, (fam, _)| !matches!(fam, FontFamily::Name(n) if n.starts_with("rbx:")));
+        }
+    }
+    FACES_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    text_fonts_changed();
 }
 
 /// Once a frame on the drawing thread, inside the context's pass: fonts
@@ -5449,4 +5500,26 @@ pub(crate) fn prime_text_measure() {
 /// What RichText leaves of a string once its tags are gone (ContentText).
 pub fn content_text(src: &str) -> String {
     rich_runs(src).into_iter().map(|r| r.text).collect()
+}
+
+#[cfg(test)]
+mod unbound_font_tests {
+    use super::*;
+
+    #[test]
+    fn measured_layout_falls_back_when_rbx_font_family_is_unbound() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            "Hello",
+            0.0,
+            egui::TextFormat::simple(
+                egui::FontId::new(14.0, FontFamily::Name("rbx:rbxasset://fonts/BuilderSans-Bold.otf".into())),
+                egui::Color32::WHITE,
+            ),
+        );
+        let galley = measured_layout(&ctx, job);
+        assert!(galley.rect.width() > 0.0);
+    }
 }

@@ -1510,7 +1510,11 @@ fn ensure_tag_cache(lua: &Lua) {
     }
 }
 
-fn sync_tag_cache<'a>(lua: &'a Lua, d: &mut Document) -> mlua::Result<mlua::AppDataRefMut<'a, TagCache>> {
+fn sync_tag_cache<'a>(
+    lua: &'a Lua,
+    d: &mut Document,
+    skip_core_modules: bool,
+) -> mlua::Result<mlua::AppDataRefMut<'a, TagCache>> {
     let mut c = lua
         .app_data_mut::<TagCache>()
         .ok_or_else(|| rt_err("tag cache missing"))?;
@@ -1533,11 +1537,27 @@ fn sync_tag_cache<'a>(lua: &'a Lua, d: &mut Document) -> mlua::Result<mlua::AppD
     if !incremental {
         c.by_tag.clear();
         c.of.clear();
-        for i in d.dom.descendants() {
+        let skip_cp = skip_core_modules
+            .then(|| d.find_child(root, "CorePackages"))
+            .flatten();
+        let skip_mods = skip_core_modules
+            .then(|| {
+                let cg = d.find_child(root, "CoreGui")?;
+                let rg = d.find_child(cg, "RobloxGui")?;
+                d.find_child(rg, "Modules")
+            })
+            .flatten();
+        let mut stack = vec![root];
+        while let Some(r) = stack.pop() {
+            if Some(r) == skip_cp || Some(r) == skip_mods {
+                continue;
+            }
+            let Some(i) = d.dom.get_by_ref(r) else { continue };
             let t = tags_in(i.properties.get(&key));
             if !t.is_empty() {
-                c.set(i.referent(), t);
+                c.set(r, t);
             }
+            stack.extend_from_slice(i.children());
         }
         c.doc_id = d.id;
         c.valid = true;
@@ -1578,9 +1598,10 @@ fn sync_tag_cache<'a>(lua: &'a Lua, d: &mut Document) -> mlua::Result<mlua::AppD
 pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
+    let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
     let d = w.dm();
     let root = d.dom.root_ref();
-    let mut c = sync_tag_cache(lua, d)?;
+    let mut c = sync_tag_cache(lua, d, skip_core)?;
     let c = &mut *c;
     Ok(match c.by_tag.get_mut(tag) {
         Some(e) => {
@@ -1604,9 +1625,10 @@ pub(super) fn tagged(lua: &Lua, tag: &str) -> mlua::Result<Vec<Ref>> {
 pub(super) fn all_tags(lua: &Lua) -> mlua::Result<Vec<String>> {
     ensure_tag_cache(lua);
     let mut w = world(lua)?;
+    let skip_core = !w.core_scripts_tagged && !w.core_scripts.modules.is_empty();
     let d = w.dm();
     let root = d.dom.root_ref();
-    let mut c = sync_tag_cache(lua, d)?;
+    let mut c = sync_tag_cache(lua, d, skip_core)?;
     let c = &mut *c;
     let of = &mut c.of;
     let mut out: Vec<String> = Vec::new();
@@ -4005,6 +4027,19 @@ fn tags_of(lua: &Lua, r: Ref) -> mlua::Result<Vec<String>> {
 
 fn set_tags(lua: &Lua, r: Ref, tags: Vec<String>) -> mlua::Result<()> {
     let mut w = world(lua)?;
+    if !w.core_scripts_tagged && !w.core_scripts.modules.is_empty() {
+        let d = w.d();
+        let root = d.dom.root_ref();
+        let in_cp = d.find_child(root, "CorePackages").is_some_and(|cp| r == cp || d.is_ancestor(cp, r));
+        let in_mods = d
+            .find_child(root, "CoreGui")
+            .and_then(|cg| d.find_child(cg, "RobloxGui"))
+            .and_then(|rg| d.find_child(rg, "Modules"))
+            .is_some_and(|m| r == m || d.is_ancestor(m, r));
+        if in_cp || in_mods {
+            w.core_scripts_tagged = true;
+        }
+    }
     let mut old = None;
     if let Some(i) = w.dm().dom.get_by_ref_mut(r) {
         old = i.properties
@@ -4803,6 +4838,7 @@ impl WornDescription {
                 let meta = look.accessory_meta.get(i).cloned().unwrap_or_default();
                 (k.clone(), *id, meta)
             }))
+            .chain(look.spawn_effect.iter().map(|(id, _)| ("SpawnEffect".to_string(), *id, dmeta())))
             .collect();
         WornDescription {
             r15: look.r15,
@@ -4851,12 +4887,7 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
             {
                 let uid = uid as u64;
                 crate::runtime::outside_budget(lua, || {
-                    if let Some(s) = crate::runtime::domains::avatar::web::session() {
-                        if let Ok(json) = rustudio_account::characters::user_avatar(&s, uid) {
-                            return Some(WornDescription::from_info(&crate::avatar::info_from_json(uid, &json)));
-                        }
-                    }
-                    let info = rustudio_account::avatar::fetch_avatar(uid).ok()?;
+                    let info = crate::runtime::domains::avatar::web::fetch_user_avatar_cached(uid)?;
                     Some(WornDescription::from_info(&info))
                 })
             }
@@ -4868,6 +4899,7 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
     w.desc_rig.insert(r, worn.r15);
     let d = w.dm();
     let col = |v: [u8; 3]| Variant::Color3(rbx_types::Color3::new(v[0] as f32 / 255.0, v[1] as f32 / 255.0, v[2] as f32 / 255.0));
+    let mut spawn_effect_ids: Vec<u64> = Vec::new();
     if let Some(i) = d.dom.get_by_ref_mut(r) {
         for (k, v) in ["HeadColor", "TorsoColor", "LeftArmColor", "RightArmColor", "LeftLegColor", "RightLegColor"].into_iter().zip(worn.colors) {
             i.properties.insert(ustr(k), col(v));
@@ -4878,7 +4910,11 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
         let mut lists: Vec<(&'static str, Vec<String>)> = Vec::new();
         let mut acc_blob: Vec<serde_json::Value> = Vec::new();
         for (kind, id, meta) in &worn.items {
-            if let Some(p) = description_prop(kind) {
+            if matches!(kind.as_str(), "SpawnEffect" | "AvatarSpawnEffect") {
+                if *id > 0 {
+                    spawn_effect_ids.push(*id);
+                }
+            } else if let Some(p) = description_prop(kind) {
                 i.properties.insert(ustr(p), Variant::Int64(*id as i64));
             } else {
                 if let Some(p) = accessory_prop(kind) {
@@ -4920,6 +4956,12 @@ fn description_from_user_id(lua: &Lua, uid: f64) -> mlua::Result<Ref> {
             .with_property("AssetId", Variant::Int64(id))
             .with_property("Color", col(worn.colors[n])));
     }
+    for id in spawn_effect_ids {
+        d.dom.insert(r, InstanceBuilder::new("AvatarEffectDescription")
+            .with_name("AvatarEffectDescription")
+            .with_property("AssetId", Variant::Int64(id as i64))
+            .with_property("EffectType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))));
+    }
     d.mark_tree(r);
     Ok(r)
 }
@@ -4949,10 +4991,22 @@ fn dress_body_from_description(lua: &Lua, model: Ref, desc: Ref, fit: &crate::av
     let packages: Vec<Vec<u8>> = crate::runtime::outside_budget(lua, || {
         let mut out = Vec::new();
         for (part, id) in &ids {
-            if *part == "Head" && r15 {
-                out.extend(crate::avatar::asset_in_format(*id, "avatar_meshpart_head"));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if *part == "Head" && r15 {
+                    if let Some(b) = crate::runtime::domains::avatar::web::fetch_asset_format_cached(*id, Some("avatar_meshpart_head")) {
+                        out.push((*b).clone());
+                    }
+                }
+                if let Some(b) = crate::runtime::domains::avatar::web::fetch_asset_format_cached(*id, None) {
+                    out.push((*b).clone());
+                }
             }
-            out.extend(crate::runtime::domains::assets_cloud::web::load::asset_bytes(*id).ok());
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (part, r15);
+                out.extend(crate::runtime::domains::assets_cloud::web::load::asset_bytes(*id).ok());
+            }
         }
         out
     });
@@ -4994,8 +5048,34 @@ pub fn dress_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Result<
             continue;
         }
         // Studio's loader asks for the MeshPart form of the accessory (R15).
-        let meshpart = if r15 { crate::runtime::outside_budget(lua, || crate::avatar::meshpart_accessory(a.asset_id as u64)) } else { None };
-        let holder = match meshpart.and_then(|b| Document::decode(&b).ok()) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let meshpart = if r15 {
+            crate::runtime::outside_budget(lua, || {
+                crate::runtime::domains::avatar::web::fetch_asset_format_cached(
+                    a.asset_id as u64,
+                    Some("avatar_meshpart_accessory"),
+                )
+            })
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let meshpart: Option<std::sync::Arc<Vec<u8>>> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let plain_bytes = if meshpart.is_none() {
+            crate::runtime::outside_budget(lua, || {
+                crate::runtime::domains::avatar::web::fetch_asset_format_cached(a.asset_id as u64, None)
+            })
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let plain_bytes: Option<std::sync::Arc<Vec<u8>>> = None;
+        let holder = match meshpart
+            .as_deref()
+            .or(plain_bytes.as_deref())
+            .and_then(|b| Document::decode(b).ok())
+        {
             Some(mut tmp) => {
                 let mut w = world(lua)?;
                 let model = w.dm().dom.insert(Ref::none(), InstanceBuilder::new("Model").with_name("Model"));
@@ -9815,9 +9895,8 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             if oid >= 1.0 {
                 let outfit_id = oid as u64;
                 let worn = crate::runtime::outside_budget(lua, || {
-                    let s = crate::runtime::domains::avatar::web::session()?;
-                    let json = rustudio_account::characters::outfit_details(&s, outfit_id).ok()?;
-                    Some(WornDescription::from_info(&crate::avatar::info_from_json(0, &json)))
+                    let info = crate::runtime::domains::avatar::web::fetch_outfit_avatar_cached(outfit_id)?;
+                    Some(WornDescription::from_info(&info))
                 });
                 if let Some(worn) = worn {
                     let mut w = world(lua)?;

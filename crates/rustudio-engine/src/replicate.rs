@@ -245,7 +245,10 @@ pub fn wire_xfer(args: &mut [crate::runtime::Xfer]) {
                     glam::Vec3::new(out[0][2], out[1][2], out[2][2]),
                 );
             }
-            crate::runtime::Xfer::Table(entries) => {
+            crate::runtime::Xfer::Array(items) => {
+                wire_xfer(items);
+            }
+            crate::runtime::Xfer::Dict(entries) => {
                 for (_, v) in entries.iter_mut() {
                     wire_xfer(std::slice::from_mut(v));
                 }

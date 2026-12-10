@@ -641,9 +641,9 @@ async function buildMobileCatalog() {
 
 function readMobileTemplate() {
   for (const candidate of [
-    path.join(DIST, "mobile.html"),
     path.join(ROOT, "web", "mobile.html"),
     path.join(ROOT, "scripts", "mobile.html"),
+    path.join(DIST, "mobile.html"),
   ]) {
     try {
       if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
@@ -708,6 +708,7 @@ async function sendMobilePage(req, res) {
 
 const mcpRelay = createMcpRelay({
   publicOrigin: process.env.MCP_PUBLIC_ORIGIN || undefined,
+  stateFile: process.env.MCP_STATE_FILE || undefined,
 });
 const rbxWsRelay = createRbxWsRelay();
 
@@ -963,6 +964,7 @@ function handle(req, res) {
   fs.createReadStream(servePath).pipe(res);
 }
 
+const servers = [];
 for (const host of HOSTS) {
   const srv = http.createServer(handle);
   attachUdpRelay(srv, {
@@ -979,4 +981,34 @@ for (const host of HOSTS) {
   srv.listen(PORT, host, () => {
     console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp + /__mcp + /__rbx_ws relay)`);
   });
+  servers.push(srv);
 }
+
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[rustudio-web] received ${signal}, shutting down...`);
+  try {
+    mcpRelay.close();
+  } catch (err) {
+    console.error("[rustudio-web] mcpRelay.close failed:", err);
+  }
+  let remaining = servers.length;
+  if (remaining === 0) process.exit(0);
+  const forceExit = setTimeout(() => process.exit(0), 2000);
+  if (typeof forceExit.unref === "function") forceExit.unref();
+  for (const s of servers) {
+    try {
+      s.close(() => {
+        remaining -= 1;
+        if (remaining <= 0) process.exit(0);
+      });
+    } catch {
+      remaining -= 1;
+      if (remaining <= 0) process.exit(0);
+    }
+  }
+}
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));

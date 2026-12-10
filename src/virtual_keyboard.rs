@@ -1,6 +1,6 @@
 //! Optional floating Virtual Keyboard for Mobile & Tablet Studio.
 //!
-//! Designed alongside the Mobile Virtual Cursor (`mobile_ui::VirtualCursorState`):
+//! Designed alongside the unified Virtual Mouse (`virtual_mouse::VirtualMousePad`):
 //! - **Collapsed Quick-Key Bar**: a slim draggable glass pill with sticky
 //!   `Ctrl`/`Shift`/`Alt` modifiers, customizable pinned hotkeys (default
 //!   `R`, `T`, `SPC`, `DEL`, `ESC` — ideal for Moon Animator & Studio plugins),
@@ -30,7 +30,9 @@ pub const MAX_PINNED_KEYS: usize = 8;
 pub const DEFAULT_PINNED_KEYS: &[&str] = &["R", "T", "Space", "Delete", "Escape"];
 
 #[cfg(target_arch = "wasm32")]
-const VIRTUAL_KEYBOARD_STORAGE_KEY: &str = "rustudio_mobile_virtual_keyboard_v1";
+const VIRTUAL_KEYBOARD_MOBILE_STORAGE_KEY: &str = "rustudio_mobile_virtual_keyboard_v1";
+#[cfg(target_arch = "wasm32")]
+const VIRTUAL_KEYBOARD_DESKTOP_STORAGE_KEY: &str = "rustudio_desktop_virtual_keyboard_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualModifier {
@@ -486,10 +488,13 @@ fn sanitize_pinned_keys(raw: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(all(not(test), not(target_arch = "wasm32")))]
-fn virtual_keyboard_config_path() -> std::path::PathBuf {
-    rustudio_core::paths::config()
-        .join("rustudio")
-        .join("mobile_virtual_keyboard.json")
+fn virtual_keyboard_config_path(mobile_ui: bool) -> std::path::PathBuf {
+    let file = if mobile_ui {
+        "mobile_virtual_keyboard.json"
+    } else {
+        "desktop_virtual_keyboard.json"
+    };
+    rustudio_core::paths::config().join("rustudio").join(file)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -514,16 +519,22 @@ fn save_virtual_keyboard_to_path(path: &std::path::Path, cfg: &PersistedVirtualK
     }
 }
 
-fn load_virtual_keyboard_config() -> PersistedVirtualKeyboard {
+fn load_virtual_keyboard_config(mobile_ui: bool) -> PersistedVirtualKeyboard {
     #[cfg(test)]
     {
+        let _ = mobile_ui;
         return PersistedVirtualKeyboard::default();
     }
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
+        let key = if mobile_ui {
+            VIRTUAL_KEYBOARD_MOBILE_STORAGE_KEY
+        } else {
+            VIRTUAL_KEYBOARD_DESKTOP_STORAGE_KEY
+        };
         let parsed = web_sys::window()
             .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item(VIRTUAL_KEYBOARD_STORAGE_KEY).ok().flatten())
+            .and_then(|s| s.get_item(key).ok().flatten())
             .and_then(|raw| serde_json::from_str::<PersistedVirtualKeyboard>(&raw).ok());
         if let Some(mut cfg) = parsed {
             cfg.pinned_keys = sanitize_pinned_keys(cfg.pinned_keys);
@@ -534,25 +545,30 @@ fn load_virtual_keyboard_config() -> PersistedVirtualKeyboard {
     }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
-        load_virtual_keyboard_from_path(&virtual_keyboard_config_path())
+        load_virtual_keyboard_from_path(&virtual_keyboard_config_path(mobile_ui))
     }
 }
 
-fn save_virtual_keyboard_config(cfg: &PersistedVirtualKeyboard) {
+fn save_virtual_keyboard_config(mobile_ui: bool, cfg: &PersistedVirtualKeyboard) {
     #[cfg(all(not(test), target_arch = "wasm32"))]
     {
+        let key = if mobile_ui {
+            VIRTUAL_KEYBOARD_MOBILE_STORAGE_KEY
+        } else {
+            VIRTUAL_KEYBOARD_DESKTOP_STORAGE_KEY
+        };
         if let Some(s) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
             if let Ok(raw) = serde_json::to_string(cfg) {
-                let _ = s.set_item(VIRTUAL_KEYBOARD_STORAGE_KEY, &raw);
+                let _ = s.set_item(key, &raw);
             }
         }
     }
     #[cfg(all(not(test), not(target_arch = "wasm32")))]
     {
-        save_virtual_keyboard_to_path(&virtual_keyboard_config_path(), cfg);
+        save_virtual_keyboard_to_path(&virtual_keyboard_config_path(mobile_ui), cfg);
     }
     #[cfg(test)]
-    let _ = cfg;
+    let _ = (mobile_ui, cfg);
 }
 
 #[derive(Debug, Clone)]
@@ -623,11 +639,15 @@ pub struct VirtualKeyboardState {
     deferred_releases: Vec<PendingVirtualKey>,
     clear_oneshot_next_frame: bool,
     last_injected_mods: egui::Modifiers,
+    /// Tracks which UI mode (`mobile_ui()`) this keyboard state belongs to so
+    /// Mobile UI and Desktop UI persist completely independent settings/layouts.
+    mode_mobile: bool,
 }
 
 impl Default for VirtualKeyboardState {
     fn default() -> Self {
-        let cfg = load_virtual_keyboard_config();
+        let mode_mobile = rustudio_core::rustudio_settings::mobile_ui();
+        let cfg = load_virtual_keyboard_config(mode_mobile);
         let opt_pos = |p: Option<[f32; 2]>| {
             p.filter(|v| v[0].is_finite() && v[1].is_finite())
                 .map(|v| Pos2::new(v[0], v[1]))
@@ -666,22 +686,60 @@ impl Default for VirtualKeyboardState {
             deferred_releases: Vec::new(),
             clear_oneshot_next_frame: false,
             last_injected_mods: egui::Modifiers::NONE,
+            mode_mobile,
         }
     }
 }
 
 impl VirtualKeyboardState {
+    /// Reloads persisted Virtual Keyboard state when switching between Mobile
+    /// UI and Desktop UI so each mode keeps independent enabled/position/scale/pins.
+    pub fn sync_mode(&mut self, mobile_ui: bool) {
+        if self.mode_mobile == mobile_ui {
+            return;
+        }
+        self.mode_mobile = mobile_ui;
+        let cfg = load_virtual_keyboard_config(mobile_ui);
+        let opt_pos = |p: Option<[f32; 2]>| {
+            p.filter(|v| v[0].is_finite() && v[1].is_finite())
+                .map(|v| Pos2::new(v[0], v[1]))
+        };
+        let opt_scale = |s: Option<f32>| {
+            s.filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(VIRTUAL_KEY_MIN_SCALE, VIRTUAL_KEY_MAX_SCALE))
+                .unwrap_or(1.0)
+        };
+        self.enabled = cfg.enabled;
+        self.expanded = cfg.expanded;
+        self.bar_vertical = cfg.bar_vertical;
+        self.pinned_keys = cfg.pinned_keys;
+        self.bar_pos = opt_pos(cfg.bar_pos);
+        self.bar_scale = opt_scale(cfg.bar_scale);
+        self.panel_pos = opt_pos(cfg.panel_pos);
+        self.panel_scale = opt_scale(cfg.panel_scale);
+        self.panel_rect = Rect::NOTHING;
+        self.pin_edit_mode = false;
+        self.drag_touch = None;
+        self.resize_touch = None;
+        self.key_touches.clear();
+        self.mouse_held_key = None;
+        self.mouse_held_mod = None;
+    }
+
     fn persist(&self) {
-        save_virtual_keyboard_config(&PersistedVirtualKeyboard {
-            enabled: self.enabled,
-            expanded: self.expanded,
-            bar_vertical: self.bar_vertical,
-            pinned_keys: self.pinned_keys.clone(),
-            bar_pos: self.bar_pos.map(|p| [p.x, p.y]),
-            bar_scale: Some(self.bar_scale),
-            panel_pos: self.panel_pos.map(|p| [p.x, p.y]),
-            panel_scale: Some(self.panel_scale),
-        });
+        save_virtual_keyboard_config(
+            self.mode_mobile,
+            &PersistedVirtualKeyboard {
+                enabled: self.enabled,
+                expanded: self.expanded,
+                bar_vertical: self.bar_vertical,
+                pinned_keys: self.pinned_keys.clone(),
+                bar_pos: self.bar_pos.map(|p| [p.x, p.y]),
+                bar_scale: Some(self.bar_scale),
+                panel_pos: self.panel_pos.map(|p| [p.x, p.y]),
+                panel_scale: Some(self.panel_scale),
+            },
+        );
     }
 
     fn clear_pin_edit_modifiers(&mut self) {
@@ -1246,7 +1304,7 @@ impl VirtualKeyboardState {
 
             let shifted = self.shift.is_active();
             let area_resp = egui::Area::new(egui::Id::new("mobile_virtual_keyboard_bar"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Tooltip)
                 .fixed_pos(pos)
                 .interactable(true)
                 .show(ctx, |ui| {
@@ -1445,6 +1503,7 @@ impl VirtualKeyboardState {
                     });
                 });
 
+            ctx.move_to_top(area_resp.response.layer_id);
             self.panel_rect = area_resp.response.rect;
             if drag_delta_mouse != Vec2::ZERO {
                 self.bar_pos = Some(pos + drag_delta_mouse);
@@ -1515,7 +1574,7 @@ impl VirtualKeyboardState {
                 || ctx.is_being_dragged(egui::Id::new("mobile_vk_panel_resize"));
 
             let area_resp = egui::Area::new(egui::Id::new("mobile_virtual_keyboard_panel"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Tooltip)
                 .fixed_pos(pos)
                 .interactable(true)
                 .show(ctx, |ui| {
@@ -1854,6 +1913,7 @@ impl VirtualKeyboardState {
                     });
                 });
 
+            ctx.move_to_top(area_resp.response.layer_id);
             self.panel_rect = area_resp.response.rect;
             if drag_delta_mouse != Vec2::ZERO {
                 self.panel_pos = Some(pos + drag_delta_mouse);

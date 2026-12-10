@@ -772,6 +772,12 @@ impl Fonts {
         self.galley_cache.flush_cache();
     }
 
+    /// Returns true if the font atlas has overflowed or crossed its fill
+    /// threshold and will be recreated on the next `begin_pass`.
+    pub fn atlas_needs_recreate(&self) -> bool {
+        self.fonts.atlas.fill_ratio() > 0.8
+    }
+
     /// rustudio: lay text out for its size only. Glyphs are not rasterized
     /// into the atlas, so galleys from these fonts have the same layout
     /// (positions, sizes, rows) but nothing to paint. For trial layouts

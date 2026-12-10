@@ -843,16 +843,16 @@ pub(super) enum Seg {
         boxes: Vec<(Ref, GuiBox)>,
         reads: Vec<(Ref, Ref)>,
         kids: Vec<Ref>,
+        vfs: Vec<(Ref, [u32; 2], egui::TextureId)>,
     },
     Child { r: Ref, parent: Rect, laid: Option<Rect>, dn: Down },
 }
 
 /// A memo being written: where its current run of own pieces starts.
 pub(super) struct Rec {
-    start: [usize; 5],
+    start: [usize; 6],
     segs: Vec<Seg>,
     no_cache: Option<&'static str>,
-    vfs: usize,
 }
 
 /// Laying out one GUI root.
@@ -947,17 +947,63 @@ impl Walk<'_, '_> {
     pub(super) fn children(&mut self, parent: Ref, content: Rect, dn: Down) {
         let d = self.input.doc;
         // Folders organize GUI descendants without introducing a layout box.
-        // (what was read is kept for the GUI cache: gui_input.rs cache_marks)
+        // Skip script/data-only Folders (e.g. CoreGui.RobloxGui.Modules with
+        // 2,250+ ModuleScripts) using a per-tree_revision memo; `cache_marks`
+        // walks Folder ancestors on Mark::Tree so inserting a GuiObject into a
+        // previously skipped Folder still invalidates this root.
+        fn folder_has_gui(d: &Document, folder: Ref, cache: &mut rustc_hash::FxHashMap<Ref, bool>) -> bool {
+            if let Some(&v) = cache.get(&folder) {
+                return v;
+            }
+            let mut has = false;
+            if let Some(inst) = d.dom.get_by_ref(folder) {
+                for &child in inst.children() {
+                    match d.class_of(child).as_deref() {
+                        Some("Folder") => {
+                            if folder_has_gui(d, child, cache) {
+                                has = true;
+                                break;
+                            }
+                        }
+                        Some(class) if doc::is_a(class, "GuiObject") => {
+                            has = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            cache.insert(folder, has);
+            has
+        }
         fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
             gui.walk_kids.push(parent);
-            for child in children(d, parent) {
-                gui.walk_reads.push((child, by));
+            let Some(inst) = d.dom.get_by_ref(parent) else { return };
+            for &child in inst.children() {
                 match d.class_of(child).as_deref() {
-                    Some("Folder") => gui_children(d, child, out, gui, by),
-                    Some(class) if doc::is_a(class, "GuiObject") => out.push(child),
+                    Some("Folder") => {
+                        gui.walk_reads.push((child, by));
+                        if folder_has_gui(d, child, &mut gui.folder_has_gui) {
+                            gui_children(d, child, out, gui, by);
+                        } else {
+                            gui.walk_kids.push(child);
+                        }
+                    }
+                    Some(class) if doc::is_a(class, "GuiObject") => {
+                        gui.walk_reads.push((child, by));
+                        out.push(child);
+                    }
+                    Some(class) if by.is_none() && (matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")) => {
+                        gui.walk_reads.push((child, by));
+                    }
                     _ => {}
                 }
             }
+        }
+        let rev = (d.id, d.tree_revision);
+        if self.gui.folder_has_gui_rev != rev {
+            self.gui.folder_has_gui.clear();
+            self.gui.folder_has_gui_rev = rev;
         }
         let mut kids = Vec::new();
         gui_children(d, parent, &mut kids, self.gui, self.cur);
@@ -2552,8 +2598,15 @@ impl Walk<'_, '_> {
         .map(f32::to_bits)
     }
 
-    fn lens(&self) -> [usize; 5] {
-        [self.items.len(), self.hits.len(), self.boxes.len(), self.gui.walk_reads.len(), self.gui.walk_kids.len()]
+    fn lens(&self) -> [usize; 6] {
+        [
+            self.items.len(),
+            self.hits.len(),
+            self.boxes.len(),
+            self.gui.walk_reads.len(),
+            self.gui.walk_kids.len(),
+            self.gui.walk_vf_meta.len(),
+        ]
     }
 
     /// Ends the innermost memo's current run of own pieces.
@@ -2568,6 +2621,7 @@ impl Walk<'_, '_> {
                 boxes: self.boxes[s[2]..].to_vec(),
                 reads: self.gui.walk_reads[s[3]..].to_vec(),
                 kids: self.gui.walk_kids[s[4]..].to_vec(),
+                vfs: self.gui.walk_vf_meta[s[5]..].to_vec(),
             });
         }
         top.start = lens;
@@ -2583,12 +2637,22 @@ impl Walk<'_, '_> {
             }
         }
         let key = self.memo_key(parent, laid, &dn);
-        if !self.gui.memo_off && self.gui.memo.get(&k).is_some_and(|m| m.key == key) {
+        let memo_hit = !self.gui.memo_off
+            && self.gui.memo.get(&k).is_some_and(|m| {
+                m.key == key
+                    && m.segs.iter().all(|s| match s {
+                        Seg::Own { vfs, .. } => vfs
+                            .iter()
+                            .all(|&(r, size, id)| self.gui.vf_tex.get(&r) == Some(&(id, size))),
+                        Seg::Child { .. } => true,
+                    })
+            });
+        if memo_hit {
             let m = self.gui.memo.remove(&k).unwrap();
             self.replaying += 1;
             for s in &m.segs {
                 match s {
-                    Seg::Own { items, hits, boxes, reads, kids } => {
+                    Seg::Own { items, hits, boxes, reads, kids, vfs } => {
                         for it in items {
                             self.seq += 1;
                             let mut it = it.clone();
@@ -2602,6 +2666,13 @@ impl Walk<'_, '_> {
                         }
                         self.gui.walk_reads.extend_from_slice(reads);
                         self.gui.walk_kids.extend_from_slice(kids);
+                        for &(r, size, id) in vfs {
+                            self.gui.walk_vfs.push(r);
+                            self.gui.walk_vf_meta.push((r, size, id));
+                            self.gui.vf_live.insert(r);
+                            self.gui.vf_size.insert(r, size);
+                            self.gui.vf_walked.insert(r, Some(id));
+                        }
                     }
                     Seg::Child { r, parent, laid, dn } => self.object_memo(*r, *parent, *laid, *dn),
                 }
@@ -2612,7 +2683,7 @@ impl Walk<'_, '_> {
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();
-            self.rec.push(Rec { start: lens, segs: Vec::new(), no_cache: self.gui.no_cache.take(), vfs: self.gui.walk_vfs.len() });
+            self.rec.push(Rec { start: lens, segs: Vec::new(), no_cache: self.gui.no_cache.take() });
             let cur = std::mem::replace(&mut self.cur, k);
             let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
             self.object(k, parent, laid, dn);
@@ -2620,7 +2691,7 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
-            if self.gui.no_cache.is_none() && self.gui.walk_vfs.len() == rec.vfs {
+            if self.gui.no_cache.is_none() {
                 self.gui.memo.insert(k, Memo { key, segs: rec.segs });
             } else {
                 self.gui.memo.remove(&k);
@@ -2638,6 +2709,9 @@ impl Walk<'_, '_> {
     }
 
     fn object(&mut self, r: Ref, parent: Rect, laid: Option<Rect>, dn: Down) {
+        fn is_ui_modifier(class: &str) -> bool {
+            matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")
+        }
         let d = self.input.doc;
         let Some(class) = d.class_of(r).map(|c| c.to_string()) else {
             return;
@@ -2645,17 +2719,7 @@ impl Walk<'_, '_> {
         if !boolp(d, r, "Visible", true) {
             return;
         }
-        // Drawn: its modifiers (and theirs: a UIStroke's UIGradient) are read.
         self.gui.walk_kids.push(r);
-        for c in children(d, r) {
-            self.gui.walk_reads.push((c, r));
-            if !d.class_of(c).is_some_and(|k| doc::is_a(&k, "GuiObject")) {
-                for x in d.subtree(c) {
-                    self.gui.walk_reads.push((x, r));
-                    self.gui.walk_kids.push(x);
-                }
-            }
-        }
         let signed = self.own_size_signed(r, parent, dn.scale, 0);
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
@@ -2704,6 +2768,33 @@ impl Walk<'_, '_> {
         let culled = me.aff.is_id()
             && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
             && child_of_class(d, r, "UIStroke").is_none();
+        // Record only UI modifiers (and nested modifiers such as a UIStroke's
+        // UIGradient), not non-UI subtrees like a ViewportFrame's 3D WorldModel
+        // or script/Folder children (handled by `children()`). Culled objects
+        // skip painting and never sample UIGradient, so off-screen shimmers
+        // do not re-walk the ScreenGui every frame.
+        if let Some(inst) = d.dom.get_by_ref(r) {
+            for &c in inst.children() {
+                let Some(k) = d.class_of(c) else { continue };
+                if doc::is_a(&k, "GuiObject") || k == "Folder" || !is_ui_modifier(&k) {
+                    continue;
+                }
+                if culled && k == "UIGradient" {
+                    continue;
+                }
+                self.gui.walk_reads.push((c, r));
+                if matches!(k.as_str(), "UIStroke" | "UIShadow" | "Path2D" | "UIGridLayout") {
+                    if let Some(ci) = d.dom.get_by_ref(c) {
+                        self.gui.walk_kids.push(c);
+                        for &x in ci.children() {
+                            if d.class_of(x).is_some_and(|xk| is_ui_modifier(&xk)) {
+                                self.gui.walk_reads.push((x, r));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Studio's box under turned ancestors: its centre turned with them,
         // the size unturned; AbsoluteRotation is every Rotation summed.
         // (a negative size is reported, and places the box, as in Studio)
@@ -3025,11 +3116,13 @@ impl Walk<'_, '_> {
         if text_class {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
             let text_rect = padded(d, r, text_base, me.scale);
-            let fill_grad = gradient.map(|g| GradLut::new(d, g, rect));
+            let fill_grad = (!culled).then(|| gradient.map(|g| GradLut::new(d, g, rect))).flatten();
             let drawn_before = self.items.len();
+            let seq_before = self.seq;
             let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
             if culled {
                 self.items.truncate(drawn_before);
+                self.seq = seq_before;
             }
             gb.text = tb;
             gb.text_fits = fits;
@@ -4369,6 +4462,7 @@ impl Walk<'_, '_> {
             self.gui.no_cache = Some("viewport frame target");
             return;
         };
+        self.gui.walk_vf_meta.push((r, size, id));
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let base_c = std::array::from_fn::<f32, 3, _>(|k| ic[k] * me.tint[k]);
         let alpha = (1.0 - it) * me.alpha;

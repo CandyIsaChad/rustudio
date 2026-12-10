@@ -256,6 +256,8 @@ pub struct Renderer {
     short_font_atlas: Option<Texture>,
     #[cfg(target_arch = "wasm32")]
     retired_textures: Vec<wgpu::Texture>,
+    #[cfg(target_arch = "wasm32")]
+    retired_textures_prev: Vec<wgpu::Texture>,
     next_user_texture_id: u64,
     samplers: HashMap<epaint::textures::TextureOptions, wgpu::Sampler>,
 
@@ -473,6 +475,8 @@ impl Renderer {
             short_font_atlas: None,
             #[cfg(target_arch = "wasm32")]
             retired_textures: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            retired_textures_prev: Vec::new(),
             next_user_texture_id: 0,
             samplers: HashMap::default(),
             options,
@@ -1261,8 +1265,13 @@ impl Renderer {
     ) -> Vec<wgpu::CommandBuffer> {
         profiling::function_scope!();
         #[cfg(target_arch = "wasm32")]
-        for tex in self.retired_textures.drain(..) {
-            tex.destroy();
+        {
+            // Destroy textures retired in the *previous* frame (not this frame's
+            // `update_texture` calls, whose GPU copy commands have not executed yet).
+            for tex in self.retired_textures_prev.drain(..) {
+                tex.destroy();
+            }
+            std::mem::swap(&mut self.retired_textures_prev, &mut self.retired_textures);
         }
         let was_failing = self.upload_failed;
         self.upload_failed = false;

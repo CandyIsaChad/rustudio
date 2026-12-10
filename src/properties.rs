@@ -188,6 +188,9 @@ pub struct PropertiesState {
     open_rows: HashSet<String>,
     /// The cell being typed into: (row key, text).
     editing: Option<(String, String)>,
+    /// Initial formatted text when `editing` opened; commits are skipped if
+    /// the user never changed the text (prevents 3-decimal `fmt_num` blur truncation).
+    edit_initial: Option<String>,
     /// True from the click that opens a text cell until `TextEdit` has focus
     /// and its full-selection range has been applied.
     select_all_pending: bool,
@@ -480,7 +483,12 @@ fn fmt_v3(v: Vec3) -> String {
 /// Parses `n` comma-separated numbers; a single number fills every
 /// component (typing "0" into a Vector3 gives 0, 0, 0).
 fn parse_nums(s: &str, n: usize) -> Option<Vec<f32>> {
-    let p: Vec<f32> = s.split(',').map(|x| x.trim().trim_matches(['[', ']', '{', '}']).trim()).filter(|x| !x.is_empty()).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let p: Vec<f32> = s
+        .split(',')
+        .map(|x| x.trim().trim_matches(['[', ']', '{', '}']).trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<_>>()?;
     match p.len() {
         1 => Some(vec![p[0]; n]),
         l if l == n => Some(p),
@@ -954,6 +962,7 @@ enum Edit {
     SubProp(String, SubEdit),
     CustomPhysField(usize, f32),
     Frame(Frame, Option<Vec3>, Option<Vec3>),
+    FrameAxis(Frame, bool, usize, f32),
     AddTag(String),
     RemoveTag(String),
 }
@@ -1205,7 +1214,7 @@ impl Editor {
                     for r in rows {
                         match r {
                             Row::Prop(name, ro) => self.prop_row(&mut p, &sel, first, &class, name, *ro, &mut edits),
-                            Row::Frame(label, f) => self.frame_rows(&mut p, first, label, *f, &mut edits),
+                            Row::Frame(label, f) => self.frame_rows(&mut p, &sel, first, label, *f, &mut edits),
                         }
                     }
                 }
@@ -2296,7 +2305,9 @@ impl Editor {
                         let on_sub_val = resp.interact_pointer_pos().is_some_and(|q| q.x >= vv.min.x);
                         if let Some(t) = self.text_cell(p, &key, vv, &comp_shown, ro, resp.clicked() && on_sub_val && !ro) {
                             if let Ok(x) = t.trim().parse::<f32>() {
-                                edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec3(i, x)));
+                                if x.is_finite() {
+                                    edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec3(i, x)));
+                                }
                             }
                         }
                     }
@@ -2324,7 +2335,9 @@ impl Editor {
                         let on_sub_val = resp.interact_pointer_pos().is_some_and(|q| q.x >= vv.min.x);
                         if let Some(t) = self.text_cell(p, &key, vv, &comp_shown, ro, resp.clicked() && on_sub_val && !ro) {
                             if let Ok(x) = t.trim().parse::<f32>() {
-                                edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec2(i, x)));
+                                if x.is_finite() {
+                                    edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec2(i, x)));
+                                }
                             }
                         }
                     }
@@ -3533,7 +3546,7 @@ impl Editor {
     }
 
     /// A CFrame row with Position and Orientation under it (Studio's Transform / Pivot rows).
-    fn frame_rows(&mut self, p: &mut Painter, first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
+    fn frame_rows(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
         let xf = self.frame_value(first, f).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let (r, _, resp) = Self::cells(p, label);
         let folded = self.props.open_rows.contains(&format!("fold:{label}"));
@@ -3548,15 +3561,51 @@ impl Editor {
         if folded {
             return;
         }
-        for (part, value) in [("Position", xf.pos), ("Orientation", xf.orientation_deg())] {
+        let other_xfs: Vec<Xform> = sel
+            .iter()
+            .skip(1)
+            .filter_map(|&r| self.frame_value(r, f))
+            .collect();
+        for (is_pos, part, value) in [(true, "Position", xf.pos), (false, "Orientation", xf.orientation_deg())] {
             let key = format!("{label}.{part}");
             let (r, v, resp) = Self::cells(p, &key);
-            Self::name_text(p, r, 1.0, part, text(), Some(false));
+            let open = self.props.open_rows.contains(&key);
+            Self::name_text(p, r, 1.0, part, text(), Some(open));
             let on_value = resp.interact_pointer_pos().is_some_and(|q| q.x >= v.min.x);
-            if let Some(t) = self.text_cell(p, &key, v, &fmt_v3(value), false, resp.clicked() && on_value) {
+            if resp.clicked() && !on_value {
+                if !self.props.open_rows.remove(&key) {
+                    self.props.open_rows.insert(key.clone());
+                }
+            }
+            let mixed = other_xfs.iter().any(|ox| {
+                let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                (ov - value).abs().max_element() > 1e-4
+            });
+            let shown = if mixed { String::new() } else { fmt_v3(value) };
+            if let Some(t) = self.text_cell(p, &key, v, &shown, false, resp.clicked() && on_value) {
                 if let Some(n) = parse_v3(&t) {
-                    let (pos, ori) = if part == "Position" { (Some(n), None) } else { (None, Some(n)) };
+                    let (pos, ori) = if is_pos { (Some(n), None) } else { (None, Some(n)) };
                     edits.push(Edit::Frame(f, pos, ori));
+                }
+            }
+            if open {
+                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    let akey = format!("{key}.{axis}");
+                    let (ar, av, aresp) = Self::cells(p, &akey);
+                    Self::name_text(p, ar, 2.0, axis, text(), None);
+                    let comp_mixed = other_xfs.iter().any(|ox| {
+                        let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                        (ov[i] - value[i]).abs() > 1e-4
+                    });
+                    let comp_shown = if comp_mixed { String::new() } else { fmt_num(value[i] as f64) };
+                    let on_sub_val = aresp.interact_pointer_pos().is_some_and(|q| q.x >= av.min.x);
+                    if let Some(t) = self.text_cell(p, &akey, av, &comp_shown, false, aresp.clicked() && on_sub_val) {
+                        if let Ok(x) = t.trim().parse::<f32>() {
+                            if x.is_finite() {
+                                edits.push(Edit::FrameAxis(f, is_pos, i, x));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3568,13 +3617,7 @@ impl Editor {
             Frame::PartCFrame => cf_of(self.game.doc.prop(r, "CFrame")),
             Frame::PartOrigin => cf_of(self.game.doc.prop(r, "CFrame")).map(|c| mul(&c, &offset)),
             Frame::PivotOffset => Some(offset),
-            Frame::ModelOrigin | Frame::WorldPivot => cf_of(self.game.doc.prop(r, "WorldPivotData")).or_else(|| {
-                let pp = match self.game.doc.prop(r, "PrimaryPart") {
-                    Some(Variant::Ref(p)) if p.is_some() => p,
-                    _ => self.selected_parts_shared().first().copied()?,
-                };
-                cf_of(self.game.doc.prop(pp, "CFrame"))
-            }),
+            Frame::ModelOrigin | Frame::WorldPivot => crate::part_drag::editor_model_pivot(&self.game.doc, r),
             // An Attachment's CFrame defaults to identity, as Roblox's does.
             Frame::AttachmentCFrame => Some(cf_of(self.game.doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })),
             Frame::AttachmentWorldCFrame => rustudio_core::attachment::world(&self.game.doc, r, false),
@@ -3590,6 +3633,7 @@ impl Editor {
         };
         if plus {
             self.props.editing = Some(("tag:new".into(), String::new()));
+            self.props.edit_initial = Some(String::new());
             self.props.edit_open_frame = self.game.frame_no;
             let eid = egui::Id::new(("prop_edit", "tag:new"));
             p.ui.ctx().memory_mut(|m| m.request_focus(eid));
@@ -3903,6 +3947,14 @@ impl Editor {
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
+                                (Variant::Vector3(vec), Some(c)) if name == "Size" && doc::is_a(&c, "BasePart") => {
+                                    let m = rustudio_core::mech::MIN_PART_SIZE;
+                                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(
+                                        vec.x.max(m),
+                                        vec.y.max(m),
+                                        vec.z.max(m),
+                                    ))
+                                }
                                 _ => v.clone(),
                             };
                             (*r, ustr(&name), val)
@@ -3941,7 +3993,15 @@ impl Editor {
                             continue;
                         }
                         if let Some(old) = self.prop_value(r, &c, &name) {
-                            if let Some(nv) = sub.apply(&old) {
+                            if let Some(mut nv) = sub.apply(&old) {
+                                if name == "Size" && doc::is_a(&c, "BasePart") {
+                                    if let Variant::Vector3(vec) = &mut nv {
+                                        let m = rustudio_core::mech::MIN_PART_SIZE;
+                                        vec.x = vec.x.max(m);
+                                        vec.y = vec.y.max(m);
+                                        vec.z = vec.z.max(m);
+                                    }
+                                }
                                 changes.push((r, ustr(&name), nv));
                             }
                         }
@@ -3950,7 +4010,8 @@ impl Editor {
                         self.game.doc.set_props(&format!("Set {name}"), changes, None);
                     }
                 }
-                Edit::Frame(f, pos, ori) => self.set_frame(first, f, pos, ori),
+                Edit::Frame(f, pos, ori) => self.set_frame_multi(sel, f, pos, ori),
+                Edit::FrameAxis(f, is_pos, axis, val) => self.set_frame_axis_multi(sel, f, is_pos, axis, val),
                 Edit::AddTag(t) => self.edit_tags(sel, |tags| {
                     if !tags.contains(&t) {
                         tags.push(t.clone());
@@ -3976,49 +4037,101 @@ impl Editor {
         self.game.doc.set_props("Set Tags", changes, None);
     }
 
-    /// Writes a Transform / Pivot row: CFrame directly; Origin by moving
-    /// the part (or model) so its pivot lands there; the pivot offsets alone.
-    fn set_frame(&mut self, r: Ref, f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) {
+    /// Collects DOM changes for one Transform / Pivot edit on `r`.
+    /// Preserves `cur.rot` verbatim when `ori` is `None` (no Euler round-trip
+    /// drift when editing Position alone).
+    fn frame_changes_for(&self, r: Ref, f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
         let Some(cur) = self.frame_value(r, f) else {
-            return;
+            return Vec::new();
         };
-        let new = Xform::from_orientation_deg(pos.unwrap_or(cur.pos), ori.unwrap_or_else(|| cur.orientation_deg()));
+        let new = match ori {
+            Some(deg) => {
+                let mut xf = Xform::from_orientation_deg(pos.unwrap_or(cur.pos), deg);
+                xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                xf
+            }
+            None => Xform { pos: pos.unwrap_or(cur.pos), rot: cur.rot },
+        };
         let cf = |x: &Xform| Variant::CFrame(x.to_cframe());
         match f {
-            Frame::PartCFrame => self.game.doc.set_props("Set CFrame", vec![(r, ustr("CFrame"), cf(&new))], None),
-            Frame::PivotOffset => self.game.doc.set_props("Set PivotOffset", vec![(r, ustr("PivotOffset"), cf(&new))], None),
+            Frame::PartCFrame | Frame::AttachmentCFrame => vec![(r, ustr("CFrame"), cf(&new))],
+            Frame::PivotOffset => vec![(r, ustr("PivotOffset"), cf(&new))],
             Frame::PartOrigin => {
                 let offset = cf_of(self.game.doc.prop(r, "PivotOffset")).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
                 let part = mul(&new, &offset.inverse());
-                self.game.doc.set_props("Set Origin", vec![(r, ustr("CFrame"), cf(&part))], None);
+                vec![(r, ustr("CFrame"), cf(&part))]
             }
-            Frame::WorldPivot => self.game.doc.set_props(
-                "Set WorldPivot",
-                vec![(r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe())))],
-                None,
-            ),
+            Frame::WorldPivot => vec![(r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe())))],
             Frame::ModelOrigin => {
-                // Move every part of the model by new × old⁻¹.
-                let delta = mul(&new, &cur.inverse());
+                // Move every BasePart descendant (including Models outside Workspace)
+                // relative to `cur.pos` -> `new.pos` without world-origin cancellation.
+                let rot = Xform::round_rotation_if_exact(new.rot * cur.rot.transpose());
                 let mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = self.game
                     .doc
                     .dom
                     .descendants_of(r)
+                    .filter(|i| doc::is_a(&i.class, "BasePart"))
                     .map(|i| i.referent())
-                    .filter_map(|p| cf_of(self.game.doc.prop(p, "CFrame")).filter(|_| self.game.scene.get(p).is_some()).map(|c| (p, ustr("CFrame"), cf(&mul(&delta, &c)))))
+                    .filter_map(|p| {
+                        cf_of(self.game.doc.prop(p, "CFrame")).map(|c| {
+                            let mut moved = c.apply_about(cur.pos, new.pos, rot).orthonormalized();
+                            moved.rot = Xform::round_rotation_if_exact(moved.rot);
+                            (p, ustr("CFrame"), cf(&moved))
+                        })
+                    })
                     .collect();
                 changes.push((r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe()))));
-                self.game.doc.set_props("Set Origin", changes, None);
+                changes
             }
-            Frame::AttachmentCFrame => self.game.doc.set_props("Set CFrame", vec![(r, ustr("CFrame"), cf(&new))], None),
             Frame::AttachmentWorldCFrame => {
                 // WorldCFrame is the parent part's frame (with the Bones above
-                // it) × the stored local CFrame; write the local part.
+                // it) × the stored local CFrame; write the local part without
+                // world-origin cancellation.
                 let parent = rustudio_core::attachment::parent(&self.game.doc, r, true)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                let local = mul(&parent.inverse(), &new);
-                self.game.doc.set_props("Set WorldCFrame", vec![(r, ustr("CFrame"), cf(&local))], None);
+                let local = parent.to_local(&new);
+                vec![(r, ustr("CFrame"), cf(&local))]
             }
+        }
+    }
+
+    fn frame_undo_label(f: Frame) -> &'static str {
+        match f {
+            Frame::PartCFrame | Frame::AttachmentCFrame => "Set CFrame",
+            Frame::PivotOffset => "Set PivotOffset",
+            Frame::PartOrigin | Frame::ModelOrigin => "Set Origin",
+            Frame::WorldPivot => "Set WorldPivot",
+            Frame::AttachmentWorldCFrame => "Set WorldCFrame",
+        }
+    }
+
+    fn set_frame_multi(&mut self, sel: &[Ref], f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) {
+        let mut changes = Vec::new();
+        for &r in sel {
+            changes.extend(self.frame_changes_for(r, f, pos, ori));
+        }
+        if !changes.is_empty() {
+            self.game.doc.set_props(Self::frame_undo_label(f), changes, None);
+        }
+    }
+
+    fn set_frame_axis_multi(&mut self, sel: &[Ref], f: Frame, is_pos: bool, axis: usize, val: f32) {
+        let mut changes = Vec::new();
+        for &r in sel {
+            let Some(cur) = self.frame_value(r, f) else { continue };
+            let (pos, ori) = if is_pos {
+                let mut v = cur.pos;
+                v[axis] = val;
+                (Some(v), None)
+            } else {
+                let mut v = cur.orientation_deg();
+                v[axis] = val;
+                (None, Some(v))
+            };
+            changes.extend(self.frame_changes_for(r, f, pos, ori));
+        }
+        if !changes.is_empty() {
+            self.game.doc.set_props(Self::frame_undo_label(f), changes, None);
         }
     }
 
@@ -4071,6 +4184,7 @@ fn text_cell_on(
         Editor::value_label(p, v, shown, if ro { read_only() } else { text() });
         if clicked && !ro {
             props.editing = Some((key.to_string(), shown.to_string()));
+            props.edit_initial = Some(shown.to_string());
             props.select_all_pending = true;
             props.edit_open_frame = frame_no;
             // The opening click selects all; do not count it toward double/triple
@@ -4108,8 +4222,9 @@ fn text_cell_on(
     if clicked_outside {
         props.editing = None;
         props.select_all_pending = false;
+        let initial = props.edit_initial.take();
         ctx.memory_mut(|m| m.surrender_focus(eid));
-        return Some(text);
+        return (initial.as_deref() != Some(text.as_str())).then_some(text);
     }
     let clicked_inside = pressed && pos.is_some_and(cell_hit);
     let was_dragging = props.drag.is_some();
@@ -4238,6 +4353,7 @@ fn text_cell_on(
     let (enter, esc) = p.ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if esc {
         props.editing = None;
+        props.edit_initial = None;
         props.select_all_pending = false;
         ctx.memory_mut(|m| m.surrender_focus(eid));
         return None;
@@ -4245,7 +4361,8 @@ fn text_cell_on(
     if enter || (!keep_focus && resp.lost_focus()) {
         props.editing = None;
         props.select_all_pending = false;
-        return Some(text);
+        let initial = props.edit_initial.take();
+        return (initial.as_deref() != Some(text.as_str())).then_some(text);
     }
     if mobile && v.is_positive()
         && (frame_no <= props.edit_open_frame + 2
@@ -4473,10 +4590,10 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
     }
     let t = raw.trim();
     Some(match old {
-        Variant::Int32(_) => Variant::Int32(t.parse::<f64>().ok()?.round() as i32),
-        Variant::Int64(_) => Variant::Int64(t.parse::<f64>().ok()?.round() as i64),
-        Variant::Float32(_) => Variant::Float32(t.parse().ok()?),
-        Variant::Float64(_) => Variant::Float64(t.parse().ok()?),
+        Variant::Int32(_) => Variant::Int32(t.parse::<f64>().ok().filter(|v| v.is_finite())?.round() as i32),
+        Variant::Int64(_) => Variant::Int64(t.parse::<f64>().ok().filter(|v| v.is_finite())?.round() as i64),
+        Variant::Float32(_) => Variant::Float32(t.parse::<f32>().ok().filter(|v| v.is_finite())?),
+        Variant::Float64(_) => Variant::Float64(t.parse::<f64>().ok().filter(|v| v.is_finite())?),
         Variant::Vector2(_) => {
             let p = parse_nums(t, 2)?;
             Variant::Vector2(Vector2::new(p[0], p[1]))
@@ -5453,5 +5570,63 @@ mod tests {
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
         assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+    }
+
+    #[test]
+    fn position_edit_preserves_rotation_and_rejects_non_finite_values() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Variant;
+        use rustudio_core::math::{rv3, Xform};
+
+        // Non-finite numeric strings must be rejected by parser.
+        assert!(super::parse_nums("NaN, 1, 2", 3).is_none());
+        assert!(super::parse_nums("inf, 0, 0", 3).is_none());
+        assert!(super::parse_nums("-inf", 1).is_none());
+        assert!(super::parse_like(&Variant::Float32(1.0), "NaN").is_none());
+        assert!(super::parse_like(&Variant::Float32(1.0), "inf").is_none());
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let orig_rot = Mat3::from_euler(glam::EulerRot::YXZ, 0.5123, 0.2789, -0.4321);
+        let orig_xf = Xform { pos: Vec3::new(1.23456, 5.0, -2.5), rot: orig_rot };
+        let r = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Rotated")
+                .with_property("Size", Variant::Vector3(rv3(Vec3::new(4.0, 2.0, 2.0))))
+                .with_property("CFrame", Variant::CFrame(orig_xf.to_cframe())),
+        );
+        // Position-only edit must keep `rot` bitwise identical (no Euler round-trip drift).
+        ed.set_frame_multi(&[r], super::Frame::PartCFrame, Some(Vec3::new(10.0, 5.0, -2.5)), None);
+        let after = match ed.game.doc.prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing CFrame: {other:?}"),
+        };
+        assert_eq!(after.pos, Vec3::new(10.0, 5.0, -2.5));
+        assert_eq!(after.rot, orig_rot, "position-only edit drifted rotation matrix");
+
+        // Size edit must clamp components to >= MIN_PART_SIZE (0.001).
+        ed.apply_prop_edits(
+            &[r],
+            r,
+            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, -5.0, 0.0001))))],
+        );
+        let sz = match ed.game.doc.prop(r, "Size") {
+            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+            other => panic!("missing Size: {other:?}"),
+        };
+        assert!(
+            sz.x >= rustudio_core::mech::MIN_PART_SIZE
+                && sz.y >= rustudio_core::mech::MIN_PART_SIZE
+                && sz.z >= rustudio_core::mech::MIN_PART_SIZE,
+            "Size was not clamped to MIN_PART_SIZE: {sz:?}"
+        );
     }
 }

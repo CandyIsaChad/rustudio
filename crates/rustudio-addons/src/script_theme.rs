@@ -547,6 +547,135 @@ impl ScriptTheme {
 
         Ok((theme, warnings))
     }
+
+    /// Serializes this Script Editor theme into a clean TOML document
+    /// compatible with [`ScriptTheme::parse_toml`].
+    pub fn to_toml(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(2048);
+        let appearance = match self.appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+        };
+        let _ = writeln!(out, "id = {}", toml_quote(&self.id));
+        let _ = writeln!(out, "name = {}", toml_quote(&self.name));
+        let _ = writeln!(out, "appearance = \"{appearance}\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[tokens]");
+        let t = &self.tokens;
+        let tokens: [(&str, TokenStyle); 16] = [
+            ("plain", t.plain),
+            ("keyword", t.keyword),
+            ("bool_nil", t.bool_nil),
+            ("type_keyword", t.type_keyword),
+            ("global", t.global),
+            ("function_call", t.function_call),
+            ("method_call", t.method_call),
+            ("property", t.property),
+            ("self_var", t.self_var),
+            ("string", t.string),
+            ("string_escape", t.string_escape),
+            ("number", t.number),
+            ("comment", t.comment),
+            ("operator", t.operator),
+            ("bracket", t.bracket),
+            ("type_annotation", t.type_annotation),
+        ];
+        for (k, st) in tokens {
+            if st.italic || st.bold || st.underline {
+                let mut parts = vec![format!("color = \"{}\"", st.color.to_hex())];
+                if st.italic {
+                    parts.push("italic = true".into());
+                }
+                if st.bold {
+                    parts.push("bold = true".into());
+                }
+                if st.underline {
+                    parts.push("underline = true".into());
+                }
+                let _ = writeln!(out, "{k} = {{ {} }}", parts.join(", "));
+            } else {
+                let _ = writeln!(out, "{k} = \"{}\"", st.color.to_hex());
+            }
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[chrome]");
+        let ch = &self.chrome;
+        let chrome: [(&str, Rgba); 17] = [
+            ("background", ch.background),
+            ("gutter_bg", ch.gutter_bg),
+            ("gutter_fg", ch.gutter_fg),
+            ("gutter_active_fg", ch.gutter_active_fg),
+            ("active_line_bg", ch.active_line_bg),
+            ("indent_guide", ch.indent_guide),
+            ("indent_guide_active", ch.indent_guide_active),
+            ("bracket_match_bg", ch.bracket_match_bg),
+            ("search_match_bg", ch.search_match_bg),
+            ("search_active_bg", ch.search_active_bg),
+            ("diag_error_bg", ch.diag_error_bg),
+            ("diag_warn_bg", ch.diag_warn_bg),
+            ("diff_added", ch.diff_added),
+            ("diff_modified", ch.diff_modified),
+            ("diff_removed", ch.diff_removed),
+            ("overview_thumb", ch.overview_thumb),
+            ("overview_caret", ch.overview_caret),
+        ];
+        for (k, c) in chrome {
+            let _ = writeln!(out, "{k} = \"{}\"", c.to_hex());
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "[autocomplete]");
+        let ac = &self.autocomplete;
+        let autocomplete: [(&str, Rgba); 21] = [
+            ("menu_bg", ac.menu_bg),
+            ("selected_bg", ac.selected_bg),
+            ("primary_text", ac.primary_text),
+            ("secondary_text", ac.secondary_text),
+            ("selected_text", ac.selected_text),
+            ("kind_keyword", ac.kind_keyword),
+            ("kind_local", ac.kind_local),
+            ("kind_function", ac.kind_function),
+            ("kind_method", ac.kind_method),
+            ("kind_property", ac.kind_property),
+            ("kind_event", ac.kind_event),
+            ("kind_service", ac.kind_service),
+            ("kind_class", ac.kind_class),
+            ("kind_enum", ac.kind_enum),
+            ("kind_enum_item", ac.kind_enum_item),
+            ("kind_instance", ac.kind_instance),
+            ("kind_global", ac.kind_global),
+            ("kind_field", ac.kind_field),
+            ("kind_type", ac.kind_type),
+            ("kind_plugin", ac.kind_plugin),
+            ("kind_snippet", ac.kind_snippet),
+        ];
+        for (k, c) in autocomplete {
+            let _ = writeln!(out, "{k} = \"{}\"", c.to_hex());
+        }
+        out
+    }
+}
+
+fn toml_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[derive(Debug, Deserialize)]
@@ -689,5 +818,32 @@ kind_snippet = "#94e2d5"
         assert_eq!(theme.autocomplete.kind_snippet, Rgba::rgb(0x94, 0xe2, 0xd5));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("tokens.number"));
+    }
+
+    #[test]
+    fn to_toml_round_trips_all_fields() {
+        let mut original = ScriptTheme::base_dark();
+        original.id = "custom.crimson-script".into();
+        original.name = "Crimson \"Script\"".into();
+        original.tokens.keyword = TokenStyle {
+            color: Rgba::rgb(0xbe, 0x1e, 0x3c),
+            italic: false,
+            bold: true,
+            underline: false,
+        };
+        original.tokens.comment = TokenStyle {
+            color: Rgba::rgb(0x8a, 0x86, 0x9c),
+            italic: true,
+            bold: false,
+            underline: true,
+        };
+        original.chrome.background = Rgba::rgb(0x13, 0x16, 0x21);
+        original.chrome.active_line_bg = Rgba::rgba(0x26, 0x20, 0x33, 0x99);
+        original.autocomplete.selected_bg = Rgba::rgb(0x4b, 0x18, 0x26);
+
+        let toml_src = original.to_toml();
+        let (parsed, warnings) = ScriptTheme::parse_toml(&toml_src, "fallback", "Fallback").unwrap();
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(parsed, original);
     }
 }

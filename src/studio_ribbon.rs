@@ -2307,8 +2307,18 @@ impl Editor {
                 ui.checkbox(&mut self.game.snap_move, "").on_hover_text("Snap moves to the grid");
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 rustudio_engine::ti::paint(ui.painter(), r, "arrows-move", theme::text_dim());
-                let dv = egui::DragValue::new(&mut self.game.move_inc).range(0.01..=512.0).speed(0.1).suffix(" studs");
-                if ui.add(dv).changed() && self.game.move_inc > 0.0 {
+                let dv = egui::DragValue::new(&mut self.game.move_inc)
+                    .range(0.01..=512.0)
+                    .speed(0.1)
+                    .max_decimals(4)
+                    .suffix(" studs");
+                let resp = ui.add(dv);
+                if resp.changed() && self.game.move_inc > 0.0 {
+                    // Quantize drag-scrubbed increments so pointer-delta f32 noise
+                    // (e.g. 0.30000001, 1.14732) doesn't poison every subsequent snap.
+                    if resp.dragged() {
+                        self.game.move_inc = ((self.game.move_inc as f64 * 100.0).round() / 100.0).clamp(0.01, 512.0) as f32;
+                    }
                     self.game.snap_move = true;
                 }
             });
@@ -2316,8 +2326,16 @@ impl Editor {
                 ui.checkbox(&mut self.game.snap_rotate, "").on_hover_text("Snap rotation");
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                 rustudio_engine::ti::paint(ui.painter(), r, "rotate", theme::text_dim());
-                let dv = egui::DragValue::new(&mut self.game.rotate_inc).range(0.1..=180.0).speed(0.5).suffix("°");
-                if ui.add(dv).changed() && self.game.rotate_inc > 0.0 {
+                let dv = egui::DragValue::new(&mut self.game.rotate_inc)
+                    .range(0.1..=180.0)
+                    .speed(0.5)
+                    .max_decimals(3)
+                    .suffix("°");
+                let resp = ui.add(dv);
+                if resp.changed() && self.game.rotate_inc > 0.0 {
+                    if resp.dragged() {
+                        self.game.rotate_inc = ((self.game.rotate_inc as f64 * 10.0).round() / 10.0).clamp(0.1, 180.0) as f32;
+                    }
                     self.game.snap_rotate = true;
                 }
             });

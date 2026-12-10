@@ -329,6 +329,36 @@ impl Filters {
     pub fn active(&self) -> bool {
         *self != Filters::default()
     }
+
+    /// True if any filter applicable to `kind` differs from the defaults.
+    pub fn active_for(&self, kind: Kind) -> bool {
+        self.for_kind(kind) != Filters::default()
+    }
+
+    /// Copy of `self` with fields that do not apply to `kind` cleared.
+    /// Roblox's `v2/assets:search` returns HTTP 200 with 0 results when
+    /// `includedInstanceTypes` is sent for non-Model categories (Decal,
+    /// Video, FontFamily, Audio, Plugin, MeshPart) or `minPriceCents` is
+    /// sent for free-only categories (Decal, Video, FontFamily, Audio).
+    pub fn for_kind(&self, kind: Kind) -> Filters {
+        let mut f = self.clone();
+        if kind != Kind::Audio {
+            f.audio_min_s = None;
+            f.audio_max_s = None;
+            f.audio_type = None;
+            f.artist.clear();
+            f.album.clear();
+        }
+        if !matches!(kind, Kind::Model | Kind::Package) {
+            f.contains.clear();
+        }
+        if matches!(kind, Kind::Decal | Kind::Video | Kind::Font | Kind::Audio) {
+            f.min_cents = None;
+            f.max_cents = None;
+            f.free_only = false;
+        }
+        f
+    }
 }
 
 /// Where a list comes from.
@@ -366,7 +396,7 @@ impl ListReq {
 pub fn list_url(r: &ListReq, user_id: u64, cursor: Option<&str>) -> String {
     let tb = format!("{APIS}/toolbox-service");
     let q = enc(r.query.trim());
-    let f = &r.filters;
+    let f = r.filters.for_kind(r.kind);
     match &r.source {
         Source::Store | Source::Creator { .. } if r.kind.v2().is_some() => {
             let mut u = format!("{tb}/v2/assets:search?searchCategoryType={}&query={q}&maxPageSize={PAGE_SIZE}", r.kind.v2().unwrap_or("Model"));
@@ -865,6 +895,26 @@ pub mod tests {
         assert_eq!(favorite_request(7, 5, false).method, "DELETE");
         assert_eq!(acquire_body(5, Kind::Audio).unwrap().pointer("/productKey/productType").unwrap(), "PRODUCT_TYPE_AUDIO");
         assert!(acquire_body(5, Kind::Animation).is_none());
+
+        // Non-Model categories must never emit `includedInstanceTypes` (Roblox
+        // returns HTTP 200 with 0 results), and free-only 2D/Audio categories
+        // must not emit price bounds.
+        let mut dec = ListReq::store(Kind::Decal, "grass");
+        dec.filters.contains = vec!["Decals".into(), "Scripts".into()];
+        dec.filters.min_cents = Some(100);
+        dec.filters.max_cents = Some(500);
+        dec.filters.free_only = true;
+        let du = list_url(&dec, 1, None);
+        assert!(!du.contains("includedInstanceTypes="), "{du}");
+        assert!(!du.contains("minPriceCents="), "{du}");
+        assert!(!du.contains("maxPriceCents="), "{du}");
+
+        let mut plug = ListReq::store(Kind::Plugin, "rig");
+        plug.filters.contains = vec!["Decals".into()];
+        plug.filters.min_cents = Some(100);
+        let pu = list_url(&plug, 1, None);
+        assert!(!pu.contains("includedInstanceTypes="), "{pu}");
+        assert!(pu.contains("&minPriceCents=100"), "{pu}");
     }
 
     #[test]

@@ -174,6 +174,13 @@ pub struct UiState {
     /// windows; `EmbeddedWindow`: the backend can't, so inside the main one).
     pub popped_class: Option<egui::ViewportClass>,
     pub zoom: f32,
+    /// Saved UI scale for Desktop UI mode (independent from `mobile_zoom`).
+    pub desktop_zoom: f32,
+    /// Saved UI scale for Mobile UI mode (independent from `desktop_zoom`).
+    pub mobile_zoom: f32,
+    /// Last observed `rustudio_settings::mobile_ui()` value so `zoom` swaps
+    /// automatically between `mobile_zoom` and `desktop_zoom` on mode switch.
+    pub last_mobile_ui_mode: bool,
     pub show_gui: bool,
     pub show_core_gui: bool,
     /// The saved Core UI choice while `--show-core-ui` / `--no-core-ui`
@@ -198,6 +205,8 @@ pub struct UiState {
     pub shortcuts: crate::shortcuts::ShortcutBindings,
     /// File > Manage Addons… (src/addons/ui.rs).
     pub manage_addons: crate::addons::ui::ManageAddonsDialog,
+    /// File > Customize Theme… (src/addons/theme_customizer.rs).
+    pub theme_customizer: crate::addons::theme_customizer::ThemeCustomizerDialog,
     /// Programmable Luau addon runtime host (src/addons/host.rs).
     pub addon_host: crate::addons::host::AddonHost,
     /// View > Command Palette… modal (src/addons/palette.rs).
@@ -260,6 +269,9 @@ impl Default for UiState {
             viewport_hidden: false,
             popped_class: None,
             zoom: default_ui_zoom(),
+            desktop_zoom: default_ui_zoom(),
+            mobile_zoom: default_ui_zoom(),
+            last_mobile_ui_mode: rustudio_core::rustudio_settings::mobile_ui(),
             show_gui: true,
             show_core_gui: true,
             show_core_gui_saved: None,
@@ -274,6 +286,7 @@ impl Default for UiState {
             studio_settings: Default::default(),
             shortcuts: Default::default(),
             manage_addons: Default::default(),
+            theme_customizer: Default::default(),
             addon_host: Default::default(),
             command_palette: Default::default(),
             open_addon_panels: HashSet::new(),
@@ -282,6 +295,36 @@ impl Default for UiState {
             viewport_menu_rect: None,
             recent: load_recent(),
         }
+    }
+}
+
+impl UiState {
+    /// Keeps `self.zoom` synchronized with the active UI mode's independent
+    /// scale (`mobile_zoom` vs `desktop_zoom`). Returns `true` when the UI mode
+    /// flipped since the previous frame.
+    pub fn sync_zoom_for_mode(&mut self, mobile_ui: bool) -> bool {
+        if mobile_ui != self.last_mobile_ui_mode {
+            if self.last_mobile_ui_mode {
+                self.mobile_zoom = self.zoom.clamp(0.5, 3.0);
+            } else {
+                self.desktop_zoom = self.zoom.clamp(0.5, 3.0);
+            }
+            self.last_mobile_ui_mode = mobile_ui;
+            self.zoom = if mobile_ui { self.mobile_zoom } else { self.desktop_zoom };
+            self.layout_dirty = true;
+            return true;
+        }
+        let slot = if mobile_ui {
+            &mut self.mobile_zoom
+        } else {
+            &mut self.desktop_zoom
+        };
+        let clamped = self.zoom.clamp(0.5, 3.0);
+        if (*slot - clamped).abs() > 1e-4 {
+            *slot = clamped;
+            self.layout_dirty = true;
+        }
+        false
     }
 }
 
@@ -366,6 +409,7 @@ pub const FILE: &[M] = &[
     I("Studio Settings", "", "studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
+    I("Customize Theme…", "", "customize_theme"),
     I("Manage Addons…", "", "manage_addons"),
     S,
     I("Open Auto Saves", "", "auto_saves"),
@@ -410,6 +454,7 @@ pub const EDIT: &[M] = &[
 pub const VIEW: &[M] = &[
     I("Zoom In", "Ctrl+=", "zoom_in"),
     I("Zoom Out", "Ctrl+-", "zoom_out"),
+    I("Reset Zoom", "Ctrl+0", "zoom_reset"),
     I("Viewport Fullscreen", "F11", "full_screen"),
     I("Mobile UI", "", "mobile_ui"),
     I("Virtual Keyboard", "", "virtual_keyboard"),
@@ -719,5 +764,34 @@ mod tests {
         assert_eq!(default_ui_zoom_for_sw_dp(412.0), 0.85);
         assert_eq!(default_ui_zoom_for_sw_dp(420.0), 1.0);
         assert_eq!(default_ui_zoom_for_sw_dp(600.0), 1.0);
+    }
+
+    #[test]
+    fn mobile_and_desktop_zoom_are_independent() {
+        let mut ui = UiState {
+            zoom: 0.80,
+            desktop_zoom: 0.80,
+            mobile_zoom: 1.08,
+            last_mobile_ui_mode: false,
+            ..UiState::default()
+        };
+        // Adjust desktop zoom without affecting mobile zoom.
+        ui.zoom = 0.72;
+        assert!(!ui.sync_zoom_for_mode(false));
+        assert!((ui.desktop_zoom - 0.72).abs() < 1e-5);
+        assert!((ui.mobile_zoom - 1.08).abs() < 1e-5);
+
+        // Switch to Mobile UI: loads mobile_zoom and keeps desktop_zoom intact.
+        assert!(ui.sync_zoom_for_mode(true));
+        assert!((ui.zoom - 1.08).abs() < 1e-5);
+        assert!((ui.desktop_zoom - 0.72).abs() < 1e-5);
+
+        // Adjust mobile zoom and switch back to Desktop UI.
+        ui.zoom = 1.16;
+        assert!(!ui.sync_zoom_for_mode(true));
+        assert!((ui.mobile_zoom - 1.16).abs() < 1e-5);
+        assert!(ui.sync_zoom_for_mode(false));
+        assert!((ui.zoom - 0.72).abs() < 1e-5);
+        assert!((ui.mobile_zoom - 1.16).abs() < 1e-5);
     }
 }

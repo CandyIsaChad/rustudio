@@ -391,7 +391,14 @@ unsafe fn native_get(l: *mut ffi::lua_State, meta: &TypeMeta) -> Option<c_int> {
             "Vector3" => {
                 let f: fn(glam::Vec3) -> Pushed = match key {
                     "Magnitude" | "magnitude" => |v| Pushed::Num(v.length() as f64),
-                    "Unit" | "unit" => |v| Pushed::Vec(v.normalize_or_zero()),
+                    "Unit" | "unit" => |v| {
+                        // Studio: Vector3.zero.Unit is (NaN, NaN, NaN), matching ltypes.rs.
+                        Pushed::Vec(if v == glam::Vec3::ZERO {
+                            glam::Vec3::splat(f32::NAN)
+                        } else {
+                            v / v.length()
+                        })
+                    },
                     _ => return None,
                 };
                 if ffi::lua_type(l, 1) != ffi::LUA_TVECTOR {

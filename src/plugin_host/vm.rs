@@ -527,8 +527,12 @@ pub fn unload(rt: &Runtime, id: PluginId) {
     }
     rt.fire_bare(p.root, "Unloading", vec![]);
     rt.dispatch();
-    // Its open PluginMenu popups close (their ShowAsync return nil).
+    // Its open PluginMenu popups close (their ShowAsync return nil), and
+    // per-object toolbar/widget/menu registry tables are cleaned up.
     crate::plugin_host::api::menus::close_plugin_menus(lua, id);
+    crate::plugin_host::api::menus::clear_menus(lua, &p.owned);
+    crate::plugin_host::api::toolbar::clear_buttons(lua, &p.owned);
+    crate::plugin_host::api::widgets::clear_widgets(lua, &p.owned);
     if let Some(mut v) = vm(lua) {
         if v.active == Some(id) {
             v.active = None;

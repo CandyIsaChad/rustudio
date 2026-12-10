@@ -435,6 +435,30 @@ pub fn font_px(class: &str, prop: &str) -> f32 {
     }
 }
 
+/// Adjusts the Script Editor font point size (`Studio` / `Font`) by `delta_pt`,
+/// clamped to `6..=48` pt, preserving the configured font family name.
+pub fn adjust_script_font_pt(delta_pt: f64) {
+    let (fam, cur) = match get("Studio", "Font") {
+        Some(Val::Font(f, pt)) if pt.is_finite() && pt > 0.0 => (f, pt),
+        _ => ("Fira Mono".to_string(), 10.0),
+    };
+    let next = (cur + delta_pt).round().clamp(6.0, 48.0);
+    if (next - cur).abs() > 1e-6 {
+        set("Studio", "Font", Val::Font(fam, next));
+        flush();
+    }
+}
+
+/// Resets the Script Editor font point size back to the default `10 pt`.
+pub fn reset_script_font_pt() {
+    let fam = match get("Studio", "Font") {
+        Some(Val::Font(f, _)) => f,
+        _ => "Fira Mono".to_string(),
+    };
+    set("Studio", "Font", Val::Font(fam, 10.0));
+    flush();
+}
+
 pub fn studio(prop: &str, or: f64) -> f64 {
     num("Studio", prop, or)
 }
@@ -707,6 +731,8 @@ pub struct Dialog {
     pub open_debug_report_requested: bool,
     /// Set by the Addons section's "Manage Addons…" button.
     pub open_manage_addons_requested: bool,
+    /// Set by the Addons section's "Customize Theme…" button.
+    pub open_theme_customizer_requested: bool,
     #[cfg(target_arch = "wasm32")]
     web_debug_tag: Option<String>,
     #[cfg(target_arch = "wasm32")]
@@ -1266,7 +1292,11 @@ impl Dialog {
             let vresp = ui.interact(
                 vr,
                 egui::Id::new(("rustudio_option_value", i)),
-                if disabled || matches!(o.kind, OptKind::Float { .. }) { Sense::hover() } else { Sense::click() },
+                if disabled || matches!(o.kind, OptKind::Float { .. } | OptKind::IntRange { .. } | OptKind::Action { .. }) {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
             );
             if ui.clip_rect().intersects(vr) {
                 self.hits.push((Hit::Opt(i), vr.intersect(ui.clip_rect())));
@@ -1329,6 +1359,42 @@ impl Dialog {
                     }
                     if reset {
                         rs::set_float(o.key, default, default, min, max);
+                    }
+                }
+                (OptKind::IntRange { min, max, suffix }, Shown::Int(current)) => {
+                    let mut val = current;
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    child.spacing_mut().item_spacing.x = 6.0;
+                    let slider_w = (child.available_width() - 64.0).clamp(60.0, 180.0);
+                    child.spacing_mut().slider_width = slider_w;
+                    let slider = egui::Slider::new(&mut val, min..=max)
+                        .suffix(suffix)
+                        .clamping(egui::SliderClamping::Always);
+                    let resp = child.add_enabled(!disabled, slider);
+                    if resp.changed() {
+                        rs::set_int(o.key, val);
+                    }
+                }
+                (OptKind::Action { button }, Shown::Action) => {
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    if child
+                        .add_enabled(
+                            !disabled,
+                            egui::Button::new(egui::RichText::new(button).size(FONT).color(tc)),
+                        )
+                        .clicked()
+                    {
+                        if o.key == "virtual_mouse_reset_layout" {
+                            rs::request_virtual_mouse_reset();
+                        }
                     }
                 }
                 // Editor frame limit: type any number, or pick a preset from ▾.
@@ -1640,11 +1706,14 @@ impl Dialog {
             ui.set_width((w - 32.0).max(160.0));
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             ui.horizontal(|ui| {
+                if ui.small_button("Customize Theme…").clicked() {
+                    self.open_theme_customizer_requested = true;
+                }
                 if ui.small_button("Manage Addons…").clicked() {
                     self.open_manage_addons_requested = true;
                 }
                 ui.label(
-                    egui::RichText::new("Browse built-in and installed theme addons, reload, or inspect diagnostics")
+                    egui::RichText::new("Tweak colors live, or browse and manage theme addons")
                         .size(DESC_FONT)
                         .color(c::text_dim()),
                 );
@@ -2178,7 +2247,14 @@ mod tests {
             .filter(|o| dlg.matches_opt(o))
             .map(|o| o.key)
             .collect();
-        assert_eq!(hits, vec!["camera_sensitivity", "play_mouse_sensitivity"]);
+        assert_eq!(
+            hits,
+            vec![
+                "camera_sensitivity",
+                "play_mouse_sensitivity",
+                "virtual_mouse_sensitivity",
+            ]
+        );
     }
 
     #[test]

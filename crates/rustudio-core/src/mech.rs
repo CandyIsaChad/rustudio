@@ -321,6 +321,8 @@ pub const CHARACTER_RADIUS: f32 = 1.0;
 pub const CHARACTER_HALF_HEIGHT: f32 = 1.5; // capsule: 5 studs tall
 pub const CHARACTER_HOVER: f32 = 0.05; // the character controller keeps its capsule this far off what it stands on; the rig is lowered by it so the feet touch (Studio: root rests HipHeight + half the root part above the floor exactly, tools/fidelity restingHeight)
 pub const RESPAWN_TIME: f32 = 5.0; // Players.RespawnTime default
+pub const SPAWN_EFFECT_LIFETIME_S: f64 = 0.25; // Avatar spawn effects: live FIntSpawnEffectLifetimeMs = 250 on Studio & Desktop Client; ParticleEmitters stay Enabled for this burst duration
+pub const SPAWN_EFFECT_DESTROY_DELAY_S: f64 = 5.0; // Avatar spawn effects: FIntSpawnEffectDestroyDelayMs = 5000; Debris destroys RBX_spawnEffect instances after lifetime + this (5.25 s total)
 pub const PLAY_JOIN_DELAY_S: f64 = 0.077; // Play: server game time before the local player joins (PlayerAdded, then the client's scripts): Studio 0.679 logs, 187 Play sessions, PlaySolo waypoint kPSMServerRanCB to the server's "Player … added": median 77 ms (p10 55, p90 104; the client had its join snapshot at a median 101 ms)
 pub const CHARACTER_STEP_HEIGHT: f32 = 1.1; // ledges the character walks up (estimated)
 pub const MAX_SLOPE_DEG: f32 = 89.0; // Humanoid.MaxSlopeAngle default

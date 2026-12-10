@@ -71,6 +71,26 @@ function extractRoblosecurity(headers) {
   return null;
 }
 
+function publicCacheTtl(host, upstreamPath, method, rbxCookie) {
+  if (rbxCookie || (method !== "GET" && method !== "HEAD")) return 0;
+  if (RBXCDN_HOST_RE.test(host)) return 86400;
+  if (host === "develop.roblox.com" && upstreamPath === "/v1/gametemplates") return 3600;
+  if (
+    host === "economy.roblox.com" &&
+    /^\/v2\/assets\/\d+\/details$/i.test(upstreamPath)
+  ) {
+    return 3600;
+  }
+  if (
+    host === "apis.roblox.com" &&
+    /^\/game-passes\/v1\/game-passes\/\d+\/product-info$/i.test(upstreamPath)
+  ) {
+    return 3600;
+  }
+  if (host === "thumbnails.roblox.com" && upstreamPath.startsWith("/v1/")) return 1800;
+  return 0;
+}
+
 export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const url = new URL(request.url);
   const origin = request.headers.get("Origin");
@@ -190,8 +210,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     upstreamHeaders.set("Cookie", `.ROBLOSECURITY=${rbxCookie}`);
   }
 
-  const isPublicCdnAsset =
-    !rbxCookie && (method === "GET" || method === "HEAD") && RBXCDN_HOST_RE.test(host);
+  const cacheTtl = publicCacheTtl(host, upstreamPath, method, rbxCookie);
 
   const init = {
     method,
@@ -203,10 +222,10 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     init.body = request.body ?? (method === "POST" ? "" : undefined);
   }
 
-  if (isPublicCdnAsset) {
+  if (cacheTtl > 0) {
     init.cf = {
       cacheEverything: true,
-      cacheTtl: 86400,
+      cacheTtl,
     };
   }
 
@@ -227,7 +246,7 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const outHeaders = new Headers(corsHeaders(origin, url.origin, allowedOrigins));
   outHeaders.set(
     "Cache-Control",
-    isPublicCdnAsset && upstream.ok ? "public, max-age=86400" : "no-store"
+    cacheTtl > 0 && upstream.ok ? `public, max-age=${cacheTtl}` : "no-store"
   );
 
   for (const name of ["content-type", "x-csrf-token", "rblx-challenge-id", "roblox-assetversionnumber"]) {

@@ -361,6 +361,25 @@ pub fn hide_keyboard() {
     call_void("hideKeyboard");
 }
 
+pub fn reset_ime_composition() {
+    call_void("resetImeComposition");
+}
+
+/// Engages or releases Android API 26+ hardware pointer capture on `RustudioActivity`.
+pub fn set_pointer_capture(capture: bool) {
+    let _ = with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
+            return;
+        };
+        let mid = get_mid(env, cls, c"setPointerCapture".as_ptr(), c"(Z)V".as_ptr());
+        if mid.is_null() || clear_exc(env) {
+            return;
+        }
+        call(env, act, mid, jni_sys::jint::from(capture));
+        clear_exc(env);
+    });
+}
+
 /// Drains queued IME events from `RustudioActivity`'s `ImeBridgeView`.
 /// Each event is prefixed:
 /// - `"T:<utf8>"`: text to insert
@@ -427,7 +446,24 @@ pub fn open_url(url: &str) {
 }
 
 pub fn low_memory() -> bool {
-    LOW_MEMORY.load(Ordering::Relaxed) || call_bool("isLowMemory")
+    if LOW_MEMORY.load(Ordering::Relaxed) {
+        return true;
+    }
+    // Avoid issuing a synchronous ActivityManager.getMemoryInfo() Binder IPC
+    // on every frame (24-60x/s in Play mode); poll JNI at most every 2s.
+    static LAST_CHECK: std::sync::Mutex<Option<(crate::time::Instant, bool)>> =
+        std::sync::Mutex::new(None);
+    if let Ok(mut guard) = LAST_CHECK.lock() {
+        if let Some((at, cached)) = *guard {
+            if at.elapsed() < std::time::Duration::from_secs(2) {
+                return cached;
+            }
+        }
+        let val = call_bool("isLowMemory");
+        *guard = Some((crate::time::Instant::now(), val));
+        return val;
+    }
+    call_bool("isLowMemory")
 }
 
 pub fn memory_stats_mb() -> Option<(u64, u64)> {

@@ -234,6 +234,18 @@ fn set_store(lua: &Lua, r: Ref, key: &str, v: Value) -> mlua::Result<()> {
     store_table(lua, r)?.set(key, v)
 }
 
+/// Drops per-widget Lua store entries (such as BindToClose callbacks) when a plugin unloads.
+pub fn clear_widgets(lua: &Lua, refs: &[Ref]) {
+    if refs.is_empty() {
+        return;
+    }
+    if let Ok(all) = lua.named_registry_value::<mlua::Table>("rs_testing_store") {
+        for r in refs {
+            let _ = all.set(format!("{r:?}"), Value::Nil);
+        }
+    }
+}
+
 /// The user closed widget `r`'s panel: its BindToClose callback runs if
 /// it set one (the widget stays; the plugin decides), else Enabled turns
 /// false (the panel closes, the Enabled changed signal fires).

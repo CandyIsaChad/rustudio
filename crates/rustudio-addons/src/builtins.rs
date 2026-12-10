@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(rose_vampire_ui.accent, Rgba::rgb(0xbe, 0x1e, 0x3c));
         assert_eq!(rose_vampire_ui.select, Rgba::rgb(0xe0, 0x3e, 0x5c));
         assert_eq!(rose_vampire_ui.select_bg, Rgba::rgb(0x3b, 0x13, 0x23));
+        assert_eq!(rose_vampire_ui.info, Rgba::rgb(0x8f, 0xa8, 0xd6));
 
         let rose_vampire_script = &reg.find_script_theme(ROSE_VAMPIRE_ADDON_ID).unwrap().theme;
         assert_eq!(rose_vampire_script.appearance, Appearance::Dark);
@@ -576,6 +577,12 @@ mod tests {
             assert!(
                 dim_on_panel >= 3.5,
                 "{}: text_dim on panel contrast {dim_on_panel:.2} < 3.5",
+                t.id
+            );
+            let info_on_panel = contrast_ratio(t.info, t.panel);
+            assert!(
+                info_on_panel >= 4.5,
+                "{}: info on panel contrast {info_on_panel:.2} < 4.5",
                 t.id
             );
             if t.appearance == Appearance::Dark {

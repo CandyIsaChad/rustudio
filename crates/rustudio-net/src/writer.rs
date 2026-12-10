@@ -705,6 +705,162 @@ pub fn reparent(schema: &Schema, id: u64, parent: u64) -> Result<Vec<u8>, String
     Ok(out)
 }
 
+/// Pure-Rust RFC 8878 Zstandard frame using uncompressed raw blocks
+/// (used on `wasm32` where the C `zstd` compressor isn't linked, and
+/// round-trip tested against native `zstd` + `ruzstd`).
+#[allow(dead_code)]
+fn zstd_store_raw(data: &[u8]) -> Result<Vec<u8>, String> {
+    const MAX_BLOCK: usize = 128 * 1024;
+    let total = u32::try_from(data.len()).map_err(|_| "terrain block exceeds u32 length")?;
+    let mut out = Vec::with_capacity(data.len() + 16 + (data.len() / MAX_BLOCK + 1) * 3);
+    // Zstandard magic number (0xFD2FB528 little-endian).
+    out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+    // Frame_Header_Descriptor: Single_Segment_Flag = 1 (0x20),
+    // Frame_Content_Size_Flag = 2 (0x80 -> 4-byte LE FCS).
+    out.push(0xA0);
+    out.extend_from_slice(&total.to_le_bytes());
+    if data.is_empty() {
+        // Single empty last raw block: Last_Block=1, Block_Type=0 (Raw), Size=0.
+        out.extend_from_slice(&[0x01, 0x00, 0x00]);
+        return Ok(out);
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = (offset + MAX_BLOCK).min(data.len());
+        let len = end - offset;
+        let last = if end == data.len() { 1u32 } else { 0u32 };
+        let hdr = last | ((len as u32) << 3);
+        out.push((hdr & 0xff) as u8);
+        out.push(((hdr >> 8) & 0xff) as u8);
+        out.push(((hdr >> 16) & 0xff) as u8);
+        out.extend_from_slice(&data[offset..end]);
+        offset = end;
+    }
+    Ok(out)
+}
+
+fn zstd_compress(data: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        zstd::bulk::compress(data, 1).map_err(|e| format!("zstd compress: {e}"))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        zstd_store_raw(data)
+    }
+}
+
+/// Encodes one `0x8d` (`ClusterItem`) live terrain edit packet matching Studio
+/// 0.748 `sendClusterPacket` (`mode = 2` when streaming is enabled, no mode
+/// byte when streaming is disabled).
+pub fn terrain(
+    id: u64,
+    streaming: bool,
+    chunks: &[crate::replicator::TerrainChunk],
+) -> Result<Vec<u8>, String> {
+    if chunks.is_empty() {
+        return Err("empty terrain chunk batch".into());
+    }
+    if chunks.len() > 4096 {
+        return Err("too many terrain chunks in one packet".into());
+    }
+    let mut raw = Vec::with_capacity(chunks.len() * 64);
+    let mut prev = [0i32; 3];
+    for chunk in chunks {
+        if chunk.size_log2 > 4 || chunk.lod > 3 {
+            return Err("unsupported terrain chunk size or lod".into());
+        }
+        let shift = u32::from(chunk.size_log2 + chunk.lod);
+        let coord = chunk.origin.map(|c| c >> shift);
+        let delta = [coord[0] - prev[0], coord[1] - prev[1], coord[2] - prev[2]];
+        prev = coord;
+
+        let width_bits = if delta.iter().all(|&d| i8::try_from(d).is_ok()) {
+            0x00u8
+        } else if delta.iter().all(|&d| i16::try_from(d).is_ok()) {
+            0x10u8
+        } else {
+            0x20u8
+        };
+        let header = (chunk.lod << 6) | width_bits | (chunk.size_log2 & 0x0f);
+        raw.push(header);
+        for d in delta {
+            match width_bits {
+                0x00 => raw.push((d as i8) as u8),
+                0x10 => raw.extend_from_slice(&(d as i16).to_le_bytes()),
+                _ => raw.extend_from_slice(&d.to_le_bytes()),
+            }
+        }
+
+        if chunk.runs.is_empty() {
+            raw.push(1);
+        } else {
+            raw.push(0);
+            for run in &chunk.runs {
+                if run.water > 0 {
+                    let mut flags = run.material & 0x3f;
+                    if run.occupancy != 255 {
+                        flags |= 0x40;
+                    }
+                    flags |= 0x80;
+                    raw.push(flags);
+                    if run.occupancy != 255 {
+                        raw.push(run.occupancy);
+                    }
+                    raw.push(0);
+                    raw.push((run.water.saturating_sub(1).min(255)) as u8);
+                } else {
+                    let mut rem = run.length;
+                    while rem > 0 {
+                        let step = rem.min(256);
+                        let mut flags = run.material & 0x3f;
+                        if run.occupancy != 255 {
+                            flags |= 0x40;
+                        }
+                        if step > 1 {
+                            flags |= 0x80;
+                        }
+                        raw.push(flags);
+                        if run.occupancy != 255 {
+                            raw.push(run.occupancy);
+                        }
+                        if step > 1 {
+                            raw.push((step - 1) as u8);
+                        }
+                        rem -= step;
+                    }
+                }
+            }
+        }
+
+        let box_count = u8::try_from(chunk.boxes.len())
+            .map_err(|_| "terrain chunk box count exceeds u8")?;
+        raw.push(box_count);
+        for &(min, max) in &chunk.boxes {
+            for a in 0..3 {
+                let lo = min[a] & 0x0f;
+                let hi = max[a].saturating_sub(1) & 0x0f;
+                raw.push(lo | (hi << 4));
+            }
+        }
+    }
+
+    if raw.len() > 4 << 20 {
+        return Err("terrain packet exceeds 4 MiB expanded limit".into());
+    }
+    let compressed = zstd_compress(&raw)?;
+    let mut out = Vec::with_capacity(16 + compressed.len());
+    out.push(crate::replicator::packet_id::TERRAIN);
+    put_reference(&mut out, id);
+    if streaming {
+        out.push(2); // ClusterItem mode 2: live terrain edit (sendClusterPacket).
+    }
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
 fn put_reference(out: &mut Vec<u8>, id: u64) {
     let scope = if id <= u32::MAX as u64 { 1 } else { id >> 32 };
     put_varint(out, scope);
@@ -1927,5 +2083,72 @@ mod tests {
             ops2.as_slice(),
             [RepOp::Unhandled { kind: crate::replicator::ItemKind::Ping }]
         ));
+    }
+
+    #[test]
+    fn zstd_store_raw_decodes_with_native_zstd_and_ruzstd() {
+        for len in [0usize, 1, 17, 4096, 150_000] {
+            let input: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) & 0xff) as u8).collect();
+            let frame = zstd_store_raw(&input).unwrap();
+            let native = zstd::bulk::decompress(&frame, len.max(1)).unwrap();
+            assert_eq!(native, input, "native zstd mismatch for len={len}");
+            let pure = crate::replicator::unzstd_pure(&frame, len).unwrap();
+            assert_eq!(pure, input, "ruzstd mismatch for len={len}");
+        }
+    }
+
+    #[test]
+    fn terrain_round_trips_streaming_and_non_streaming() {
+        use crate::replicator::{TerrainChunk, TerrainRun};
+
+        let chunks = vec![
+            TerrainChunk {
+                mode: None,
+                origin: [16, -32, 48],
+                size_log2: 4,
+                lod: 0,
+                runs: vec![
+                    TerrainRun { length: 100, material: 2, occupancy: 255, water: 0 },
+                    TerrainRun { length: 1, material: 2, occupancy: 128, water: 40 },
+                    TerrainRun { length: 3995, material: 0, occupancy: 0, water: 0 },
+                ],
+                boxes: vec![([1, 2, 3], [5, 6, 7])],
+            },
+            // Large i16 delta + empty clear chunk.
+            TerrainChunk {
+                mode: None,
+                origin: [16 * 300, -32, 48],
+                size_log2: 4,
+                lod: 0,
+                runs: Vec::new(),
+                boxes: Vec::new(),
+            },
+        ];
+
+        for streaming in [false, true] {
+            let frame = terrain(0x2f86, streaming, &chunks).unwrap();
+            assert_eq!(frame[0], 0x8d);
+            let mut dec = Decoder::new();
+            dec.terrain_streaming = streaming;
+            let ops = dec.decode_frame(frame[0], &frame[1..]);
+            assert!(dec.errors.is_empty(), "streaming={streaming}: {:?}", dec.errors);
+            let [RepOp::Terrain { id, chunks: decoded }] = ops.as_slice() else {
+                panic!("expected RepOp::Terrain, got {ops:?}");
+            };
+            assert_eq!(*id, 0x2f86);
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[0].mode, streaming.then_some(2));
+            assert_eq!(decoded[0].origin, [16, -32, 48]);
+            assert_eq!(decoded[0].size_log2, 4);
+            assert_eq!(decoded[0].lod, 0);
+            assert_eq!(decoded[0].boxes, vec![([1, 2, 3], [5, 6, 7])]);
+            let total_cells: usize = decoded[0].runs.iter().map(|r| usize::from(r.length)).sum();
+            assert_eq!(total_cells, 4096);
+            assert_eq!(decoded[0].runs[0].material, 2);
+            assert_eq!(decoded[0].runs[0].occupancy, 255);
+            assert_eq!(decoded[0].runs[1].water, 40);
+            assert_eq!(decoded[1].origin, [16 * 300, -32, 48]);
+            assert!(decoded[1].runs.is_empty());
+        }
     }
 }

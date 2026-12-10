@@ -22,6 +22,7 @@ pub mod android_bridge;
 pub mod anim_editor;
 pub mod mobile_ui;
 pub mod virtual_keyboard;
+pub mod virtual_mouse;
 pub mod setup_screen;
 pub mod command_bar;
 pub mod asset_manager;
@@ -523,6 +524,10 @@ static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp
 /// Android `NativeActivity` entry point called from `crates/rustudio-android`.
 #[cfg(target_os = "android")]
 pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
+    rustudio_engine::mouse_lock::install_capture(rustudio_core::android_ffi::set_pointer_capture);
+    rustudio_engine::mouse_lock::install_cursor_visible(|visible| {
+        crate::virtual_mouse::set_cursor_hidden(!visible);
+    });
     if let Ok(mut slot) = PENDING_ANDROID_APP.lock() {
         *slot = Some(android_app);
     }

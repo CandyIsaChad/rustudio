@@ -1254,7 +1254,8 @@ impl LEnumItem {
         }
     }
 
-    /// All items of an enum, sorted by value.
+    /// All items of an enum, sorted by value (reflection database merged with
+    /// any newer items from `api-dump.json`, e.g. `Enum.AssetType.SpawnEffect`).
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
             Some(e) => {

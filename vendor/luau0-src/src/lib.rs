@@ -280,15 +280,38 @@ impl Build {
                 panic!("codegen (jit) is not supported on emscripten");
             }
 
-            config
-                .clone()
-                .include(&codegen_include_dir)
-                .include(&vm_include_dir)
-                .include(&vm_source_dir)
-                .define("LUACODEGEN_API", "extern \"C\"")
-                .add_files_by_ext_sorted(&codegen_source_dir, "cpp")
-                .out_dir(&build_dir)
-                .compile(codegen_lib_name);
+            let mut codegen = config.clone();
+            let native_codegen = target.starts_with("x86_64") || target.starts_with("aarch64");
+            if !native_codegen {
+                codegen
+                    .include(&codegen_include_dir)
+                    .include(&vm_include_dir)
+                    .define("LUACODEGEN_API", "extern \"C\"")
+                    .file(
+                        luau_source_dir
+                            .join("CodeGen")
+                            .join("stub")
+                            .join("lcodegen_unsupported.cpp"),
+                    )
+                    .out_dir(&build_dir)
+                    .compile(codegen_lib_name);
+            } else {
+                if target.contains("android") {
+                    // rustudio: CodeBlockUnwind.cpp declares __register_frame /
+                    // __deregister_frame weak, which fails to pull them from
+                    // Android's static libunwind.a and leaves native codegen
+                    // silently disabled. Force strong references on Android.
+                    codegen.define("LUAU_ENABLE_REGISTER_FRAME", None);
+                }
+                codegen
+                    .include(&codegen_include_dir)
+                    .include(&vm_include_dir)
+                    .include(&vm_source_dir)
+                    .define("LUACODEGEN_API", "extern \"C\"")
+                    .add_files_by_ext_sorted(&codegen_source_dir, "cpp")
+                    .out_dir(&build_dir)
+                    .compile(codegen_lib_name);
+            }
         }
 
         // Build `Common` library
@@ -474,6 +497,14 @@ impl Build {
     fn get_cpp_link_stdlib(target: &str, host: &str) -> Option<String> {
         // Try to get value from the `CXXSTDLIB` env variable
         let kind = if host == target { "HOST" } else { "TARGET" };
+        for name in [
+            format!("CXXSTDLIB_{target}"),
+            format!("CXXSTDLIB_{}", target.replace('-', "_")),
+            format!("{kind}_CXXSTDLIB"),
+            "CXXSTDLIB".to_string(),
+        ] {
+            println!("cargo:rerun-if-env-changed={name}");
+        }
         let res = env::var(format!("CXXSTDLIB_{target}"))
             .or_else(|_| env::var(format!("CXXSTDLIB_{}", target.replace('-', "_"))))
             .or_else(|_| env::var(format!("{kind}_CXXSTDLIB")))
@@ -518,6 +549,11 @@ impl Artifacts {
         }
         if let Some(ref cpp_stdlib) = self.cpp_stdlib {
             println!("cargo:rustc-link-lib={cpp_stdlib}");
+            // rustudio: Android NDK's static libc++ is split into libc++_static
+            // and libc++abi; a Rust link doesn't add libc++abi automatically.
+            if cpp_stdlib == "c++_static" {
+                println!("cargo:rustc-link-lib=c++abi");
+            }
         }
         if let Some(version) = self.version() {
             println!("cargo:rustc-env=LUAU_VERSION={version}");

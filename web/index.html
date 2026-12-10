@@ -14,6 +14,7 @@
   <link data-trunk rel="copy-file" href="manifest.webmanifest" />
   <link data-trunk rel="copy-file" href="../assets/icons/rustudio-512.png" />
   <link data-trunk rel="copy-file" href="android-og.png" />
+  <link data-trunk rel="inline" type="js" href="script-editor.js" />
   <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link data-trunk rel="rust" href="../crates/rustudio-web/Cargo.toml" data-bin="rustudio-web" data-cargo-profile-release="release-web" data-wasm-opt="3" data-wasm-opt-params="--enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int --enable-exception-handling --enable-reference-types --enable-multivalue --enable-mutable-globals" />
@@ -43,6 +44,7 @@
       };
       const patchTextAgent = (el) => {
         if (!el || el.tagName !== "INPUT") return;
+        if (window.__rswScriptDom && window.__rswScriptDom.isInside(el)) return;
         if (el.parentNode === cv.parentNode || el.style.width === "1px") {
           textAgentEl = el;
         }
@@ -276,6 +278,7 @@
           }
         }, { capture: true, passive: true });
         document.addEventListener("touchend", (e) => {
+          if (window.__rswScriptDom && window.__rswScriptDom.isInside(e.target)) return;
           const changed = e.changedTouches;
           if (!changed || changed.length === 0) return;
           const t = changed[0];
@@ -2199,7 +2202,7 @@
       const hasFine = mm("(any-pointer: fine)");
       if (coarse && !hasFine) return true;
       // iPadOS Safari in Desktop Mode reports Macintosh + maxTouchPoints > 1.
-      if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1 && mm("(any-pointer: coarse)")) {
+      if (/Macintosh/i.test(ua) && (navigator.maxTouchPoints || 0) > 1) {
         return true;
       }
       return false;
@@ -2224,8 +2227,12 @@
       );
     }
 
-    // Suppress native browser context menu on touch long-press over the canvas.
-    window.addEventListener("contextmenu", (e) => e.preventDefault());
+    // Suppress native browser context menu on touch long-press over the canvas,
+    // while keeping native Copy/Paste/Select All menus working inside the DOM Script Editor.
+    window.addEventListener("contextmenu", (e) => {
+      if (window.__rswScriptDom && window.__rswScriptDom.isInside(e.target)) return;
+      e.preventDefault();
+    });
 
     // Prevent browser default hotkeys (bookmark Ctrl+D, find Ctrl+F/G, view-source
     // Ctrl+U, address bar Ctrl+L, history Ctrl+H, rotate Ctrl+R, tab switch
@@ -2241,6 +2248,7 @@
       rswShortcutRecording = !!active;
     };
     window.addEventListener("keydown", (e) => {
+      if (window.__rswScriptDom && window.__rswScriptDom.isInside(e.target)) return;
       const k = (e.key || "").toLowerCase();
       const hasCtrl = !!(e.ctrlKey || e.metaKey);
       const isFnKey = /^f([1-9]|1[01])$/.test(k);
@@ -2288,11 +2296,19 @@
       if (
         k === "d" || k === "g" || k === "u" || k === "f" || k === "h" ||
         k === "i" || k === "l" || k === "o" || k === "p" || k === "s" ||
-        k === "1" || k === "2" || k === "3" || k === "4" || k === "9"
+        k === "1" || k === "2" || k === "3" || k === "4" || k === "9" ||
+        k === "=" || k === "+" || k === "-" || k === "0"
       ) {
         e.preventDefault();
       }
     }, { capture: true });
+    // Keep Ctrl/Cmd+MouseWheel from zooming the browser page so the Script Editor
+    // (and canvas zoom) receive the wheel/zoom gesture directly.
+    window.addEventListener("wheel", (e) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+      }
+    }, { passive: false, capture: true });
 
     // Cap backing surface dimensions so:
     // 1. 3x mobile screens stay at <=1.5x / 1920px (preventing iOS Safari / Android Jetsam OOM),
@@ -2565,58 +2581,278 @@
         /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h);
       let state = isLocalHost ? 2 : 1;
       window.__rswAuthMode = () => state;
+      // Avoid burning a Cloudflare Worker invocation on every page load on the
+      // official hosted origin where `/__rbx/` is always mounted.
+      if (h === "web.rustudio.org") {
+        return;
+      }
+      const healthCacheKey = "rustudio_rbx_health_v1:" + location.origin;
+      if (!isLocalHost) {
+        try {
+          const cached = sessionStorage.getItem(healthCacheKey);
+          if (cached === "1" || cached === "0") {
+            state = Number(cached);
+            return;
+          }
+        } catch {}
+      }
       fetch("./__rbx_health", { cache: "no-store" })
         .then(async (r) => {
           const txt = r.ok ? (await r.text()).trim() : "";
           state = txt === "ok" ? (isLocalHost ? 2 : 1) : 0;
+          if (!isLocalHost) {
+            try { sessionStorage.setItem(healthCacheKey, String(state)); } catch {}
+          }
         })
         .catch(() => {
           state = 0;
         });
     })();
     window.__rswSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-    window.__rswRbxFetch = async (method, url, cookie, csrf, contentType, bodyBytes, extraHeaders) => {
-      let target = url;
-      if (url.startsWith("https://")) {
-        target = "./__rbx/" + url.slice("https://".length);
-      } else if (url.startsWith("http://")) {
-        target = "./__rbx/" + url.slice("http://".length);
+    (() => {
+      const HTTP_CACHE_NAME = "rustudio-rbx-http-v1";
+      const ASSET_CACHE_NAME = "rustudio-rbx-assets-v1";
+      const HTTP_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+      const ASSET_CACHE_MAX_BYTES = 24 * 1024 * 1024;
+      const HTTP_CACHE_MAX_ENTRIES = 2000;
+      const ASSET_CACHE_MAX_ENTRIES = 2500;
+      const RBXCDN_RE = /^([a-z0-9-]+\.)+rbxcdn\.com$/i;
+      const directCorsBlocked = new Set();
+      const inflightGets = new Map();
+      let httpWrites = 0;
+      let assetWrites = 0;
+
+      function openCache(name, holder) {
+        if (typeof caches === "undefined") return Promise.resolve(null);
+        if (!holder.p) {
+          holder.p = caches.open(name).catch(() => null);
+        }
+        return holder.p;
       }
-      const headers = {};
-      if (cookie) headers["x-rbx-cookie"] = cookie;
-      if (csrf) headers["x-csrf-token"] = csrf;
-      if (contentType) headers["Content-Type"] = contentType;
-      if (extraHeaders && typeof extraHeaders === "object") {
+      const httpHolder = { p: null };
+      const assetHolder = { p: null };
+
+      async function pruneCache(cache, maxEntries, dropCount) {
+        try {
+          const keys = await cache.keys();
+          if (keys.length > maxEntries) {
+            const toDrop = keys.slice(0, Math.min(dropCount, keys.length - maxEntries + dropCount));
+            await Promise.all(toDrop.map((k) => cache.delete(k).catch(() => {})));
+          }
+        } catch {}
+      }
+
+      function cacheTtlMsForUrl(rawUrl) {
+        let u;
+        try {
+          u = new URL(rawUrl);
+        } catch {
+          return 0;
+        }
+        const host = u.hostname.toLowerCase();
+        const p = u.pathname;
+        if (RBXCDN_RE.test(host)) return 7 * 86400 * 1000;
+        if (host === "develop.roblox.com" && p === "/v1/gametemplates") return 6 * 3600 * 1000;
+        if (host === "economy.roblox.com" && /^\/v2\/assets\/\d+\/details$/i.test(p)) return 6 * 3600 * 1000;
+        if (host === "apis.roblox.com" && /^\/game-passes\/v1\/game-passes\/\d+\/product-info$/i.test(p)) return 6 * 3600 * 1000;
+        if (host === "thumbnails.roblox.com" && p.startsWith("/v1/")) return 3600 * 1000;
+        return 0;
+      }
+
+      function parseRbxCdnHost(rawUrl) {
+        try {
+          const u = new URL(rawUrl);
+          if (u.protocol !== "https:") return null;
+          const h = u.hostname.toLowerCase();
+          return RBXCDN_RE.test(h) ? h : null;
+        } catch {
+          return null;
+        }
+      }
+
+      function hasCustomNonSimpleHeaders(extraHeaders) {
+        if (!extraHeaders || typeof extraHeaders !== "object") return false;
         for (const [k, v] of Object.entries(extraHeaders)) {
           if (v == null) continue;
           const kl = String(k).toLowerCase();
-          if (kl === "user-agent") {
-            headers["x-rbx-user-agent"] = String(v);
-          } else {
-            headers[k] = String(v);
+          if (kl !== "accept") return true;
+        }
+        return false;
+      }
+
+      async function readRespObject(resp) {
+        const buf = new Uint8Array(await resp.arrayBuffer());
+        const respHeaders = {};
+        resp.headers.forEach((v, k) => {
+          respHeaders[k.toLowerCase()] = v;
+        });
+        return {
+          status: resp.status,
+          csrf: resp.headers.get("x-csrf-token") || "",
+          setCookie: resp.headers.get("x-rbx-set-cookie") || "",
+          challenge: resp.headers.get("rblx-challenge-id") || "",
+          contentType: resp.headers.get("content-type") || "",
+          headers: respHeaders,
+          bytes: buf,
+        };
+      }
+
+      window.__rswAssetCacheGet = async (key) => {
+        const cache = await openCache(ASSET_CACHE_NAME, assetHolder);
+        if (!cache) return null;
+        try {
+          const match = await cache.match("https://rustudio.local/" + key);
+          if (!match || !match.ok) return null;
+          const ab = await match.arrayBuffer();
+          return ab.byteLength > 0 ? new Uint8Array(ab) : null;
+        } catch {
+          return null;
+        }
+      };
+
+      window.__rswAssetCachePut = async (key, bytes) => {
+        if (!bytes || !bytes.length || bytes.length > ASSET_CACHE_MAX_BYTES) return;
+        const cache = await openCache(ASSET_CACHE_NAME, assetHolder);
+        if (!cache) return;
+        try {
+          const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+          await cache.put(
+            "https://rustudio.local/" + key,
+            new Response(copy, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/octet-stream",
+                "x-rsw-cached-at": String(Date.now()),
+              },
+            })
+          );
+          if (++assetWrites % 50 === 0) {
+            pruneCache(cache, ASSET_CACHE_MAX_ENTRIES, 300);
+          }
+        } catch {}
+      };
+
+      window.__rswRbxFetch = async (method, url, cookie, csrf, contentType, bodyBytes, extraHeaders) => {
+        const m = String(method || "GET").toUpperCase();
+        const isAnonGet = !cookie && !csrf && !contentType && m === "GET" && !hasCustomNonSimpleHeaders(extraHeaders);
+        const ttlMs = isAnonGet ? cacheTtlMsForUrl(url) : 0;
+
+        if (ttlMs > 0) {
+          const cache = await openCache(HTTP_CACHE_NAME, httpHolder);
+          if (cache) {
+            try {
+              const hit = await cache.match(url);
+              if (hit && hit.ok) {
+                const ts = Number(hit.headers.get("x-rsw-cached-at") || "0");
+                if (ts > 0 && Date.now() - ts < ttlMs) {
+                  return await readRespObject(hit);
+                }
+              }
+            } catch {}
           }
         }
-      }
-      const init = { method: method || "GET", headers };
-      if (bodyBytes && bodyBytes.length > 0 && method !== "GET" && method !== "HEAD") {
-        init.body = bodyBytes;
-      }
-      const resp = await fetch(target, init);
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      const respHeaders = {};
-      resp.headers.forEach((v, k) => {
-        respHeaders[k.toLowerCase()] = v;
-      });
-      return {
-        status: resp.status,
-        csrf: resp.headers.get("x-csrf-token") || "",
-        setCookie: resp.headers.get("x-rbx-set-cookie") || "",
-        challenge: resp.headers.get("rblx-challenge-id") || "",
-        contentType: resp.headers.get("content-type") || "",
-        headers: respHeaders,
-        bytes: buf,
+
+        const runFetch = async () => {
+          // Try direct browser CORS for unauthenticated *.rbxcdn.com GET/HEAD so
+          // CDN asset/thumbnail blobs bypass our Cloudflare Worker completely.
+          const cdnHost =
+            !cookie && !csrf && !contentType && (m === "GET" || m === "HEAD") && !hasCustomNonSimpleHeaders(extraHeaders)
+              ? parseRbxCdnHost(url)
+              : null;
+          if (cdnHost && !directCorsBlocked.has(cdnHost)) {
+            try {
+              const directResp = await fetch(url, { method: m, mode: "cors" });
+              const out = await readRespObject(directResp);
+              if (ttlMs > 0 && out.status === 200 && out.bytes.length > 0 && out.bytes.length <= HTTP_CACHE_MAX_BYTES) {
+                openCache(HTTP_CACHE_NAME, httpHolder).then((cache) => {
+                  if (!cache) return;
+                  cache.put(
+                    url,
+                    new Response(out.bytes.slice(), {
+                      status: 200,
+                      headers: {
+                        "Content-Type": out.contentType || "application/octet-stream",
+                        "x-rsw-cached-at": String(Date.now()),
+                      },
+                    })
+                  ).catch(() => {});
+                  if (++httpWrites % 50 === 0) {
+                    pruneCache(cache, HTTP_CACHE_MAX_ENTRIES, 200);
+                  }
+                });
+              }
+              return out;
+            } catch {
+              directCorsBlocked.add(cdnHost);
+            }
+          }
+
+          let target = url;
+          if (url.startsWith("https://")) {
+            target = "./__rbx/" + url.slice("https://".length);
+          } else if (url.startsWith("http://")) {
+            target = "./__rbx/" + url.slice("http://".length);
+          }
+          const headers = {};
+          if (cookie) headers["x-rbx-cookie"] = cookie;
+          if (csrf) headers["x-csrf-token"] = csrf;
+          if (contentType) headers["Content-Type"] = contentType;
+          if (extraHeaders && typeof extraHeaders === "object") {
+            for (const [k, v] of Object.entries(extraHeaders)) {
+              if (v == null) continue;
+              const kl = String(k).toLowerCase();
+              if (kl === "user-agent") {
+                headers["x-rbx-user-agent"] = String(v);
+              } else {
+                headers[k] = String(v);
+              }
+            }
+          }
+          const init = { method: m, headers };
+          if (bodyBytes && bodyBytes.length > 0 && m !== "GET" && m !== "HEAD") {
+            init.body = bodyBytes;
+          }
+          const resp = await fetch(target, init);
+          const out = await readRespObject(resp);
+          if (ttlMs > 0 && out.status === 200 && out.bytes.length > 0 && out.bytes.length <= HTTP_CACHE_MAX_BYTES) {
+            openCache(HTTP_CACHE_NAME, httpHolder).then((cache) => {
+              if (!cache) return;
+              cache.put(
+                url,
+                new Response(out.bytes.slice(), {
+                  status: 200,
+                  headers: {
+                    "Content-Type": out.contentType || "application/octet-stream",
+                    "x-rsw-cached-at": String(Date.now()),
+                  },
+                })
+              ).catch(() => {});
+              if (++httpWrites % 50 === 0) {
+                pruneCache(cache, HTTP_CACHE_MAX_ENTRIES, 200);
+              }
+            });
+          }
+          return out;
+        };
+
+        if (isAnonGet) {
+          const existing = inflightGets.get(url);
+          if (existing) {
+            const res = await existing;
+            return { ...res, bytes: res.bytes.slice() };
+          }
+          const p = runFetch();
+          inflightGets.set(url, p);
+          try {
+            const res = await p;
+            return { ...res, bytes: res.bytes.slice() };
+          } finally {
+            inflightGets.delete(url);
+          }
+        }
+        return await runFetch();
       };
-    };
+    })();
     window.__rswTcRelayUrl = (host, port) => {
       let base = "";
       try {
@@ -2767,6 +3003,8 @@
       -webkit-user-select: none;
       user-select: none;
       -webkit-touch-callout: none;
+      -webkit-text-size-adjust: 100%;
+      text-size-adjust: 100%;
     }
     @media (display-mode: standalone), (display-mode: fullscreen) {
       html, body {

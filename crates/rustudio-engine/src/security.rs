@@ -468,6 +468,11 @@ pub fn script_slot_existing(lua: &Lua, script: Ref) -> Option<u32> {
     lua.app_data_ref::<ScriptOwners>()?.by_ref.get(&script).copied()
 }
 
+/// Whether the current Lua thread has RobloxScript / CoreScript permission.
+pub fn has_roblox_script(lua: &Lua) -> bool {
+    (legacy_granted(current(lua)) & ROBLOX_SCRIPT) != 0
+}
+
 /// Switches both identity and owning-script slot on the running thread,
 /// returning the previous `(ident, slot)` for `restore_current_ctx`.
 pub fn set_current_ctx(lua: &Lua, id: u8, slot: u32) -> (u8, u32) {

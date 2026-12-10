@@ -237,8 +237,18 @@ fn line_at(text: &str, c: TextPos) -> (TextPos, TextPos) {
     ((c.0, 0), (c.0, text.chars().count()))
 }
 
+fn is_default_studio_dark() -> bool {
+    theme::is_dark()
+        && theme::panel() == theme::defaults::PANEL
+        && theme::accent() == theme::defaults::ACCENT
+        && theme::select() == theme::defaults::SELECT
+        && theme::info() == theme::defaults::INFO
+        && theme::warn() == theme::defaults::WARN
+        && theme::error() == theme::defaults::ERROR
+}
+
 fn print_color() -> Color32 {
-    if theme::is_dark() && theme::panel() == theme::defaults::PANEL {
+    if is_default_studio_dark() {
         PRINT
     } else {
         theme::text()
@@ -246,18 +256,27 @@ fn print_color() -> Color32 {
 }
 
 pub fn kind_color(k: Kind) -> Color32 {
-    if theme::is_dark() {
+    if is_default_studio_dark() {
         return match k {
-            Kind::Print => print_color(),
+            Kind::Print => PRINT,
             Kind::Info => INFO,
             Kind::Warn => WARN,
             Kind::Error => ERROR,
             Kind::System => SYSTEM,
         };
     }
+    if theme::is_dark() {
+        return match k {
+            Kind::Print => print_color(),
+            Kind::Info => theme::info(),
+            Kind::Warn => theme::warn(),
+            Kind::Error => theme::error(),
+            Kind::System => SYSTEM,
+        };
+    }
     match k {
         Kind::Print => theme::text(),
-        Kind::Info => theme::accent(),
+        Kind::Info => theme::info(),
         Kind::Warn => theme::warn(),
         Kind::Error => theme::error(),
         Kind::System => Color32::from_rgb(154, 48, 178),
@@ -2155,5 +2174,29 @@ mod tests {
             parse_script_location(&l),
             Some(("Players.Player2.PlayerScripts.Main".to_string(), Some(7)))
         );
+    }
+
+    #[test]
+    fn rose_vampire_output_info_uses_dedicated_info_color_distinct_from_error() {
+        let _guard = crate::addons::THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = theme::palette();
+
+        let reg = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let rv = reg
+            .find_ui_theme(rustudio_addons::ROSE_VAMPIRE_ADDON_ID)
+            .expect("built-in Rose Vampire UI theme must exist");
+        theme::set_palette(&crate::addons::to_engine_palette(&rv.theme));
+
+        let info = kind_color(Kind::Info);
+        let err = kind_color(Kind::Error);
+        assert_eq!(info, Color32::from_rgb(0x8f, 0xa8, 0xd6));
+        assert_eq!(err, Color32::from_rgb(0xff, 0x4d, 0x6a));
+        assert_ne!(info, theme::select());
+        // Info should read cool/blue rather than red so errors stand out immediately.
+        assert!(info.b() > info.r());
+
+        theme::set_palette(&prev);
     }
 }

@@ -2660,6 +2660,20 @@
    "value": 83.3,
    "unit": "ms",
    "source": "min(min(waiting, 5) x max(steps, 1), DFInt MaxProcessPacketsJobScaling 10) x 1/120 s"
+  },
+  {
+   "name": "spawn effect emission lifetime",
+   "group": "character",
+   "value": 250,
+   "unit": "ms",
+   "source": "Live FIntSpawnEffectLifetimeMs = 250 on Studio & Desktop Client"
+  },
+  {
+   "name": "spawn effect destroy delay",
+   "group": "character",
+   "value": 5000,
+   "unit": "ms",
+   "source": "FIntSpawnEffectDestroyDelayMs = 5000 (Debris destroys at lifetime + delay = 5250 ms)"
   }
  ]
 }

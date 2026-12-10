@@ -224,6 +224,16 @@ pub(crate) fn panic_at(location: &str) {
     }
 }
 
+/// Best-effort diagnostic line for a native crash (e.g. Windows SEH).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn fatal_note(note: &str) {
+    if let Some(session) = SESSION.get() {
+        if let Ok(mut file) = session.file.try_lock() {
+            write_record(&mut file, ::log::Level::Error, "rustudio::crash", note);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::sanitize_log_text;

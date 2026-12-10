@@ -38,6 +38,8 @@ use super::{AddonsSnapshot, rgba_to_color32, source_detail};
 pub struct ManageAddonsRequests {
     pub open_panels: Vec<String>,
     pub run_commands: Vec<String>,
+    /// When `Some(opt_id)`, opens the Theme Customizer for `opt_id` (or the active theme if `None`).
+    pub open_theme_customizer: Option<Option<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -881,14 +883,36 @@ impl ManageAddonsDialog {
                 ui.set_max_width(content_w);
 
                 // --- 1. UI Theme (rich multi-surface preview cards) ---
-                ui.label(RichText::new("UI Theme").strong().size(14.0));
-                ui.label(
-                    RichText::new(
-                        "Choose the color palette for RusTudio's panels, menus, and toolbars. Applies immediately.",
-                    )
-                    .small()
-                    .color(theme::text_dim()),
-                );
+                ui.horizontal(|ui| {
+                    ui.set_width(content_w);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("UI Theme").strong().size(14.0));
+                        ui.label(
+                            RichText::new(
+                                "Choose the color palette for RusTudio's panels, menus, and toolbars. Applies immediately.",
+                            )
+                            .small()
+                            .color(theme::text_dim()),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let accent = theme::accent();
+                        let btn = egui::Button::new(
+                            RichText::new("Customize Theme…")
+                                .small()
+                                .strong()
+                                .color(theme::text_on(accent)),
+                        )
+                        .fill(accent);
+                        if ui
+                            .add(btn)
+                            .on_hover_text("Customize colors and layout live, or create a new theme")
+                            .clicked()
+                        {
+                            actions.open_theme_customizer = Some(None);
+                        }
+                    });
+                });
                 ui.add_space(6.0);
 
                 let enabled_themes: Vec<_> = snap
@@ -1361,6 +1385,9 @@ impl ManageAddonsDialog {
         if let Some(cmd_id) = actions.run_addon_command {
             reqs.run_commands.push(cmd_id);
         }
+        if let Some(target) = actions.open_theme_customizer {
+            reqs.open_theme_customizer = Some(target);
+        }
         if let Some((addon_id, on)) = actions.toggle_addon {
             if super::set_addon_enabled(&addon_id, on) {
                 ctx.request_repaint();
@@ -1529,6 +1556,7 @@ struct PendingUiActions {
     reload_runtime_addon: Option<String>,
     open_addon_panel: Option<String>,
     run_addon_command: Option<String>,
+    open_theme_customizer: Option<Option<String>>,
 }
 
 // ------------------------------------------------------------------ Shared polished widgets

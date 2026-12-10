@@ -37,9 +37,11 @@ pub fn stored(class: &str, key: &str) -> Option<Kind> {
     let k = match (class, key) {
         ("AvatarAccessoryRules", k) if k.ends_with("AccessoryOverride") => I64,
         ("AvatarAccessoryRules", "AccessoryMode") => En("AvatarSettingsAccessoryMode", 0),
-        ("AvatarAccessoryRules", "EnableEmissives" | "EnableSound" | "EnableVFX") => Bool(true),
+        ("AvatarAccessoryRules", "EnableEmissives" | "EnableSound" | "EnableSpawnEffects" | "EnableVFX") => Bool(true),
         ("AvatarAccessoryRules", "LimitBounds") => V3(0.0, 0.0, 0.0),
         ("AvatarAccessoryRules", "LimitMethod") => En("AvatarSettingsAccessoryLimitMethod", 0),
+        ("AvatarEffectDescription", "AssetId") => I64,
+        ("AvatarEffectDescription", "EffectType") => En("AvatarEffectType", 0),
         ("AvatarAnimationRules", k) if k.ends_with("AnimationOverride") => I64,
         ("AvatarAnimationRules", "AnimationPacksMode") => En("AvatarSettingsAnimationPacksMode", 0),
         ("AvatarBodyRules", "AvatarType") => En("GameAvatarType", 1),

@@ -414,10 +414,10 @@ fn vs_shell(v: ShellVIn) -> ShellVOut {
     let t = p.cam_time.w;
     let phase = v.phase_pad.x;
     let breathe = 1.0 + 0.02 * sin(t * 2.6 + phase);
-    let world = v.center_radius.xyz + v.pos * (v.center_radius.w * breathe);
+    let rel = (v.center_radius.xyz - p.cam_time.xyz) + v.pos * (v.center_radius.w * breathe);
     var out: ShellVOut;
-    out.clip = p.view_proj * vec4<f32>(world, 1.0);
-    out.world = world;
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
+    out.world = rel;
     out.normal = v.normal;
     out.local = v.pos;
     out.phase = phase;
@@ -432,7 +432,7 @@ fn fs_shell(in: ShellVOut) -> @location(0) vec4<f32> {
     }
     let t = p.cam_time.w;
     let n = normalize(in.normal);
-    let view_dir = normalize(p.cam_time.xyz - in.world);
+    let view_dir = normalize(-in.world);
     let ndv = clamp(dot(n, view_dir), 0.0, 1.0);
 
     // Smooth outer silhouette feather so the shell has a soft airy halo rim
@@ -487,9 +487,9 @@ fn vs_vortex(v: VortexVIn) -> VortexVOut {
         v.pos.y,
         v.pos.x * s + v.pos.z * c,
     );
-    let world = v.center_radius.xyz + rot_pos * v.center_radius.w;
+    let rel = (v.center_radius.xyz - p.cam_time.xyz) + rot_pos * v.center_radius.w;
     var out: VortexVOut;
-    out.clip = p.view_proj * vec4<f32>(world, 1.0);
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.ring = v.ring;
     out.phase = phase;
     return out;
@@ -575,18 +575,18 @@ fn vs_sparkle(
     let orbit_ang = h3 * 6.2831853 + t * (0.45 + 0.55 * h0);
     let y_local = mix(-0.42, 1.02, life) * v.center_radius.w;
 
-    let star_center = v.center_radius.xyz + vec3<f32>(
+    let star_rel = (v.center_radius.xyz - p.cam_time.xyz) + vec3<f32>(
         cos(orbit_ang) * orbit_r,
         y_local,
         sin(orbit_ang) * orbit_r,
     );
     let half_size = (0.14 + 0.14 * h3) * (v.center_radius.w / 4.2) * (0.65 + 0.35 * life_fade);
-    let world = star_center
+    let rel = star_rel
         + p.cam_right_near.xyz * (quad.x * half_size)
         + p.cam_up.xyz * (quad.y * half_size);
 
     var out: SparkleVOut;
-    out.clip = p.view_proj * vec4<f32>(world, 1.0);
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.uv = quad;
     out.fade_tint = vec2<f32>(life_fade * twinkle, h0);
     return out;

@@ -1166,6 +1166,7 @@ struct AdornInst {
 struct Params {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 4],
+    cam_pos: [f32; 4],
 }
 
 struct GpuMesh {
@@ -1291,6 +1292,7 @@ const SHADER_BODY: &str = r#"
 struct Params {
     view_proj: mat4x4<f32>,
     light_dir: vec4<f32>,
+    cam_pos: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> p: Params;
 
@@ -1315,12 +1317,12 @@ struct VOut {
 fn vs_main(v: VIn) -> VOut {
     let l = v.pos * v.scale.xyz;
     let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
-    let world = v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z + origin;
+    let rel = (origin - p.cam_pos.xyz) + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
     let inv_s = vec3<f32>(1.0 / max(v.scale.x, 1e-5), 1.0 / max(v.scale.y, 1e-5), 1.0 / max(v.scale.z, 1e-5));
     let ln = v.normal * inv_s;
     let wn = normalize(v.r0.xyz * ln.x + v.r1.xyz * ln.y + v.r2.xyz * ln.z);
     var out: VOut;
-    out.clip = p.view_proj * vec4<f32>(world, 1.0);
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.normal = wn;
     out.color = v.color;
     // scale.w: 1 = alwaysOnTop, 0 = depth-tested against the scene.
@@ -1488,6 +1490,7 @@ impl AdornPass {
         depth_view: &wgpu::TextureView,
         display_view: &wgpu::TextureView,
         view_proj: Mat4,
+        cam_pos: Vec3,
         list: &[AdornDraw],
     ) {
         if list.is_empty() {
@@ -1513,6 +1516,7 @@ impl AdornPass {
         let params = Params {
             view_proj: view_proj.to_cols_array_2d(),
             light_dir: [light.x, light.y, light.z, 0.0],
+            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 

@@ -118,6 +118,37 @@ test("enables edge caching only for unauthenticated GETs to rbxcdn.com", async (
   assert.equal(res.headers.get("Cache-Control"), "public, max-age=86400");
 });
 
+test("caches public read-only Roblox API GETs but never authenticated ones", async () => {
+  let seenInit = null;
+  const mockFetch = async (_url, init) => {
+    seenInit = init;
+    return new Response("{}", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const pubRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/develop.roblox.com/v1/gametemplates"),
+    ENV,
+    mockFetch
+  );
+  assert.equal(pubRes.status, 200);
+  assert.equal(seenInit.cf?.cacheTtl, 3600);
+  assert.equal(pubRes.headers.get("Cache-Control"), "public, max-age=3600");
+
+  const authRes = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/develop.roblox.com/v1/gametemplates", {
+      headers: { "x-rbx-cookie": "secret" },
+    }),
+    ENV,
+    mockFetch
+  );
+  assert.equal(authRes.status, 200);
+  assert.equal(seenInit.cf, undefined);
+  assert.equal(authRes.headers.get("Cache-Control"), "no-store");
+});
+
 test("forwards Studio UA and DataStore / Team Create headers", async () => {
   let seenInit = null;
   const mockFetch = async (_url, init) => {

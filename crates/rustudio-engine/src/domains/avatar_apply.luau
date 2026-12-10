@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show = ...
+local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -665,6 +665,101 @@ local function apply(self, d, reset, name)
 		end
 	end
 
+	-- Spawn effects (AvatarEffectDescription children):
+	-- validated and attached to HumanoidRootPart with RBX_spawnEffect = true and Enabled = false.
+	local function is_valid_spawn_effect_root(inst)
+		if inst == nil then
+			return false
+		end
+		if inst.ClassName == "ParticleEmitter" then
+			return #inst:GetChildren() == 0
+		end
+		if inst.ClassName == "Attachment" then
+			local kids = inst:GetChildren()
+			if #kids == 0 then
+				return false
+			end
+			for _, c in kids do
+				if c.ClassName ~= "ParticleEmitter" or #c:GetChildren() ~= 0 then
+					return false
+				end
+			end
+			return true
+		end
+		return false
+	end
+	local function extract_valid_spawn_effect(container)
+		local out = {}
+		if container == nil then
+			return out
+		end
+		for _, top in container:GetChildren() do
+			if is_valid_spawn_effect_root(top) then
+				table.insert(out, top)
+			elseif not top:IsA("ParticleEmitter") and not top:IsA("Attachment") then
+				for _, child in top:GetChildren() do
+					if is_valid_spawn_effect_root(child) then
+						table.insert(out, child)
+					end
+				end
+			end
+		end
+		return out
+	end
+	local function set_spawn_emitters_enabled(inst, enabled)
+		if inst == nil then
+			return
+		end
+		if inst:IsA("ParticleEmitter") then
+			inst.Enabled = enabled
+		end
+		for _, d in inst:GetDescendants() do
+			if d:IsA("ParticleEmitter") then
+				d.Enabled = enabled
+			end
+		end
+	end
+	local function clear_spawn_effects(hrp)
+		if hrp == nil then
+			return
+		end
+		for _, c in hrp:GetChildren() do
+			if c:GetAttribute("RBX_spawnEffect") == true then
+				c:Destroy()
+			end
+		end
+	end
+	local function spawn_effect_asset_id(hd)
+		if hd == nil then
+			return 0
+		end
+		for _, c in hd:GetChildren() do
+			if c:IsA("AvatarEffectDescription") and c.AssetId > 0 then
+				return c.AssetId
+			end
+		end
+		return 0
+	end
+	local new_fx = spawn_effect_asset_id(desc)
+	local old_fx = spawn_effect_asset_id(base)
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then
+		if new_fx > 0 and (new_fx ~= old_fx or reset) then
+			local m = load(new_fx)
+			clear_spawn_effects(hrp)
+			if m then
+				for _, inst in extract_valid_spawn_effect(m) do
+					inst:SetAttribute("RBX_spawnEffect", true)
+					set_spawn_emitters_enabled(inst, false)
+					inst.Parent = hrp
+				end
+				m:Destroy()
+			end
+		elseif reset and new_fx == 0 then
+			clear_spawn_effects(hrp)
+		end
+	end
+
 	-- The applied copy (GetAppliedDescription clones it).
 	if prev then
 		prev:Destroy()
@@ -687,6 +782,173 @@ M.ApplyDescriptionReset = function(self, d, verification)
 	apply(self, d, true, "ApplyDescriptionReset")
 end
 M.ApplyDescriptionResetAsync = M.ApplyDescriptionReset
+
+-- Humanoid:PlayAvatarEffectAsync and spawn-effect playback helper for
+-- LoadCharacterWithHumanoidDescription.
+local function is_valid_fx_root(inst)
+	if inst == nil then return false end
+	if inst.ClassName == "ParticleEmitter" then
+		return #inst:GetChildren() == 0
+	end
+	if inst.ClassName == "Attachment" then
+		local kids = inst:GetChildren()
+		if #kids == 0 then return false end
+		for _, c in kids do
+			if c.ClassName ~= "ParticleEmitter" or #c:GetChildren() ~= 0 then
+				return false
+			end
+		end
+		return true
+	end
+	return false
+end
+
+local function extract_fx_roots(container)
+	local out = {}
+	if container == nil then return out end
+	for _, top in container:GetChildren() do
+		if is_valid_fx_root(top) then
+			table.insert(out, top)
+		elseif not top:IsA("ParticleEmitter") and not top:IsA("Attachment") then
+			for _, child in top:GetChildren() do
+				if is_valid_fx_root(child) then
+					table.insert(out, child)
+				end
+			end
+		end
+	end
+	return out
+end
+
+local function set_fx_enabled(inst, enabled)
+	if inst == nil then return end
+	if inst:IsA("ParticleEmitter") then
+		inst.Enabled = enabled
+	end
+	for _, d in inst:GetDescendants() do
+		if d:IsA("ParticleEmitter") then
+			d.Enabled = enabled
+		end
+	end
+end
+
+local function clear_fx_on_hrp(hrp)
+	if hrp == nil then return end
+	for _, c in hrp:GetChildren() do
+		if c:GetAttribute("RBX_spawnEffect") == true then
+			c:Destroy()
+		end
+	end
+end
+
+local play_effect_gen = setmetatable({}, { __mode = "k" })
+M.PlayAvatarEffectAsync = function(self, assetId)
+	if typeof(assetId) ~= "number" or assetId <= 0 then
+		error("Asset ID must be greater than 0", 0)
+	end
+	local char = self.Parent
+	if char == nil then
+		error("Humanoid must be parented to a character model", 0)
+	end
+	if not char:IsA("Model") then
+		error("Humanoid parent must be a Model", 0)
+	end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp == nil or not hrp:IsA("BasePart") then
+		error("Character model must have a HumanoidRootPart", 0)
+	end
+	if not self:IsDescendantOf(game) then
+		error("Humanoid must be a descendant of DataModel", 0)
+	end
+	local gen = (play_effect_gen[self] or 0) + 1
+	play_effect_gen[self] = gen
+	local m, err = fetch(assetId, nil)
+	if play_effect_gen[self] ~= gen or self.Parent == nil then
+		if m then m:Destroy() end
+		error("Superseded by a newer PlayAvatarEffectAsync call", 0)
+	end
+	if char.Parent == nil then
+		if m then m:Destroy() end
+		error("Character was destroyed during asset loading", 0)
+	end
+	if m == nil then
+		if err and tostring(err) ~= "" then
+			error("Failed to load avatar effect asset: " .. tostring(err), 0)
+		end
+		error("Failed to load avatar effect asset", 0)
+	end
+	local valid = extract_fx_roots(m)
+	if #valid == 0 then
+		m:Destroy()
+		error("Avatar effect bundle contained no valid effect instances", 0)
+	end
+	local cur_hrp = char:FindFirstChild("HumanoidRootPart")
+	if cur_hrp == nil or not cur_hrp:IsA("BasePart") then
+		m:Destroy()
+		error("Avatar effect bundle contained no valid effect instances", 0)
+	end
+	clear_fx_on_hrp(cur_hrp)
+	local out = {}
+	for _, inst in valid do
+		inst:SetAttribute("RBX_spawnEffect", true)
+		set_fx_enabled(inst, true)
+		inst.Parent = cur_hrp
+		table.insert(out, inst)
+	end
+	m:Destroy()
+	return out
+end
+
+__rs_play_spawn_effect = function(player, char)
+	if char == nil then return false end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if hrp == nil or not hrp:IsA("BasePart") then return false end
+	local allowed = spawn_effects_enabled()
+	if allowed then
+		for _, c in char:GetChildren() do
+			if c:IsA("ForceField") then
+				allowed = false
+				break
+			end
+		end
+	end
+	if not allowed then
+		clear_fx_on_hrp(hrp)
+		return false
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hd = hum and hum:FindFirstChildOfClass("HumanoidDescription")
+	local has_fx = false
+	if hd then
+		for _, c in hd:GetChildren() do
+			if c:IsA("AvatarEffectDescription") and c.AssetId > 0 then
+				has_fx = true
+				break
+			end
+		end
+	end
+	if not has_fx then
+		return false
+	end
+	local debris = game:GetService("Debris")
+	local played = false
+	for _, c in hrp:GetChildren() do
+		if c:GetAttribute("RBX_spawnEffect") == true then
+			set_fx_enabled(c, true)
+			task.delay(SPAWN_EFFECT_LIFETIME_S, function()
+				if c.Parent ~= nil then
+					set_fx_enabled(c, false)
+				end
+			end)
+			debris:AddItem(c, SPAWN_EFFECT_LIFETIME_S + SPAWN_EFFECT_DESTROY_DELAY_S)
+			played = true
+		end
+	end
+	if played and player ~= nil then
+		set_spawn_effect_played(player)
+	end
+	return played
+end
 
 local function applied_instance(kind)
 	return function(self)

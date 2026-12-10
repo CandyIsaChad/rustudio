@@ -148,6 +148,12 @@ impl Account {
         self.avatar.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_avatar(&mut self, look: rustudio_engine::avatar::AvatarLook) {
+        self.avatar = Some(look);
+        self.avatar_revision += 1;
+    }
+
     /// Monotonically increasing revision bumped on every received avatar update.
     pub fn avatar_revision(&self) -> u64 {
         self.avatar_revision

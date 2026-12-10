@@ -516,12 +516,11 @@ impl Renderer {
         // The frame's camera: reverse-Z like the world's.
         let aspect = size[0] as f32 / size[1].max(1) as f32;
         let fov = req.fov_y.clamp(1e-3, 3.1);
-        let view = Mat4::look_to_rh(req.cam.pos, -req.cam.rot.z_axis, req.cam.rot.y_axis);
         let view_rel = Mat4::look_to_rh(Vec3::ZERO, -req.cam.rot.z_axis, req.cam.rot.y_axis);
         let reverse = Mat4::perspective_infinite_reverse_rh(fov, aspect, rustudio_core::mech::NEAR);
         let ordinary = Mat4::perspective_rh(fov, aspect, rustudio_core::mech::NEAR, rustudio_core::mech::FAR);
         let mut g = base;
-        g.view_proj = (reverse * view).to_cols_array_2d();
+        g.view_proj = (reverse.as_dmat4() * view_rel.as_dmat4()).as_mat4().to_cols_array_2d();
         g.inv_view_proj = (ordinary.as_dmat4() * view_rel.as_dmat4()).inverse().as_mat4().to_cols_array_2d();
         g.cam_pos = [req.cam.pos.x, req.cam.pos.y, req.cam.pos.z, base.cam_pos[3]];
         let l = (-req.light_dir).normalize_or_zero();
@@ -539,7 +538,7 @@ impl Renderer {
         g.bloom[2] = 0.0;
         g.env_spec[3] = 0.0;
         g.sky_rot[2] = 0.0;
-        let planes = frustum(ordinary * view);
+        let planes = frustum((ordinary.as_dmat4() * view_rel.as_dmat4()).as_mat4());
         let cam = req.cam.pos;
         let Some(t) = self.vf.targets.get(&vf) else { return };
         queue.write_buffer(&t.globals_buf, 0, bytemuck::bytes_of(&g));
@@ -551,7 +550,7 @@ impl Renderer {
         let gather = rustudio_core::bench::scope("vf_gather");
         for preps in self.vf.items.get(&vf).into_iter().flat_map(|m| m.values()) {
             for p in preps {
-                if !sphere_visible(&planes, p.pos, p.radius) {
+                if !sphere_visible(&planes, p.pos - cam, p.radius) {
                     continue;
                 }
                 match p.class {

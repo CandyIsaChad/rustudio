@@ -529,7 +529,7 @@ for _, l in out do print(l) end
             r#"ortho 1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1"#,
             r#"transform 0, 0, 0, 1, -0, 0, 0, 0.995004177, -0.0998334214, 0, 0.0998334214, 0.995004177"#,
             r#"motor 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1 0, 0, 0, 0.980066597, -0.198669329, 0, 0.198669329, 0.980066597, -0, 0, 0, 1"#,
-            r#"values 3 7 1, 2, 3"#,
+            r#"values 3 8 1, 2, 3"#,
             r#"err false Unable to assign property Size. Vector3 expected, got CFrame"#,
             r#"err2 false Unable to assign property Size. UDim2 expected, got number"#,
         ],

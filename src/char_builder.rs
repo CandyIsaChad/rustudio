@@ -1534,14 +1534,13 @@ mod web_characters {
     }
 
     fn asset_type_name(info_name: &str, id: u32) -> String {
+        if id == 97 || info_name == "AvatarSpawnEffect" || info_name == "SpawnEffect" {
+            return "SpawnEffect".to_string();
+        }
         if !info_name.is_empty() {
             return info_name.to_string();
         }
-        doc::db()
-            .enums
-            .get("AssetType")
-            .and_then(|e| e.items.iter().find(|(_, v)| **v == id).map(|(k, _)| k.to_string()))
-            .unwrap_or_default()
+        doc::enum_item_name("AssetType", id).unwrap_or_default()
     }
 
     fn is_body_part(kind: &str) -> bool {
@@ -1622,7 +1621,7 @@ mod web_characters {
             let kind = asset_type_name(&a.type_name, a.type_id);
             let wanted = matches!(
                 kind.as_str(),
-                "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
+                "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead" | "SpawnEffect"
             ) || is_body_part(&kind)
                 || kind.ends_with("Accessory")
                 || avatar::is_animation_pack(&kind);
@@ -1669,7 +1668,7 @@ mod web_characters {
         let mut prefetch_ids: Vec<String> = Vec::new();
         let collect_dom_assets = |dom: &WeakDom, out: &mut Vec<String>| {
             for inst in dom.descendants() {
-                for prop in ["MeshId", "TextureID", "TextureId", "Texture", "ColorMap"] {
+                for prop in ["MeshId", "TextureID", "TextureId", "Texture", "TextureContent", "ColorMap"] {
                     if let Some(v) = inst.properties.get(&ustr(prop)) {
                         let s = match v {
                             Variant::ContentId(c) => Some(c.as_str()),
@@ -1746,6 +1745,12 @@ mod web_characters {
                     look.body_part_ids.push((kind, id));
                 }
                 k if avatar::is_animation_pack(k) => look.animations.push((kind, id, bytes)),
+                "SpawnEffect" => {
+                    if look.spawn_effect.is_none() {
+                        collect_dom_assets(&dom, &mut prefetch_ids);
+                        look.spawn_effect = Some((id, bytes));
+                    }
+                }
                 _ => {
                     collect_dom_assets(&dom, &mut prefetch_ids);
                     look.accessories.push(bytes);

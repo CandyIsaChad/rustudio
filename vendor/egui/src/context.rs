@@ -2223,6 +2223,7 @@ impl Context {
 
         if update_fonts {
             self.memory_mut(|mem| mem.new_font_definitions = Some(font_definitions));
+            self.request_repaint();
         }
     }
 
@@ -2258,6 +2259,7 @@ impl Context {
 
         if update_fonts {
             self.memory_mut(|mem| mem.add_fonts.push(new_font));
+            self.request_repaint();
         }
     }
 
@@ -2786,6 +2788,7 @@ impl ContextImpl {
 
         self.memory.end_pass(&viewport.this_pass.used_ids);
 
+        let mut font_atlas_needs_recreate = false;
         if let Some(fonts) = self.fonts.as_mut() {
             let tex_mngr = &mut self.tex_manager.0.write();
             if let Some(font_image_delta) = fonts.font_image_delta() {
@@ -2797,6 +2800,7 @@ impl ContextImpl {
                 tex_mngr.set(TextureId::default(), font_image_delta);
                 self.font_texture_update = (self.font_texture_update.0.wrapping_add(1), dirty);
             }
+            font_atlas_needs_recreate = fonts.atlas_needs_recreate();
         }
 
         // Inform the backend of all textures that have been updated (including font atlas).
@@ -2918,7 +2922,7 @@ impl ContextImpl {
 
         core::mem::swap(&mut viewport.prev_pass, &mut viewport.this_pass);
 
-        if repaint_needed {
+        if repaint_needed || font_atlas_needs_recreate {
             self.request_repaint(ended_viewport_id, RepaintCause::new());
         }
         //  -------------------

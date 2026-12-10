@@ -275,12 +275,12 @@ struct ShadowSlot {
 @group(2) @binding(0) var glass_scene: texture_2d<f32>;
 @group(2) @binding(1) var glass_depth: texture_2d<f32>;
 
-fn glass_scene_at(world: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
-    let delta = g.cam_pos.xyz - world;
+fn glass_scene_at(rel: vec3<f32>, normal: vec3<f32>, alpha: f32) -> vec4<f32> {
+    let delta = -rel;
     let eta = mix(0.66, 1.0, (1.0 - alpha) * (1.0 - alpha));
-    let projected = g.view_proj * vec4<f32>(world, 1.0);
-    let displaced = g.view_proj * vec4<f32>(g.cam_pos.xyz -
-        (delta * (1.0 + 3.0 * eta / max(dot(delta, normal), 0.01)) + normal * (3.0 * (1.0 - eta))), 1.0);
+    let projected = g.view_proj * vec4<f32>(rel, 1.0);
+    let displaced = g.view_proj * vec4<f32>(
+        -(delta * (1.0 + 3.0 * eta / max(dot(delta, normal), 0.01)) + normal * (3.0 * (1.0 - eta))), 1.0);
     let uv = projected.xy / projected.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     let refracted = displaced.xy / displaced.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
     let edge = refracted - vec2<f32>(0.5);
@@ -757,6 +757,7 @@ struct PartOut {
 };
 
 struct PartData {
+    rel: vec3<f32>,
     world: vec3<f32>,
     normal: vec3<f32>,
     color: vec4<f32>,
@@ -777,7 +778,8 @@ struct PartData {
 
 fn unpack_part(in: PartOut) -> PartData {
     var d: PartData;
-    d.world = in.p0.xyz;
+    d.rel = in.p0.xyz;
+    d.world = in.p0.xyz + g.cam_pos.xyz;
     d.normal = in.p1.xyz;
     d.uv = vec2<f32>(in.p0.w, in.p1.w);
     d.corner = in.p2.xyz;
@@ -873,12 +875,20 @@ fn part_world(v: PartIn) -> vec3<f32> {
     return v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z + origin;
 }
 
+/// Vertex offset relative to `ref_pos`, subtracting instance origin before
+/// adding local scaled coordinates to prevent `f32` cancellation far from origin.
+fn part_rel(v: PartIn, ref_pos: vec3<f32>) -> vec3<f32> {
+    let l = v.pos * v.size.xyz;
+    let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
+    return (origin - ref_pos) + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
+}
+
 fn part_out(v: PartIn) -> PartOut {
-    let world = part_world(v);
+    let rel = part_rel(v, g.cam_pos.xyz);
     let s = max(v.size.xyz, vec3<f32>(1e-4));
     let n = v.r0.xyz * (v.normal.x / s.x) + v.r1.xyz * (v.normal.y / s.y) + v.r2.xyz * (v.normal.z / s.z);
     var o: PartOut;
-    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    o.clip = g.view_proj * vec4<f32>(rel, 1.0);
     // Reverse-Z: a tiny stable nudge per part (size.w) so coplanar faces of
     // two parts don't flicker.
     o.clip.z = o.clip.z * (1.0 + v.size.w);
@@ -954,7 +964,7 @@ fn part_out(v: PartIn) -> PartOut {
         let v_ob = cross(u_ob, n_ob);
         p4_xy = vec2<f32>(dot(corner, u_ob), dot(corner, v_ob));
     }
-    o.p0 = vec4<f32>(world, uv_out.x);
+    o.p0 = vec4<f32>(rel, uv_out.x);
     o.p1 = vec4<f32>(normalize(n), uv_out.y);
     o.p2 = vec4<f32>(corner, vcol_a);
     o.p3 = vec4<f32>(v.normal, vcol_rgb.r);
@@ -1034,7 +1044,7 @@ fn sun_shadow_map(world: vec3<f32>) -> f32 {
     } else if (dot(d2, d2) < g.sun_sphere[2].w) {
         i = 2;
     }
-    let p = g.sun_casc[i] * vec4<f32>(world, 1.0);
+    let p = g.sun_casc[i] * vec4<f32>(world - g.sun_sphere[i].xyz, 1.0);
     if (any(p.xy <= vec2<f32>(0.0)) || any(p.xy >= vec2<f32>(1.0))) {
         return -1.0;
     }
@@ -1414,7 +1424,7 @@ fn vs_light_shadow(v: PartIn) -> LShadowOut {
     var o: LShadowOut;
     let world = part_world(v);
     o.clip = lface.vp * vec4<f32>(world, 1.0);
-    o.lin = dot(world - lface.pos.xyz, lface.axis.xyz) * lface.pos.w;
+    o.lin = dot(part_rel(v, lface.pos.xyz), lface.axis.xyz) * lface.pos.w;
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
         o.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     }
@@ -1426,7 +1436,7 @@ fn vs_light_shadow_cutout(v: PartIn) -> LShadowCutoutOut {
     var o: LShadowCutoutOut;
     let world = part_world(v);
     o.clip = lface.vp * vec4<f32>(world, 1.0);
-    o.lin = dot(world - lface.pos.xyz, lface.axis.xyz) * lface.pos.w;
+    o.lin = dot(part_rel(v, lface.pos.xyz), lface.axis.xyz) * lface.pos.w;
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
     if (((u32(v.extra.y + 0.5) >> 19u) & 1u) == 1u) {
@@ -1912,8 +1922,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     }
     let mdx = dpdx(muv);
     let mdy = dpdy(muv);
-    let wdx = dpdx(in_world);
-    let wdy = dpdy(in_world);
+    let wdx = dpdx(pd.rel);
+    let wdy = dpdy(pd.rel);
     let udx = dpdx(in_uv);
     let udy = dpdy(in_uv);
     let ddx = dpdx(in_corner);
@@ -1921,7 +1931,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     var geo_n = normalize(in_normal);
     // Two-sided meshes: light the side that faces the camera, whatever the
     // triangle winding (imported meshes wind either way).
-    if (dot(geo_n, g.cam_pos.xyz - in_world) < 0.0) { geo_n = -geo_n; }
+    if (dot(geo_n, -pd.rel) < 0.0) { geo_n = -geo_n; }
     var n = geo_n;
     let vtint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vtint;
@@ -2435,7 +2445,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             let grazing = 0.8 * (1.0 - nv) * (1.0 - nv) * clamp(2.0 * alpha, 0.0, 1.0);
 //#if STANDARD_BINDINGS
             var scene = vec4<f32>(0.0);
-            if (alpha < 0.999) { scene = glass_scene_at(in_world, n, alpha); }
+            if (alpha < 0.999) { scene = glass_scene_at(pd.rel, n, alpha); }
             let tinted = scene.rgb * mix(vec3<f32>(1.0), sqrt(max(pd.color.rgb, vec3<f32>(0.0))), clamp(2.0 * alpha, 0.0, 1.0));
             // GlassTransparentFS.8 _1111 includes alpha once here and
             // once in the scene composite below (the shader's intentional a²).
@@ -2530,14 +2540,15 @@ struct WaterParams {
 @vertex
 fn vs_water(v: PartIn) -> PartOut {
     var o = part_out(v);
-    let p = o.p0.xyz;
+    let rel = o.p0.xyz;
+    let p = rel + g.cam_pos.xyz;
     // Two crossing sine waves (SmoothWater VS), fading with view depth.
-    let fade = clamp(1.0 - length(p - g.cam_pos.xyz) * wp.view.z, 0.0, 1.0);
+    let fade = clamp(1.0 - length(rel) * wp.view.z, 0.0, 1.0);
     let k = wp.wave.x;
     let dy = (sin((p.z - p.x) * k - wp.wave.y) + sin((p.z + p.x) * k + wp.wave.y)) * wp.wave.z * fade;
-    let world = vec3<f32>(p.x, p.y + dy, p.z);
-    o.p0 = vec4<f32>(world, o.p0.w);
-    o.clip = g.view_proj * vec4<f32>(world, 1.0);
+    let rel_w = vec3<f32>(rel.x, rel.y + dy, rel.z);
+    o.p0 = vec4<f32>(rel_w, o.p0.w);
+    o.clip = g.view_proj * vec4<f32>(rel_w, 1.0);
     return o;
 }
 
@@ -2549,20 +2560,19 @@ fn ray_dir(ndc: vec2<f32>) -> vec3<f32> {
     return normalize(b.xyz / b.w - a.xyz / a.w);
 }
 
-/// The opaque scene's world position behind pixel `px`: the infinite
+/// The opaque scene's camera-relative position behind pixel `px`: the infinite
 /// reverse-Z depth is NEAR / view depth (wp.view.w = NEAR).
-fn scene_world(px: vec2<f32>) -> vec3<f32> {
+fn scene_rel(px: vec2<f32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(scene_depth));
     let c = clamp(vec2<i32>(px), vec2<i32>(0), size - vec2<i32>(1));
     let d = textureLoad(scene_depth, c, 0);
     let uv = (vec2<f32>(c) + 0.5) / vec2<f32>(size);
     let dir = ray_dir(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0));
-    let cam = g.cam_pos.xyz;
     if (d <= 1e-7) {
-        return cam + dir * 1e6;
+        return dir * 1e6;
     }
     let fwd = ray_dir(vec2<f32>(0.0, 0.0));
-    return cam + dir * ((wp.view.w / d) / max(dot(dir, fwd), 1e-3));
+    return dir * ((wp.view.w / d) / max(dot(dir, fwd), 1e-3));
 }
 
 fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
@@ -2573,21 +2583,21 @@ fn scene_rgb(px: vec2<f32>) -> vec3<f32> {
 
 // SmoothWaterFSUnified.7: eight bounded screen-space reflection steps.
 // Depth and ray travel use clip W (view depth), matching GBufferDepth.
-fn water_reflection(world: vec3<f32>, ray: vec3<f32>, env: vec3<f32>) -> vec3<f32> {
-    let origin = g.view_proj * vec4<f32>(world, 1.0);
+fn water_reflection(rel: vec3<f32>, ray: vec3<f32>, env: vec3<f32>) -> vec3<f32> {
+    let origin = g.view_proj * vec4<f32>(rel, 1.0);
     let direction = g.view_proj * vec4<f32>(ray, 0.0);
     let bound = origin.w * 0.2;
     var travel = 1.0;
     for (var i = 0u; i < 8u; i++) {
         let probe = origin + direction * travel;
         let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-        let hit = scene_world(uv * wp.view.xy);
+        let hit = scene_rel(uv * wp.view.xy);
         let depth = min((g.view_proj * vec4<f32>(hit, 1.0)).w, 500.0);
         travel += clamp(depth - probe.w, -bound, bound);
     }
     let probe = origin + direction * travel;
     let uv = probe.xy / probe.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    let depth = min((g.view_proj * vec4<f32>(scene_world(uv * wp.view.xy), 1.0)).w, 500.0);
+    let depth = min((g.view_proj * vec4<f32>(scene_rel(uv * wp.view.xy), 1.0)).w, 500.0);
     let valid = abs(uv.x - 0.5) < 0.55 && abs(uv.y - 0.5) < 0.5
         && abs(depth - probe.w) < 10.0 && direction.w > 0.0;
     let weight = select(0.0, clamp(3.9 - max(origin.w, probe.w) * 0.008, 0.0, 1.0), valid);
@@ -2600,20 +2610,19 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     let in_world = pd.world;
     let in_normal = pd.normal;
     let in_uv = pd.uv;
-    let cam = g.cam_pos.xyz;
     let px = in.clip.xy;
-    let water_d = length(in_world - cam);
+    let water_d = length(pd.rel);
     // Its own depth test against the opaque scene (no depth attachment).
-    let behind = scene_world(px);
+    let behind = scene_rel(px);
     let scene_d0 = (g.view_proj * vec4<f32>(behind, 1.0)).w;
-    let view_d = (g.view_proj * vec4<f32>(in_world, 1.0)).w;
+    let view_d = (g.view_proj * vec4<f32>(pd.rel, 1.0)).w;
     if (scene_d0 < view_d - 0.05) {
         discard;
     }
     // Native captured water uses cull-none and shades every interface.
     // Keep exit walls/bottoms; reverse-Z and scene depth resolve coverage.
     let up = normalize(in_normal);
-    let v = normalize(cam - in_world);
+    let v = normalize(-pd.rel);
     // Ripples: the normal maps projected along the face's main axis every
     // 20 studs (× 0.05), two frames blended; normal X / Y in .w / .y.
     let a = abs(up);
@@ -2675,7 +2684,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     // view), unless what's there is in front of the water.
     let size = wp.view.xy;
     let px1 = px + nm.xz * 0.05 * size;
-    let scene_d1 = (g.view_proj * vec4<f32>(scene_world(px1), 1.0)).w;
+    let scene_d1 = (g.view_proj * vec4<f32>(scene_rel(px1), 1.0)).w;
     let k1 = clamp(scene_d1 - view_d, 0.0, 1.0);
     let refr = mix(scene_rgb(px), scene_rgb(px1), k1);
     // Studio's GBufferDepth holds view depth to 500 studs (× 500).
@@ -2694,7 +2703,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
         let tint = mix(g.sky_grad[1].rgb, g.sky_grad[0].rgb, clamp(reflected.y * 1.5882353, 0.0, 1.0));
         let env = sky_color(reflected) * tint * water_sky;
         let fres = clamp((clamp(0.78 - 2.5 * abs(dot(nr, v)), 0.0, 1.0) + 0.3) * pd.emissive.x, 0.0, 1.0);
-        c = mix(under, water_reflection(in_world, reflected, env), fres);
+        c = mix(under, water_reflection(pd.rel, reflected, env), fres);
         // Sun glint: GGX, roughness 0.089 + 0.911 × the map's .x, F0 0.02.
         let l = normalize(g.sun_dir.xyz);
         let hv = normalize(v + l);
@@ -2867,7 +2876,7 @@ fn grass_position_from(v: TerrainIn, wind: bool, eye: vec3<f32>) -> vec3<f32> {
 fn vs_terrain(v: TerrainIn) -> TerrainOut {
     var o: TerrainOut;
     let p = v.pos;
-    o.clip = g.view_proj * vec4<f32>(p, 1.0);
+    o.clip = g.view_proj * vec4<f32>(p - g.cam_pos.xyz, 1.0);
     let corner = u32(round(v.normal.w * 127.0));
     o.bary = vec2<f32>(f32(corner == 0u), f32(corner == 1u));
     o.uv01 = vec4<f32>(
@@ -2887,7 +2896,7 @@ fn vs_terrain(v: TerrainIn) -> TerrainOut {
 fn vs_grass(v: TerrainIn) -> GrassOut {
     var o: GrassOut;
     let p = grass_position(v, true);
-    o.clip = g.view_proj * vec4<f32>(p, 1.0);
+    o.clip = g.view_proj * vec4<f32>(p - g.cam_pos.xyz, 1.0);
     o.world = p;
     o.normal = v.normal.xyz;
     o.palette_x = f32(v.palette.x);
@@ -3267,7 +3276,7 @@ struct TerrainShadowOut {
 @vertex
 fn vs_terrain_shadow(v: TerrainIn) -> TerrainShadowOut {
     var o: TerrainShadowOut;
-    o.clip = sunp.vp * vec4<f32>(grass_position_from(v, false, sunp.centre.xyz), 1.0);
+    o.clip = sunp.vp * vec4<f32>(grass_position_from(v, false, sunp.centre.xyz) - sunp.centre.xyz, 1.0);
     o.clip.z = max(o.clip.z, 0.0);
     return o;
 }
@@ -3291,7 +3300,7 @@ struct ShadowCutoutOut {
 @vertex
 fn vs_shadow(v: PartIn) -> ShadowOut {
     var o: ShadowOut;
-    o.clip = sunp.vp * vec4<f32>(part_world(v), 1.0);
+    o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
     o.clip.z = max(o.clip.z, 0.0);
     // CastShadow false (render.rs NO_SHADOW_BIT): outside the clip box,
     // so the part casts nothing.
@@ -3304,7 +3313,7 @@ fn vs_shadow(v: PartIn) -> ShadowOut {
 @vertex
 fn vs_shadow_cutout(v: PartIn) -> ShadowCutoutOut {
     var o: ShadowCutoutOut;
-    o.clip = sunp.vp * vec4<f32>(part_world(v), 1.0);
+    o.clip = sunp.vp * vec4<f32>(part_rel(v, sunp.centre.xyz), 1.0);
     o.clip.z = max(o.clip.z, 0.0);
     o.uv = v.uv * v.uvt.xy + select(v.uvt.zw, vec2<f32>(0.0), v.uvt.w < 0.0);
     o.alpha = select(1.0, -v.vcol.a - 1.0, v.vcol.a < -0.5);
@@ -3338,7 +3347,7 @@ struct LineOut {
 @vertex
 fn vs_line(v: LineIn) -> LineOut {
     var o: LineOut;
-    o.clip = g.view_proj * vec4<f32>(v.pos, 1.0);
+    o.clip = g.view_proj * vec4<f32>(v.pos - g.cam_pos.xyz, 1.0);
     o.color = v.color;
     o.world = v.pos;
     return o;

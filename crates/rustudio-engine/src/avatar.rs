@@ -54,7 +54,10 @@ pub struct AvatarLook {
     pub animations: Vec<(String, u64, Vec<u8>)>,
     /// Equipped emotes: (name, emote asset id, wheel slot 1–8).
     pub emotes: Vec<(String, u64, u32)>,
-    /// Worn items rustudio can't show yet (emotes…).
+    /// Equipped avatar spawn effect (`Enum.AssetType.SpawnEffect` = 97):
+    /// `(asset_id, .rbxm bytes)`.
+    pub spawn_effect: Option<(u64, Vec<u8>)>,
+    /// Worn items rustudio can't show yet.
     pub skipped: Vec<String>,
 }
 
@@ -78,21 +81,17 @@ fn decode_model(bytes: &[u8]) -> Result<WeakDom, String> {
     doc::Document::decode(bytes)
 }
 
-/// Enum.AssetType name for an id (from the bundled reflection database).
+/// Enum.AssetType name for an id (from the bundled reflection database / API
+/// dump). Normalizes Roblox's web API name `"AvatarSpawnEffect"` (id 97) to
+/// the engine enum name `"SpawnEffect"`.
 pub(crate) fn asset_type_name(info_name: &str, id: u32) -> String {
+    if id == 97 || info_name == "AvatarSpawnEffect" || info_name == "SpawnEffect" {
+        return "SpawnEffect".to_string();
+    }
     if !info_name.is_empty() {
         return info_name.to_string();
     }
-    doc::db()
-        .enums
-        .get("AssetType")
-        .and_then(|e| {
-            e.items
-                .iter()
-                .find(|(_, v)| **v == id)
-                .map(|(k, _)| k.to_string())
-        })
-        .unwrap_or_default()
+    doc::enum_item_name("AssetType", id).unwrap_or_default()
 }
 
 /// Body colours from avatar.roblox.com/v1/avatar's `bodyColors`, which
@@ -174,12 +173,32 @@ pub fn load(client: &SharedClient, log: &mut dyn FnMut(String)) -> Result<Avatar
                             .filter_map(|a| Some((a.get("id")?.as_u64()?, a.get("meta")?.clone())))
                             .collect();
                         if let Some(list) = merged.get_mut("assetAndAssetTypeIds").and_then(|a| a.as_array_mut()) {
-                            for item in list {
+                            for item in list.iter_mut() {
                                 if item.get("meta").is_none() {
                                     if let Some(aid) = item.get("assetId").and_then(|x| x.as_u64()) {
                                         if let Some(m) = meta_by_id.get(&aid) {
                                             item["meta"] = m.clone();
                                         }
+                                    }
+                                }
+                            }
+                            // `avatar-fetch` is edge-cached and can lag behind recent avatar
+                            // edits on Roblox.com; prefer the fresh authenticated `v2/avatar/avatar`
+                            // SpawnEffect (assetTypeId 97) so switching or unequipping shows up right away.
+                            list.retain(|item| item.get("assetTypeId").and_then(|x| x.as_u64()) != Some(97));
+                            for a in v2_assets {
+                                let at = a.get("assetType");
+                                let is_spawn_fx = at.and_then(|t| t.get("id")).and_then(|x| x.as_u64()) == Some(97)
+                                    || matches!(
+                                        at.and_then(|t| t.get("name")).and_then(|x| x.as_str()),
+                                        Some("AvatarSpawnEffect" | "SpawnEffect")
+                                    );
+                                if is_spawn_fx {
+                                    if let Some(aid) = a.get("id").and_then(|x| x.as_u64()) {
+                                        list.push(serde_json::json!({
+                                            "assetId": aid,
+                                            "assetTypeId": 97,
+                                        }));
                                     }
                                 }
                             }
@@ -310,6 +329,7 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         head: Vec::new(),
         animations: Vec::new(),
         emotes: emotes_of(&json),
+        spawn_effect: None,
         skipped: Vec::new(),
     };
     let mut wanted_items: Vec<(usize, u64, String, String)> = Vec::new();
@@ -317,7 +337,7 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
         let kind = asset_type_name(&a.type_name, a.type_id);
         let wanted = matches!(
             kind.as_str(),
-            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
+            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead" | "SpawnEffect"
         ) || is_body_part(&kind)
             || kind.ends_with("Accessory")
             || is_animation_pack(&kind);
@@ -366,7 +386,7 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
     let mut prefetch_ids: Vec<String> = Vec::new();
     let collect_dom_assets = |dom: &WeakDom, out: &mut Vec<String>| {
         for inst in dom.descendants() {
-            for prop in ["MeshId", "TextureID", "TextureId", "Texture", "ColorMap"] {
+            for prop in ["MeshId", "TextureID", "TextureId", "Texture", "TextureContent", "ColorMap"] {
                 if let Some(v) = inst.properties.get(&ustr(prop)) {
                     let s = match v {
                         Variant::ContentId(c) => Some(c.as_str()),
@@ -443,6 +463,12 @@ pub async fn load_async(client: SharedClient) -> Result<(AvatarLook, Vec<String>
                 look.body_part_ids.push((kind, id));
             }
             k if is_animation_pack(k) => look.animations.push((kind, id, bytes)),
+            "SpawnEffect" => {
+                if look.spawn_effect.is_none() {
+                    collect_dom_assets(&dom, &mut prefetch_ids);
+                    look.spawn_effect = Some((id, bytes));
+                }
+            }
             _ => {
                 collect_dom_assets(&dom, &mut prefetch_ids);
                 look.accessories.push(bytes);
@@ -536,7 +562,7 @@ pub fn emotes_of(json: &serde_json::Value) -> Vec<(String, u64, u32)> {
 
 /// The HumanoidDescription a spawned character's Humanoid carries for its
 /// emotes (HumanoidDescription:GetEmotes / GetEquippedEmotes storage,
-/// domains/avatar_desc.rs).
+/// domains/avatar_desc.rs) and equipped spawn effect (`AvatarEffectDescription`).
 pub fn emote_description(look: &AvatarLook) -> InstanceBuilder {
     let all = serde_json::Value::Array(
         look.emotes.iter().map(|(n, id, _)| serde_json::json!([n, [id]])).collect(),
@@ -544,10 +570,208 @@ pub fn emote_description(look: &AvatarLook) -> InstanceBuilder {
     let equipped = serde_json::Value::Array(
         look.emotes.iter().filter(|e| e.2 > 0).map(|(n, _, slot)| serde_json::json!([slot, n])).collect(),
     );
-    InstanceBuilder::new("HumanoidDescription")
+    let mut b = InstanceBuilder::new("HumanoidDescription")
         .with_name("HumanoidDescription")
         .with_property("EmotesDataInternal", Variant::String(all.to_string()))
-        .with_property("EquippedEmotesDataInternal", Variant::String(equipped.to_string()))
+        .with_property("EquippedEmotesDataInternal", Variant::String(equipped.to_string()));
+    if let Some((id, _)) = look.spawn_effect {
+        b = b.with_child(
+            InstanceBuilder::new("AvatarEffectDescription")
+                .with_name("AvatarEffectDescription")
+                .with_property("AssetId", Variant::Int64(id as i64))
+                .with_property("EffectType", Variant::Enum(Enum::from_u32(1))), // Enum.AvatarEffectType.Spawn
+        );
+    }
+    b
+}
+
+/// Attribute Studio sets on every spawn-effect root attached to `HumanoidRootPart`.
+pub const SPAWN_EFFECT_ATTR: &str = "RBX_spawnEffect";
+
+/// Studio `isValidSpawnEffectRoot`:
+/// - exact `ParticleEmitter` with 0 children, OR
+/// - exact `Attachment` with >= 1 child, all of which are exact `ParticleEmitter`s with 0 children.
+pub fn is_valid_spawn_effect_root(dom: &WeakDom, r: Ref) -> bool {
+    let Some(inst) = dom.get_by_ref(r) else {
+        return false;
+    };
+    if inst.class == "ParticleEmitter" {
+        return inst.children().is_empty();
+    }
+    if inst.class == "Attachment" {
+        let children = inst.children();
+        if children.is_empty() {
+            return false;
+        }
+        return children.iter().all(|&c| {
+            dom.get_by_ref(c)
+                .is_some_and(|ci| ci.class == "ParticleEmitter" && ci.children().is_empty())
+        });
+    }
+    false
+}
+
+/// Studio `extractValidSpawnEffectInstances`:
+/// For each top-level child of the loaded asset root, keeps it if
+/// [`is_valid_spawn_effect_root`]; otherwise if it is neither `IsA("ParticleEmitter")`
+/// nor `IsA("Attachment")` (e.g. a wrapper `Folder` or `Model`), unwraps one level
+/// and keeps each direct child that satisfies [`is_valid_spawn_effect_root`].
+pub fn extract_valid_spawn_effect_roots(dom: &WeakDom) -> Vec<Ref> {
+    let mut out = Vec::new();
+    for &top in dom.root().children() {
+        if is_valid_spawn_effect_root(dom, top) {
+            out.push(top);
+        } else if let Some(inst) = dom.get_by_ref(top) {
+            if !doc::is_a(&inst.class, "ParticleEmitter") && !doc::is_a(&inst.class, "Attachment") {
+                for &child in inst.children() {
+                    if is_valid_spawn_effect_root(dom, child) {
+                        out.push(child);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Studio `isSpawnEffectInstance`: attribute `RBX_spawnEffect == true`.
+pub fn is_spawn_effect_instance(dom: &WeakDom, r: Ref) -> bool {
+    let Some(inst) = dom.get_by_ref(r) else {
+        return false;
+    };
+    match inst.properties.get(&ustr("Attributes")) {
+        Some(Variant::Attributes(attrs)) => {
+            matches!(attrs.get(SPAWN_EFFECT_ATTR), Some(Variant::Bool(true)))
+        }
+        _ => false,
+    }
+}
+
+/// Studio `findHumanoidRootPart`: direct `BasePart` child named `HumanoidRootPart`.
+fn find_hrp(doc: &doc::Document, model: Ref) -> Option<Ref> {
+    let r = child_named(doc, model, "HumanoidRootPart")?;
+    doc.class_of(r).filter(|c| doc::is_a(c, "BasePart")).map(|_| r)
+}
+
+/// Studio `setEmittersEnabled`:
+/// sets `Enabled = enabled` on `root` (if `IsA("ParticleEmitter")`) and all
+/// `IsA("ParticleEmitter")` descendants. Returns every modified `ParticleEmitter` ref.
+pub fn set_spawn_effect_emitters_enabled(doc: &mut doc::Document, root: Ref, enabled: bool) -> Vec<Ref> {
+    let emitters: Vec<Ref> = doc
+        .dom
+        .descendants_of(root)
+        .filter(|i| doc::is_a(&i.class, "ParticleEmitter"))
+        .map(|i| i.referent())
+        .collect();
+    for &em in &emitters {
+        if let Some(i) = doc.dom.get_by_ref_mut(em) {
+            i.properties.insert(ustr("Enabled"), Variant::Bool(enabled));
+        }
+        doc.mark_prop(em, ustr("Enabled"));
+    }
+    emitters
+}
+
+/// Studio `clearSpawnEffect`:
+/// destroys every direct child of `HumanoidRootPart` tagged `RBX_spawnEffect = true`.
+/// Returns `(destroyed_ref, hrp_ref)` for replication/notifications.
+pub fn clear_spawn_effects(doc: &mut doc::Document, model: Ref) -> Vec<(Ref, Ref)> {
+    let Some(hrp) = find_hrp(doc, model) else {
+        return Vec::new();
+    };
+    let doomed: Vec<Ref> = doc
+        .dom
+        .get_by_ref(hrp)
+        .map(|i| i.children().to_vec())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&c| is_spawn_effect_instance(&doc.dom, c))
+        .collect();
+    let mut removed = Vec::with_capacity(doomed.len());
+    for c in doomed {
+        doc.dom.destroy(c);
+        doc.mark_tree(c);
+        removed.push((c, hrp));
+    }
+    removed
+}
+
+/// Studio `applySpawnEffect` / `playAvatarEffectNow`:
+/// clears existing `RBX_spawnEffect` children on `HumanoidRootPart`, decodes `bytes`,
+/// extracts valid roots, tags each `RBX_spawnEffect = true`, sets all `ParticleEmitter`s
+/// to `enabled`, and parents them to `HumanoidRootPart`. Returns attached root refs.
+pub fn apply_spawn_effect_bytes(
+    doc: &mut doc::Document,
+    model: Ref,
+    bytes: &[u8],
+    enabled: bool,
+) -> Vec<Ref> {
+    let Some(hrp) = find_hrp(doc, model) else {
+        return Vec::new();
+    };
+    let _ = clear_spawn_effects(doc, model);
+    let Ok(mut tmp) = decode_model(bytes) else {
+        return Vec::new();
+    };
+    let valid = extract_valid_spawn_effect_roots(&tmp);
+    let mut attached = Vec::with_capacity(valid.len());
+    for r in valid {
+        tmp.transfer(r, &mut doc.dom, hrp);
+        if let Some(inst) = doc.dom.get_by_ref_mut(r) {
+            let mut attrs = match inst.properties.get(&ustr("Attributes")) {
+                Some(Variant::Attributes(a)) => a.clone(),
+                _ => rbx_dom_weak::types::Attributes::new(),
+            };
+            attrs.insert(SPAWN_EFFECT_ATTR.into(), Variant::Bool(true));
+            inst.properties.insert(ustr("Attributes"), Variant::Attributes(attrs));
+        }
+        set_spawn_effect_emitters_enabled(doc, r, enabled);
+        doc.mark_tree(r);
+        attached.push(r);
+    }
+    attached
+}
+
+/// Studio `playSpawnEffect` guard:
+/// true iff `model` has `Humanoid` -> `HumanoidDescription` -> `AvatarEffectDescription`
+/// with `AssetId > 0`.
+pub fn has_spawn_effect_description(doc: &doc::Document, model: Ref) -> bool {
+    let Some(hum) = doc.dom.get_by_ref(model).and_then(|i| {
+        i.children()
+            .iter()
+            .copied()
+            .find(|&c| doc.class_of(c).is_some_and(|k| doc::is_a(&k, "Humanoid")))
+    }) else {
+        return false;
+    };
+    let Some(desc) = doc.dom.get_by_ref(hum).and_then(|i| {
+        i.children()
+            .iter()
+            .copied()
+            .find(|&c| doc.class_of(c).is_some_and(|k| doc::is_a(&k, "HumanoidDescription")))
+    }) else {
+        return false;
+    };
+    doc.dom.get_by_ref(desc).is_some_and(|i| {
+        i.children().iter().any(|&c| {
+            doc.class_of(c).is_some_and(|k| doc::is_a(&k, "AvatarEffectDescription"))
+                && matches!(doc.prop(c, "AssetId"), Some(Variant::Int64(id)) if id > 0)
+        })
+    })
+}
+
+/// All direct children of `model.HumanoidRootPart` tagged `RBX_spawnEffect = true`.
+pub fn spawn_effect_instances(doc: &doc::Document, model: Ref) -> Vec<Ref> {
+    let Some(hrp) = find_hrp(doc, model) else {
+        return Vec::new();
+    };
+    doc.dom
+        .get_by_ref(hrp)
+        .map(|i| i.children().to_vec())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&c| is_spawn_effect_instance(&doc.dom, c))
+        .collect()
 }
 
 /// An avatar description from any of the avatar endpoints' JSON (BrickColor
@@ -613,6 +837,7 @@ pub fn look_from_info(
         head: Vec::new(),
         animations: Vec::new(),
         emotes: Vec::new(),
+        spawn_effect: None,
         skipped: Vec::new(),
     };
     for a in &info.assets {
@@ -622,7 +847,7 @@ pub fn look_from_info(
         // wrap.rs fits it onto R15 bodies.
         let wanted = matches!(
             kind.as_str(),
-            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead"
+            "Shirt" | "Pants" | "TShirt" | "Face" | "Hat" | "Head" | "DynamicHead" | "SpawnEffect"
         ) || is_body_part(&kind)
             || kind.ends_with("Accessory")
             || is_animation_pack(&kind);
@@ -681,6 +906,11 @@ pub fn look_from_info(
                 look.body_part_ids.push((kind.clone(), a.id));
             }
             k if is_animation_pack(k) => look.animations.push((kind.clone(), a.id, bytes)),
+            "SpawnEffect" => {
+                if look.spawn_effect.is_none() {
+                    look.spawn_effect = Some((a.id, bytes));
+                }
+            }
             _ => {
                 look.accessories.push(bytes);
                 look.accessory_ids.push((kind.clone(), a.id));
@@ -1913,6 +2143,7 @@ mod tests {
             head: Vec::new(),
             animations: vec![("IdleAnimation".into(), 5, bytes)],
             emotes: Vec::new(),
+            spawn_effect: None,
             skipped: Vec::new(),
         };
         assert_eq!(put_on_animations(&mut d, ch, &look), vec!["idle".to_string()]);
@@ -2001,6 +2232,7 @@ mod tests {
             head: vec![encode(&meshpart_form), encode(&legacy_form)],
             animations: Vec::new(),
             emotes: Vec::new(),
+            spawn_effect: None,
             skipped: Vec::new(),
         };
         assert!(!put_on_body(&mut d, ch, &look), "Headless Head brings no face of its own");
@@ -2272,5 +2504,61 @@ mod tests {
         let lhs = w1.apply(a1_cf.pos);
         let rhs = head_cf.apply(body_att_after.pos);
         assert!((lhs - rhs).length() < 1e-4, "RigidConstraint mismatch: {lhs:?} vs {rhs:?}");
+    }
+
+    #[test]
+    fn spawn_effect_validation_matches_studio_rules() {
+        assert_eq!(asset_type_name("AvatarSpawnEffect", 97), "SpawnEffect");
+        assert_eq!(asset_type_name("", 97), "SpawnEffect");
+        assert_eq!(asset_type_name("SpawnEffect", 0), "SpawnEffect");
+
+        // Studio 0.750 spawn-effect root validation:
+        // - Direct leaf ParticleEmitter: valid
+        // - Direct ParticleEmitter with child: invalid
+        // - Direct Attachment with leaf ParticleEmitters: valid
+        // - Empty Attachment or Attachment with non-ParticleEmitter child: invalid
+        // - Folder wrapper unwrapped 1 level (exact Sunring topology: Folder -> 2 Attachments -> 4 ParticleEmitters): valid
+        // - Nested Folder -> Folder -> ParticleEmitter: invalid (only unwraps 1 level)
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(InstanceBuilder::new("ParticleEmitter").with_name("DirectLeaf"))
+                .with_child(
+                    InstanceBuilder::new("ParticleEmitter")
+                        .with_name("NonLeafEmitter")
+                        .with_child(InstanceBuilder::new("Folder").with_name("BadChild")),
+                )
+                .with_child(InstanceBuilder::new("Attachment").with_name("EmptyAtt"))
+                .with_child(
+                    InstanceBuilder::new("Attachment")
+                        .with_name("MixedAtt")
+                        .with_child(InstanceBuilder::new("ParticleEmitter").with_name("Ok"))
+                        .with_child(InstanceBuilder::new("PointLight").with_name("NotEmitter")),
+                )
+                .with_child(
+                    InstanceBuilder::new("Folder")
+                        .with_name("Godrays")
+                        .with_child(
+                            InstanceBuilder::new("Attachment")
+                                .with_name("Att1")
+                                .with_child(InstanceBuilder::new("ParticleEmitter").with_name("Swirl"))
+                                .with_child(InstanceBuilder::new("ParticleEmitter").with_name("Godrays")),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("Attachment")
+                                .with_name("Att2")
+                                .with_child(InstanceBuilder::new("ParticleEmitter").with_name("Embers")),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("Folder")
+                                .with_name("TooDeep")
+                                .with_child(InstanceBuilder::new("ParticleEmitter").with_name("Ignored")),
+                        ),
+                ),
+        );
+        let names: Vec<String> = extract_valid_spawn_effect_roots(&dom)
+            .into_iter()
+            .map(|r| dom.get_by_ref(r).unwrap().name.to_string())
+            .collect();
+        assert_eq!(names, vec!["DirectLeaf", "Att1", "Att2"]);
     }
 }

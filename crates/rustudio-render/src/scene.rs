@@ -528,6 +528,9 @@ fn aabb_half_area(min: Vec3, max: Vec3) -> f32 {
 
 #[inline]
 fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
+    // Ize (2013) robust BVH slab factor `1 + 2 * gamma_3` avoids false ray
+    // misses on grazing edges and large-coordinate AABBs.
+    const ROBUST_MAX: f32 = 1.0 + 6.0 * f32::EPSILON;
     let mut tmin = 0.0f32;
     let mut tmax = max_t;
     for axis in 0..3 {
@@ -536,7 +539,7 @@ fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> 
             let t0 = (min[axis] - origin[axis]) * inv;
             let t1 = (max[axis] - origin[axis]) * inv;
             let near = t0.min(t1);
-            let far = t0.max(t1);
+            let far = t0.max(t1) * ROBUST_MAX;
             tmin = tmin.max(near);
             tmax = tmax.min(far);
         } else if origin[axis] < min[axis] || origin[axis] > max[axis] {
@@ -557,10 +560,13 @@ impl PartBvhCache {
         }
         self.part_bounds.reserve(parts.len());
         self.order.reserve(parts.len());
-        let pad = Vec3::splat(1e-4);
         for (i, p) in parts.iter().enumerate() {
             let (lo, hi) = part_aabb(p);
             if lo.is_finite() && hi.is_finite() {
+                // Scale padding with coordinate magnitude so it stays > 1 ULP
+                // even far from the origin (fixed 1e-4 vanishes above 2,048 studs).
+                let mag = lo.abs().max(hi.abs()).max_element();
+                let pad = Vec3::splat(1e-4_f32.max(mag * 4e-6));
                 self.part_bounds.push((lo - pad, hi + pad));
                 self.order.push(i as u32);
             } else {
@@ -2184,12 +2190,34 @@ pub fn decal_face_of(n: Vec3) -> Option<u32> {
 }
 
 pub fn grid_lines(out: &mut Vec<LineVertex>, step: f32) {
-    let ext = mech::GRID_EXTENT;
-    let step = if step > 0.0 { step } else { mech::GRID_SPACING };
-    let n = (ext / step) as i32;
+    grid_lines_at(out, step, [0.0, 0.0]);
+}
+
+/// Editor ground grid centered near `center_xz` (snapped to the 4-step major
+/// interval) so the grid remains visible when flying far from the origin.
+pub fn grid_lines_at(out: &mut Vec<LineVertex>, step: f32, center_xz: [f32; 2]) {
+    let ext = mech::GRID_EXTENT as f64;
+    let step_d = if step > 0.0 { step as f64 } else { mech::GRID_SPACING as f64 };
+    let n = (ext / step_d) as i32;
+    let major_step = 4.0 * step_d;
+    let cx = if center_xz[0].is_finite() {
+        (center_xz[0] as f64 / major_step).round() * major_step
+    } else {
+        0.0
+    };
+    let cz = if center_xz[1].is_finite() {
+        (center_xz[1] as f64 / major_step).round() * major_step
+    } else {
+        0.0
+    };
     let y = 0.1;
+    let min_x = (cx - ext) as f32;
+    let max_x = (cx + ext) as f32;
+    let min_z = (cz - ext) as f32;
+    let max_z = (cz + ext) as f32;
     for i in -n..=n {
-        let t = i as f32 * step;
+        let tx = (cx + i as f64 * step_d) as f32;
+        let tz = (cz + i as f64 * step_d) as f32;
         let major = i % 4 == 0;
         let c = if major {
             Vec4::new(1.0, 1.0, 1.0, 0.32)
@@ -2197,8 +2225,8 @@ pub fn grid_lines(out: &mut Vec<LineVertex>, step: f32) {
             Vec4::new(1.0, 1.0, 1.0, 0.14)
         };
         for (a, b) in [
-            (Vec3::new(t, y, -ext), Vec3::new(t, y, ext)),
-            (Vec3::new(-ext, y, t), Vec3::new(ext, y, t)),
+            (Vec3::new(tx, y, min_z), Vec3::new(tx, y, max_z)),
+            (Vec3::new(min_x, y, tz), Vec3::new(max_x, y, tz)),
         ] {
             out.push(LineVertex {
                 pos: a.to_array(),

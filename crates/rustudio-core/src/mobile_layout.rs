@@ -620,7 +620,7 @@ fn default_desktop_joy_radius() -> f32 {
     50.0
 }
 fn default_desktop_joy_touch_pad() -> f32 {
-    16.0
+    56.0
 }
 fn default_desktop_alt_size() -> f32 {
     42.0
@@ -706,6 +706,21 @@ pub struct MobileLayoutConfig {
     pub long_press_menu: bool,
     #[serde(default = "default_true")]
     pub show_tool_labels: bool,
+    /// User-dragged top-left position of the Mobile Playtest Stop/FPS pill.
+    #[serde(default)]
+    pub play_pill_pos: Option<[f32; 2]>,
+    /// Whether the Mobile Script Editor drawer was expanded fullscreen.
+    #[serde(default)]
+    pub scripts_fullscreen: bool,
+    /// Whether wide bottom drawers (Output/Anim/Profiler) were expanded fullscreen.
+    #[serde(default)]
+    pub wide_drawer_fullscreen: bool,
+    /// Side-by-side Split View preference for the Mobile Animation Editor.
+    #[serde(default)]
+    pub anim_split_view: bool,
+    /// Split View 1-finger Pan vs Orbit default preference.
+    #[serde(default)]
+    pub split_cam_pan_default: bool,
     #[serde(default)]
     pub desktop_fly: DesktopFlyPadConfig,
     pub widgets: Vec<HudWidget>,
@@ -794,6 +809,11 @@ impl MobileLayoutConfig {
             double_tap_focus: true,
             long_press_menu: true,
             show_tool_labels: true,
+            play_pill_pos: None,
+            scripts_fullscreen: false,
+            wide_drawer_fullscreen: false,
+            anim_split_view: false,
+            split_cam_pan_default: false,
             desktop_fly: DesktopFlyPadConfig::default(),
             widgets: vec![
                 HudWidget {

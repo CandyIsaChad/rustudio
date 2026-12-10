@@ -54,6 +54,7 @@ pub mod defaults {
     pub const TOAST_TEXT: Color32 = TEXT;
     pub const TOAST_ACTION: Color32 = SELECT;
     pub const TOAST_BORDER: Color32 = DIVIDER;
+    pub const INFO: Color32 = Color32::from_rgb(143, 180, 255);
     pub const WARN: Color32 = Color32::from_rgb(240, 200, 90);
     pub const ERROR: Color32 = Color32::from_rgb(240, 96, 86);
     pub const SUCCESS: Color32 = Color32::from_rgb(78, 201, 120);
@@ -97,6 +98,7 @@ pub struct UiThemePalette {
     pub hover_bg: Color32,
     pub hover_3d: Color32,
     pub faint_bg: Color32,
+    pub info: Color32,
     pub warn: Color32,
     pub error: Color32,
     pub success: Color32,
@@ -142,6 +144,7 @@ impl UiThemePalette {
             hover_bg: defaults::HOVER_BG,
             hover_3d: defaults::HOVER_3D,
             faint_bg: defaults::FAINT_BG,
+            info: defaults::INFO,
             warn: defaults::WARN,
             error: defaults::ERROR,
             success: defaults::SUCCESS,
@@ -214,6 +217,7 @@ static SLOT_SELECT_BG: AtomicU32 = AtomicU32::new(pack(defaults::SELECT_BG));
 static SLOT_HOVER_BG: AtomicU32 = AtomicU32::new(pack(defaults::HOVER_BG));
 static SLOT_HOVER_3D: AtomicU32 = AtomicU32::new(pack(defaults::HOVER_3D));
 static SLOT_FAINT_BG: AtomicU32 = AtomicU32::new(pack(defaults::FAINT_BG));
+static SLOT_INFO: AtomicU32 = AtomicU32::new(pack(defaults::INFO));
 static SLOT_WARN: AtomicU32 = AtomicU32::new(pack(defaults::WARN));
 static SLOT_ERROR: AtomicU32 = AtomicU32::new(pack(defaults::ERROR));
 static SLOT_SUCCESS: AtomicU32 = AtomicU32::new(pack(defaults::SUCCESS));
@@ -300,6 +304,10 @@ pub fn hover_3d() -> Color32 {
 #[inline]
 pub fn faint_bg() -> Color32 {
     load_color(&SLOT_FAINT_BG)
+}
+#[inline]
+pub fn info() -> Color32 {
+    load_color(&SLOT_INFO)
 }
 #[inline]
 pub fn warn() -> Color32 {
@@ -433,6 +441,7 @@ pub fn palette() -> UiThemePalette {
         hover_bg: hover_bg(),
         hover_3d: hover_3d(),
         faint_bg: faint_bg(),
+        info: info(),
         warn: warn(),
         error: error(),
         success: success(),
@@ -489,6 +498,7 @@ pub fn set_palette(p: &UiThemePalette) -> u64 {
     store_color(&SLOT_HOVER_BG, p.hover_bg);
     store_color(&SLOT_HOVER_3D, p.hover_3d);
     store_color(&SLOT_FAINT_BG, p.faint_bg);
+    store_color(&SLOT_INFO, p.info);
     store_color(&SLOT_WARN, p.warn);
     store_color(&SLOT_ERROR, p.error);
     store_color(&SLOT_SUCCESS, p.success);
@@ -635,6 +645,14 @@ pub fn dock_style(style: &egui::Style) -> egui_dock::Style {
         // touch grab notch for comfortable panel resizing.
         s.separator.width = s.separator.width.max(4.0);
         s.separator.extra_interact_width = 5.0;
+        // On touch devices, 5 small center dock-widget icons get buried under a
+        // finger and make tab-docking nearly impossible. HighlightedAreas with
+        // a generous center coverage lets dragging into the middle of a panel
+        // (or onto its tab bar) reliably dock as a tab, while dragging near the
+        // outer 22% edges splits.
+        s.overlay.overlay_type = egui_dock::OverlayType::HighlightedAreas;
+        s.overlay.feel.center_drop_coverage = 0.56;
+        s.overlay.feel.window_drop_coverage = 0.56;
     }
     s.separator.color_idle = divider();
     s.separator.color_hovered = accent();

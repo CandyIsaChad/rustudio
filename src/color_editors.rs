@@ -146,7 +146,16 @@ pub fn brick_popup_ui(ctx: &egui::Context, pop: &mut BrickPopup, current: Option
             painter.rect_filled(mr, 2.0, classic_button());
             painter.text(mr.center(), egui::Align2::CENTER_CENTER, "More Colors", FontId::proportional(UI_FONT), prop_text());
             if resp.clicked() {
-                if let Some(n) = pop.hovered {
+                let clicked_cell = resp
+                    .interact_pointer_pos()
+                    .and_then(|p| {
+                        popup_cells()
+                            .into_iter()
+                            .find(|(_, off)| (p - (rect.min + *off)).length() < HEX_R * 0.95)
+                            .map(|(n, _)| n)
+                    })
+                    .or(pop.hovered);
+                if let Some(n) = clicked_cell {
                     if let Some(b) = BrickColor::from_number(n) {
                         out = BrickPick::Picked(b);
                     }

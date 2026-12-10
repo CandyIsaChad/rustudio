@@ -15,9 +15,12 @@ import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.graphics.Rect;
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.DocumentsContract;
@@ -27,7 +30,9 @@ import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.Display;
 import android.view.DisplayCutout;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -40,6 +45,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.TextAttribute;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.BufferedInputStream;
@@ -84,6 +90,44 @@ public class RustudioActivity extends NativeActivity {
     private volatile String fileDialogResult = null;
     private volatile String pendingSaveDefaultName = "place.rbxl";
 
+    // Hardware mouse pointer capture (Android API 26+ OnCapturedPointerListener)
+    private static volatile boolean nativeLibLoaded = false;
+    private View captureView = null;
+    private boolean pointerCaptureListenerInstalled = false;
+    private volatile boolean hardwareMouseActive = false;
+    private volatile boolean pointerCaptured = false;
+    private float lastUncapturedMouseX = Float.NaN;
+    private float lastUncapturedMouseY = Float.NaN;
+    private float lastTouchpadX = Float.NaN;
+    private float lastTouchpadY = Float.NaN;
+    private InputManager.InputDeviceListener inputDeviceListener = null;
+
+    static {
+        try {
+            // Register librustudio_android.so with this ClassLoader so ART resolves
+            // our native* JNI methods (NativeActivity's internal dlopen does not).
+            System.loadLibrary("rustudio_android");
+            nativeLibLoaded = true;
+        } catch (UnsatisfiedLinkError e) {
+            Log.w(TAG, "System.loadLibrary(rustudio_android) deferred", e);
+        }
+    }
+
+    static native void nativeMouseCapture(
+        int action,
+        float dx,
+        float dy,
+        int buttonState,
+        int actionButton,
+        float scrollX,
+        float scrollY,
+        float absX,
+        float absY,
+        boolean isCaptured
+    );
+    static native void nativeHardwareMouseDetected(boolean active);
+    static native void nativePointerCaptureChanged(boolean hasCapture);
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         extractBundledResources();
@@ -95,6 +139,338 @@ public class RustudioActivity extends NativeActivity {
             Log.w(TAG, "configureWindow failed", t);
         }
         installImeBridgeView();
+        installCaptureView();
+    }
+
+    private void installCaptureView() {
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        Runnable attach = () -> {
+            if (isFinishing() || isDestroyed() || captureView != null) {
+                return;
+            }
+            try {
+                captureView = new View(RustudioActivity.this);
+                captureView.setBackgroundColor(0);
+                captureView.setFocusable(true);
+                captureView.setFocusableInTouchMode(true);
+                captureView.setClickable(false);
+                addContentView(captureView, new FrameLayout.LayoutParams(1, 1));
+                installCapturedPointerListenerIfNeeded(captureView);
+            } catch (Throwable t) {
+                Log.w(TAG, "installCaptureView failed", t);
+                captureView = null;
+            }
+        };
+        if (decor != null) {
+            decor.post(attach);
+        } else {
+            runOnUiThread(attach);
+        }
+    }
+
+    private static boolean isHardwareMouseEvent(MotionEvent event) {
+        if (event == null) {
+            return false;
+        }
+        int src = event.getSource();
+        if ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+            return true;
+        }
+        if (Build.VERSION.SDK_INT >= 26
+                && (src & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE) {
+            return true;
+        }
+        return event.getPointerCount() > 0
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE;
+    }
+
+    private static boolean isRealFingerTouchEvent(MotionEvent event) {
+        if (event == null || event.getPointerCount() <= 0) {
+            return false;
+        }
+        return !isHardwareMouseEvent(event)
+                && event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
+    }
+
+    private void safeNativeMouseCapture(
+        int action,
+        float dx,
+        float dy,
+        int buttonState,
+        int actionButton,
+        float scrollX,
+        float scrollY,
+        float absX,
+        float absY,
+        boolean isCaptured
+    ) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeMouseCapture(action, dx, dy, buttonState, actionButton, scrollX, scrollY, absX, absY, isCaptured);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeHardwareMouseDetected(boolean active) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeHardwareMouseDetected(active);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativePointerCaptureChanged(boolean hasCapture) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativePointerCaptureChanged(hasCapture);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void installCapturedPointerListenerIfNeeded(View target) {
+        if (Build.VERSION.SDK_INT < 26 || target == null || pointerCaptureListenerInstalled) {
+            return;
+        }
+        pointerCaptureListenerInstalled = true;
+        target.setOnCapturedPointerListener((view, event) -> {
+            if (event == null) {
+                return false;
+            }
+            int action = event.getActionMasked();
+            int source = event.getSource();
+            boolean isRelative = (source & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
+            boolean isTouchpad = !isRelative && ((source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD);
+            float dx = 0.0f;
+            float dy = 0.0f;
+            if (isRelative) {
+                if (action == MotionEvent.ACTION_MOVE) {
+                    dx = event.getX();
+                    dy = event.getY();
+                    int history = event.getHistorySize();
+                    for (int i = 0; i < history; i++) {
+                        dx += event.getHistoricalX(i);
+                        dy += event.getHistoricalY(i);
+                    }
+                }
+            } else if (isTouchpad) {
+                if (action == MotionEvent.ACTION_DOWN) {
+                    lastTouchpadX = event.getX();
+                    lastTouchpadY = event.getY();
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    float x = event.getX();
+                    float y = event.getY();
+                    if (!Float.isNaN(lastTouchpadX) && !Float.isNaN(lastTouchpadY)) {
+                        dx = x - lastTouchpadX;
+                        dy = y - lastTouchpadY;
+                    }
+                    lastTouchpadX = x;
+                    lastTouchpadY = y;
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    lastTouchpadX = Float.NaN;
+                    lastTouchpadY = Float.NaN;
+                }
+            }
+            float scrollX = 0.0f;
+            float scrollY = 0.0f;
+            if (action == MotionEvent.ACTION_SCROLL) {
+                scrollX = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                scrollY = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                int history = event.getHistorySize();
+                for (int i = 0; i < history; i++) {
+                    scrollX += event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, i);
+                    scrollY += event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, i);
+                }
+            }
+            int buttonState = event.getButtonState();
+            int actionButton = event.getActionButton();
+            safeNativeMouseCapture(action, dx, dy, buttonState, actionButton, scrollX, scrollY, -1.0f, -1.0f, true);
+            return true;
+        });
+    }
+
+    private void forwardUncapturedMouseEvent(MotionEvent event) {
+        if (event == null) {
+            return;
+        }
+        int action = event.getActionMasked();
+        float absX = event.getX();
+        float absY = event.getY();
+        float dx = 0.0f;
+        float dy = 0.0f;
+        if (action == MotionEvent.ACTION_HOVER_ENTER
+                || action == MotionEvent.ACTION_HOVER_EXIT
+                || action == MotionEvent.ACTION_CANCEL) {
+            lastUncapturedMouseX = Float.NaN;
+            lastUncapturedMouseY = Float.NaN;
+        } else if (action != MotionEvent.ACTION_SCROLL) {
+            dx = Float.isNaN(lastUncapturedMouseX) ? 0.0f : (absX - lastUncapturedMouseX);
+            dy = Float.isNaN(lastUncapturedMouseY) ? 0.0f : (absY - lastUncapturedMouseY);
+            lastUncapturedMouseX = absX;
+            lastUncapturedMouseY = absY;
+        }
+        float scrollX = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+        float scrollY = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+        int buttonState = event.getButtonState();
+        int actionButton = (Build.VERSION.SDK_INT >= 23) ? event.getActionButton() : 0;
+        safeNativeMouseCapture(action, dx, dy, buttonState, actionButton, scrollX, scrollY, absX, absY, false);
+    }
+
+    private boolean hasAnyPhysicalHardwareMouse() {
+        try {
+            int[] ids = InputDevice.getDeviceIds();
+            if (ids == null) {
+                return false;
+            }
+            for (int id : ids) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev == null || dev.isVirtual()) {
+                    continue;
+                }
+                int src = dev.getSources();
+                if ((src & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+                        || (Build.VERSION.SDK_INT >= 26
+                                && (src & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private void registerInputDeviceListener() {
+        if (inputDeviceListener != null) {
+            return;
+        }
+        try {
+            InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+            if (inputManager == null) {
+                return;
+            }
+            inputDeviceListener = new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                    if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
+                        releaseHardwareMouseCapture(true);
+                    }
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {
+                    if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
+                        releaseHardwareMouseCapture(true);
+                    }
+                }
+            };
+            inputManager.registerInputDeviceListener(inputDeviceListener, new Handler(Looper.getMainLooper()));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void activateHardwareMouseCapture() {
+        if (!hardwareMouseActive) {
+            hardwareMouseActive = true;
+            safeNativeHardwareMouseDetected(true);
+        }
+        if (Build.VERSION.SDK_INT < 26 || captureView == null || imeDesired) {
+            return;
+        }
+        installCapturedPointerListenerIfNeeded(captureView);
+        registerInputDeviceListener();
+        if (hasWindowFocus() && !captureView.hasPointerCapture()) {
+            try {
+                if (!captureView.hasFocus()) {
+                    captureView.requestFocus();
+                }
+                captureView.requestPointerCapture();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private void releaseHardwareMouseCapture(boolean deactivateMouse) {
+        lastUncapturedMouseX = Float.NaN;
+        lastUncapturedMouseY = Float.NaN;
+        lastTouchpadX = Float.NaN;
+        lastTouchpadY = Float.NaN;
+        if (Build.VERSION.SDK_INT >= 26 && captureView != null && captureView.hasPointerCapture()) {
+            try {
+                captureView.releasePointerCapture();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (deactivateMouse && hardwareMouseActive) {
+            hardwareMouseActive = false;
+            safeNativeHardwareMouseDetected(false);
+        }
+    }
+
+    /** Called from Rust JNI (`android_ffi::set_pointer_capture`) to request or release capture. */
+    public void setPointerCapture(final boolean capture) {
+        if (Build.VERSION.SDK_INT < 26) {
+            return;
+        }
+        runOnUiThread(() -> {
+            if (capture) {
+                activateHardwareMouseCapture();
+            } else if (!hardwareMouseActive) {
+                releaseHardwareMouseCapture(false);
+            }
+        });
+    }
+
+    @Override
+    public void onPointerCaptureChanged(boolean hasCapture) {
+        super.onPointerCaptureChanged(hasCapture);
+        pointerCaptured = hasCapture;
+        lastUncapturedMouseX = Float.NaN;
+        lastUncapturedMouseY = Float.NaN;
+        lastTouchpadX = Float.NaN;
+        lastTouchpadY = Float.NaN;
+        safeNativePointerCaptureChanged(hasCapture);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (isHardwareMouseEvent(ev)) {
+            activateHardwareMouseCapture();
+            boolean captured = Build.VERSION.SDK_INT >= 26
+                    && captureView != null
+                    && captureView.hasPointerCapture();
+            if (!captured) {
+                forwardUncapturedMouseEvent(ev);
+            }
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (isHardwareMouseEvent(ev)) {
+            activateHardwareMouseCapture();
+            boolean captured = Build.VERSION.SDK_INT >= 26
+                    && captureView != null
+                    && captureView.hasPointerCapture();
+            if (!captured) {
+                forwardUncapturedMouseEvent(ev);
+            }
+            return true;
+        } else if ((hardwareMouseActive || pointerCaptured) && isRealFingerTouchEvent(ev)) {
+            releaseHardwareMouseCapture(true);
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     private void installImeBridgeView() {
@@ -180,10 +556,23 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        releaseHardwareMouseCapture(false);
+        super.onPause();
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && !imeDesired && lastImeHeightDp <= 10.0f) {
-            applyImmersiveMode();
+        if (hasFocus) {
+            if (!imeDesired && lastImeHeightDp <= 10.0f) {
+                applyImmersiveMode();
+            }
+            if (!imeDesired && hardwareMouseActive) {
+                activateHardwareMouseCapture();
+            }
+        } else {
+            releaseHardwareMouseCapture(false);
         }
     }
 
@@ -497,6 +886,11 @@ public class RustudioActivity extends NativeActivity {
             if (imm == null) {
                 return;
             }
+            releaseHardwareMouseCapture(false);
+            if (captureView != null) {
+                captureView.setFocusable(false);
+                captureView.setFocusableInTouchMode(false);
+            }
             if (imeView == null) {
                 View decor = getWindow() != null ? getWindow().getDecorView() : null;
                 if (decor != null) {
@@ -530,6 +924,19 @@ public class RustudioActivity extends NativeActivity {
         });
     }
 
+    public void resetImeComposition() {
+        runOnUiThread(() -> {
+            if (!imeDesired || imeView == null) {
+                return;
+            }
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            imeView.resetComposition();
+            if (imm != null && imeView.hasFocus()) {
+                imm.restartInput(imeView);
+            }
+        });
+    }
+
     public void hideKeyboard() {
         imeDesired = false;
         imeDropSinceUptimeMs = 0L;
@@ -545,6 +952,13 @@ public class RustudioActivity extends NativeActivity {
             }
             if (imeView != null) {
                 imeView.setImeActive(false);
+            }
+            if (captureView != null) {
+                captureView.setFocusable(true);
+                captureView.setFocusableInTouchMode(true);
+            }
+            if (hardwareMouseActive) {
+                activateHardwareMouseCapture();
             }
             if (target != null) {
                 target.postDelayed(() -> {
@@ -562,6 +976,8 @@ public class RustudioActivity extends NativeActivity {
             android.text.Editable.Factory.getInstance().newEditable("");
         private String lastSynced = "";
         private int batchDepth = 0;
+        private int pendingExtraBefore = 0;
+        private int pendingExtraAfter = 0;
 
         ImeBridgeView(Context context, ConcurrentLinkedQueue<String> queue) {
             super(context);
@@ -592,6 +1008,8 @@ public class RustudioActivity extends NativeActivity {
             android.text.Selection.setSelection(editable, 0);
             lastSynced = "";
             batchDepth = 0;
+            pendingExtraBefore = 0;
+            pendingExtraAfter = 0;
         }
 
         private void emitText(CharSequence text) {
@@ -623,6 +1041,18 @@ public class RustudioActivity extends NativeActivity {
         private void syncIfNotBatch() {
             if (batchDepth <= 0) {
                 syncEditableDiff();
+                flushPendingExtraDeletes();
+            }
+        }
+
+        private void flushPendingExtraDeletes() {
+            if (pendingExtraBefore > 0) {
+                queue.add("B:" + Math.min(pendingExtraBefore, 64));
+                pendingExtraBefore = 0;
+            }
+            if (pendingExtraAfter > 0) {
+                emitForwardDeletes(pendingExtraAfter);
+                pendingExtraAfter = 0;
             }
         }
 
@@ -702,11 +1132,19 @@ public class RustudioActivity extends NativeActivity {
             if (!isFocusable()) {
                 return null;
             }
-            outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            // TYPE_TEXT_VARIATION_VISIBLE_PASSWORD is required alongside
+            // TYPE_TEXT_FLAG_NO_SUGGESTIONS to stop Samsung Keyboard / Gboard
+            // from auto-correcting or auto-spacing after `.` + uppercase (e.g.
+            // `game.R` -> `game R`, `Replicated.` -> `Replica `).
+            outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+                | EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD;
             outAttrs.imeOptions = EditorInfo.IME_ACTION_DONE
                 | EditorInfo.IME_FLAG_NO_EXTRACT_UI
                 | EditorInfo.IME_FLAG_NO_FULLSCREEN;
             resetComposition();
+            outAttrs.initialSelStart = 0;
+            outAttrs.initialSelEnd = 0;
             // Full-editor BaseInputConnection backed by a real Editable so Gboard /
             // OEM keyboards can query getTextBeforeCursor() and call
             // setComposingRegion() / finishComposingText() without losing the active
@@ -731,6 +1169,7 @@ public class RustudioActivity extends NativeActivity {
                     }
                     if (batchDepth == 0) {
                         syncEditableDiff();
+                        flushPendingExtraDeletes();
                     }
                     return r;
                 }
@@ -783,13 +1222,13 @@ public class RustudioActivity extends NativeActivity {
                     int extraBefore = Math.max(0, beforeLength - lo);
                     int extraAfter = Math.max(0, afterLength - (editable.length() - hi));
                     boolean ok = super.deleteSurroundingText(beforeLength, afterLength);
-                    syncEditableDiff();
                     if (extraBefore > 0) {
-                        queue.add("B:" + Math.min(extraBefore, 64));
+                        pendingExtraBefore = Math.min(pendingExtraBefore + extraBefore, 64);
                     }
                     if (extraAfter > 0) {
-                        emitForwardDeletes(extraAfter);
+                        pendingExtraAfter = Math.min(pendingExtraAfter + extraAfter, 64);
                     }
+                    syncIfNotBatch();
                     return ok;
                 }
 
@@ -811,13 +1250,13 @@ public class RustudioActivity extends NativeActivity {
                     int extraBefore = Math.max(0, beforeLength - beforeCpAvail);
                     int extraAfter = Math.max(0, afterLength - afterCpAvail);
                     boolean ok = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength);
-                    syncEditableDiff();
                     if (extraBefore > 0) {
-                        queue.add("B:" + Math.min(extraBefore, 64));
+                        pendingExtraBefore = Math.min(pendingExtraBefore + extraBefore, 64);
                     }
                     if (extraAfter > 0) {
-                        emitForwardDeletes(extraAfter);
+                        pendingExtraAfter = Math.min(pendingExtraAfter + extraAfter, 64);
                     }
+                    syncIfNotBatch();
                     return ok;
                 }
 

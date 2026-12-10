@@ -1971,8 +1971,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, args: MultiValue| {
             let mut it = args.into_iter();
             let r = it.next().as_ref().and_then(opt_inst).ok_or_else(|| rt_err("send: Instance expected"))?;
-            let mut xs = vec![Xfer::Str(ENGINE_MSG.to_vec())];
-            xs.extend(it.map(|v| export(&v, 0)));
+            let mut xs = vec![Xfer::Str(ENGINE_MSG.into())];
+            for v in it {
+                xs.push(export(&v)?);
+            }
             let mut w = world(lua)?;
             if w.side == Side::Client {
                 w.outbox.push(RemoteMsg { inst: r, target: None, kind: RemoteKind::Event, args: xs });
@@ -1996,7 +1998,7 @@ const ENGINE_MSG: &[u8] = b"\x01rustudio.gui_input";
 /// Whether a client → server message is one of this domain's (play.rs
 /// hands those to `engine_message` instead of OnServerEvent).
 pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(), Some(Xfer::Str(s)) if s.as_slice() == ENGINE_MSG)
+    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == ENGINE_MSG)
 }
 
 /// The server's side of an engine message: the prompt events the client's

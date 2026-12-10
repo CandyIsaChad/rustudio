@@ -24,6 +24,10 @@ use crate::studio_ui::{RibbonTab, RunType};
 
 const VERSION: u32 = 1;
 /// How often a changed layout is written while running (and on exit).
+/// Web / mobile browsers rarely deliver exit hooks before reload, so flush fast.
+#[cfg(target_arch = "wasm32")]
+const SAVE_EVERY: Duration = Duration::from_millis(350);
+#[cfg(not(target_arch = "wasm32"))]
 const SAVE_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +132,8 @@ pub struct Layout {
     /// Where each panel sat last in the main window.
     pub homes: HashMap<String, Home>,
     pub zoom: Option<f32>,
+    #[serde(default)]
+    pub mobile_zoom: Option<f32>,
     pub ribbon_tab: Option<String>,
     pub run_type: Option<String>,
     #[serde(default)]
@@ -280,8 +286,21 @@ impl Layout {
     /// Puts the saved settings on the editor.
     pub fn apply(&self, ed: &mut Editor) {
         if let Some(z) = self.zoom.and_then(finite) {
-            ed.ui.zoom = z.clamp(0.5, 3.0);
+            ed.ui.desktop_zoom = z.clamp(0.5, 3.0);
         }
+        if let Some(z) = self.mobile_zoom.and_then(finite) {
+            ed.ui.mobile_zoom = z.clamp(0.5, 3.0);
+        } else if let Some(z) = self.zoom.and_then(finite) {
+            // Migrate legacy single-zoom save into mobile_zoom once.
+            ed.ui.mobile_zoom = z.clamp(0.5, 3.0);
+        }
+        let mobile_now = rustudio_core::rustudio_settings::mobile_ui();
+        ed.ui.last_mobile_ui_mode = mobile_now;
+        ed.ui.zoom = if mobile_now {
+            ed.ui.mobile_zoom
+        } else {
+            ed.ui.desktop_zoom
+        };
         if let Some(t) = &self.ribbon_tab {
             if let Some(t) = RibbonTab::ALL.into_iter().find(|r| format!("{r:?}") == *t) {
                 ed.ui.tab = t;
@@ -472,7 +491,8 @@ impl Saver {
             dock: Some(saved_dock(dock)),
             popped: saved_popped(panels),
             homes: panels.homes.clone(),
-            zoom: Some(ed.ui.zoom),
+            zoom: Some(ed.ui.desktop_zoom),
+            mobile_zoom: Some(ed.ui.mobile_zoom),
             ribbon_tab: Some(format!("{:?}", ed.ui.tab)),
             run_type: Some(format!("{:?}", ed.ui.run_type)),
             server_client_count: Some(ed.ui.server_client_count),

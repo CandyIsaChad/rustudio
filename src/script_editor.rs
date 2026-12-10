@@ -20,6 +20,7 @@ pub mod edit_ops;
 mod indent;
 mod pairs;
 pub mod snippets;
+pub mod web_dom;
 use rustudio_engine::runtime;
 use rustudio_engine::theme;
 
@@ -1709,6 +1710,12 @@ pub(crate) fn read_text_clipboard() -> Option<String> {
     crate::wayland_dnd::read_selection_text().or_else(crate::android_bridge::clipboard_get)
 }
 
+/// Non-prompting check used to enable/disable Paste UI items without triggering
+/// `window.prompt` on `wasm32` during passive menu/HUD rendering.
+pub(crate) fn can_paste_text_clipboard() -> bool {
+    crate::wayland_dnd::read_selection_text().is_some() || crate::android_bridge::has_clipboard_text()
+}
+
 /// Returns the character-index `CCursorRange` covering the word/token at `char_idx`,
 /// matching `egui`'s word selection rules (`alphanumeric | '_'`).
 pub(crate) fn word_char_range_at(text: &str, char_idx: usize) -> egui::text::CCursorRange {
@@ -1784,6 +1791,9 @@ impl Editor {
             return None;
         }
         self.game.doc.dom.get_by_ref(drawn_r)?;
+        if web_dom::is_enabled() && web_dom::active_script() == Some(drawn_r) {
+            return Some(drawn_r);
+        }
         if let Some(focused_id) = ctx.memory(|m| m.focused()) {
             return (focused_id == egui::Id::new(("script_text", drawn_r))).then_some(drawn_r);
         }
@@ -1792,6 +1802,15 @@ impl Editor {
 
     /// Lightweight check for `action_state` (no `egui::Context` needed).
     pub fn has_active_edit_script(&self) -> bool {
+        if web_dom::is_enabled() {
+            if let Some(r) = web_dom::active_script() {
+                if self.scripts.last_drawn.is_some_and(|(dr, _)| dr == r)
+                    && self.game.doc.dom.get_by_ref(r).is_some()
+                {
+                    return true;
+                }
+            }
+        }
         let Some(r) = self.scripts.last_focused else {
             return false;
         };
@@ -1866,6 +1885,9 @@ impl Editor {
     /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
     /// (completely isolated from the global scene/document undo stack).
     pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
+        if web_dom::is_enabled() && web_dom::active_script() == Some(r) {
+            return (true, true);
+        }
         let Some(buf) = self.scripts.bufs.get(&r) else {
             return (false, false);
         };
@@ -1948,6 +1970,30 @@ impl Editor {
             let b = cur_range.secondary.index.0.min(len);
             (a.min(b), a.max(b))
         };
+
+        let web_dom_active = web_dom::is_enabled() && web_dom::active_script() == Some(r);
+        let dom_script_id = format!("{r:?}");
+        if web_dom_active {
+            match action {
+                ScriptMobileAction::Undo => {
+                    web_dom::exec_command("undo", None);
+                    return None;
+                }
+                ScriptMobileAction::Redo => {
+                    web_dom::exec_command("redo", None);
+                    return None;
+                }
+                ScriptMobileAction::SelectAll => {
+                    web_dom::exec_command("select_all", None);
+                    return None;
+                }
+                ScriptMobileAction::Insert(ins) if !ins.is_empty() => {
+                    web_dom::exec_command("insert", Some(ins));
+                    return None;
+                }
+                _ => {}
+            }
+        }
 
         match action {
             ScriptMobileAction::Undo | ScriptMobileAction::Redo => {
@@ -2033,6 +2079,9 @@ impl Editor {
                     vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next))],
                     Some(format!("source:{r:?}")),
                 );
+                if web_dom_active {
+                    web_dom::mark_external_edit(&dom_script_id, Some((cut_lo, cut_lo)), true);
+                }
                 Some(copied)
             }
             ScriptMobileAction::Insert(ins) | ScriptMobileAction::InsertWithOffset(ins, _) => {
@@ -2069,6 +2118,9 @@ impl Editor {
                     vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(next))],
                     Some(format!("source:{r:?}")),
                 );
+                if web_dom_active {
+                    web_dom::mark_external_edit(&dom_script_id, Some((new_pos, new_pos)), true);
+                }
                 None
             }
         }
@@ -2079,6 +2131,231 @@ impl Editor {
             Some(i) => i.name.clone(),
             None => "Script".to_string(),
         }
+    }
+
+    fn dom_ac_kind_badge(kind: autocomplete::ItemKind) -> &'static str {
+        match kind {
+            autocomplete::ItemKind::Keyword => "K",
+            autocomplete::ItemKind::Local => "L",
+            autocomplete::ItemKind::Function => "f",
+            autocomplete::ItemKind::Method => "M",
+            autocomplete::ItemKind::Property => "P",
+            autocomplete::ItemKind::Event => "E",
+            autocomplete::ItemKind::Service => "S",
+            autocomplete::ItemKind::Class => "C",
+            autocomplete::ItemKind::Enum | autocomplete::ItemKind::EnumItem => "e",
+            autocomplete::ItemKind::Instance => "I",
+            autocomplete::ItemKind::Global => "G",
+            autocomplete::ItemKind::Field => "F",
+            autocomplete::ItemKind::Type => "T",
+            autocomplete::ItemKind::Plugin => "P",
+            autocomplete::ItemKind::Snippet => "s",
+        }
+    }
+
+    fn apply_web_dom_events(&mut self, ctx: &egui::Context, r: Ref, editor_id: egui::Id) -> bool {
+        let events = web_dom::take_events();
+        if events.is_empty() {
+            return false;
+        }
+        let target_id = format!("{r:?}");
+        let ac_cfg = autocomplete::Cfg::from_settings();
+        let indent_cfg = indent::Cfg::from_settings();
+        let mut any_edit = false;
+        let mut pending_shortcuts: Vec<String> = Vec::new();
+
+        for ev in events {
+            match ev {
+                web_dom::DomEvent::Edit {
+                    script_id,
+                    text,
+                    sel_start,
+                    sel_end,
+                } if script_id == target_id => {
+                    let Some(before) = self.scripts.bufs.get(&r).map(|b| b.text.clone()) else {
+                        continue;
+                    };
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        buf.text = text.clone();
+                        buf.edited = Instant::now();
+                        buf.checked = None;
+                        buf.code_assist.clear_all();
+                        let (ln, col) = crate::plugin_host::script_docs::pos_of(&buf.text, sel_start);
+                        buf.last_cursor = (ln.max(1) as usize, col.max(1) as usize);
+                        let mut st = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(sel_start),
+                            egui::text::CCursor::new(sel_end),
+                        )));
+                        st.store(ctx, editor_id);
+                        if ac_cfg.enabled && (ac_cfg.on_type || buf.autocomplete.open) && sel_start == sel_end {
+                            let byte_at = byte_of_char(&buf.text, sel_start);
+                            buf.autocomplete.refresh(
+                                &buf.text,
+                                byte_at,
+                                Some(&self.game.doc.dom),
+                                Some(r),
+                                &buf.completions,
+                                &ac_cfg,
+                                false,
+                            );
+                        } else {
+                            buf.autocomplete.dismiss();
+                        }
+                    }
+                    if let Some(c) = crate::plugin_host::script_docs::diff(&before, &text) {
+                        crate::plugin_host::script_docs::changed(r, vec![c]);
+                    }
+                    self.game.doc.set_props(
+                        "Edit script",
+                        vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(text))],
+                        Some(format!("source:{r:?}")),
+                    );
+                    self.scripts.last_focused = Some(r);
+                    any_edit = true;
+                }
+                web_dom::DomEvent::Cursor {
+                    script_id,
+                    sel_start,
+                    sel_end,
+                } if script_id == target_id => {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        let (ln, col) = crate::plugin_host::script_docs::pos_of(&buf.text, sel_start);
+                        buf.last_cursor = (ln.max(1) as usize, col.max(1) as usize);
+                        let mut st = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(sel_start),
+                            egui::text::CCursor::new(sel_end),
+                        )));
+                        st.store(ctx, editor_id);
+                        let byte_at = byte_of_char(&buf.text, sel_start);
+                        if buf.autocomplete.open && Some(byte_at) != buf.autocomplete.last_cursor {
+                            buf.autocomplete.dismiss();
+                        }
+                    }
+                }
+                web_dom::DomEvent::Scroll {
+                    script_id,
+                    top_line,
+                } if script_id == target_id => {
+                    let font = FontId::monospace(crate::studio_settings::font_px("Studio", "Font"));
+                    let row_h = ctx.fonts_mut(|f| f.row_height(&font)).max(1.0);
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        buf.last_scroll_y = (top_line * row_h).max(0.0);
+                    }
+                }
+                web_dom::DomEvent::TriggerAutocomplete {
+                    script_id,
+                    cursor_char,
+                } if script_id == target_id => {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        let byte_at = byte_of_char(&buf.text, cursor_char);
+                        buf.autocomplete.refresh(
+                            &buf.text,
+                            byte_at,
+                            Some(&self.game.doc.dom),
+                            Some(r),
+                            &buf.completions,
+                            &ac_cfg,
+                            true,
+                        );
+                    }
+                }
+                web_dom::DomEvent::SelectAutocomplete { script_id, index }
+                    if script_id == target_id =>
+                {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        if !buf.autocomplete.items.is_empty() {
+                            buf.autocomplete.selected = index.min(buf.autocomplete.items.len() - 1);
+                        }
+                    }
+                }
+                web_dom::DomEvent::DismissAutocomplete { script_id } if script_id == target_id => {
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        buf.autocomplete.dismiss();
+                    }
+                }
+                web_dom::DomEvent::AcceptAutocomplete { script_id, index }
+                    if script_id == target_id =>
+                {
+                    let mut accepted_after: Option<(String, String, (usize, usize))> = None;
+                    if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                        let file_indent = edit_ops::detect_file_indent(&buf.text, &indent_cfg);
+                        let indent_unit = file_indent.unit();
+                        let before = buf.text.clone();
+                        if autocomplete::accept_index(
+                            ctx,
+                            editor_id,
+                            &mut buf.text,
+                            &mut buf.autocomplete,
+                            index,
+                            autocomplete::AcceptKey::Click,
+                            &ac_cfg,
+                            &indent_unit,
+                            &mut buf.active_snippet,
+                        ) {
+                            buf.completions.clear();
+                            buf.edited = Instant::now();
+                            buf.checked = None;
+                            let new_range = egui::TextEdit::load_state(ctx, editor_id)
+                                .and_then(|st| st.cursor.char_range())
+                                .map(|cr| (cr.primary.index.0, cr.secondary.index.0))
+                                .unwrap_or_else(|| {
+                                    let len = buf.text.chars().count();
+                                    (len, len)
+                                });
+                            let (ln, col) =
+                                crate::plugin_host::script_docs::pos_of(&buf.text, new_range.0);
+                            buf.last_cursor = (ln.max(1) as usize, col.max(1) as usize);
+                            accepted_after = Some((before, buf.text.clone(), new_range));
+                        }
+                    }
+                    if let Some((before, after, (cs, ce))) = accepted_after {
+                        if let Some(c) = crate::plugin_host::script_docs::diff(&before, &after) {
+                            crate::plugin_host::script_docs::changed(r, vec![c]);
+                        }
+                        self.game.doc.set_props(
+                            "Edit script",
+                            vec![(r, rbx_dom_weak::ustr("Source"), Variant::String(after))],
+                            Some(format!("source:{r:?}")),
+                        );
+                        web_dom::mark_external_edit(&target_id, Some((cs, ce)), true);
+                        any_edit = true;
+                    }
+                }
+                web_dom::DomEvent::ZoomDelta { delta } => {
+                    crate::studio_settings::adjust_script_font_pt(delta);
+                }
+                web_dom::DomEvent::ZoomReset => {
+                    crate::studio_settings::reset_script_font_pt();
+                }
+                web_dom::DomEvent::Shortcut { action } => {
+                    pending_shortcuts.push(action);
+                }
+                web_dom::DomEvent::Focus { focused } => {
+                    if focused {
+                        self.scripts.last_focused = Some(r);
+                        ctx.memory_mut(|m| m.surrender_focus(editor_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for act in pending_shortcuts {
+            match act.as_str() {
+                "save" => self.run_action("save"),
+                "play" => self.run_action("play"),
+                "global_find" => {
+                    self.scripts.global_find.open = true;
+                    self.scripts.global_find.focus = true;
+                    self.scripts.global_find.last_query_key.clear();
+                }
+                _ => {}
+            }
+        }
+
+        any_edit
     }
 
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
@@ -2114,7 +2391,7 @@ impl Editor {
         if !crate::plugin_host::script_docs::is_open(r) {
             crate::plugin_host::script_docs::open(r, None, true);
         }
-        let buf = self.scripts.bufs.entry(r).or_insert_with(|| ScriptBuf {
+        self.scripts.bufs.entry(r).or_insert_with(|| ScriptBuf {
             text: source.clone(),
             analysis: analysis::AnalysisResult::default(),
             show_diags: false,
@@ -2156,12 +2433,30 @@ impl Editor {
             top_right_pill_rect: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
+        let web_dom_mode = web_dom::is_enabled();
+        let web_dom_active = web_dom_mode && !web_dom::is_occluded();
+        let web_dom_edited = if web_dom_mode {
+            web_dom::ensure_wakeup(ui.ctx());
+            self.apply_web_dom_events(ui.ctx(), r, editor_id)
+        } else {
+            false
+        };
+        let source = if web_dom_edited {
+            match self.game.doc.prop(r, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => source,
+            }
+        } else {
+            source
+        };
+        let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
         let mut goto = self.scripts.goto.get(&r).copied();
         let mut jump_range: Option<std::ops::Range<usize>> = None;
         let mut jump_target: Option<analysis::GotoTarget> = None;
         let focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+        let dom_focused = web_dom_mode && web_dom::is_focused();
         // Undo/redo or a script change elsewhere: follow the document.
-        if (!focused || follow_live_source) && buf.text != source {
+        if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
@@ -2876,6 +3171,56 @@ impl Editor {
             })
             .unwrap_or((false, false));
 
+        // Ctrl+Scroll (over the script editor) and Ctrl+= / Ctrl+- / Ctrl+0 (when focused)
+        // adjust the Script Editor font size instead of zooming the entire Studio window.
+        let pointer_in_code = ui.input(|i| {
+            i.pointer
+                .hover_pos()
+                .or_else(|| i.pointer.latest_pos())
+                .is_some_and(|p| code_rect.contains(p))
+        });
+        if pointer_in_code {
+            let z = ui.input(|i| i.zoom_delta());
+            if (z - 1.0).abs() > 1e-3 {
+                let steps = if z > 1.0 { 1.0 } else { -1.0 };
+                crate::studio_settings::adjust_script_font_pt(steps);
+            }
+        }
+        if focused {
+            let mut font_zoom_delta = 0.0f64;
+            let mut font_zoom_reset = false;
+            ui.input_mut(|i| {
+                let cmd = egui::Modifiers::COMMAND;
+                if i.consume_key(cmd, egui::Key::Plus) || i.consume_key(cmd, egui::Key::Equals) {
+                    font_zoom_delta += 1.0;
+                }
+                if i.consume_key(cmd, egui::Key::Minus) {
+                    font_zoom_delta -= 1.0;
+                }
+                if i.consume_key(cmd, egui::Key::Num0) {
+                    font_zoom_reset = true;
+                }
+            });
+            if font_zoom_reset {
+                crate::studio_settings::reset_script_font_pt();
+            } else if font_zoom_delta != 0.0 {
+                crate::studio_settings::adjust_script_font_pt(font_zoom_delta);
+            }
+        }
+
+        if web_dom_mode && buf.find.open {
+            web_dom::request_open_find();
+            buf.find.open = false;
+        }
+
+        let (content_h, viewport_h) = if web_dom_active {
+            let _ = ui.allocate_rect(code_rect, egui::Sense::hover());
+            buf.last_code_height = code_rect.height();
+            (
+                (total_lines as f32 * row_h).max(code_rect.height()),
+                code_rect.height().max(1.0),
+            )
+        } else {
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
         // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
         // overview scrollbar (`paint_overview_ruler`) handles thumb dragging + ticks.
@@ -3256,41 +3601,45 @@ impl Editor {
                     }
 
                     // Desktop / mouse right-click context menu for Cut / Copy / Paste / Select All.
-                    resp.context_menu(|ui| {
-                        ui.set_min_width(150.0);
-                        let can_paste = read_text_clipboard().is_some();
-                        if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::Cut);
-                            ui.close();
-                        }
-                        if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::Copy);
-                            ui.close();
-                        }
-                        if ui.add_enabled(can_paste, egui::Button::new("Paste")).clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::Paste);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Select All").clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.add_enabled(local_can_undo, egui::Button::new("Undo")).clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::Undo);
-                            ui.close();
-                        }
-                        if ui.add_enabled(local_can_redo, egui::Button::new("Redo")).clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::Redo);
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Format Document").clicked() {
-                            pending_toolbar_action = Some(ScriptToolbarAction::FormatDocument);
-                            ui.close();
-                        }
-                    });
+                    // On touch devices, suppress long-press context menus here because the script
+                    // editor already handles touch long-press selection with its floating Copy/Cut/Paste bar.
+                    if !touch_scroll_mode || !resp.flags.contains(egui::response::Flags::LONG_TOUCHED) {
+                        resp.context_menu(|ui| {
+                            ui.set_min_width(150.0);
+                            let can_paste = can_paste_text_clipboard();
+                            if ui.add_enabled(has_selection, egui::Button::new("Cut")).clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::Cut);
+                                ui.close();
+                            }
+                            if ui.add_enabled(has_selection, egui::Button::new("Copy")).clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::Copy);
+                                ui.close();
+                            }
+                            if ui.add_enabled(can_paste, egui::Button::new("Paste")).clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::Paste);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Select All").clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::SelectAll);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.add_enabled(local_can_undo, egui::Button::new("Undo")).clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::Undo);
+                                ui.close();
+                            }
+                            if ui.add_enabled(local_can_redo, egui::Button::new("Redo")).clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::Redo);
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button("Format Document").clicked() {
+                                pending_toolbar_action = Some(ScriptToolbarAction::FormatDocument);
+                                ui.close();
+                            }
+                        });
+                    }
 
                     // Paint subtle active-line tint + vertical indent guides aligned to exact galley metrics.
                     let guide_rect = egui::Rect::from_min_max(
@@ -3594,6 +3943,11 @@ impl Editor {
                 });
             });
         buf.last_scroll_y = scroll_out.state.offset.y;
+        (
+            scroll_out.content_size.y.max(total_lines as f32 * row_h),
+            scroll_out.inner_rect.height().max(code_rect.height()).max(1.0),
+        )
+        };
 
         // Overview minimap / diagnostic scrollbar strip on right edge
         let search_lines: Vec<usize> = if search_matches.is_empty() {
@@ -3608,8 +3962,7 @@ impl Editor {
                 })
                 .collect()
         };
-        let content_h = scroll_out.content_size.y.max(total_lines as f32 * row_h);
-        let viewport_h = scroll_out.inner_rect.height().max(code_rect.height()).max(1.0);
+        let mut dom_scroll_top_line: Option<f32> = None;
         if let Some(target_y) = decor::paint_overview_ruler(
             ui,
             ruler_rect,
@@ -3623,15 +3976,25 @@ impl Editor {
             viewport_h,
             &script_theme.decor,
         ) {
-            buf.pending_scroll_y = Some(target_y);
+            if web_dom_mode {
+                dom_scroll_top_line = Some(target_y / row_h.max(1.0));
+                buf.pending_scroll_y = None;
+            } else {
+                buf.pending_scroll_y = Some(target_y);
+            }
             buf.last_scroll_y = target_y;
             ui.ctx().request_repaint();
+        } else if web_dom_active {
+            if let Some(target_y) = buf.pending_scroll_y.take() {
+                dom_scroll_top_line = Some(target_y / row_h.max(1.0));
+                buf.last_scroll_y = target_y;
+            }
         }
 
         // Floating Sticky Scroll overlay pinned to the top edge of code_rect (ZERO layout shift!).
         // Hide on compact mobile typing viewports so it never covers the few visible code lines.
         let top_vis_line = ((buf.last_scroll_y / row_h).floor().max(0.0) as usize) + 1;
-        let sticky_fn = if compact_mobile && code_rect.height() < 120.0 {
+        let sticky_fn = if web_dom_mode || (compact_mobile && code_rect.height() < 120.0) {
             None
         } else {
             buf.fn_spans
@@ -3687,7 +4050,7 @@ impl Editor {
         // Floating Top-Right Overlay Pill (diagnostic counts + search + global find + touch select toggle)
         // Hide while typing in a tiny landscape mobile viewport so code stays completely unobstructed.
         buf.top_right_pill_rect = None;
-        if !(compact_mobile && code_rect.height() < 120.0) {
+        if !web_dom_mode && !(compact_mobile && code_rect.height() < 120.0) {
         let overlay_anchor = egui::pos2((code_rect.max.x - 18.0).max(code_rect.min.x + 80.0), code_rect.min.y + 8.0);
         let pill_out = egui::Area::new(egui::Id::new(("script_top_right_overlay", r)))
             .order(egui::Order::Foreground)
@@ -3798,7 +4161,8 @@ impl Editor {
         // Floating Touch Selection & Clipboard Bar in Desktop UI on touch devices
         // (tablets / desktop-mode phones don't have the Mobile Drawer script toolbar).
         buf.touch_clipboard_rect = None;
-        let show_touch_clipboard = desktop_touch_chrome
+        let show_touch_clipboard = !web_dom_mode
+            && desktop_touch_chrome
             && (has_selection || self.mobile_ui.script_touch_select)
             && buf.color_picker.is_none()
             && !buf.autocomplete.open
@@ -4552,11 +4916,19 @@ impl Editor {
                 }
             }
 
-            // Render floating completion popup anchored at the caret (clamped above mobile IME).
+            // Render floating completion popup anchored at the caret (clamped above mobile IME
+            // and any bottom-docked script toolbar).
             let popup_caret = caret_rect.map(|cr| {
-                clamp_autocomplete_anchor(cr, screen_rect, ime_h_raw, zoom, b.autocomplete.items.len())
+                clamp_autocomplete_anchor(
+                    cr,
+                    screen_rect,
+                    full_avail.max.y,
+                    ime_h_raw,
+                    zoom,
+                    b.autocomplete.items.len(),
+                )
             });
-            let clicked = if ac_cfg.enabled {
+            let clicked = if !web_dom_mode && ac_cfg.enabled {
                 autocomplete::show_popup(ui.ctx(), editor_id, popup_caret, &mut b.autocomplete, &font, &ac_colors)
             } else {
                 None
@@ -4604,7 +4976,7 @@ impl Editor {
                         Some(format!("source:{r:?}")),
                     );
                 }
-            } else if b.autocomplete.open {
+            } else if !web_dom_mode && b.autocomplete.open {
                 let now_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
                 if !now_focused {
                     let pointer_in_popup = b.autocomplete.popup_rect.is_some_and(|pr| {
@@ -4877,6 +5249,59 @@ impl Editor {
             }
         }
 
+        if web_dom_mode {
+            if let Some(b) = self.scripts.bufs.get(&r) {
+                let dom_script_id = format!("{r:?}");
+                let text_version = web_dom::current_version_for(&dom_script_id, &b.text);
+                let dom_diags: Vec<web_dom::DomDiag> = all_diags
+                    .iter()
+                    .map(|d| web_dom::DomDiag {
+                        line: d.line.max(1),
+                        severity: if d.severity == runtime::DiagSeverity::Error {
+                            "error"
+                        } else {
+                            "warning"
+                        },
+                    })
+                    .collect();
+                let dom_ac_items: Vec<web_dom::DomAutocompleteItem> = if b.autocomplete.open {
+                    b.autocomplete
+                        .items
+                        .iter()
+                        .take(24)
+                        .map(|it| web_dom::DomAutocompleteItem {
+                            label: it.label.clone(),
+                            detail: it.detail.clone(),
+                            kind: Self::dom_ac_kind_badge(it.kind),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                web_dom::queue_frame(web_dom::WebDomFrame {
+                    script_ref: r,
+                    script_id: dom_script_id,
+                    host_layer_id: ui.layer_id(),
+                    code_rect,
+                    text: b.text.clone(),
+                    text_version,
+                    font_pt: font.size,
+                    tab_size: file_indent.width.max(1),
+                    read_only: false,
+                    theme: script_theme,
+                    diags: dom_diags,
+                    ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
+                    ac_selected: b.autocomplete.selected,
+                    ac_items: dom_ac_items,
+                    goto_line: goto,
+                    scroll_top_line: dom_scroll_top_line,
+                    set_cursor: None,
+                    open_find: false,
+                    request_focus: false,
+                });
+            }
+        }
+
         if let Some(b) = self.scripts.bufs.get(&r) {
             if b.code_assist.needs_repaint() {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -5070,6 +5495,10 @@ fn load_cursor_bytes(ctx: &egui::Context, editor_id: egui::Id, text: &str) -> (u
     (char_to_byte(cr.primary.index.0), char_to_byte(cr.secondary.index.0))
 }
 
+fn byte_of_char(text: &str, ch: usize) -> usize {
+    text.char_indices().nth(ch).map_or(text.len(), |(i, _)| i)
+}
+
 fn clamp_char_boundary(text: &str, byte: usize) -> usize {
     let mut b = byte.min(text.len());
     while b > 0 && !text.is_char_boundary(b) {
@@ -5111,6 +5540,7 @@ fn word_at_byte(text: &str, byte: usize) -> String {
 fn clamp_autocomplete_anchor(
     caret: egui::Rect,
     screen: egui::Rect,
+    editor_bottom: f32,
     ime_h_raw: f32,
     zoom: f32,
     item_count: usize,
@@ -5122,7 +5552,9 @@ fn clamp_autocomplete_anchor(
     const MAX_ROWS: usize = 10;
     const POPUP_W: f32 = 340.0;
     let ime_h = ime_h_raw / zoom.max(0.5);
-    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
+    let visible_bottom = (screen.bottom() - ime_h - 4.0)
+        .min(editor_bottom)
+        .max(screen.top() + 56.0);
     let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
     let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(ROW_H + 6.0);
     let raw_max_rows = ((raw_avail_h - 6.0) / ROW_H).floor().max(1.0) as usize;
@@ -5836,5 +6268,22 @@ mod tests {
         let hi2 = eol.primary.index.0.max(eol.secondary.index.0);
         let picked2: String = src.chars().skip(lo2).take(hi2 - lo2).collect();
         assert_eq!(picked2, "baseplate");
+    }
+
+    #[test]
+    fn autocomplete_anchor_clamps_above_portrait_bottom_toolbar() {
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 840.0));
+        let ime_h = 300.0;
+        // Portrait script editor ends 34dp above the IME (at y = 500) to leave room
+        // for the bottom-docked script toolbar.
+        let editor_bottom = 500.0;
+        let caret = egui::Rect::from_min_max(egui::pos2(40.0, 440.0), egui::pos2(42.0, 456.0));
+        // A 3-row popup (~72dp tall) below y=456 would reach 530 > editor_bottom (500),
+        // even though 530 <= screen.bottom() - ime_h - 4 (536). It must flip above the caret.
+        let anchored = clamp_autocomplete_anchor(caret, screen, editor_bottom, ime_h, 1.0, 3);
+        assert!(
+            anchored.bottom() < caret.top(),
+            "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"
+        );
     }
 }

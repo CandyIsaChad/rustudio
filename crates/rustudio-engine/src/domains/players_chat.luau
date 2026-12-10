@@ -144,7 +144,12 @@ local function load_character(self, desc)
 		conn:Disconnect()
 		if desc then
 			local hum = char:FindFirstChildOfClass("Humanoid")
-			if hum then pcall(hum.ApplyDescription, hum, desc) end
+			if hum then
+				pcall(hum.ApplyDescription, hum, desc)
+				if __rs_play_spawn_effect then
+					pcall(__rs_play_spawn_effect, self, char)
+				end
+			end
 		end
 	end)
 	R.load_character(self)
@@ -312,6 +317,48 @@ local function can_chat(self, a) user_id_arg(a); task.wait(); return true end
 local function can_chat2(self, a, b) user_id_arg(a); user_id_arg(b, 2); task.wait(); return true end
 M.CanUserChatAsync = can_chat
 M.CanUsersChatAsync = can_chat2
+
+-- Non-blocking prefetch wrappers for Players avatar/character APIs so
+-- InspectAndBuy and user scripts yield on background I/O instead of blocking
+-- the gameplay worker thread across HTTPS or disk asset fetches.
+local function await_prefetch(job)
+	if job and job ~= 0 and coroutine.isyieldable() then
+		while not R.prefetch_poll(job) do
+			task.wait()
+		end
+	end
+end
+
+M.GetCharacterAppearanceInfoAsync = function(self, uid)
+	await_prefetch(R.prefetch_user(uid, false))
+	return R.call_players(self, "GetCharacterAppearanceInfoAsync", uid)
+end
+M.GetHumanoidDescriptionFromUserId = function(self, uid)
+	await_prefetch(R.prefetch_user(uid, true))
+	return R.call_players(self, "GetHumanoidDescriptionFromUserId", uid)
+end
+M.GetHumanoidDescriptionFromUserIdAsync = M.GetHumanoidDescriptionFromUserId
+M.GetHumanoidDescriptionFromOutfitId = function(self, oid)
+	await_prefetch(R.prefetch_outfit(oid))
+	return R.call_players(self, "GetHumanoidDescriptionFromOutfitId", oid)
+end
+M.GetHumanoidDescriptionFromOutfitIdAsync = M.GetHumanoidDescriptionFromOutfitId
+M.CreateHumanoidModelFromDescription = function(self, desc, rig, ...)
+	await_prefetch(R.prefetch_desc_assets(desc, rig))
+	return R.call_players(self, "CreateHumanoidModelFromDescription", desc, rig, ...)
+end
+M.CreateHumanoidModelFromDescriptionAsync = M.CreateHumanoidModelFromDescription
+M.CreateHumanoidModelFromUserId = function(self, uid)
+	await_prefetch(R.prefetch_user(uid, true))
+	await_prefetch(R.prefetch_user_assets(uid, false))
+	return R.call_players(self, "CreateHumanoidModelFromUserId", uid)
+end
+M.CreateHumanoidModelFromUserIdAsync = M.CreateHumanoidModelFromUserId
+M.GetCharacterAppearanceAsync = function(self, uid)
+	await_prefetch(R.prefetch_user(uid, false))
+	await_prefetch(R.prefetch_user_assets(uid, true))
+	return R.call_players(self, "GetCharacterAppearanceAsync", uid)
+end
 
 local UI = nil
 local bubble_settings = nil
@@ -671,16 +718,31 @@ local function find_player_by_query(query)
 end
 
 local function play_emote(name)
+	if name == "" then return end
 	local lp = svc.Players.LocalPlayer
-	local hum = lp and lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
-	if not hum or name == "" then return end
+	local char = lp and lp.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		if R.emote_notice then R.emote_notice("You can't use Emotes right now.") end
+		return
+	end
 	task.spawn(function()
-		if not pcall(hum.PlayEmote, hum, name) then
-			local animate = lp.Character and lp.Character:FindFirstChild("Animate")
-			local bf = animate and animate:FindFirstChild("PlayEmote")
-			if bf and bf:IsA("BindableFunction") then
-				pcall(bf.Invoke, bf, name:lower())
+		local ok, played = pcall(hum.PlayEmote, hum, name)
+		if ok then
+			if played ~= true and R.emote_notice then
+				R.emote_notice("You can't use Emotes right now.")
 			end
+			return
+		end
+		local animate = char:FindFirstChild("Animate")
+		local bf = animate and animate:FindFirstChild("PlayEmote")
+		if bf and bf:IsA("BindableFunction") then
+			local bok, bplayed = pcall(bf.Invoke, bf, name:lower())
+			if (not bok or bplayed ~= true) and R.emote_notice then
+				R.emote_notice("You can't use Emotes right now.")
+			end
+		elseif R.emote_notice then
+			R.emote_notice("You can't use Emotes right now.")
 		end
 	end)
 end

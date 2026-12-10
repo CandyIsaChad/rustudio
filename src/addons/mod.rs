@@ -11,6 +11,7 @@ pub mod host;
 pub mod palette;
 pub mod permissions;
 pub mod studio_icons;
+pub mod theme_customizer;
 pub mod ui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -731,6 +732,195 @@ pub fn active_ui_theme_id() -> String {
     state().read().unwrap().active_ui_theme_id.clone()
 }
 
+/// Returns a clone of the currently active [`UiTheme`] along with its source
+/// and owning addon ID.
+pub fn active_ui_theme_entry() -> (UiTheme, AddonSource, String) {
+    let s = state().read().unwrap();
+    let entry = s
+        .registry
+        .find_ui_theme(&s.active_ui_theme_id)
+        .filter(|e| is_enabled_in(&s.enabled, &e.addon_id))
+        .unwrap_or_else(|| s.registry.default_ui_theme());
+    (entry.theme.clone(), entry.source.clone(), entry.addon_id.clone())
+}
+
+/// Looks up a registered UI theme by ID, returning `(theme, source, addon_id)`.
+pub fn ui_theme_entry(id: &str) -> Option<(UiTheme, AddonSource, String)> {
+    let s = state().read().unwrap();
+    s.registry
+        .find_ui_theme(id)
+        .filter(|e| is_enabled_in(&s.enabled, &e.addon_id))
+        .map(|e| (e.theme.clone(), e.source.clone(), e.addon_id.clone()))
+}
+
+/// Looks up a registered Script Syntax Theme by ID.
+pub fn script_theme_by_id(id: &str) -> Option<ScriptTheme> {
+    let s = state().read().unwrap();
+    s.registry
+        .find_script_theme(id)
+        .filter(|e| is_enabled_in(&s.enabled, &e.addon_id))
+        .map(|e| e.theme.clone())
+}
+
+/// Returns `(script_theme, base_preset_id)` seeded from the currently active
+/// Script Syntax Theme, or the base dark/light script theme when Studio Settings
+/// is active.
+pub fn active_script_theme_seed(fallback_appearance: Appearance) -> (ScriptTheme, String) {
+    let s = state().read().unwrap();
+    if let Some(st) = &s.active_script_theme {
+        (st.clone(), st.id.clone())
+    } else {
+        let base = match fallback_appearance {
+            Appearance::Dark => ScriptTheme::base_dark(),
+            Appearance::Light => ScriptTheme::base_light(),
+        };
+        (base, STUDIO_SETTINGS_SCRIPT_THEME_ID.to_string())
+    }
+}
+
+/// Applies a draft [`UiTheme`] live to `rustudio_engine::theme` for instant
+/// real-time preview without modifying persisted settings.
+pub fn preview_ui_theme(draft: &UiTheme) {
+    let palette = to_engine_palette(draft);
+    theme::set_palette(&palette);
+}
+
+/// Applies a draft [`ScriptTheme`] live to the Script Editor without modifying
+/// persisted settings.
+pub fn preview_script_theme(draft: &ScriptTheme) {
+    let mut s = state().write().unwrap();
+    s.active_script_theme = Some(draft.clone());
+}
+
+/// Restores `rustudio_engine::theme` and the active Script Editor theme back
+/// to the currently persisted selections (e.g. when discarding unsaved changes
+/// in the Theme Customizer).
+pub fn restore_active_ui_theme() {
+    let mut s = state().write().unwrap();
+    sync_active_state(&mut s, true);
+}
+
+/// Saves a customized [`UiTheme`] (and optional companion [`ScriptTheme`]) as
+/// a real user theme addon (Desktop folder or Web `localStorage` package),
+/// reloads the registry, and activates the saved theme(s).
+///
+/// When `overwrite_addon_id` is `Some(id)` (and not a built-in addon), updates
+/// that existing user addon in place; otherwise allocates a fresh unique
+/// `custom.<slug>` addon ID. Returns `(addon_id, theme_id)` on success.
+pub fn save_custom_ui_theme(
+    draft: &UiTheme,
+    script_draft: Option<&ScriptTheme>,
+    overwrite_addon_id: Option<&str>,
+) -> Result<(String, String), String> {
+    let display_name = draft.name.trim();
+    if display_name.is_empty() {
+        return Err("Theme name cannot be empty.".into());
+    }
+
+    let addon_id = match overwrite_addon_id {
+        Some(existing) if !existing.is_empty() && !is_builtin_addon_id(existing) => {
+            rustudio_addons::validate_addon_id(existing)?;
+            existing.to_string()
+        }
+        _ => {
+            let base = rustudio_addons::slugify_custom_theme_id(display_name);
+            let s = state().read().unwrap();
+            let mut candidate = base.clone();
+            let mut n = 2u32;
+            while is_builtin_addon_id(&candidate) || s.registry.find_addon(&candidate).is_some() {
+                candidate = format!("{base}-{n}");
+                n += 1;
+            }
+            candidate
+        }
+    };
+
+    let mut saved = draft.clone();
+    saved.id = addon_id.clone();
+    saved.name = display_name.to_string();
+
+    let saved_script = script_draft.map(|st| {
+        let mut s = st.clone();
+        s.id = addon_id.clone();
+        s.name = display_name.to_string();
+        s
+    });
+
+    let files = build_custom_theme_addon_files(&addon_id, &saved, saved_script.as_ref());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let addons_dir = state().read().unwrap().registry.addons_dir().to_path_buf();
+        install_files_to_dir(&addons_dir, &addon_id, &files)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut s = state().write().unwrap();
+        s.web_packages.retain(|pkg| {
+            pkg.files
+                .get("addon.toml")
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|src| AddonManifest::parse_toml(src).ok())
+                .is_none_or(|m| m.id != addon_id)
+        });
+        s.web_packages.push(MemoryAddonPackage {
+            label: format!("{addon_id}.rsaddon"),
+            files,
+        });
+        save_web_packages(&s.web_packages);
+    }
+
+    reload();
+    let _ = set_addon_enabled(&addon_id, true);
+    if !select_ui_theme(&saved.id) {
+        return Err(format!(
+            "Saved theme files for {:?}, but could not activate theme (check addons diagnostics).",
+            saved.name
+        ));
+    }
+    if let Some(st) = &saved_script {
+        let _ = select_script_theme(&st.id);
+    }
+    Ok((addon_id, saved.id))
+}
+
+fn build_custom_theme_addon_files(
+    addon_id: &str,
+    theme: &UiTheme,
+    script_theme: Option<&ScriptTheme>,
+) -> BTreeMap<String, Vec<u8>> {
+    let escaped_name = theme
+        .name
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let script_line = if script_theme.is_some() {
+        "script_themes = [\"themes/script.toml\"]\n"
+    } else {
+        ""
+    };
+    let manifest_toml = format!(
+        "schema = 1\n\
+         id = \"{addon_id}\"\n\
+         name = \"{escaped_name}\"\n\
+         version = \"1.0.0\"\n\
+         author = \"Custom\"\n\
+         description = \"Custom theme created with the RusTudio Theme Customizer.\"\n\
+         min_rustudio = \"0.8.0\"\n\
+         platforms = [\"desktop\", \"web\"]\n\
+         \n\
+         [contributes]\n\
+         ui_themes = [\"themes/ui.toml\"]\n\
+         {script_line}"
+    );
+    let mut files = BTreeMap::new();
+    files.insert("addon.toml".into(), manifest_toml.into_bytes());
+    files.insert("themes/ui.toml".into(), theme.to_toml().into_bytes());
+    if let Some(st) = script_theme {
+        files.insert("themes/script.toml".into(), st.to_toml().into_bytes());
+    }
+    files
+}
+
 pub fn active_script_theme_id() -> String {
     state().read().unwrap().active_script_theme_id.clone()
 }
@@ -1426,6 +1616,7 @@ pub fn to_engine_palette(t: &UiTheme) -> UiThemePalette {
         hover_bg: rgba_to_color32(t.hover_bg),
         hover_3d: rgba_to_color32(t.hover_3d),
         faint_bg: rgba_to_color32(t.faint_bg),
+        info: rgba_to_color32(t.info),
         warn: rgba_to_color32(t.warn),
         error: rgba_to_color32(t.error),
         success: rgba_to_color32(t.success),
@@ -1776,5 +1967,64 @@ forcefield_style = "studio"
             false
         ));
         assert!(!modern_color_picker_enabled());
+    }
+
+    #[test]
+    fn preview_and_custom_theme_addon_round_trip() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init(DiscoveryConfig::builtins_only());
+        assert!(select_ui_theme(DEFAULT_UI_THEME_ID));
+        let original_accent = theme::accent();
+
+        let mut custom = UiTheme::base_dark();
+        custom.id = "custom.emerald-night".into();
+        custom.name = "Emerald Night".into();
+        custom.accent = Rgba::rgb(16, 185, 129);
+        custom.corner_radius_widget = 5;
+
+        // Live preview updates engine palette without changing active_ui_theme_id.
+        preview_ui_theme(&custom);
+        assert_eq!(theme::accent(), Color32::from_rgb(16, 185, 129));
+        assert_eq!(active_ui_theme_id(), DEFAULT_UI_THEME_ID);
+
+        // Restoring puts the persisted active theme back.
+        restore_active_ui_theme();
+        assert_eq!(theme::accent(), original_accent);
+
+        // Generated addon files (UI + Script) parse cleanly through AddonRegistry with zero warnings.
+        let mut custom_script = ScriptTheme::base_dark();
+        custom_script.id = "custom.emerald-night".into();
+        custom_script.name = "Emerald Night".into();
+        custom_script.tokens.keyword.color = Rgba::rgb(16, 185, 129);
+        custom_script.tokens.keyword.bold = true;
+
+        preview_script_theme(&custom_script);
+        assert_eq!(active_script_theme().as_ref(), Some(&custom_script));
+        restore_active_ui_theme();
+        assert_ne!(active_script_theme().as_ref(), Some(&custom_script));
+
+        let files = build_custom_theme_addon_files(
+            "custom.emerald-night",
+            &custom,
+            Some(&custom_script),
+        );
+        let mut cfg = DiscoveryConfig::builtins_only();
+        cfg.no_addons = false;
+        cfg.memory_packages.push(rustudio_addons::MemoryAddonPackage {
+            label: "custom.emerald-night.rsaddon".into(),
+            files,
+        });
+        let reg = AddonRegistry::discover(&cfg);
+        assert!(
+            reg.diagnostics().is_empty(),
+            "unexpected diagnostics: {:?}",
+            reg.diagnostics()
+        );
+        let loaded = reg.find_ui_theme("custom.emerald-night").expect("custom theme registered");
+        assert_eq!(loaded.theme, custom);
+        let loaded_script = reg
+            .find_script_theme("custom.emerald-night")
+            .expect("custom script theme registered");
+        assert_eq!(loaded_script.theme, custom_script);
     }
 }

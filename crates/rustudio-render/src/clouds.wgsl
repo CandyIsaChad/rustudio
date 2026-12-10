@@ -65,13 +65,13 @@ fn cl_ray(px: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 }
 
 /// Distances (km) along `dir` from the camera to the spheres of radius² `r2`
-/// about the planet's centre (971 km below y = 0): the far roots.
+/// about the planet's centre (971 km below y = 0, centered horizontally beneath
+/// the camera so clouds never hit the sphere horizon or NaN far from origin).
 fn cl_shell(dir: vec3<f32>, cam: vec3<f32>, r2: vec2<f32>) -> vec2<f32> {
-    var o = cam;
-    o.y = cam.y + 971.0;
+    let o = vec3<f32>(0.0, cam.y + 971.0, 0.0);
     let b = dot(dir, o);
     let b2 = 2.0 * b;
-    return (vec2<f32>(b * -2.0) + sqrt(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0)) * 0.5;
+    return (vec2<f32>(b * -2.0) + sqrt(max(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0, vec2<f32>(0.0)))) * 0.5;
 }
 
 const CL_LAYER: vec2<f32> = vec2<f32>(946729.0, 951600.25); // 973², 975.5²

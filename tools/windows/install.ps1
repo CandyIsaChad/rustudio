@@ -116,6 +116,8 @@ foreach ($file in $files) {
     if ([IO.Path]::GetFullPath($source) -ne [IO.Path]::GetFullPath($destination)) {
         Copy-Item -LiteralPath $source -Destination $destination -Force
     }
+    # Clear Mark of the Web (Zone.Identifier) copied from a downloaded ZIP.
+    Unblock-File -LiteralPath $destination -ErrorAction SilentlyContinue
 }
 $pluginsSrc = Join-Path $PSScriptRoot 'plugins'
 if (Test-Path -LiteralPath $pluginsSrc) {
@@ -137,6 +139,13 @@ if (!$NoShortcut) {
 }
 $message = "rustudio installed to $Prefix."
 if (!$NoShortcut) { $message += ' Launch it from the Start menu.' }
+$system32 = Join-Path $env:SystemRoot 'System32'
+$missingVc = @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') | Where-Object {
+    !(Test-Path -LiteralPath (Join-Path $system32 $_))
+}
+if ($missingVc.Count -gt 0) {
+    $message += "`n`nNote: Missing Microsoft Visual C++ Runtime ($($missingVc -join ', ')). If rustudio fails to start, install the Visual C++ 2015-2022 Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+}
 Write-Host $message
 if ($Interactive) {
     [void][System.Windows.Forms.MessageBox]::Show($message, 'rustudio installed', 'OK', 'Information')

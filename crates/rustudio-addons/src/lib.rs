@@ -42,4 +42,4 @@ pub use script_theme::{
     ScriptAutocompleteColors, ScriptChromeColors, ScriptTheme, ScriptTokenPalette, TokenStyle,
 };
 pub use snippets::{SnippetEntry, SnippetPack};
-pub use ui_theme::{Appearance, Rgba, UiTheme};
+pub use ui_theme::{Appearance, Rgba, UiTheme, contrast_ratio, slugify_custom_theme_id};

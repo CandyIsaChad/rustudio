@@ -283,6 +283,10 @@ pub mod cloud_ui {
         pub last_active: Option<bool>,
         pub last_presence: Option<Instant>,
         pub last_activity: Instant,
+        pub terrain_lods: HashMap<[i32; 3], u8>,
+        pub terrain_shared: Option<std::sync::Arc<rustudio_core::terrain_store::Shared>>,
+        pub terrain_synced: Option<rustudio_core::terrain::Voxels>,
+        pub last_terrain_flush: Option<Instant>,
     }
 
     pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
@@ -786,6 +790,10 @@ impl Editor {
                     last_active: None,
                     last_presence: None,
                     last_activity: now,
+                    terrain_lods: std::collections::HashMap::new(),
+                    terrain_shared: None,
+                    terrain_synced: None,
+                    last_terrain_flush: None,
                 });
             }
             Err(e) => {
@@ -1317,6 +1325,262 @@ impl Editor {
         self.poll_live_web(ctx);
     }
 
+    pub(crate) fn mcp_flush_live_edits(&mut self) {
+        let Some(mut live) = self.cloud.live.take() else { return };
+        if live.document_id == Some(self.game.doc.id) {
+            self.flush_live_marks_web(&mut live);
+        }
+        self.cloud.live = Some(live);
+    }
+
+    fn flush_live_marks_web(&mut self, live: &mut cloud_ui::LiveView) {
+        match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
+            rustudio_core::doc::Marks::All => {
+                live.sync_failed = true;
+                live.unsynced.push("a burst of edits too large for the change journal".into());
+                self.error("Team Create: too many edits at once for the change journal");
+            }
+            rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
+                let collab_editing = self.live_collab_editing_enabled();
+                crate::live_sync::renew_shared_script_guids(
+                    &mut self.game.doc,
+                    &live.model,
+                    &marks,
+                );
+                let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, &marks, &mut || {
+                    live.session.allocate_id().map_err(|e| e.to_string())
+                });
+                for (_, msg) in plan.unsynced {
+                    live.sync_failed = true;
+                    self.error(format!("Team Create: {msg}"));
+                    live.unsynced.push(msg);
+                }
+                for (_, msg) in plan.skipped {
+                    self.warn(format!("Team Create: {msg}"));
+                    live.unsynced.push(msg);
+                }
+                for op in plan.ops {
+                    match op {
+                        crate::live_sync::LiveOp::Create {
+                            reference,
+                            id,
+                            class,
+                            parent,
+                            props,
+                        } => {
+                            if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
+                                let source = props
+                                    .iter()
+                                    .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten())
+                                    .or_else(|| {
+                                        self.game.doc.prop(reference, "Source").and_then(|v| match v {
+                                            Variant::String(s) => Some(s),
+                                            _ => None,
+                                        })
+                                    })
+                                    .unwrap_or_default();
+                                let guid = self.game.doc.prop(reference, "ScriptGuid").and_then(|v| {
+                                    if let Variant::String(g) = v { Some(g) } else { None }
+                                });
+                                if let Err(err) = live.drafts.register(id, guid.as_deref(), source) {
+                                    self.warn(err);
+                                }
+                            }
+                            live.labels
+                                .insert(id, crate::live_sync::path(&self.game.doc, reference));
+                            if let Err(e) = live.session.send_create(id, class, parent, props) {
+                                live.sync_failed = true;
+                                self.error(format!("Team Create: {e}"));
+                            }
+                        }
+                        crate::live_sync::LiveOp::Reparent { reference, id, parent } => {
+                            live.labels
+                                .insert(id, crate::live_sync::path(&self.game.doc, reference));
+                            if let Err(e) = live.session.send_reparent(id, parent) {
+                                live.sync_failed = true;
+                                self.error(format!("Team Create: {e}"));
+                            }
+                        }
+                        crate::live_sync::LiveOp::Property {
+                            reference,
+                            id,
+                            class,
+                            name,
+                            value,
+                        } => {
+                            live.labels
+                                .insert(id, crate::live_sync::path(&self.game.doc, reference));
+                            if let Err(e) = live.session.send_property(id, class, name, value) {
+                                live.sync_failed = true;
+                                self.error(format!("Team Create: {e}"));
+                            }
+                        }
+                        crate::live_sync::LiveOp::Source { id, text } => {
+                            let reference = live.model.reference(id);
+                            if collab_editing {
+                                if let Err(e) = live.drafts.edit(id, text) {
+                                    self.warn(format!("Team Create draft: {e}"));
+                                } else if let Some(guid) = reference
+                                    .and_then(|r| self.game.doc.prop(r, "ScriptGuid"))
+                                    .and_then(|v| match v {
+                                        Variant::String(g) if !g.is_empty() => Some(g),
+                                        _ => None,
+                                    })
+                                {
+                                    if live.vc_editing_scripts.insert(guid.clone()) {
+                                        if let Some(vc) = live.version_control_service {
+                                            let _ = live.session.send_event(
+                                                vc,
+                                                "VersionControlService".into(),
+                                                "ScriptStartEdit".into(),
+                                                rustudio_net::scripts::version_control_start_edit(&guid),
+                                            );
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            // Live Scripting mode (Roblox Studio default): sync edits directly to the server.
+                            let mut synced_via_ot = false;
+                            if let (Some(r), Some(service)) = (reference, live.script_service) {
+                                if let Some(client) = live.live_ot_sessions.get_mut(&r) {
+                                    if client.opened {
+                                        if let Some(jupiter_op) = client.local_edit(&text) {
+                                            let args = rustudio_net::scripts::send_operation(
+                                                i64::from(client.session_id),
+                                                jupiter_op.to_json(),
+                                            );
+                                            if let Err(error) = live.session.send_event(
+                                                service,
+                                                "LiveScriptingService".into(),
+                                                "SendOperation".into(),
+                                                args,
+                                            ) {
+                                                self.warn(format!("Live Scripting: failed to send edit: {error}"));
+                                            } else {
+                                                live.drafts.receive(id, text.clone());
+                                                synced_via_ot = true;
+                                            }
+                                        } else {
+                                            synced_via_ot = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !synced_via_ot {
+                                let inst_meta = reference
+                                    .and_then(|r| self.game.doc.dom.get_by_ref(r))
+                                    .map(|i| {
+                                        let guid = match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                                            Some(Variant::String(g)) if !g.is_empty() => Some(g.clone()),
+                                            _ => None,
+                                        };
+                                        (i.class.to_string(), guid)
+                                    });
+                                if let (Some(service), Some((_, Some(guid))), Some(base)) = (
+                                    live.script_service,
+                                    inst_meta.as_ref(),
+                                    live.drafts.source(id).map(str::to_string),
+                                ) {
+                                    if Self::ensure_live_scripting_config_sent(live).is_ok() {
+                                        let request = live.next_script_request;
+                                        live.next_script_request = live.next_script_request.saturating_add(1);
+                                        let args = rustudio_net::scripts::replace(
+                                            request as i64,
+                                            guid,
+                                            &base,
+                                            &text,
+                                        );
+                                        match live.session.send_event(
+                                            service,
+                                            "LiveScriptingService".into(),
+                                            "SendAtomicOperation".into(),
+                                            args,
+                                        ) {
+                                            Ok(()) => {
+                                                live.script_commits.insert(
+                                                    request,
+                                                    (
+                                                        id,
+                                                        rustudio_core::time::Instant::now(),
+                                                        text.clone(),
+                                                        true,
+                                                    ),
+                                                );
+                                                live.drafts.receive(id, text);
+                                            }
+                                            Err(error) => {
+                                                self.warn(format!("Live Scripting: atomic update failed: {error}"));
+                                            }
+                                        }
+                                    }
+                                } else if let Some((class, _)) = inst_meta {
+                                    if let Err(error) = live.session.send_property(
+                                        id,
+                                        class,
+                                        "Source".into(),
+                                        rustudio_net::replicator::PropValue::String(text.clone()),
+                                    ) {
+                                        self.warn(format!("Live Scripting: source property update failed: {error}"));
+                                    } else {
+                                        live.drafts.receive(id, text);
+                                    }
+                                }
+                            }
+                        }
+                        crate::live_sync::LiveOp::Delete { reference, id } => {
+                            live.labels
+                                .insert(id, crate::live_sync::path(&self.game.doc, reference));
+                            if let Err(e) = live.session.send_delete(id) {
+                                live.sync_failed = true;
+                                self.error(format!("Team Create: {e}"));
+                            }
+                        }
+                        crate::live_sync::LiveOp::Terrain { reference, id } => {
+                            let after = match self.game.doc.prop(reference, "SmoothGrid") {
+                                Some(rbx_types::Variant::BinaryString(bytes)) => {
+                                    rustudio_core::terrain::Voxels::decode(bytes.as_ref())
+                                }
+                                None => Ok(rustudio_core::terrain::Voxels::empty()),
+                                _ => Err("SmoothGrid is not a BinaryString".into()),
+                            };
+                            match after {
+                                Ok(after) => {
+                                    let before = live
+                                        .terrain_synced
+                                        .clone()
+                                        .or_else(|| live.terrain_shared.as_ref().map(|s| s.snapshot().0))
+                                        .unwrap_or_else(rustudio_core::terrain::Voxels::empty);
+                                    let chunks = crate::live_sync::diff_terrain_chunks(&before, &after);
+                                    if chunks.is_empty() {
+                                        live.terrain_synced = Some(after);
+                                    } else {
+                                        for chunk in &chunks {
+                                            live.terrain_lods.insert(chunk.origin, chunk.lod);
+                                        }
+                                        live.terrain_synced = Some(after);
+                                        for batch in chunks.chunks(64) {
+                                            if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                                                live.sync_failed = true;
+                                                self.error(format!("Team Create: {e}"));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    live.sync_failed = true;
+                                    self.warn(format!("Team Create: terrain decode failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rustudio_core::doc::Marks::Some(_) => {}
+        }
+    }
+
     fn poll_live_web(&mut self, ctx: &egui::Context) {
         self.game.extra_adorn.clear();
         self.game.extra_highlights.clear();
@@ -1369,213 +1633,56 @@ impl Editor {
 
         // 1. Plan and transmit local edits from the change journal.
         if live.document_id == Some(self.game.doc.id) {
-            match self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate) {
-                rustudio_core::doc::Marks::All => {
-                    live.sync_failed = true;
-                    live.unsynced.push("a burst of edits too large for the change journal".into());
-                    self.error("Team Create: too many edits at once for the change journal");
-                }
-                rustudio_core::doc::Marks::Some(marks) if !marks.is_empty() => {
-                    let collab_editing = self.live_collab_editing_enabled();
-                    crate::live_sync::renew_shared_script_guids(
-                        &mut self.game.doc,
-                        &live.model,
-                        &marks,
-                    );
-                    let plan = crate::live_sync::plan(&self.game.doc, &mut live.model, &marks, &mut || {
-                        live.session.allocate_id().map_err(|e| e.to_string())
-                    });
-                    for (_, msg) in plan.unsynced {
-                        live.sync_failed = true;
-                        self.error(format!("Team Create: {msg}"));
-                        live.unsynced.push(msg);
-                    }
-                    for (_, msg) in plan.skipped {
-                        self.warn(format!("Team Create: {msg}"));
-                        live.unsynced.push(msg);
-                    }
-                    for op in plan.ops {
-                        match op {
-                            crate::live_sync::LiveOp::Create {
-                                reference,
-                                id,
-                                class,
-                                parent,
-                                props,
-                            } => {
-                                if matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
-                                    let source = props
-                                        .iter()
-                                        .find_map(|(k, v)| (k == "Source").then(|| live_source_text(v)).flatten())
-                                        .or_else(|| {
-                                            self.game.doc.prop(reference, "Source").and_then(|v| match v {
-                                                Variant::String(s) => Some(s),
-                                                _ => None,
-                                            })
-                                        })
-                                        .unwrap_or_default();
-                                    let guid = self.game.doc.prop(reference, "ScriptGuid").and_then(|v| {
-                                        if let Variant::String(g) = v { Some(g) } else { None }
-                                    });
-                                    if let Err(err) = live.drafts.register(id, guid.as_deref(), source) {
-                                        self.warn(err);
-                                    }
-                                }
-                                live.labels
-                                    .insert(id, crate::live_sync::path(&self.game.doc, reference));
-                                if let Err(e) = live.session.send_create(id, class, parent, props) {
-                                    live.sync_failed = true;
-                                    self.error(format!("Team Create: {e}"));
-                                }
-                            }
-                            crate::live_sync::LiveOp::Reparent { reference, id, parent } => {
-                                live.labels
-                                    .insert(id, crate::live_sync::path(&self.game.doc, reference));
-                                if let Err(e) = live.session.send_reparent(id, parent) {
-                                    live.sync_failed = true;
-                                    self.error(format!("Team Create: {e}"));
-                                }
-                            }
-                            crate::live_sync::LiveOp::Property {
-                                reference,
-                                id,
-                                class,
-                                name,
-                                value,
-                            } => {
-                                live.labels
-                                    .insert(id, crate::live_sync::path(&self.game.doc, reference));
-                                if let Err(e) = live.session.send_property(id, class, name, value) {
-                                    live.sync_failed = true;
-                                    self.error(format!("Team Create: {e}"));
-                                }
-                            }
-                            crate::live_sync::LiveOp::Source { id, text } => {
-                                let reference = live.model.reference(id);
-                                if collab_editing {
-                                    if let Err(e) = live.drafts.edit(id, text) {
-                                        self.warn(format!("Team Create draft: {e}"));
-                                    } else if let Some(guid) = reference
-                                        .and_then(|r| self.game.doc.prop(r, "ScriptGuid"))
-                                        .and_then(|v| match v {
-                                            Variant::String(g) if !g.is_empty() => Some(g),
-                                            _ => None,
-                                        })
-                                    {
-                                        if live.vc_editing_scripts.insert(guid.clone()) {
-                                            if let Some(vc) = live.version_control_service {
-                                                let _ = live.session.send_event(
-                                                    vc,
-                                                    "VersionControlService".into(),
-                                                    "ScriptStartEdit".into(),
-                                                    rustudio_net::scripts::version_control_start_edit(&guid),
-                                                );
-                                            }
+            if let Some((lo, hi)) = self.terrain_ed.live_dirty_box {
+                if live
+                    .last_terrain_flush
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(50))
+                {
+                    if let (Some(terrain_ref), Some((after, _, _))) =
+                        (self.terrain_ref(), self.game.terrain_brushed.as_ref())
+                    {
+                        if let Some(id) = live.model.server_id(terrain_ref) {
+                            self.terrain_ed.live_dirty_box = None;
+                            live.last_terrain_flush = Some(rustudio_core::time::Instant::now());
+                            let before = live.terrain_synced.get_or_insert_with(|| {
+                                live.terrain_shared
+                                    .as_ref()
+                                    .map(|s| s.snapshot().0)
+                                    .unwrap_or_else(|| match self.game.doc.prop(terrain_ref, "SmoothGrid") {
+                                        Some(rbx_types::Variant::BinaryString(b)) => {
+                                            rustudio_core::terrain::Voxels::decode(b.as_ref())
+                                                .unwrap_or_else(|_| rustudio_core::terrain::Voxels::empty())
                                         }
-                                    }
-                                    continue;
+                                        _ => rustudio_core::terrain::Voxels::empty(),
+                                    })
+                            });
+                            let chunks = crate::live_sync::diff_terrain_chunks_in_box(before, after, lo, hi);
+                            if !chunks.is_empty() {
+                                for chunk in &chunks {
+                                    live.terrain_lods.insert(chunk.origin, chunk.lod);
                                 }
-                                // Live Scripting mode (Roblox Studio default): sync edits directly to the server.
-                                let mut synced_via_ot = false;
-                                if let (Some(r), Some(service)) = (reference, live.script_service) {
-                                    if let Some(client) = live.live_ot_sessions.get_mut(&r) {
-                                        if client.opened {
-                                            if let Some(jupiter_op) = client.local_edit(&text) {
-                                                let args = rustudio_net::scripts::send_operation(
-                                                    i64::from(client.session_id),
-                                                    jupiter_op.to_json(),
-                                                );
-                                                if let Err(error) = live.session.send_event(
-                                                    service,
-                                                    "LiveScriptingService".into(),
-                                                    "SendOperation".into(),
-                                                    args,
-                                                ) {
-                                                    self.warn(format!("Live Scripting: failed to send edit: {error}"));
-                                                } else {
-                                                    live.drafts.receive(id, text.clone());
-                                                    synced_via_ot = true;
-                                                }
-                                            } else {
-                                                synced_via_ot = true;
-                                            }
+                                let k_lo = lo.map(|c| c >> 5);
+                                let k_hi = hi.map(|c| c >> 5);
+                                for kz in k_lo[2]..=k_hi[2] {
+                                    for ky in k_lo[1]..=k_hi[1] {
+                                        for kx in k_lo[0]..=k_hi[0] {
+                                            before.copy_chunk_from(after, [kx, ky, kz]);
                                         }
                                     }
                                 }
-                                if !synced_via_ot {
-                                    let inst_meta = reference
-                                        .and_then(|r| self.game.doc.dom.get_by_ref(r))
-                                        .map(|i| {
-                                            let guid = match i.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
-                                                Some(Variant::String(g)) if !g.is_empty() => Some(g.clone()),
-                                                _ => None,
-                                            };
-                                            (i.class.to_string(), guid)
-                                        });
-                                    if let (Some(service), Some((_, Some(guid))), Some(base)) = (
-                                        live.script_service,
-                                        inst_meta.as_ref(),
-                                        live.drafts.source(id).map(str::to_string),
-                                    ) {
-                                        if Self::ensure_live_scripting_config_sent(&mut live).is_ok() {
-                                            let request = live.next_script_request;
-                                            live.next_script_request = live.next_script_request.saturating_add(1);
-                                            let args = rustudio_net::scripts::replace(
-                                                request as i64,
-                                                guid,
-                                                &base,
-                                                &text,
-                                            );
-                                            match live.session.send_event(
-                                                service,
-                                                "LiveScriptingService".into(),
-                                                "SendAtomicOperation".into(),
-                                                args,
-                                            ) {
-                                                Ok(()) => {
-                                                    live.script_commits.insert(
-                                                        request,
-                                                        (
-                                                            id,
-                                                            rustudio_core::time::Instant::now(),
-                                                            text.clone(),
-                                                            true,
-                                                        ),
-                                                    );
-                                                    live.drafts.receive(id, text);
-                                                }
-                                                Err(error) => {
-                                                    self.warn(format!("Live Scripting: atomic update failed: {error}"));
-                                                }
-                                            }
-                                        }
-                                    } else if let Some((class, _)) = inst_meta {
-                                        if let Err(error) = live.session.send_property(
-                                            id,
-                                            class,
-                                            "Source".into(),
-                                            rustudio_net::replicator::PropValue::String(text.clone()),
-                                        ) {
-                                            self.warn(format!("Live Scripting: source property update failed: {error}"));
-                                        } else {
-                                            live.drafts.receive(id, text);
-                                        }
+                                for batch in chunks.chunks(64) {
+                                    if let Err(e) = live.session.send_terrain(id, batch.to_vec()) {
+                                        live.sync_failed = true;
+                                        self.error(format!("Team Create: {e}"));
+                                        break;
                                     }
-                                }
-                            }
-                            crate::live_sync::LiveOp::Delete { reference, id } => {
-                                live.labels
-                                    .insert(id, crate::live_sync::path(&self.game.doc, reference));
-                                if let Err(e) = live.session.send_delete(id) {
-                                    live.sync_failed = true;
-                                    self.error(format!("Team Create: {e}"));
                                 }
                             }
                         }
                     }
                 }
-                rustudio_core::doc::Marks::Some(_) => {}
             }
+            self.flush_live_marks_web(&mut live);
         }
         if live.sync_failed {
             self.fail_live_save(
@@ -1654,7 +1761,12 @@ impl Editor {
                     if live.document_id.is_some() {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
                     }
+                    let mut terrain_packets: Vec<(u64, Vec<rustudio_net::replicator::TerrainChunk>)> = Vec::new();
                     for op in ops {
+                        if let rustudio_net::replicator::RepOp::Terrain { id, chunks } = op {
+                            terrain_packets.push((id, chunks));
+                            continue;
+                        }
                         if let rustudio_net::replicator::RepOp::Event { id, name, args } = &op {
                             if name == "Player.CloudEditSelectionChanged" {
                                 let refs = args
@@ -2221,6 +2333,37 @@ impl Editor {
                         }
                         if let Some(reference) = collaborator.and_then(|id| live.model.reference(id)) {
                             live.collaborators.insert(reference);
+                        }
+                    }
+                    if !terrain_packets.is_empty() {
+                        let mut packets = terrain_packets.into_iter();
+                        if let Some((id, first)) = packets.next() {
+                            let reference = live.model.reference(id);
+                            if let Some(inst) = reference
+                                .and_then(|r| live.model.dom_mut().get_by_ref_mut(r))
+                                .filter(|i| i.class.as_str() == "Terrain")
+                            {
+                                let chunks = first.into_iter().chain(
+                                    packets
+                                        .filter(|(target, _)| *target == id)
+                                        .flat_map(|(_, chunks)| chunks),
+                                );
+                                let applied = crate::live_sync::write_live_terrain(
+                                    inst,
+                                    &mut live.terrain_lods,
+                                    &mut live.terrain_shared,
+                                    chunks,
+                                );
+                                if applied != 0 {
+                                    if let Some(shared) = live.terrain_shared.as_ref() {
+                                        live.terrain_synced = Some(shared.snapshot().0);
+                                    }
+                                    if let Some(r) = reference.filter(|_| live.document_id.is_some()) {
+                                        live_marks.push(rustudio_core::doc::Mark::Prop(r, "SmoothGrid".into()));
+                                        changed = true;
+                                    }
+                                }
+                            }
                         }
                     }
                     if live.document_id.is_some() {
@@ -5032,6 +5175,7 @@ impl Editor {
             return json!({ "state": "none", "note": "This tab has no Team Create session (join_team_create opens one)." });
         };
         let joined = live.document_id == Some(self.game.doc.id);
+        let collab_editing = self.live_collab_editing_enabled();
         let state = match live.document_id {
             None => "joining",
             Some(_) if joined => "connected",
@@ -5062,6 +5206,8 @@ impl Editor {
             "universe_id": live.universe,
             "place_id": live.place,
             "place_name": live.origin.as_ref().map(|o| o.name.clone()),
+            "script_editing_mode": if collab_editing { "drafts" } else { "live" },
+            "collaborative_editing": collab_editing,
             "instances": live.model.instance_count(),
             "sync_failed": live.sync_failed,
             "unsynced": live.unsynced,
@@ -5071,13 +5217,32 @@ impl Editor {
     }
 
     pub(crate) fn mcp_commit_draft(&mut self, reference: Ref) -> Result<String, String> {
+        let collab_editing = self.live_collab_editing_enabled();
+        let is_script = self
+            .game
+            .doc
+            .class_of(reference)
+            .is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "LuaSourceContainer"));
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else {
             return Err("This tab isn't in a live Team Create session".into());
         };
+        if !is_script {
+            return Err("That instance isn't a script".into());
+        }
         let Some(id) = live.model.server_id(reference) else {
             return Err("That script isn't on the Team Create server yet".into());
         };
         let Some(d) = live.drafts.get(id) else {
+            if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+                return Ok(if collab_editing {
+                    "a commit is already waiting for the server".into()
+                } else {
+                    "Live Scripting is active; update already sent and waiting for the server".into()
+                });
+            }
+            if !collab_editing {
+                return Ok("Live Scripting is active; script edits sync automatically without drafts".into());
+            }
             return Err("That script has no draft".into());
         };
         if d.submitted {

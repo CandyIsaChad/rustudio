@@ -76,6 +76,8 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
         commands,
         next_id,
         rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+        last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
+        transport_closed: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1321,6 +1323,7 @@ async fn run_web(
                 continue;
             }
             let what = edit.describe();
+            gate.set_terrain_streaming(initial.streaming);
             let outcomes = gate.encode(shared_schema.as_ref(), edit);
             for outcome in outcomes {
                 match outcome {

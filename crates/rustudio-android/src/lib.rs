@@ -83,3 +83,51 @@ pub fn android_main(app: AndroidApp) {
         }
     }
 }
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeMouseCapture(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    action: i32,
+    dx: f32,
+    dy: f32,
+    button_state: i32,
+    action_button: i32,
+    scroll_x: f32,
+    scroll_y: f32,
+    abs_x: f32,
+    abs_y: f32,
+    is_captured: u8,
+) {
+    rustudio::virtual_mouse::on_mouse_capture(
+        action,
+        dx,
+        dy,
+        button_state,
+        action_button,
+        scroll_x,
+        scroll_y,
+        abs_x,
+        abs_y,
+        is_captured != 0,
+    );
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativeHardwareMouseDetected(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    active: u8,
+) {
+    rustudio::virtual_mouse::on_hardware_mouse_detected(active != 0);
+}
+
+#[no_mangle]
+pub extern "C" fn Java_io_github_rippelz_rustudio_RustudioActivity_nativePointerCaptureChanged(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    has_capture: u8,
+) {
+    rustudio::virtual_mouse::on_pointer_capture_changed(has_capture != 0);
+}

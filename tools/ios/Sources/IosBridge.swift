@@ -548,6 +548,7 @@ private final class RustudioIosBridge: NSObject {
     private var pendingOpenPaths: [String] = []
     private var activeScopedURLs: [URL] = []
     private var activePickerDelegate: DocumentPickerCoordinator?
+    private var activeExportPickerDelegate: DocumentPickerCoordinator?
     private var pickSequence: UInt64 = 0
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
@@ -601,10 +602,40 @@ private final class RustudioIosBridge: NSObject {
     }
 
     private func ensureDocumentsDir() {
-        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
-            return
+        let fm = FileManager.default
+        if let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
+            try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
+            // iOS Files hides an app's "On My iPhone/iPad > Rustudio" folder while
+            // `Documents/` is empty. Pre-create user-facing subfolders so the
+            // Rustudio folder appears in Files immediately on first launch.
+            try? fm.createDirectory(
+                at: docs.appendingPathComponent("Projects", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+            try? fm.createDirectory(
+                at: docs.appendingPathComponent("Screenshots", isDirectory: true),
+                withIntermediateDirectories: true
+            )
         }
-        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        pruneStaleExportDirs()
+    }
+
+    private func pruneStaleExportDirs() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(
+            at: tmp,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: []
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-3600.0)
+        for item in items where item.lastPathComponent.hasPrefix("rustudio_export_") {
+            let mtime = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+                ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: item)
+            }
+        }
     }
 
     private func configureAudioSession() {
@@ -1728,7 +1759,7 @@ private final class RustudioIosBridge: NSObject {
     ) {
         let alert = UIAlertController(
             title: title,
-            message: "Files saved to the Rustudio folder appear in the iOS Files app under On My iPhone/iPad > Rustudio.",
+            message: "Save to On My iPhone/iPad > Rustudio, or choose any folder in the Files app.",
             preferredStyle: .alert
         )
         alert.addTextField { tf in
@@ -1736,6 +1767,38 @@ private final class RustudioIosBridge: NSObject {
             tf.placeholder = "filename"
             tf.clearButtonMode = .whileEditing
         }
+
+        alert.addAction(UIAlertAction(title: "Save to Files…", style: .default) { [weak self, weak alert] _ in
+            guard let self else {
+                completion(nil)
+                return
+            }
+            let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var safeName = (raw.isEmpty ? defaultName : raw).replacingOccurrences(of: "/", with: "_")
+            if safeName.hasPrefix(".") {
+                safeName = "file" + safeName
+            }
+            let stamp = Int64(Date().timeIntervalSince1970 * 1000.0)
+            self.lock.lock()
+            self.pickSequence &+= 1
+            let seq = self.pickSequence
+            self.lock.unlock()
+            let fm = FileManager.default
+            let stageDir = fm.temporaryDirectory.appendingPathComponent(
+                "rustudio_export_\(stamp)_\(seq)",
+                isDirectory: true
+            )
+            do {
+                try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            } catch {
+                NSLog("[RustudioIosBridge] presentSaveDialog: createDirectory failed for %@: %@", stageDir.path, error.localizedDescription)
+                completion(nil)
+                return
+            }
+            let stagedPath = stageDir.appendingPathComponent(safeName).path
+            self.watchAndPresentExportPicker(stageDir: stageDir, expectedName: safeName)
+            completion(stagedPath)
+        })
 
         alert.addAction(UIAlertAction(title: "Save to Rustudio Folder", style: .default) { [weak alert] _ in
             let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1748,34 +1811,127 @@ private final class RustudioIosBridge: NSObject {
             completion(docs.appendingPathComponent(safeName).path)
         })
 
-        alert.addAction(UIAlertAction(title: "Choose Folder…", style: .default) { [weak self, weak alert] _ in
-            guard let self else {
-                completion(nil)
-                return
-            }
-            let raw = alert?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let safeName = (raw.isEmpty ? defaultName : raw).replacingOccurrences(of: "/", with: "_")
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-            let coord = DocumentPickerCoordinator { [weak self] urls in
-                guard let self, let dir = urls.first else {
-                    completion(nil)
-                    return
-                }
-                let dirPath = self.retainScopedURL(dir)
-                self.activePickerDelegate = nil
-                completion((dirPath as NSString).appendingPathComponent(safeName))
-            }
-            self.activePickerDelegate = coord
-            picker.delegate = coord
-            picker.presentationController?.delegate = coord
-            presenter.present(picker, animated: true)
-        })
-
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
             completion(nil)
         })
 
         presenter.present(alert, animated: true)
+    }
+
+    private func watchAndPresentExportPicker(stageDir: URL, expectedName: String) {
+        let expectedStem = (expectedName as NSString).deletingPathExtension
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let fm = FileManager.default
+            let deadline = Date().addingTimeInterval(300.0)
+            var prevSignature: String?
+            var stablePolls = 0
+
+            while Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.12)
+                guard let items = try? fm.contentsOfDirectory(
+                    at: stageDir,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+                    options: []
+                ), !items.isEmpty else {
+                    prevSignature = nil
+                    stablePolls = 0
+                    continue
+                }
+
+                var hasTmp = false
+                var ready: [(url: URL, name: String, size: Int, mtime: TimeInterval)] = []
+                var totalBytes = 0
+
+                for item in items {
+                    let name = item.lastPathComponent
+                    if name.hasSuffix(".tmp") || name.hasPrefix(".rustudio_") {
+                        hasTmp = true
+                        continue
+                    }
+                    if name.hasPrefix(".") {
+                        continue
+                    }
+                    let vals = try? item.resourceValues(
+                        forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
+                    )
+                    guard vals?.isRegularFile == true else { continue }
+                    let size = vals?.fileSize ?? 0
+                    let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+                    totalBytes += size
+                    ready.append((url: item, name: name, size: size, mtime: mtime))
+                }
+
+                if hasTmp || ready.isEmpty || totalBytes <= 0 {
+                    prevSignature = nil
+                    stablePolls = 0
+                    continue
+                }
+
+                ready.sort { a, b in
+                    let aPrimary = (a.name == expectedName)
+                        || (!expectedStem.isEmpty && a.name.hasPrefix(expectedStem))
+                    let bPrimary = (b.name == expectedName)
+                        || (!expectedStem.isEmpty && b.name.hasPrefix(expectedStem))
+                    if aPrimary != bPrimary { return aPrimary }
+                    return a.name < b.name
+                }
+
+                let sig = ready.map { "\($0.name):\($0.size):\($0.mtime)" }.joined(separator: "|")
+                if sig == prevSignature {
+                    stablePolls += 1
+                    if stablePolls >= 2 {
+                        let urls = ready.map { $0.url }
+                        DispatchQueue.main.async {
+                            guard let self else {
+                                try? FileManager.default.removeItem(at: stageDir)
+                                return
+                            }
+                            self.presentExportPicker(urls: urls, stageDir: stageDir, attempt: 0)
+                        }
+                        return
+                    }
+                } else {
+                    prevSignature = sig
+                    stablePolls = 0
+                }
+            }
+
+            try? fm.removeItem(at: stageDir)
+        }
+    }
+
+    private func presentExportPicker(urls: [URL], stageDir: URL, attempt: Int) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentExportPicker(urls: urls, stageDir: stageDir, attempt: attempt)
+            }
+            return
+        }
+        guard let presenter = self.topViewController(),
+              !presenter.isBeingDismissed,
+              !presenter.isBeingPresented,
+              !(presenter is UIAlertController)
+        else {
+            if attempt < 25 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.presentExportPicker(urls: urls, stageDir: stageDir, attempt: attempt + 1)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: stageDir)
+            }
+            return
+        }
+
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+        picker.shouldShowFileExtensions = true
+        let coord = DocumentPickerCoordinator { [weak self] _ in
+            self?.activeExportPickerDelegate = nil
+            try? FileManager.default.removeItem(at: stageDir)
+        }
+        self.activeExportPickerDelegate = coord
+        picker.delegate = coord
+        picker.presentationController?.delegate = coord
+        presenter.present(picker, animated: true)
     }
 
     private func contentTypes(from csv: String) -> [UTType] {

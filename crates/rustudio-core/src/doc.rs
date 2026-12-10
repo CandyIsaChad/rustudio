@@ -218,10 +218,12 @@ pub struct Command {
 pub use rustudio_account::CloudOrigin;
 
 /// Disk-spilled property payloads removed from a paused edit `Document`
-/// during iOS Playtest to stay under Jetsam RAM limits. Cleans up its temp
-/// file on drop.
+/// during mobile Playtest to stay under RAM limits. Holds the open file
+/// descriptor so restoring succeeds even if the OS sweeps the path while
+/// Play is running, and cleans up its temp file on drop.
 pub struct SpilledBlobs {
     path: PathBuf,
+    file: std::fs::File,
     refs: Vec<Ref>,
     keys: Vec<Ustr>,
     templates: Vec<rbx_dom_weak::PropTemplate>,
@@ -438,6 +440,9 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("AudioDeviceInput", "Active") => Some(Variant::Bool(false)),
         ("AudioSearchParams", "MaxDuration") => Some(Variant::Int32(i32::MAX)),
         ("AvatarAccessoryRules", n) if n.ends_with("AccessoryOverride") => Some(Variant::Int64(-1)),
+        ("AvatarAccessoryRules", "EnableSpawnEffects") => Some(Variant::Bool(true)),
+        ("AvatarEffectDescription", "AssetId") => Some(Variant::Int64(0)),
+        ("AvatarEffectDescription", "EffectType") => Some(Variant::Enum(Enum::from_u32(0))),
         ("AvatarAnimationRules", n) if n.ends_with("AnimationOverride") => Some(Variant::Int64(-1)),
         ("AvatarBodyRules", n) if n.ends_with("Override") => Some(Variant::Int64(-1)),
         // (Not the Classic* / *Shoes ones: Studio can't read those.)
@@ -1243,7 +1248,9 @@ pub fn enum_item_value(enum_type: &str, name: &str) -> Option<u32> {
 }
 
 /// The canonical name and value, preserving reflection's exact-name and
-/// legacy-name precedence before falling back to a dump-only enum.
+/// legacy-name precedence before falling back to API-dump items (both
+/// dump-only enums and newer items added to existing enums, e.g.
+/// `Enum.AssetType.SpawnEffect = 97`).
 pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u32)> {
     if let Some(e) = db().enums.get(enum_type) {
         if let Some((n, v)) = e.items.get_key_value(name).or_else(|| {
@@ -1414,6 +1421,27 @@ impl Document {
         self.style_revision += 1;
         self.structure_revision += 1;
         self.reset_general_marks();
+    }
+
+    /// Forces render/visual readers (`Scene`, `VfScene`, `Lights`, `Effects`,
+    /// `RenderSnapshot`, `Gui`, `Highlights`) to rebuild on their next poll
+    /// without disturbing edit-sync readers (`TeamCreate`, `Project`,
+    /// `Plugins`) or bumping `revision` / `dirty()` / `place_revision`.
+    /// Used on Android resume after `suspended()` evicts loose GPU/CPU caches.
+    pub fn mark_render_readers(&mut self) {
+        for reader in [
+            Reader::Scene,
+            Reader::VfScene,
+            Reader::Lights,
+            Reader::Effects,
+            Reader::RenderSnapshot,
+            Reader::Gui,
+        ] {
+            self.journal.read[reader as usize] = None;
+        }
+        if let Some(slot) = filtered_slot(Reader::Highlights) {
+            self.journal.filtered[slot] = None;
+        }
     }
 
     fn reset_general_marks(&mut self) {
@@ -2194,8 +2222,12 @@ impl Document {
             ref_to_idx.insert(r, (i + 2) as u32);
         }
 
-        let file = std::fs::File::create(path)?;
-        let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(file), 1)?;
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
 
         let mut keys: Vec<Ustr> = Vec::new();
         let mut key_to_idx: rustc_hash::FxHashMap<Ustr, u16> = Default::default();
@@ -2203,96 +2235,125 @@ impl Document {
         let mut template_to_idx: rustc_hash::FxHashMap<usize, u16> = Default::default();
         let mut inst_buf: Vec<u8> = Vec::new();
         let mut keep: Vec<(Ustr, Variant)> = Vec::new();
+        let mut to_clear: Vec<Ref> = Vec::new();
+        let mut kept_overrides: Vec<(Ref, Vec<(Ustr, Variant)>)> = Vec::new();
         let mut total_bytes = 0usize;
         let mut spilled_props = 0usize;
         let mut kept_props = 0usize;
 
-        for (i, &r) in refs.iter().enumerate() {
-            if skip_spill.contains(&r) {
-                continue;
-            }
-            inst_buf.clear();
-            keep.clear();
-            let mut count: u16 = 0;
-            let mut tpl_idx: u16 = 0;
-            {
-                let Some(inst) = self.dom.get_by_ref(r) else { continue };
-                let tpl = inst.properties.template();
-                if tpl.is_none() && inst.properties.own_len() == 0 {
+        // Encode and flush the entire spill stream before clearing any
+        // properties in `self.dom`, so an I/O error (e.g. ENOSPC) leaves the
+        // edit document completely intact.
+        let write_result: std::io::Result<()> = (|| {
+            use std::io::Seek;
+            let mut enc = zstd::stream::write::Encoder::new(std::io::BufWriter::new(&mut file), 1)?;
+            for (i, &r) in refs.iter().enumerate() {
+                if skip_spill.contains(&r) {
                     continue;
                 }
-                if let Some(t) = tpl {
-                    let tid = t.id();
-                    if let Some(&idx) = template_to_idx.get(&tid) {
-                        tpl_idx = idx;
-                    } else if templates.len() < (u16::MAX - 1) as usize {
-                        let idx = (templates.len() + 1) as u16;
-                        templates.push(t);
-                        template_to_idx.insert(tid, idx);
-                        tpl_idx = idx;
+                inst_buf.clear();
+                keep.clear();
+                let mut count: u16 = 0;
+                let mut tpl_idx: u16 = 0;
+                {
+                    let Some(inst) = self.dom.get_by_ref(r) else { continue };
+                    let tpl = inst.properties.template();
+                    if tpl.is_none() && inst.properties.own_len() == 0 {
+                        continue;
                     }
-                }
-                for (key, maybe_val) in inst.properties.own_entries() {
-                    let key_idx = match key_to_idx.get(&key).copied() {
-                        Some(k) => Some(k),
-                        None if keys.len() < u16::MAX as usize => {
-                            let k = keys.len() as u16;
-                            keys.push(key);
-                            key_to_idx.insert(key, k);
-                            Some(k)
+                    if let Some(t) = tpl {
+                        let tid = t.id();
+                        if let Some(&idx) = template_to_idx.get(&tid) {
+                            tpl_idx = idx;
+                        } else if templates.len() < (u16::MAX - 1) as usize {
+                            let idx = (templates.len() + 1) as u16;
+                            templates.push(t);
+                            template_to_idx.insert(tid, idx);
+                            tpl_idx = idx;
                         }
-                        None => None,
-                    };
-                    let start = inst_buf.len();
-                    if let Some(k) = key_idx {
-                        if count < u16::MAX {
-                            inst_buf.extend_from_slice(&k.to_le_bytes());
-                            match maybe_val {
-                                Some(val) => {
-                                    if encode_variant(val, &ref_to_idx, &mut inst_buf) {
+                    }
+                    for (key, maybe_val) in inst.properties.own_entries() {
+                        let key_idx = match key_to_idx.get(&key).copied() {
+                            Some(k) => Some(k),
+                            None if keys.len() < u16::MAX as usize => {
+                                let k = keys.len() as u16;
+                                keys.push(key);
+                                key_to_idx.insert(key, k);
+                                Some(k)
+                            }
+                            None => None,
+                        };
+                        let start = inst_buf.len();
+                        if let Some(k) = key_idx {
+                            if count < u16::MAX {
+                                inst_buf.extend_from_slice(&k.to_le_bytes());
+                                match maybe_val {
+                                    Some(val) => {
+                                        if encode_variant(val, &ref_to_idx, &mut inst_buf) {
+                                            count += 1;
+                                            continue;
+                                        }
+                                        inst_buf.truncate(start);
+                                    }
+                                    None => {
+                                        // Tombstone for a key removed from the shared template.
+                                        inst_buf.push(255);
                                         count += 1;
                                         continue;
                                     }
-                                    inst_buf.truncate(start);
-                                }
-                                None => {
-                                    // Tombstone for a key removed from the shared template.
-                                    inst_buf.push(255);
-                                    count += 1;
-                                    continue;
                                 }
                             }
                         }
+                        if let Some(val) = maybe_val {
+                            keep.push((key, val.clone()));
+                        }
                     }
-                    if let Some(val) = maybe_val {
-                        keep.push((key, val.clone()));
+                }
+                kept_props = kept_props.saturating_add(keep.len());
+                if count > 0 || tpl_idx != 0 {
+                    enc.write_all(&(i as u32).to_le_bytes())?;
+                    enc.write_all(&tpl_idx.to_le_bytes())?;
+                    enc.write_all(&count.to_le_bytes())?;
+                    enc.write_all(&inst_buf)?;
+                    total_bytes = total_bytes.saturating_add(inst_buf.len());
+                    spilled_props = spilled_props.saturating_add(count as usize);
+                    to_clear.push(r);
+                    if !keep.is_empty() {
+                        kept_overrides.push((r, std::mem::take(&mut keep)));
                     }
                 }
             }
-            kept_props = kept_props.saturating_add(keep.len());
-            if count > 0 || tpl_idx != 0 {
-                enc.write_all(&(i as u32).to_le_bytes())?;
-                enc.write_all(&tpl_idx.to_le_bytes())?;
-                enc.write_all(&count.to_le_bytes())?;
-                enc.write_all(&inst_buf)?;
-                total_bytes = total_bytes.saturating_add(inst_buf.len());
-                spilled_props = spilled_props.saturating_add(count as usize);
-                if let Some(inst) = self.dom.get_by_ref_mut(r) {
-                    inst.properties.clear();
-                    for (k, v) in keep.drain(..) {
-                        inst.properties.insert(k, v);
-                    }
+            enc.write_all(&u32::MAX.to_le_bytes())?;
+            let mut writer = enc.finish()?;
+            writer.flush()?;
+            drop(writer);
+            file.seek(std::io::SeekFrom::Start(0))?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+
+        for r in to_clear {
+            if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                inst.properties.clear();
+            }
+        }
+        for (r, kept) in kept_overrides {
+            if let Some(inst) = self.dom.get_by_ref_mut(r) {
+                for (k, v) in kept {
+                    inst.properties.insert(k, v);
                 }
             }
         }
-        enc.write_all(&u32::MAX.to_le_bytes())?;
-        let mut writer = enc.finish()?;
-        writer.flush()?;
-        drop(writer);
         drop(ref_to_idx);
         crate::heap::trim();
         Ok(SpilledBlobs {
             path: path.to_path_buf(),
+            file,
             refs,
             keys,
             templates,
@@ -2303,7 +2364,7 @@ impl Document {
     }
 
     /// Restores property payloads previously spilled by [`Document::spill_heavy_blobs`].
-    pub fn restore_heavy_blobs(&mut self, spill: SpilledBlobs) {
+    pub fn restore_heavy_blobs(&mut self, mut spill: SpilledBlobs) {
         use rbx_dom_weak::types::{
             Attributes, Axes, BinaryString, BrickColor, CFrame, Color3, Color3uint8, ColorSequence,
             ColorSequenceKeypoint, Content, ContentId, CustomPhysicalProperties, Enum, EnumItem,
@@ -2312,18 +2373,29 @@ impl Document {
             Region3int16, SecurityCapabilities, SharedString, Tags, UDim, UDim2, UniqueId,
             Vector2, Vector2int16, Vector3, Vector3int16,
         };
-        use std::io::Read;
+        use std::io::{Read, Seek};
 
         if spill.spilled_props == 0 && spill.templates.is_empty() {
             return;
         }
-        let Ok(file) = std::fs::File::open(&spill.path) else {
-            log::error!(target: "rustudio::mem", "failed to open play spill file {:?}", spill.path);
+        if let Err(e) = spill.file.seek(std::io::SeekFrom::Start(0)) {
+            log::error!(
+                target: "rustudio::mem",
+                "failed to seek play spill file {:?}: {e}",
+                spill.path
+            );
             return;
-        };
-        let Ok(mut dec) = zstd::stream::read::Decoder::new(std::io::BufReader::new(file)) else {
-            log::error!(target: "rustudio::mem", "failed to decode play spill file {:?}", spill.path);
-            return;
+        }
+        let mut dec = match zstd::stream::read::Decoder::new(std::io::BufReader::new(&mut spill.file)) {
+            Ok(d) => d,
+            Err(e) => {
+                log::error!(
+                    target: "rustudio::mem",
+                    "failed to decode play spill file {:?}: {e}",
+                    spill.path
+                );
+                return;
+            }
         };
 
         fn r_u8<R: Read>(r: &mut R) -> Option<u8> {
@@ -3189,6 +3261,29 @@ impl Document {
         self.explicit_avatar_type().unwrap_or(1)
     }
 
+    /// Whether the place enables avatar spawn effects (`AvatarAccessoryRules.EnableSpawnEffects`),
+    /// checking `StarterPlayer/PlaceAvatarRules` (or `AvatarRules`) then
+    /// `AvatarSettings/DefaultAvatarRules` (or `AvatarRules`), defaulting to `true` when absent.
+    pub fn spawn_effects_enabled(&self) -> bool {
+        let root = self.dom.root_ref();
+        for container in ["StarterPlayer", "AvatarSettings"] {
+            if let Some(svc) = self.find_child(root, container) {
+                if let Some(rules) = self
+                    .dom
+                    .descendants_of(svc)
+                    .find(|i| i.class == "AvatarAccessoryRules")
+                    .map(|i| i.referent())
+                {
+                    return match self.prop(rules, "EnableSpawnEffects") {
+                        Some(Variant::Bool(b)) => b,
+                        _ => true,
+                    };
+                }
+            }
+        }
+        true
+    }
+
     /// Drops refs whose ancestor is also in the list (for copy/move/delete).
     pub fn top_level(&self, refs: &[Ref]) -> Vec<Ref> {
         refs.iter()
@@ -3335,11 +3430,14 @@ impl Document {
                 return Some(v);
             }
         } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
-            if let Some(v) = inst.properties.get(&key) {
-                return Some(v.clone());
-            }
+            // WorldPivotData is canonical (written by draggers, Properties, and
+            // mirrored by WorldPivot writes via prop_twins); check it first so a
+            // previously written WorldPivot key never shadows newer drag edits.
             if let Some(Variant::OptionalCFrame(Some(cf))) = inst.properties.get(&ustr("WorldPivotData")) {
                 return Some(Variant::CFrame(*cf));
+            }
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
             }
         }
         if let Some(v) = inst.properties.get(&key) {
@@ -6444,11 +6542,15 @@ pub fn new_script_guid() -> String {
 }
 
 /// Fallback normalizer for Roblox XML (`.rbxlx` / `.rbxmx`) files whose
-/// struct-typed properties (`<CoordinateFrame>`, `<CFrame>`, `<Vector3>`,
-/// `<Vector2>`, `<Color3>`, `<UDim>`, `<UDim2>`) omit zero/identity fields,
-/// use non-canonical field order, or vary tag casing. `rbx_xml` requires every
-/// component tag in exact order and otherwise fails with e.g.
-/// `Unexpected XML event StartElement(R11, ...)`.
+/// struct-typed properties (`<CoordinateFrame>`, `<CFrame>`,
+/// `<OptionalCoordinateFrame>`, `<Vector3>`, `<Vector2>`, `<Vector3int16>`,
+/// `<Vector2int16>`, `<Color3>`, `<UDim>`, `<UDim2>`, `<Font>`,
+/// `<PhysicalProperties>`, `<Rect2D>`, `<Ray>`, `<Content>`, `<ContentId>`,
+/// `<Axes>`, `<Faces>`) omit zero/default fields, use non-canonical field
+/// order, or vary tag format/casing. `rbx_xml` requires every component tag in
+/// exact order and otherwise fails with e.g.
+/// `Unexpected XML event StartElement(R11, ...)` or
+/// `Unexpected XML event StartElement(Weight, ...)`.
 ///
 /// Only runs when `rbx_xml::from_reader_default` fails, skips CDATA and XML
 /// comments verbatim so script source payloads are never altered, and returns
@@ -6511,6 +6613,11 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
         };
         let open_end = lt + rel_gt + 1;
         let open_tag = &text[lt..open_end];
+        if open_tag.starts_with("</") || open_tag.starts_with("<?") || open_tag.starts_with("<!") {
+            out.push_str(open_tag);
+            pos = open_end;
+            continue;
+        }
         let is_self_closing = open_tag.ends_with("/>");
         let inner_open = &open_tag[1..open_tag.len() - if is_self_closing { 2 } else { 1 }];
         let name_slice = inner_open
@@ -6544,6 +6651,135 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
 
+        // Compound struct types with nested/custom XML layout in rbx_xml.
+        enum CompoundKind {
+            Font,
+            PhysicalProperties,
+            Rect2D,
+            Ray,
+            OptionalCoordinateFrame,
+            Content,
+            ContentId,
+            Axes,
+            Faces,
+        }
+        let compound: Option<(&str, CompoundKind)> = if name_slice.eq_ignore_ascii_case("Font") {
+            Some(("Font", CompoundKind::Font))
+        } else if name_slice.eq_ignore_ascii_case("PhysicalProperties") {
+            Some(("PhysicalProperties", CompoundKind::PhysicalProperties))
+        } else if name_slice.eq_ignore_ascii_case("Rect2D") {
+            Some(("Rect2D", CompoundKind::Rect2D))
+        } else if name_slice.eq_ignore_ascii_case("Ray") {
+            Some(("Ray", CompoundKind::Ray))
+        } else if name_slice.eq_ignore_ascii_case("OptionalCoordinateFrame") {
+            Some(("OptionalCoordinateFrame", CompoundKind::OptionalCoordinateFrame))
+        } else if name_slice.eq_ignore_ascii_case("Content") {
+            Some(("Content", CompoundKind::Content))
+        } else if name_slice.eq_ignore_ascii_case("ContentId") {
+            Some(("ContentId", CompoundKind::ContentId))
+        } else if name_slice.eq_ignore_ascii_case("Axes") {
+            Some(("Axes", CompoundKind::Axes))
+        } else if name_slice.eq_ignore_ascii_case("Faces") {
+            Some(("Faces", CompoundKind::Faces))
+        } else {
+            None
+        };
+
+        if let Some((canon_tag, kind)) = compound {
+            let normalize_compound = |inner: &str| -> Option<String> {
+                match kind {
+                    CompoundKind::Font => normalize_font_inner(inner),
+                    CompoundKind::PhysicalProperties => normalize_physical_properties_inner(inner),
+                    CompoundKind::Rect2D => {
+                        normalize_nested_vec_struct_inner(inner, "min", "max", VEC2_FIELDS)
+                    }
+                    CompoundKind::Ray => {
+                        normalize_nested_vec_struct_inner(inner, "origin", "direction", VEC3_FIELDS)
+                    }
+                    CompoundKind::OptionalCoordinateFrame => {
+                        normalize_optional_cframe_inner(inner, CFRAME_FIELDS)
+                    }
+                    CompoundKind::Content => {
+                        let (norm, ok) = normalize_content_inner(inner, true);
+                        (!ok).then_some(norm)
+                    }
+                    CompoundKind::ContentId => {
+                        let (norm, ok) = normalize_content_inner(inner, false);
+                        (!ok).then_some(norm)
+                    }
+                    CompoundKind::Axes => normalize_bitmask_struct_inner(inner, "axes", 0x07),
+                    CompoundKind::Faces => normalize_bitmask_struct_inner(inner, "faces", 0x3F),
+                }
+            };
+
+            if is_self_closing {
+                let outer_non_canonical = name_slice != canon_tag;
+                if let Some(rewritten) = normalize_compound("") {
+                    out.push('<');
+                    out.push_str(canon_tag);
+                    out.push_str(attrs);
+                    out.push('>');
+                    out.push_str(&rewritten);
+                    out.push_str("</");
+                    out.push_str(canon_tag);
+                    out.push('>');
+                    pos = open_end;
+                    changed = true;
+                    continue;
+                } else if outer_non_canonical {
+                    out.push('<');
+                    out.push_str(canon_tag);
+                    out.push_str(attrs);
+                    out.push_str("/>");
+                    pos = open_end;
+                    changed = true;
+                    continue;
+                } else {
+                    out.push_str(open_tag);
+                    pos = open_end;
+                    continue;
+                }
+            }
+            if let Some((close_start, close_end)) = find_closing_tag(&text[open_end..], name_slice) {
+                let inner = &text[open_end..open_end + close_start];
+                let close_slice = &text[open_end + close_start..open_end + close_end];
+                let block_end = open_end + close_end;
+                let outer_non_canonical =
+                    name_slice != canon_tag || close_slice != format!("</{canon_tag}>");
+                if let Some(rewritten) = normalize_compound(inner) {
+                    out.push('<');
+                    out.push_str(canon_tag);
+                    out.push_str(attrs);
+                    out.push('>');
+                    out.push_str(&rewritten);
+                    out.push_str("</");
+                    out.push_str(canon_tag);
+                    out.push('>');
+                    pos = block_end;
+                    changed = true;
+                    continue;
+                } else if outer_non_canonical {
+                    out.push('<');
+                    out.push_str(canon_tag);
+                    out.push_str(attrs);
+                    out.push('>');
+                    out.push_str(inner);
+                    out.push_str("</");
+                    out.push_str(canon_tag);
+                    out.push('>');
+                    pos = block_end;
+                    changed = true;
+                    continue;
+                } else {
+                    // Already canonical; copy whole block so inner tags like `<axes>` or
+                    // `<CFrame>` are not re-scanned as standalone outer tags.
+                    out.push_str(&text[lt..block_end]);
+                    pos = block_end;
+                    continue;
+                }
+            }
+        }
+
         let spec: Option<(&str, &[(&str, &str)])> = if name_slice.eq_ignore_ascii_case("CoordinateFrame") {
             Some(("CoordinateFrame", CFRAME_FIELDS))
         } else if name_slice.eq_ignore_ascii_case("CFrame") {
@@ -6552,6 +6788,10 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
             Some(("Vector3", VEC3_FIELDS))
         } else if name_slice.eq_ignore_ascii_case("Vector2") {
             Some(("Vector2", VEC2_FIELDS))
+        } else if name_slice.eq_ignore_ascii_case("Vector3int16") {
+            Some(("Vector3int16", VEC3_FIELDS))
+        } else if name_slice.eq_ignore_ascii_case("Vector2int16") {
+            Some(("Vector2int16", VEC2_FIELDS))
         } else if name_slice.eq_ignore_ascii_case("Color3") {
             Some(("Color3", COLOR3_FIELDS))
         } else if name_slice.eq_ignore_ascii_case("UDim") {
@@ -6619,6 +6859,10 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                         pos = block_end;
                         changed = true;
                         continue;
+                    } else {
+                        out.push_str(&text[lt..block_end]);
+                        pos = block_end;
+                        continue;
                     }
                 } else if outer_non_canonical {
                     out.push('<');
@@ -6632,6 +6876,10 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
                     pos = block_end;
                     changed = true;
                     continue;
+                } else {
+                    out.push_str(&text[lt..block_end]);
+                    pos = block_end;
+                    continue;
                 }
             }
         }
@@ -6644,21 +6892,545 @@ fn normalize_xml_struct_properties(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn find_closing_tag(haystack: &str, tag_name: &str) -> Option<(usize, usize)> {
-    let mut search = 0usize;
-    while let Some(rel) = haystack[search..].find("</") {
-        let start = search + rel;
-        let after = start + 2;
-        if let Some(rel_gt) = haystack[after..].find('>') {
-            let name = haystack[after..after + rel_gt].trim();
-            if name.eq_ignore_ascii_case(tag_name) {
-                return Some((start, after + rel_gt + 1));
-            }
-            search = after + rel_gt + 1;
-        } else {
-            break;
+    let mut pos = 0usize;
+    let mut depth = 1usize;
+    while pos < haystack.len() {
+        let rel_lt = haystack[pos..].find('<')?;
+        let lt = pos + rel_lt;
+        let rest = &haystack[lt..];
+        if rest.starts_with("<![CDATA[") {
+            let end = rest.find("]]>")?;
+            pos = lt + end + 3;
+            continue;
         }
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            pos = lt + end + 3;
+            continue;
+        }
+        let rel_gt = rest.find('>')?;
+        let gt_end = lt + rel_gt + 1;
+        let tag = &haystack[lt..gt_end];
+        if let Some(after_slash) = tag.strip_prefix("</") {
+            let name = after_slash[..after_slash.len() - 1].trim();
+            if name.eq_ignore_ascii_case(tag_name) {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((lt, gt_end));
+                }
+            }
+        } else if !tag.ends_with("/>") && !tag.starts_with("<?") && !tag.starts_with("<!") {
+            let inner = &tag[1..tag.len() - 1];
+            let name = inner
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            if name.eq_ignore_ascii_case(tag_name) {
+                depth += 1;
+            }
+        }
+        pos = gt_end;
     }
     None
+}
+
+struct XmlChild<'a> {
+    name: &'a str,
+    inner: &'a str,
+    self_closing: bool,
+    closing_exact: bool,
+}
+
+/// Parses immediate child elements of a compound XML property body.
+/// Returns `None` if non-whitespace text appears outside child elements or
+/// if tags are malformed.
+fn parse_xml_children(body: &str) -> Option<Vec<XmlChild<'_>>> {
+    let mut children = Vec::new();
+    let mut pos = 0usize;
+    let bytes = body.as_bytes();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let rest = &body[pos..];
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->")?;
+            pos += end + 3;
+            continue;
+        }
+        if !rest.starts_with('<') || rest.starts_with("</") {
+            return None;
+        }
+        let gt = rest.find('>')?;
+        let open = &rest[..gt + 1];
+        if open.ends_with("/>") {
+            let name = open[1..open.len() - 2]
+                .split(|c: char| c.is_ascii_whitespace())
+                .next()
+                .unwrap_or("");
+            children.push(XmlChild {
+                name,
+                inner: "",
+                self_closing: true,
+                closing_exact: true,
+            });
+            pos += gt + 1;
+            continue;
+        }
+        let name = open[1..open.len() - 1]
+            .split(|c: char| c.is_ascii_whitespace())
+            .next()
+            .unwrap_or("");
+        let after_open = pos + gt + 1;
+        let (rel_close, close_end) = find_closing_tag(&body[after_open..], name)?;
+        let close_slice = &body[after_open + rel_close..after_open + close_end];
+        let close_name = close_slice
+            .strip_prefix("</")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or("")
+            .trim();
+        children.push(XmlChild {
+            name,
+            inner: &body[after_open..after_open + rel_close],
+            self_closing: false,
+            closing_exact: close_name == name,
+        });
+        pos = after_open + close_end;
+    }
+    Some(children)
+}
+
+/// Normalizes the inner XML of `<Content>`, `<ContentId>`, `<Font><Family>`,
+/// or `<Font><CachedFaceId>`. Returns `(canonical_xml, already_canonical)`.
+fn normalize_content_inner(raw: &str, allow_uri: bool) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ("<null></null>".to_string(), false);
+    }
+    if let Some(children) = parse_xml_children(raw) {
+        if children.len() == 1 {
+            let c = &children[0];
+            if c.name.eq_ignore_ascii_case("null") {
+                let ok = c.name == "null" && c.closing_exact && c.inner.is_empty();
+                return ("<null></null>".to_string(), ok);
+            }
+            if c.name.eq_ignore_ascii_case("url") || c.name.eq_ignore_ascii_case("uri") {
+                let tag_ok = (c.name == "url" || (allow_uri && c.name == "uri")) && c.closing_exact;
+                if c.self_closing {
+                    return ("<null></null>".to_string(), tag_ok);
+                }
+                let tag = if allow_uri && c.name == "uri" { "uri" } else { "url" };
+                return (format!("<{tag}>{}</{tag}>", c.inner), tag_ok);
+            }
+        }
+        for c in &children {
+            if (c.name.eq_ignore_ascii_case("url") || c.name.eq_ignore_ascii_case("uri"))
+                && !c.self_closing
+                && !c.inner.trim().is_empty()
+            {
+                return (format!("<url>{}</url>", c.inner), false);
+            }
+        }
+        return ("<null></null>".to_string(), false);
+    }
+    (format!("<url>{trimmed}</url>"), false)
+}
+
+fn normalize_font_weight(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<u16>() {
+        return (n.to_string(), raw == trimmed);
+    }
+    if let Ok(f) = trimmed.parse::<f32>() {
+        if f.is_finite() && (0.0..=65535.0).contains(&f) {
+            return ((f.round() as u16).to_string(), false);
+        }
+    }
+    let token = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    let mapped = match token.to_ascii_lowercase().as_str() {
+        "thin" => "100",
+        "extralight" | "ultralight" => "200",
+        "light" => "300",
+        "regular" | "normal" => "400",
+        "medium" => "500",
+        "semibold" | "demibold" => "600",
+        "bold" => "700",
+        "extrabold" | "ultrabold" => "800",
+        "heavy" | "black" => "900",
+        _ => "400",
+    };
+    (mapped.to_string(), false)
+}
+
+fn normalize_font_style(raw: &str) -> (&'static str, bool) {
+    if raw == "Normal" {
+        return ("Normal", true);
+    }
+    if raw == "Italic" {
+        return ("Italic", true);
+    }
+    let trimmed = raw.trim();
+    let token = trimmed.rsplit('.').next().unwrap_or(trimmed).trim();
+    match token.to_ascii_lowercase().as_str() {
+        "italic" | "oblique" | "1" => ("Italic", false),
+        _ => ("Normal", false),
+    }
+}
+
+/// Normalizes `<Font>` children to `rbx_xml`'s strict
+/// `<Family>`, `<Weight>`, `<Style>`, optional `<CachedFaceId>` order and
+/// inner formats (e.g. fixing missing/reordered `<Family>`, `<uri>` inside
+/// `<Family>`, or named `<Weight>Bold</Weight>`).
+fn normalize_font_inner(inner: &str) -> Option<String> {
+    if inner.trim().is_empty() {
+        // rbx_xml already accepts empty `<Font/>` / `<Font></Font>` as `Font::default()`.
+        return None;
+    }
+    let Some(children) = parse_xml_children(inner) else {
+        let s = inner.trim();
+        return if s.contains("://") {
+            Some(format!(
+                "<Family><url>{s}</url></Family><Weight>400</Weight><Style>Normal</Style>"
+            ))
+        } else {
+            Some(String::new())
+        };
+    };
+    if children.is_empty() {
+        return None;
+    }
+
+    let mut family: Option<(String, bool)> = None;
+    let mut weight: Option<(String, bool)> = None;
+    let mut style: Option<(&'static str, bool)> = None;
+    let mut cached_face_id: Option<(String, bool)> = None;
+    let mut seen_names: Vec<&str> = Vec::with_capacity(children.len());
+    let mut all_closing_exact = true;
+
+    for c in &children {
+        if !c.closing_exact {
+            all_closing_exact = false;
+        }
+        seen_names.push(c.name);
+        if c.name.eq_ignore_ascii_case("Family") {
+            let (norm, ok) = if c.self_closing {
+                ("<null></null>".to_string(), false)
+            } else {
+                normalize_content_inner(c.inner, false)
+            };
+            family = Some((norm, ok && c.name == "Family"));
+        } else if c.name.eq_ignore_ascii_case("Weight") {
+            let (norm, ok) = normalize_font_weight(c.inner);
+            weight = Some((norm, ok && !c.self_closing && c.name == "Weight"));
+        } else if c.name.eq_ignore_ascii_case("Style") {
+            let (norm, ok) = normalize_font_style(c.inner);
+            style = Some((norm, ok && !c.self_closing && c.name == "Style"));
+        } else if c.name.eq_ignore_ascii_case("CachedFaceId") {
+            let (norm, ok) = if c.self_closing {
+                ("<null></null>".to_string(), false)
+            } else {
+                normalize_content_inner(c.inner, false)
+            };
+            cached_face_id = Some((norm, ok && c.name == "CachedFaceId"));
+        }
+    }
+
+    let order_ok = seen_names == ["Family", "Weight", "Style"]
+        || seen_names == ["Family", "Weight", "Style", "CachedFaceId"];
+    let fields_ok = all_closing_exact
+        && family.as_ref().is_some_and(|(_, ok)| *ok)
+        && weight.as_ref().is_some_and(|(_, ok)| *ok)
+        && style.as_ref().is_some_and(|(_, ok)| *ok)
+        && cached_face_id.as_ref().is_none_or(|(_, ok)| *ok);
+    if order_ok && fields_ok {
+        return None;
+    }
+
+    let fam_xml = family
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| "<url>rbxasset://fonts/families/SourceSansPro.json</url>".to_string());
+    let weight_val = weight.map(|(s, _)| s).unwrap_or_else(|| "400".to_string());
+    let style_val = style.map(|(s, _)| s).unwrap_or("Normal");
+    let mut out = format!(
+        "<Family>{fam_xml}</Family><Weight>{weight_val}</Weight><Style>{style_val}</Style>"
+    );
+    if let Some((cf_xml, _)) = cached_face_id {
+        out.push_str("<CachedFaceId>");
+        out.push_str(&cf_xml);
+        out.push_str("</CachedFaceId>");
+    }
+    Some(out)
+}
+
+fn normalize_physical_properties_inner(inner: &str) -> Option<String> {
+    const PHYS_FIELDS: &[(&str, &str)] = &[
+        ("Density", "0.7"),
+        ("Friction", "0.3"),
+        ("Elasticity", "0.5"),
+        ("FrictionWeight", "1"),
+        ("ElasticityWeight", "1"),
+    ];
+    if inner.trim().is_empty() {
+        return Some("<CustomPhysics>false</CustomPhysics>".to_string());
+    }
+    let Some(children) = parse_xml_children(inner) else {
+        return Some("<CustomPhysics>false</CustomPhysics>".to_string());
+    };
+    if children.is_empty() {
+        return Some("<CustomPhysics>false</CustomPhysics>".to_string());
+    }
+
+    let mut custom_physics: Option<(bool, bool)> = None;
+    let mut vals: [Option<(&str, bool)>; 5] = [None; 5];
+    let mut acoustic: Option<(&str, bool)> = None;
+    let mut seen_names: Vec<&str> = Vec::with_capacity(children.len());
+    let mut all_closing_exact = true;
+
+    for c in &children {
+        if !c.closing_exact {
+            all_closing_exact = false;
+        }
+        seen_names.push(c.name);
+        if c.name.eq_ignore_ascii_case("CustomPhysics") {
+            let t = c.inner.trim();
+            let b = t.eq_ignore_ascii_case("true") || t == "1";
+            let ok = !c.self_closing
+                && c.name == "CustomPhysics"
+                && ((b && c.inner == "true") || (!b && c.inner == "false"));
+            custom_physics = Some((b, ok));
+        } else if let Some(idx) = PHYS_FIELDS
+            .iter()
+            .position(|(f, _)| f.eq_ignore_ascii_case(c.name))
+        {
+            let t = c.inner.trim();
+            if !t.is_empty() {
+                let ok = !c.self_closing && c.name == PHYS_FIELDS[idx].0 && c.inner == t;
+                vals[idx] = Some((t, ok));
+            }
+        } else if c.name.eq_ignore_ascii_case("AcousticAbsorption") {
+            let t = c.inner.trim();
+            if !t.is_empty() {
+                let ok = !c.self_closing && c.name == "AcousticAbsorption" && c.inner == t;
+                acoustic = Some((t, ok));
+            }
+        }
+    }
+
+    let has_any_custom = vals.iter().any(|v| v.is_some()) || acoustic.is_some();
+    let has_custom = custom_physics.map(|(b, _)| b).unwrap_or(has_any_custom);
+    if !has_custom {
+        let already_canonical = all_closing_exact
+            && seen_names == ["CustomPhysics"]
+            && custom_physics == Some((false, true));
+        return (!already_canonical).then(|| "<CustomPhysics>false</CustomPhysics>".to_string());
+    }
+
+    let order_ok = seen_names
+        == [
+            "CustomPhysics",
+            "Density",
+            "Friction",
+            "Elasticity",
+            "FrictionWeight",
+            "ElasticityWeight",
+        ]
+        || seen_names
+            == [
+                "CustomPhysics",
+                "Density",
+                "Friction",
+                "Elasticity",
+                "FrictionWeight",
+                "ElasticityWeight",
+                "AcousticAbsorption",
+            ];
+    let fields_ok = all_closing_exact
+        && custom_physics == Some((true, true))
+        && vals.iter().all(|v| v.is_some_and(|(_, ok)| ok))
+        && acoustic.is_none_or(|(_, ok)| ok);
+    if order_ok && fields_ok {
+        return None;
+    }
+
+    let mut out = String::from("<CustomPhysics>true</CustomPhysics>");
+    for (i, (canon, default_val)) in PHYS_FIELDS.iter().enumerate() {
+        let v = vals[i].map(|(s, _)| s).unwrap_or(default_val);
+        out.push('<');
+        out.push_str(canon);
+        out.push('>');
+        out.push_str(v);
+        out.push_str("</");
+        out.push_str(canon);
+        out.push('>');
+    }
+    if let Some((aa, _)) = acoustic {
+        out.push_str("<AcousticAbsorption>");
+        out.push_str(aa);
+        out.push_str("</AcousticAbsorption>");
+    }
+    Some(out)
+}
+
+fn canonicalize_or_default_struct(inner: &str, fields: &[(&str, &str)]) -> (String, bool) {
+    if inner.trim().is_empty() {
+        let mut s = String::new();
+        write_xml_struct_defaults(&mut s, fields);
+        return (s, false);
+    }
+    if let Some(rewritten) = canonicalize_xml_struct_inner(inner, fields) {
+        return (rewritten, false);
+    }
+    // `canonicalize_xml_struct_inner` returns `None` either when already canonical
+    // or when no fields were recognized; check exact canonicality.
+    if let Some(children) = parse_xml_children(inner) {
+        let exact = children.len() == fields.len()
+            && children.iter().zip(fields.iter()).all(|(c, (canon, _))| {
+                !c.self_closing
+                    && c.closing_exact
+                    && c.name == *canon
+                    && !c.inner.trim().is_empty()
+                    && c.inner == c.inner.trim()
+            });
+        if exact {
+            return (inner.to_string(), true);
+        }
+    }
+    let mut s = String::new();
+    write_xml_struct_defaults(&mut s, fields);
+    (s, false)
+}
+
+fn normalize_nested_vec_struct_inner(
+    inner: &str,
+    first_tag: &str,
+    second_tag: &str,
+    vec_fields: &[(&str, &str)],
+) -> Option<String> {
+    let default_both = || {
+        let mut s = String::new();
+        for tag in [first_tag, second_tag] {
+            s.push('<');
+            s.push_str(tag);
+            s.push('>');
+            write_xml_struct_defaults(&mut s, vec_fields);
+            s.push_str("</");
+            s.push_str(tag);
+            s.push('>');
+        }
+        s
+    };
+    if inner.trim().is_empty() {
+        return Some(default_both());
+    }
+    let Some(children) = parse_xml_children(inner) else {
+        return Some(default_both());
+    };
+    let mut first: Option<(String, bool)> = None;
+    let mut second: Option<(String, bool)> = None;
+    let mut seen_names: Vec<&str> = Vec::with_capacity(children.len());
+    let mut all_closing_exact = true;
+
+    for c in &children {
+        if !c.closing_exact {
+            all_closing_exact = false;
+        }
+        seen_names.push(c.name);
+        if c.name.eq_ignore_ascii_case(first_tag) {
+            let (norm, ok) = if c.self_closing {
+                canonicalize_or_default_struct("", vec_fields)
+            } else {
+                canonicalize_or_default_struct(c.inner, vec_fields)
+            };
+            first = Some((norm, ok && c.name == first_tag));
+        } else if c.name.eq_ignore_ascii_case(second_tag) {
+            let (norm, ok) = if c.self_closing {
+                canonicalize_or_default_struct("", vec_fields)
+            } else {
+                canonicalize_or_default_struct(c.inner, vec_fields)
+            };
+            second = Some((norm, ok && c.name == second_tag));
+        }
+    }
+
+    if all_closing_exact
+        && seen_names == [first_tag, second_tag]
+        && first.as_ref().is_some_and(|(_, ok)| *ok)
+        && second.as_ref().is_some_and(|(_, ok)| *ok)
+    {
+        return None;
+    }
+
+    let first_inner = first
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| canonicalize_or_default_struct("", vec_fields).0);
+    let second_inner = second
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| canonicalize_or_default_struct("", vec_fields).0);
+    Some(format!(
+        "<{first_tag}>{first_inner}</{first_tag}><{second_tag}>{second_inner}</{second_tag}>"
+    ))
+}
+
+fn normalize_optional_cframe_inner(inner: &str, cframe_fields: &[(&str, &str)]) -> Option<String> {
+    if inner.trim().is_empty() {
+        return None;
+    }
+    let Some(children) = parse_xml_children(inner) else {
+        return Some(String::new());
+    };
+    if children.is_empty() {
+        return None;
+    }
+    for c in &children {
+        if c.name.eq_ignore_ascii_case("CFrame") || c.name.eq_ignore_ascii_case("CoordinateFrame") {
+            let (norm, ok) = if c.self_closing {
+                canonicalize_or_default_struct("", cframe_fields)
+            } else {
+                canonicalize_or_default_struct(c.inner, cframe_fields)
+            };
+            if children.len() == 1 && c.name == "CFrame" && c.closing_exact && ok {
+                return None;
+            }
+            return Some(format!("<CFrame>{norm}</CFrame>"));
+        }
+    }
+    // Bare `<X><Y>...` fields directly inside `<OptionalCoordinateFrame>` without `<CFrame>` wrapper.
+    if children
+        .iter()
+        .any(|c| cframe_fields.iter().any(|(f, _)| f.eq_ignore_ascii_case(c.name)))
+    {
+        let (norm, _) = canonicalize_or_default_struct(inner, cframe_fields);
+        return Some(format!("<CFrame>{norm}</CFrame>"));
+    }
+    Some(String::new())
+}
+
+fn normalize_bitmask_struct_inner(inner: &str, child_tag: &str, max_mask: u8) -> Option<String> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return Some(format!("<{child_tag}>0</{child_tag}>"));
+    }
+    if let Some(children) = parse_xml_children(inner) {
+        if let Some(c) = children
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(child_tag))
+        {
+            let v = (c.inner.trim().parse::<u32>().unwrap_or(0) as u8) & max_mask;
+            let vs = v.to_string();
+            let ok = children.len() == 1
+                && !c.self_closing
+                && c.closing_exact
+                && c.name == child_tag
+                && c.inner == vs;
+            return (!ok).then(|| format!("<{child_tag}>{vs}</{child_tag}>"));
+        }
+        return Some(format!("<{child_tag}>0</{child_tag}>"));
+    }
+    let v = (trimmed.parse::<u32>().unwrap_or(0) as u8) & max_mask;
+    Some(format!("<{child_tag}>{v}</{child_tag}>"))
 }
 
 fn parse_brick_color_number(raw: &str) -> i32 {
@@ -6701,6 +7473,7 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
     let mut values: Vec<Option<&str>> = vec![None; fields.len()];
     let mut seen_order: Vec<&str> = Vec::with_capacity(fields.len());
     let mut recognized = 0usize;
+    let mut had_non_canonical_detail = false;
     let mut pos = 0usize;
     let bytes = inner.as_bytes();
 
@@ -6730,6 +7503,7 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
                 .unwrap_or("");
             if fields.iter().any(|(f, _)| f.eq_ignore_ascii_case(name)) {
                 recognized += 1;
+                had_non_canonical_detail = true;
             }
             pos += gt + 1;
             continue;
@@ -6740,7 +7514,16 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
             .unwrap_or("");
         let after_open = pos + gt + 1;
         let (rel_close, close_end) = find_closing_tag(&inner[after_open..], name)?;
-        let val = inner[after_open..after_open + rel_close].trim();
+        let raw_val = &inner[after_open..after_open + rel_close];
+        let val = raw_val.trim();
+        let close_name = inner[after_open + rel_close..after_open + close_end]
+            .strip_prefix("</")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or("")
+            .trim();
+        if close_name != name || raw_val != val {
+            had_non_canonical_detail = true;
+        }
         if let Some(idx) = fields.iter().position(|(f, _)| f.eq_ignore_ascii_case(name)) {
             if !val.is_empty() {
                 values[idx] = Some(val);
@@ -6758,7 +7541,8 @@ fn canonicalize_xml_struct_inner(inner: &str, fields: &[(&str, &str)]) -> Option
         return None;
     }
 
-    let already_canonical = seen_order.len() == fields.len()
+    let already_canonical = !had_non_canonical_detail
+        && seen_order.len() == fields.len()
         && seen_order
             .iter()
             .zip(fields.iter())
@@ -6851,6 +7635,219 @@ mod xml_normalize_tests {
             }
             other => panic!("expected Script Source string, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn decode_recovers_malformed_font_faces() {
+        // Reproduces KALYE RP's `Unexpected XML event StartElement(Weight, ...)`
+        // alongside `Unexpected XML event StartElement(R11, ...)` plus common
+        // `<Font>` variations (`<uri>`, plain `<Family>`, named `<Weight>`, reordered tags).
+        let xml = br#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <string name="Name">Markas</string>
+      <CoordinateFrame name="CFrame">
+        <X>1</X><Y>2</Y><Z>3</Z>
+        <R00>1</R00><R01>0</R01><R02>0</R02>
+        <R11>1</R11><R12>0</R12>
+        <R20>0</R20><R21>0</R21><R22>1</R22>
+      </CoordinateFrame>
+    </Properties>
+  </Item>
+  <Item class="TextLabel" referent="RBX1">
+    <Properties>
+      <string name="Name">MissingFamily</string>
+      <Font name="FontFace">
+        <Weight>700</Weight>
+        <Style>Italic</Style>
+      </Font>
+    </Properties>
+  </Item>
+  <Item class="TextLabel" referent="RBX2">
+    <Properties>
+      <string name="Name">ReorderedUriAndNamedWeight</string>
+      <Font name="FontFace">
+        <Weight>SemiBold</Weight>
+        <CachedFaceId><uri>rbxasset://fonts/GothamSSm-SemiBold.otf</uri></CachedFaceId>
+        <Style>Enum.FontStyle.Normal</Style>
+        <Family><uri>rbxasset://fonts/families/GothamSSm.json</uri></Family>
+      </Font>
+    </Properties>
+  </Item>
+  <Item class="TextLabel" referent="RBX3">
+    <Properties>
+      <string name="Name">PlainFamily</string>
+      <Font name="FontFace">
+        <Family>rbxasset://fonts/families/BuilderSans.json</Family>
+        <Weight>Enum.FontWeight.Bold</Weight>
+        <Style>1</Style>
+      </Font>
+    </Properties>
+  </Item>
+  <Item class="TextLabel" referent="RBX4">
+    <Properties>
+      <string name="Name">EmptyFamily</string>
+      <Font name="FontFace">
+        <Family/>
+        <Weight/>
+      </Font>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let dom = Document::decode(xml).expect("should recover malformed FontFace tags");
+        let kids = dom.root().children();
+        assert_eq!(kids.len(), 5);
+
+        let f1 = match dom.get_by_ref(kids[1]).unwrap().properties.get(&"FontFace".into()) {
+            Some(Variant::Font(f)) => f,
+            other => panic!("expected Font on RBX1, got {other:?}"),
+        };
+        assert_eq!(f1.family, "rbxasset://fonts/families/SourceSansPro.json");
+        assert_eq!(f1.weight, rbx_dom_weak::types::FontWeight::Bold);
+        assert_eq!(f1.style, rbx_dom_weak::types::FontStyle::Italic);
+        assert_eq!(f1.cached_face_id, None);
+
+        let f2 = match dom.get_by_ref(kids[2]).unwrap().properties.get(&"FontFace".into()) {
+            Some(Variant::Font(f)) => f,
+            other => panic!("expected Font on RBX2, got {other:?}"),
+        };
+        assert_eq!(f2.family, "rbxasset://fonts/families/GothamSSm.json");
+        assert_eq!(f2.weight, rbx_dom_weak::types::FontWeight::SemiBold);
+        assert_eq!(f2.style, rbx_dom_weak::types::FontStyle::Normal);
+        assert_eq!(
+            f2.cached_face_id.as_deref(),
+            Some("rbxasset://fonts/GothamSSm-SemiBold.otf")
+        );
+
+        let f3 = match dom.get_by_ref(kids[3]).unwrap().properties.get(&"FontFace".into()) {
+            Some(Variant::Font(f)) => f,
+            other => panic!("expected Font on RBX3, got {other:?}"),
+        };
+        assert_eq!(f3.family, "rbxasset://fonts/families/BuilderSans.json");
+        assert_eq!(f3.weight, rbx_dom_weak::types::FontWeight::Bold);
+        assert_eq!(f3.style, rbx_dom_weak::types::FontStyle::Italic);
+
+        let f4 = match dom.get_by_ref(kids[4]).unwrap().properties.get(&"FontFace".into()) {
+            Some(Variant::Font(f)) => f,
+            other => panic!("expected Font on RBX4, got {other:?}"),
+        };
+        assert_eq!(f4.family, "");
+        assert_eq!(f4.weight, rbx_dom_weak::types::FontWeight::Regular);
+        assert_eq!(f4.style, rbx_dom_weak::types::FontStyle::Normal);
+    }
+
+    #[test]
+    fn decode_recovers_other_malformed_compound_xml_structs() {
+        let xml = br#"<roblox version="4">
+  <Item class="Part" referent="RBX0">
+    <Properties>
+      <string name="Name">PhysDefaultWithExtra</string>
+      <PhysicalProperties name="CustomPhysicalProperties">
+        <CustomPhysics>False</CustomPhysics>
+        <Density>0.7</Density>
+      </PhysicalProperties>
+      <OptionalCoordinateFrame name="PivotOffset">
+        <CoordinateFrame><X>4</X><Y>5</Y><Z>6</Z></CoordinateFrame>
+      </OptionalCoordinateFrame>
+    </Properties>
+  </Item>
+  <Item class="Part" referent="RBX1">
+    <Properties>
+      <string name="Name">PhysCustomSparse</string>
+      <PhysicalProperties name="CustomPhysicalProperties">
+        <Friction>0.9</Friction>
+        <Density>2.5</Density>
+        <CustomPhysics>true</CustomPhysics>
+      </PhysicalProperties>
+    </Properties>
+  </Item>
+  <Item class="ImageLabel" referent="RBX2">
+    <Properties>
+      <string name="Name">Img</string>
+      <Rect2D name="SliceCenter">
+        <Max><X>100</X></Max>
+        <Min><Y>10</Y></Min>
+      </Rect2D>
+      <Content name="Image">rbxassetid://12345</Content>
+      <ContentId name="HoverImage"><uri>rbxassetid://67890</uri></ContentId>
+    </Properties>
+  </Item>
+  <Item class="Handles" referent="RBX3">
+    <Properties>
+      <string name="Name">CanonicalAndMalformedMasks</string>
+      <Faces name="Faces"><Faces>63</Faces></Faces>
+    </Properties>
+  </Item>
+  <Item class="ArcHandles" referent="RBX4">
+    <Properties>
+      <string name="Name">CanonicalAxes</string>
+      <Axes name="Axes"><axes>5</axes></Axes>
+    </Properties>
+  </Item>
+  <Item class="RayValue" referent="RBX5">
+    <Properties>
+      <string name="Name">RayProp</string>
+      <Ray name="Value">
+        <Direction><Y>1</Y></Direction>
+        <Origin><X>3</X></Origin>
+      </Ray>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let dom = Document::decode(xml).expect("should recover compound XML structs");
+        let kids = dom.root().children();
+
+        let p0 = dom.get_by_ref(kids[0]).unwrap();
+        assert_eq!(
+            p0.properties.get(&"CustomPhysicalProperties".into()),
+            Some(&Variant::PhysicalProperties(
+                rbx_dom_weak::types::PhysicalProperties::Default
+            ))
+        );
+
+        let p1 = dom.get_by_ref(kids[1]).unwrap();
+        match p1.properties.get(&"CustomPhysicalProperties".into()) {
+            Some(Variant::PhysicalProperties(
+                rbx_dom_weak::types::PhysicalProperties::Custom(pp),
+            )) => {
+                assert_eq!(pp.density(), 2.5);
+                assert_eq!(pp.friction(), 0.9);
+                assert_eq!(pp.elasticity(), 0.5);
+                assert_eq!(pp.friction_weight(), 1.0);
+                assert_eq!(pp.elasticity_weight(), 1.0);
+            }
+            other => panic!("expected Custom PhysicalProperties, got {other:?}"),
+        }
+
+        let img = dom.get_by_ref(kids[2]).unwrap();
+        assert_eq!(
+            img.properties.get(&"SliceCenter".into()),
+            Some(&Variant::Rect(rbx_dom_weak::types::Rect::new(
+                rbx_dom_weak::types::Vector2::new(0.0, 10.0),
+                rbx_dom_weak::types::Vector2::new(100.0, 0.0),
+            )))
+        );
+
+        let handles = dom.get_by_ref(kids[3]).unwrap();
+        assert_eq!(
+            handles.properties.get(&"Faces".into()),
+            Some(&Variant::Faces(rbx_dom_weak::types::Faces::from_bits(63).unwrap()))
+        );
+
+        let arc = dom.get_by_ref(kids[4]).unwrap();
+        assert_eq!(
+            arc.properties.get(&"Axes".into()),
+            Some(&Variant::Axes(rbx_dom_weak::types::Axes::from_bits(5).unwrap()))
+        );
+
+        let ray = dom.get_by_ref(kids[5]).unwrap();
+        assert_eq!(
+            ray.properties.get(&"Value".into()),
+            Some(&Variant::Ray(rbx_dom_weak::types::Ray::new(
+                Vector3::new(3.0, 0.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            )))
+        );
     }
 }
 
@@ -7041,6 +8038,42 @@ mod spill_tests {
         assert_eq!(doc.prop(bundled_widget, "Enabled"), Some(Variant::Bool(false)));
         assert_eq!(doc.prop(user_widget, "Enabled"), Some(Variant::Bool(false)));
         assert_eq!(doc.prop(overlay, "Enabled"), Some(Variant::Bool(false)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spill_heavy_blobs_restores_even_if_path_unlinked_mid_play() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let bp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Baseplate")
+                .with_property("Anchored", true)
+                .with_property("Size", Vector3::new(2048.0, 16.0, 2048.0))
+                .with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0.0, -8.0, 0.0), CFrame::identity().orientation),
+                ),
+        );
+        let orig_size = doc.prop(bp, "Size").expect("Baseplate Size");
+        let orig_cf = doc.prop(bp, "CFrame").expect("Baseplate CFrame");
+
+        let path = std::env::temp_dir().join(format!(
+            "rustudio-spill-unlinked-test-{}.bin",
+            std::process::id()
+        ));
+        let spill = doc.spill_heavy_blobs(&path).expect("spill ok");
+        assert!(doc.dom.get_by_ref(bp).unwrap().properties.is_empty());
+
+        // Simulate Android OS cache cleaner deleting the spill path during Play.
+        std::fs::remove_file(&path).expect("unlink spill file");
+        assert!(!path.exists());
+
+        // Restore must still succeed using the held open file handle.
+        doc.restore_heavy_blobs(spill);
+        assert_eq!(doc.prop(bp, "Size"), Some(orig_size));
+        assert_eq!(doc.prop(bp, "CFrame"), Some(orig_cf));
     }
 
     #[test]
@@ -7518,5 +8551,59 @@ mod spill_tests {
         assert_eq!(doc.place_revision, base + 1);
         doc.mark_tree(part);
         assert_eq!(doc.place_revision, base + 2);
+    }
+
+    #[test]
+    fn mark_render_readers_rebuilds_visuals_without_poisoning_team_create() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block"));
+
+        // Prime both TeamCreate and render readers as caught-up.
+        let _ = doc.marks_for(Reader::TeamCreate);
+        let _ = doc.marks_for(Reader::Scene);
+        let _ = doc.marks_for(Reader::VfScene);
+        let _ = doc.marks_for(Reader::Lights);
+        let _ = doc.marks_for(Reader::Effects);
+        let _ = doc.marks_for(Reader::RenderSnapshot);
+        let _ = doc.marks_for(Reader::Gui);
+        let _ = doc.marks_for(Reader::Highlights);
+        doc.mark_saved_at(doc.revision);
+
+        let rev_before = doc.revision;
+        let place_rev_before = doc.place_revision;
+        assert!(!doc.dirty());
+
+        // Simulate a pending local edit right before suspend/resume.
+        doc.mark_prop(part, ustr("Anchored"));
+        let rev_after_edit = doc.revision;
+        let place_rev_after_edit = doc.place_revision;
+
+        // Android resume invalidates only render caches.
+        doc.mark_render_readers();
+
+        assert_eq!(doc.revision, rev_after_edit);
+        assert_eq!(doc.place_revision, place_rev_after_edit);
+        assert!(matches!(doc.marks_for(Reader::Scene), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::VfScene), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::Lights), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::Effects), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::RenderSnapshot), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::Gui), Marks::All));
+        assert!(matches!(doc.marks_for(Reader::Highlights), Marks::All));
+
+        // TeamCreate must still receive the exact pending mark, NOT Marks::All.
+        match doc.marks_for(Reader::TeamCreate) {
+            Marks::Some(marks) => assert_eq!(marks.len(), 1),
+            Marks::All => panic!("mark_render_readers must never overflow Reader::TeamCreate"),
+        }
+
+        // Calling mark_render_readers on a clean document must not mark it dirty.
+        doc.mark_saved_at(doc.revision);
+        doc.mark_render_readers();
+        assert!(!doc.dirty());
+        assert!(matches!(doc.marks_for(Reader::TeamCreate), Marks::Some(m) if m.is_empty()));
+        assert_ne!(rev_after_edit, rev_before);
+        assert_ne!(place_rev_after_edit, place_rev_before);
     }
 }

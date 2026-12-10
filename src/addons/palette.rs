@@ -49,6 +49,12 @@ struct BuiltinPaletteSpec {
 const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
     // Addons & settings
     BuiltinPaletteSpec {
+        id: "customize_theme",
+        title: "Customize Theme…",
+        description: "Customize UI theme colors and layout live, or create a new theme",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "manage_addons",
         title: "Manage Addons…",
         description: "Browse, install, configure themes, packs, and programmable addons",

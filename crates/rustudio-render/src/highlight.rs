@@ -92,11 +92,12 @@ struct Params {
     outline: [f32; 4],
     /// x: 1 AlwaysOnTop, 0 Occluded; y: outline width in display pixels (0 = Highlight default).
     mode: [f32; 4],
-    _pad: [f32; 36],
+    cam_pos: [f32; 4],
+    _pad: [f32; 32],
 }
 
 const SHADER: &str = r#"
-struct Params { view_proj: mat4x4<f32>, fill: vec4<f32>, outline: vec4<f32>, mode: vec4<f32> };
+struct Params { view_proj: mat4x4<f32>, fill: vec4<f32>, outline: vec4<f32>, mode: vec4<f32>, cam_pos: vec4<f32> };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var mask: texture_2d<f32>;
 @group(0) @binding(2) var mask_h: texture_2d<f32>;
@@ -111,12 +112,12 @@ struct In {
 
 @vertex
 fn vs_mask(v: In) -> @builtin(position) vec4<f32> {
-    // (as the part shader: part_world, then the same depth nudge, so the
-    // adornee's own surfaces pass the depth test against the scene)
+    // (as the part shader: camera-relative position, then the same depth nudge,
+    // so the adornee's own surfaces pass the depth test against the scene)
     let l = v.pos * v.size.xyz;
     let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
-    let world = v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z + origin;
-    var c = p.view_proj * vec4<f32>(world, 1.0);
+    let rel = (origin - p.cam_pos.xyz) + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
+    var c = p.view_proj * vec4<f32>(rel, 1.0);
     c.z = c.z * (1.0 + v.size.w);
     return c;
 }
@@ -484,6 +485,7 @@ impl HighlightPass {
         depth: &wgpu::TextureView,
         display: &wgpu::TextureView,
         view_proj: Mat4,
+        cam_pos: glam::Vec3,
         meshes: &[crate::render::Mesh],
         list: &[PreparedHighlight<'_>],
     ) {
@@ -578,7 +580,8 @@ impl HighlightPass {
                 fill: h.fill,
                 outline: h.outline,
                 mode: [if h.on_top { 1.0 } else { 0.0 }, h.outline_px.max(0.0), 0.0, 0.0],
-                _pad: [0.0; 36],
+                cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+                _pad: [0.0; 32],
             };
             queue.write_buffer(&self.params, (param_base + i) as u64 * PARAMS_STRIDE, bytemuck::bytes_of(&p));
         }
@@ -600,7 +603,7 @@ impl HighlightPass {
                     if c & 2 == 0 { wlo.y } else { whi.y },
                     if c & 4 == 0 { wlo.z } else { whi.z },
                 );
-                let clip = view_proj * world.extend(1.0);
+                let clip = view_proj * (world - cam_pos).extend(1.0);
                 if clip.w <= 1e-3 {
                     return full;
                 }

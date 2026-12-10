@@ -1967,7 +1967,7 @@ impl<'a> View<'a> {
             }
         };
         Self {
-            vp: cam.view_proj_reverse_z(rect),
+            vp: cam.view_proj_reverse_z_rel(rect),
             pos: cam.pos,
             right: cam.right(),
             up: cam.up(),
@@ -2255,7 +2255,7 @@ fn particles_prepare(
         let (sin, cos) = p.rot.to_radians().sin_cos();
 
         // Frustum cull + exact clamped screen-area estimation in NDC [-1, 1]^2.
-        let clip = view.vp * center.extend(1.0);
+        let clip = view.vp * (center - view.pos).extend(1.0);
         if clip.w <= 1e-4 {
             continue;
         }

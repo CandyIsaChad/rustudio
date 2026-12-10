@@ -358,6 +358,7 @@ impl StreamEvent {
                 let tool_name = cb.get("name").and_then(|s| s.as_str()).map(str::to_string);
                 let thought_signature = cb
                     .get("thoughtSignature")
+                    .or_else(|| cb.get("thought_signature"))
                     .and_then(|s| s.as_str())
                     .map(str::to_string);
                 Self::ContentStart {
@@ -391,6 +392,15 @@ impl StreamEvent {
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string(),
+                        signature: delta
+                            .get("signature")
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    },
+                    Some("signature_delta") => Self::ThinkingDelta {
+                        content_id,
+                        thinking: String::new(),
                         signature: delta
                             .get("signature")
                             .and_then(|s| s.as_str())
@@ -437,16 +447,31 @@ impl StreamEvent {
                             .or_else(|| e.get("code").and_then(|s| s.as_str()).map(str::to_string))
                     })
                     .unwrap_or_else(|| "server_error".to_string());
-                let message = v
+                let mut message = v
                     .get("message")
                     .or_else(|| v.pointer("/error/message"))
+                    .or_else(|| v.get("errorMessage"))
                     .or_else(|| v.get("details"))
                     .or_else(|| v.get("detail"))
+                    .or_else(|| v.pointer("/error/details"))
+                    .or_else(|| v.pointer("/error/detail"))
+                    .or_else(|| v.get("reason"))
                     .and_then(|s| s.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && *s != code)
                     .unwrap_or("")
                     .to_string();
+                if message.is_empty() {
+                    if let Some(status) = v
+                        .get("statusCode")
+                        .or_else(|| v.get("status"))
+                        .or_else(|| v.pointer("/error/statusCode"))
+                        .or_else(|| v.pointer("/error/status"))
+                        .and_then(|n| n.as_u64())
+                    {
+                        message = format!("HTTP {status}");
+                    }
+                }
                 Self::Error { code, message }
             }
             _ => Self::Unknown(v.clone()),
@@ -484,6 +509,11 @@ impl SequenceBuffer {
     }
 
     pub fn push(&mut self, seq: u64, event: StreamEvent) -> Vec<StreamEvent> {
+        // Out-of-band terminal error frames occasionally arrive without a sequenceNumber
+        // (defaulting to 0) mid-stream; never drop them or the stream will hang until timeout.
+        if matches!(event, StreamEvent::Error { .. }) && seq == 0 && self.next_seq > 0 {
+            return vec![event];
+        }
         if seq < self.next_seq {
             return Vec::new();
         }
@@ -1067,6 +1097,59 @@ mod tests {
                 ref json_delta
             } if json_delta == "{}"
         ));
+    }
+
+    #[test]
+    fn parses_signature_delta_and_out_of_band_error() {
+        let ev = StreamEvent::from_value(&json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": { "type": "signature_delta", "signature": "sig-abc" }
+        }));
+        assert!(matches!(
+            ev,
+            StreamEvent::ThinkingDelta {
+                content_id: 1,
+                ref thinking,
+                signature: Some(ref s),
+            } if thinking.is_empty() && s == "sig-abc"
+        ));
+
+        let err_ev = StreamEvent::from_value(&json!({
+            "type": "error",
+            "error": "api_status_error",
+            "statusCode": 529
+        }));
+        assert!(matches!(
+            err_ev,
+            StreamEvent::Error {
+                ref code,
+                ref message,
+            } if code == "api_status_error" && message == "HTTP 529"
+        ));
+
+        let mut buf = SequenceBuffer::new();
+        assert_eq!(
+            buf.push(
+                0,
+                StreamEvent::TextDelta {
+                    content_id: 0,
+                    text: "hi".into()
+                }
+            )
+            .len(),
+            1
+        );
+        // Out-of-band error arriving with sequence 0 after next_seq > 0 must not be dropped.
+        let drained = buf.push(
+            0,
+            StreamEvent::Error {
+                code: "api_status_error".into(),
+                message: String::new(),
+            },
+        );
+        assert_eq!(drained.len(), 1);
+        assert!(matches!(&drained[0], StreamEvent::Error { code, .. } if code == "api_status_error"));
     }
 
     #[test]

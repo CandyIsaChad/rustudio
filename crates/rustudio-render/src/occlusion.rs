@@ -174,7 +174,9 @@ pub struct OcclusionBuffer {
     depth: Vec<f32>,
     tile_min: Vec<f32>,
     tile_max: Vec<f32>,
+    /// Camera-relative view-projection (`proj * view_at(ZERO)`).
     view_proj: Mat4,
+    cam: Vec3,
     active: bool,
     candidates: Vec<(f32, f32, usize)>,
 }
@@ -192,6 +194,7 @@ impl OcclusionBuffer {
             tile_min: vec![0.0; TILES_X * TILES_Y],
             tile_max: vec![0.0; TILES_X * TILES_Y],
             view_proj: Mat4::IDENTITY,
+            cam: Vec3::ZERO,
             active: false,
             candidates: Vec::new(),
         }
@@ -205,12 +208,13 @@ impl OcclusionBuffer {
 
     /// Clears the buffer and rasterizes up to `MAX_OCCLUDERS` front-to-back
     /// solid occluders visible from `cam`.
+    /// `view_proj_rel` and `planes_rel` are camera-relative (`p - cam`).
     #[allow(clippy::too_many_arguments)]
     pub fn build<'a>(
         &mut self,
-        view_proj: Mat4,
+        view_proj_rel: Mat4,
         cam: Vec3,
-        planes: &[Vec4; 5],
+        planes_rel: &[Vec4; 5],
         draw_distance: f32,
         static_occluders: &'a [OccluderBox],
         static_cells: &[OccluderCell],
@@ -218,7 +222,8 @@ impl OcclusionBuffer {
         dynamic_occluders: &'a [OccluderBox],
     ) {
         self.active = false;
-        self.view_proj = view_proj;
+        self.view_proj = view_proj_rel;
+        self.cam = cam;
         self.candidates.clear();
 
         let n_static = static_occluders.len();
@@ -235,8 +240,8 @@ impl OcclusionBuffer {
             if dist_sq > 4.0 * occ.radius * occ.radius && occ.area_proxy < 0.25 * MIN_SCORE * dist_sq {
                 return;
             }
-            for p in planes {
-                if p.x * occ.center.x + p.y * occ.center.y + p.z * occ.center.z + p.w < -occ.radius {
+            for p in planes_rel {
+                if p.x * delta.x + p.y * delta.y + p.z * delta.z + p.w < -occ.radius {
                     return;
                 }
             }
@@ -257,11 +262,13 @@ impl OcclusionBuffer {
             }
         } else {
             for cell in static_cells {
-                let visible = planes.iter().all(|p| {
+                let lo = cell.lo - cam;
+                let hi = cell.hi - cam;
+                let visible = planes_rel.iter().all(|p| {
                     let v = Vec3::new(
-                        if p.x > 0.0 { cell.hi.x } else { cell.lo.x },
-                        if p.y > 0.0 { cell.hi.y } else { cell.lo.y },
-                        if p.z > 0.0 { cell.hi.z } else { cell.lo.z },
+                        if p.x > 0.0 { hi.x } else { lo.x },
+                        if p.y > 0.0 { hi.y } else { lo.y },
+                        if p.z > 0.0 { hi.z } else { lo.z },
                     );
                     p.truncate().dot(v) + p.w >= 0.0
                 });
@@ -355,7 +362,7 @@ impl OcclusionBuffer {
             return Visibility::Visible;
         }
         let vp = self.view_proj;
-        let c0 = vp * lo.extend(1.0);
+        let c0 = vp * (lo - self.cam).extend(1.0);
         let dx = vp.x_axis * (hi.x - lo.x);
         let dy = vp.y_axis * (hi.y - lo.y);
         let dz = vp.z_axis * (hi.z - lo.z);
@@ -478,7 +485,7 @@ impl OcclusionBuffer {
         }
 
         let vp = self.view_proj;
-        let cc = vp * occ.center.extend(1.0);
+        let cc = vp * (occ.center - cam).extend(1.0);
         let cx = vp * occ.axes[0].extend(0.0);
         let cy = vp * occ.axes[1].extend(0.0);
         let cz = vp * occ.axes[2].extend(0.0);
@@ -679,10 +686,10 @@ impl OcclusionBuffer {
 mod tests {
     use super::*;
 
-    fn test_view(cam: Vec3, dir: Vec3) -> (Mat4, [Vec4; 5]) {
+    fn test_view(_cam: Vec3, dir: Vec3) -> (Mat4, [Vec4; 5]) {
         let proj = Mat4::perspective_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.1, 10_000.0);
-        let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
-        let vp = proj * view;
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
+        let vp = proj * view_rel;
         let (r0, r1, r2, r3) = (vp.row(0), vp.row(1), vp.row(2), vp.row(3));
         let n = |p: Vec4| p / p.truncate().length().max(1e-6);
         (vp, [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)])
@@ -763,6 +770,25 @@ mod tests {
         assert!(!buf.is_active());
         assert_eq!(
             buf.test_aabb(Vec3::new(-5.0, -5.0, -60.0), Vec3::new(5.0, 5.0, -50.0)),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn large_wall_occludes_far_from_origin() {
+        let origin = Vec3::new(1_000_000.0, 50_000.0, -1_000_000.0);
+        let (vp, planes) = test_view(origin, -Vec3::Z);
+        let mut walls = vec![axis_box(origin + Vec3::new(0.0, 0.0, -25.0), Vec3::new(100.0, 100.0, 4.0))];
+        let cells = build_occluder_cells(&mut walls, 128.0);
+        let mut buf = OcclusionBuffer::new();
+        buf.build(vp, origin, &planes, 1600.0, &walls, &cells, |_| true, &[]);
+        assert!(buf.is_active());
+        assert_eq!(
+            buf.test_aabb(origin + Vec3::new(-5.0, -5.0, -60.0), origin + Vec3::new(5.0, 5.0, -50.0)),
+            Visibility::Occluded
+        );
+        assert_eq!(
+            buf.test_aabb(origin + Vec3::new(-2.0, -2.0, -15.0), origin + Vec3::new(2.0, 2.0, -10.0)),
             Visibility::Visible
         );
     }

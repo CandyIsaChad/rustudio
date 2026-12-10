@@ -547,7 +547,7 @@ pub fn globals(
         0
     };
     let globals = Globals {
-        view_proj: mat_cols(cam.view_proj_reverse_z(rect)),
+        view_proj: mat_cols(cam.view_proj_reverse_z_rel(rect)),
         inv_view_proj: mat_cols(cam.inv_view_proj_rel(rect)),
         cam_pos: cam.pos.extend(1.0).to_array(),
         sun_dir: light_dir.extend(light_irr).to_array(),

@@ -732,6 +732,18 @@ M.ConformToAvatarRulesAsync = function(self, desc)
 			c[prop] = best
 		end
 	end
+	-- Studio AESConformLimitSpawnEffects: keep at most one
+	-- AvatarEffectDescription with EffectType == Enum.AvatarEffectType.Spawn.
+	local seen_spawn = false
+	for _, child in c:GetChildren() do
+		if child:IsA("AvatarEffectDescription") and child.EffectType == Enum.AvatarEffectType.Spawn then
+			if seen_spawn then
+				child:Destroy()
+			else
+				seen_spawn = true
+			end
+		end
+	end
 	return c
 end
 M.ConformToAvatarRules = M.ConformToAvatarRulesAsync

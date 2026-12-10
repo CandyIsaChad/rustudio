@@ -37,6 +37,7 @@ cp "$ROOT/scripts/tc-udp-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/mcp-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/rbx-ws-relay.mjs" "$PKG/scripts/"
 cp "$ROOT/scripts/build-web-bundle.py" "$PKG/scripts/"
+cp "$ROOT/web/mobile.html" "$PKG/scripts/"
 cp "$ROOT/LICENSE" "$PKG/LICENSE"
 
 cat >"$PKG/start.sh" <<'EOF'
