@@ -57,6 +57,14 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetPropertyChangedSignal", "IntConstrainedValue"),
     ("GetPropertyChangedSignal", "DoubleConstrainedValue"),
     ("GetFamilyInfoAsync", "TextService"),
+    ("GetConnectedWires", "AudioStreamReader"),
+    ("GetInputPins", "AudioStreamReader"),
+    ("GetOutputPins", "AudioStreamReader"),
+    ("GetConnectedWires", "AudioStreamWriter"),
+    ("GetInputPins", "AudioStreamWriter"),
+    ("GetOutputPins", "AudioStreamWriter"),
+    ("Clone", "Path"),
+    ("Clone", "PathfindingService"),
     ("GetMessage", "DataModel"),
     ("GetService", "DataModel"),
     ("FindService", "DataModel"),
@@ -996,6 +1004,10 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             out.set("Faces", lua.create_table()?)?;
             ok(Value::Table(out))
         }
+        ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => {
+            ok(Value::Table(lua.create_table()?))
+        }
+        ("Path" | "PathfindingService", "Clone") => ok(Value::Nil),
         // ---------------------------------------------------- DataModel
         ("DataModel", "GetMessage") => ok(s(lua, "")?),
         ("DataModel", "GetService" | "FindService" | "FindFirstChildOfClass") => {
@@ -2681,6 +2693,45 @@ pub mod perf {
 }
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
+    if class == "PathfindingService" && key == "EmptyCutoff" {
+        return Ok(true);
+    }
+    if class == "Path" && key == "Status" {
+        // Roblox validates PathStatus enum type before reporting read-only.
+        match value {
+            Value::UserData(_) => match opt_ud::<LEnumItem>(value) {
+                Some(e) if e.enum_type == "PathStatus" => {}
+                Some(e) => {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. EnumItem of type PathStatus expected, got an EnumItem of type {}",
+                        e.enum_type
+                    )));
+                }
+                None => {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. EnumItem, number, or string expected, got {}",
+                        crate::cmeta::type_name(value)
+                    )));
+                }
+            },
+            Value::String(s) => {
+                let text = s.to_string_lossy();
+                if LEnumItem::from_name("PathStatus", &text).is_none() {
+                    return Err(rt_err(format!(
+                        "Unable to assign property Status. Invalid value \"{text}\" for enum PathStatus"
+                    )));
+                }
+            }
+            Value::Number(_) | Value::Integer(_) => {}
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to assign property Status. EnumItem, number, or string expected, got {}",
+                    crate::cmeta::type_name(other)
+                )));
+            }
+        }
+        return Err(rt_err("Unable to assign property Status. Property is read only"));
+    }
     if class == "IntValue" && key == "Value" {
         let raw_f64 = match value {
             Value::Number(n) => *n,

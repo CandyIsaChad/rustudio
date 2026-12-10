@@ -44,7 +44,7 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("CreateAssetAsync","AssetService"),("CreateAssetVersionAsync","AssetService"),("PromptImportAnimationClipFromVideoAsync","AssetService"),
     ("CreateSessionAsync","MLService"),("LoadPostProcessModelAsync","MLService"),
     ("SetPostProcessEnabled","MLService"),("IsPostProcessReady","MLService"),("ForwardAsync","MLSession"),
-    ("GetInstanceCompositionAsync","SceneAnalysisService"),("GetScriptMemoryAsync","SceneAnalysisService"),("GetUnparentedInstancesAsync","SceneAnalysisService"),
+    ("GetCollisionGeometryMemoryAsync","SceneAnalysisService"),("GetInstanceCompositionAsync","SceneAnalysisService"),("GetScriptMemoryAsync","SceneAnalysisService"),("GetUnparentedInstancesAsync","SceneAnalysisService"),
     ("GetSchema","FeatureMatchingTable"),
     ("SegmentMeshAsync","GenerationService"),("LoadGeneratedMeshAsync","GenerationService"),
     ("GetVideoGenSessionAsync","GenerationService"),("GetVideoGenTriggersAsync","GenerationService"),
@@ -131,6 +131,15 @@ pub fn call(
     Some((|| {
         let one = |v| Ok(MultiValue::from_vec(vec![v]));
         if name == "GetLatestVersionUriAsync" {
+            let yieldable = lua
+                .globals()
+                .get::<Table>("coroutine")
+                .and_then(|c| c.get::<Function>("isyieldable"))
+                .and_then(|f| f.call::<bool>(()))
+                .unwrap_or(true);
+            if !yieldable {
+                return Err(rt_err("thread is not yieldable"));
+            }
             let v = args.get(1).cloned().unwrap_or(Value::Nil);
             if matches!(v, Value::Nil) {
                 return Err(rt_err("Argument 1 missing or nil"));

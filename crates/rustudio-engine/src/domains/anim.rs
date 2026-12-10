@@ -125,6 +125,7 @@ pub const METHODS: &[(&str, &str)] = &[
     ("ChangeState", "Humanoid"),
     ("TakeDamage", "Humanoid"),
     ("MoveTo", "Humanoid"),
+    ("Clone", "Humanoid"),
     // Animator / AnimationController / AnimationTrack
     ("GetTrackByAnimationId", "Animator"),
     ("StepAnimations", "Animator"),
@@ -281,8 +282,10 @@ struct HumKept {
     healthy: [bool; 2],
     asked: Option<&'static str>,
     lived: bool,
+    neck: bool,
     unevaluated: Option<&'static str>,
     was_in_ws: bool,
+    state: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -590,7 +593,7 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             .collect()
     };
     for h in hums {
-        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled) = {
+        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
             let w = world(lua)?;
             let d = w.d();
             let eval_on = hum_eval_on(d, h);
@@ -600,6 +603,53 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             let sit_set = matches!(d.prop(h, "Sit"), Some(Variant::Bool(true)));
             let ps_set = matches!(d.prop(h, "PlatformStand"), Some(Variant::Bool(true)));
             let break_joints = !matches!(d.prop(h, "BreakJointsOnDeath"), Some(Variant::Bool(false)));
+            let requires_neck = !matches!(d.prop(h, "RequiresNeck"), Some(Variant::Bool(false)));
+            let has_neck = if requires_neck && root.is_some() {
+                let parent = d.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or(Ref::none());
+                let r15 = rustudio_render::scene::enum_u32(d.prop(h, "RigType")) == Some(1);
+                let torso_name = if r15 { "UpperTorso" } else { "Torso" };
+                let find_part = |name: &str| {
+                    d.dom.get_by_ref(parent).and_then(|pi| {
+                        pi.children().iter().copied().find(|&c| {
+                            d.dom.get_by_ref(c).is_some_and(|ci| {
+                                ci.name == name && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart")
+                            })
+                        })
+                    })
+                };
+                match (find_part(torso_name), find_part("Head")) {
+                    (Some(torso), Some(head)) => d.dom.descendants_of(parent).any(|desc| {
+                        if desc.class == "NoCollisionConstraint" {
+                            return false;
+                        }
+                        let (p0, p1) = if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance")
+                            || desc.class == "WeldConstraint"
+                        {
+                            let p0 = match d.prop(desc.referent(), "Part0") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            let p1 = match d.prop(desc.referent(), "Part1") {
+                                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                                _ => None,
+                            };
+                            (p0, p1)
+                        } else if rustudio_core::doc::is_a(desc.class.as_str(), "Constraint") {
+                            let ap = |k: &str| match d.prop(desc.referent(), k) {
+                                Some(Variant::Ref(a)) if a.is_some() => rustudio_core::body::attachment_part(d, a),
+                                _ => None,
+                            };
+                            (ap("Attachment0"), ap("Attachment1"))
+                        } else {
+                            (None, None)
+                        };
+                        (p0 == Some(torso) && p1 == Some(head)) || (p0 == Some(head) && p1 == Some(torso))
+                    }),
+                    _ => false,
+                }
+            } else {
+                false
+            };
             let use_jp = !matches!(d.prop(h, "UseJumpPower"), Some(Variant::Bool(false)));
             let jp = match d.prop(h, "JumpPower") {
                 Some(Variant::Float32(v)) => v,
@@ -615,48 +665,55 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             let dead_dis = dis.is_some_and(|s| s.contains("Dead"));
             let fall_dis = dis.is_some_and(|s| s.contains("FallingDown"));
             let jump_dis = dis.is_some_and(|s| s.contains("Jumping"));
-            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis)
+            let sit_dis = dis.is_some_and(|s| s.contains("Seated"));
+            let ps_dis = dis.is_some_and(|s| s.contains("PlatformStanding"));
+            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis, sit_dis, ps_dis)
         };
         if !eval_on {
             continue;
         }
-        let Some(root) = root else { continue };
-        let free_now = {
-            let w = world(lua)?;
-            hum_root_free(w.d(), root)
+        let free_now = match root {
+            Some(r) => {
+                let w = world(lua)?;
+                hum_root_free(w.d(), r)
+            }
+            None => false,
         };
-        let (fresh, owned, was_healthy, lived, asked) = with_hums(lua, |st| {
+        let (fresh, owned, was_healthy, lived, lost_neck, asked, kept_state) = with_hums(lua, |st| {
             let k = st.kept.entry(h).or_insert_with(|| HumKept {
                 fresh: true,
                 was_in_ws: true,
+                state: Some("Running"),
                 ..Default::default()
             });
             if !k.was_in_ws {
                 k.fresh = true;
                 k.was_in_ws = true;
+                k.state = Some("Running");
+                k.owned = false;
+                k.neck = false;
             }
-            if k.fresh && free_now {
+            if free_now {
                 k.owned = true;
             }
-            if health > 0.0 {
+            let lost_neck = k.neck && !has_neck && requires_neck;
+            k.neck = has_neck;
+            if root.is_some() && health > 0.0 {
                 k.lived = true;
             }
             let prev_healthy = k.healthy[1];
-            k.healthy = [prev_healthy, health > 0.0];
-            let out = (k.fresh, k.owned, prev_healthy, k.lived, k.asked.take());
-            k.fresh = false;
-            out
+            k.healthy = [prev_healthy, root.is_some() && health > 0.0];
+            let moves = k.owned && root.is_some();
+            let asked = k.asked.take().filter(|_| moves);
+            let fresh = if root.is_none() && k.fresh {
+                false
+            } else {
+                std::mem::take(&mut k.fresh)
+            };
+            (fresh, k.owned, prev_healthy, k.lived, lost_neck, asked, k.state)
         })?;
-        if !owned {
-            if fresh && !fall_disabled && cur_state != "FallingDown" {
-                if jump_set {
-                    store_prop(lua, h, "Jump", Variant::Bool(false))?;
-                }
-                world(lua)?.humanoid_states.insert(h, "FallingDown");
-                fire_hum_state_events(lua, h, cur_state, "FallingDown")?;
-            }
-            continue;
-        }
+        let cur_state = kept_state.unwrap_or(cur_state);
+        let moves = owned && root.is_some();
         let mut next: Option<&'static str> = None;
         if let Some(req) = asked {
             let norm = match req {
@@ -667,29 +724,43 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 next = Some(norm);
             }
         }
-        if next.is_none() && cur_state != "Dead" && health <= 0.0 && lived && !dead_disabled {
-            next = Some("Dead");
-        }
-        if next.is_none()
-            && jump_set
-            && free_now
-            && matches!(cur_state, "Running" | "Seated" | "PlatformStanding")
-            && !jump_disabled
-            && jump_ok
-        {
-            next = Some("Jumping");
-        }
-        if next.is_none() {
-            if sit_set && cur_state != "Seated" && cur_state != "Dead" {
-                next = Some("Seated");
-            } else if !sit_set && cur_state == "Seated" {
-                next = Some("Running");
-            } else if ps_set && cur_state != "PlatformStanding" && cur_state != "Dead" {
-                next = Some("PlatformStanding");
-            } else if !ps_set && cur_state == "PlatformStanding" {
-                next = Some("Running");
+        if next.is_none() && cur_state != "Dead" {
+            if ((lived && health <= 0.0) || lost_neck) && !dead_disabled && (moves || side == Side::Server) {
+                next = Some("Dead");
+            } else if root.is_some() {
+                if jump_set
+                    && moves
+                    && free_now
+                    && matches!(cur_state, "Running" | "Seated" | "PlatformStanding")
+                    && !jump_disabled
+                    && jump_ok
+                {
+                    next = Some("Jumping");
+                } else {
+                    let seat = sit_set && !sit_disabled;
+                    let stand = ps_set && !ps_disabled;
+                    next = match cur_state {
+                        "Physics" => None,
+                        "Seated" if moves && stand => Some("PlatformStanding"),
+                        "Seated" if moves && !sit_set => Some("Running"),
+                        "Seated" if !sit_set && stand => Some("PlatformStanding"),
+                        "Seated" => None,
+                        "PlatformStanding" if seat => Some("Seated"),
+                        "PlatformStanding" if moves && !ps_set => Some("Running"),
+                        "PlatformStanding" => None,
+                        _ if seat => Some("Seated"),
+                        _ if stand => Some("PlatformStanding"),
+                        _ if !owned && cur_state == "Running" && !fall_disabled => Some("FallingDown"),
+                        _ if !moves => None,
+                        "GettingUp" | "Climbing" => Some("Running"),
+                        "Jumping" => Some("Freefall"),
+                        "Swimming" => Some("GettingUp"),
+                        _ => None,
+                    };
+                }
             }
         }
+        let _ = fresh;
         if let Some(to) = next {
             if cur_state == "Seated" && sit_set {
                 store_prop(lua, h, "Sit", Variant::Bool(false))?;
@@ -701,6 +772,10 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                 store_prop(lua, h, "Jump", Variant::Bool(false))?;
             }
             if to == "Dead" {
+                if lost_neck && health > 0.0 {
+                    store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+                    world(lua)?.fire(h, "HealthChanged", vec![Value::Number(0.0)]);
+                }
                 if break_joints && was_healthy {
                     let parent = world(lua)?.d().dom.get_by_ref(h).map(|i| i.parent());
                     if let Some(model) = parent {
@@ -726,10 +801,13 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
                     store_prop(lua, h, "Health", Variant::Float32(0.0))?;
                 }
             }
+            with_hums(lua, |st| {
+                if let Some(k) = st.kept.get_mut(&h) {
+                    k.state = Some(to);
+                }
+            })?;
             world(lua)?.humanoid_states.insert(h, to);
             fire_hum_state_events(lua, h, cur_state, to)?;
-        } else if side == Side::Server && cur_state == "Dead" && health != 0.0 {
-            store_prop(lua, h, "Health", Variant::Float32(0.0))?;
         }
     }
     Ok(())
@@ -737,6 +815,45 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
 
 fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
+        "Clone" => {
+            if matches!(
+                world(lua)?.d().prop(this, "Archivable"),
+                Some(Variant::Bool(false))
+            ) {
+                return Ok(MultiValue::from_iter([Value::Nil]));
+            }
+            let r = world(lua)?.dm().dom.clone_within(this);
+            {
+                let mut w = world(lua)?;
+                let skip: Vec<Ref> = w
+                    .d()
+                    .dom
+                    .descendants_of(r)
+                    .filter(|i| {
+                        i.referent() != r
+                            && matches!(
+                                i.properties.get(&rbx_dom_weak::ustr("Archivable")),
+                                Some(Variant::Bool(false))
+                            )
+                    })
+                    .map(|i| i.referent())
+                    .collect();
+                for x in skip {
+                    if w.d().dom.get_by_ref(x).is_some() {
+                        w.dm().dom.destroy(x);
+                    }
+                }
+                // Non-serialized runtime Humanoid properties reset on Clone (Studio parity).
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    for k in ["WalkToPoint", "WalkToPart", "PlatformStand", "Sit", "Jump", "CameraOffset", "TargetPoint"] {
+                        inst.properties.remove(&rbx_dom_weak::ustr(k));
+                    }
+                }
+                w.structure_changed = true;
+            }
+            crate::runtime::domains::assets_cloud::scene::track_instance(lua, r)?;
+            Ok(MultiValue::from_iter([inst_value(lua, r)?]))
+        }
         "GetState" => {
             let state_name = {
                 let w = world(lua)?;
@@ -750,11 +867,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                         if let Some(k) = st.kept.get_mut(&this) {
                             k.was_in_ws = false;
                             k.fresh = true;
+                            k.state = None;
                         }
                     })?;
                     "None"
                 } else {
-                    w.humanoid_states.get(&this).copied().unwrap_or("Running")
+                    let fallback = w.humanoid_states.get(&this).copied().unwrap_or("Running");
+                    drop(w);
+                    with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.state))?.unwrap_or(fallback)
                 }
             };
             match crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {

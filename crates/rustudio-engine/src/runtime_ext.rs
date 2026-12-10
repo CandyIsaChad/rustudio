@@ -507,10 +507,6 @@ pub const LUA_METHODS: &[(&str, &str)] = &[
     ("ClearComputerMovementModes", "PlayerScripts"),
     ("ClearTouchCameraMovementModes", "PlayerScripts"),
     ("ClearTouchMovementModes", "PlayerScripts"),
-    ("ViewportPointToRay", "Camera"),
-    ("ScreenPointToRay", "Camera"),
-    ("WorldToViewportPoint", "Camera"),
-    ("WorldToScreenPoint", "Camera"),
     ("GetRenderCFrame", "Camera"),
     ("GetPartsObscuringTarget", "Camera"),
     ("AddItem", "Debris"),
@@ -2059,6 +2055,7 @@ pub(crate) fn cast_type_name(v: &Value) -> String {
                 "RBXScriptSignal" => "EventInstance".into(),
                 "Enum" | "Enums" | "userdata" => "null".into(),
                 "CFrame" => "CoordinateFrame".into(),
+                "Rect" => "Rect2D".into(),
                 _ => tn,
             }
         }
@@ -2502,13 +2499,26 @@ impl Filter {
                 }
             }
         }
-        if let Some(ex) = &self.extra_exclude {
-            if !ex.is_empty() && Self::matches_any(ex, d, r) {
-                return false;
+        // ExcludeInstances / IncludeInstances (adapted from roblox-engine-emulator
+        // world/query.rs): nearest ancestor in either list decides, ExcludeInstances
+        // first on a tie; if none is listed, passes unless IncludeInstances is given.
+        if self.extra_exclude.is_some() || self.extra_include.is_some() {
+            let ex = self.extra_exclude.as_ref();
+            let inc = self.extra_include.as_ref();
+            let mut cur = r;
+            let mut decided = None;
+            while let Some(i) = d.dom.get_by_ref(cur) {
+                if ex.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(false);
+                    break;
+                }
+                if inc.is_some_and(|e| e.contains(&cur)) {
+                    decided = Some(true);
+                    break;
+                }
+                cur = i.parent();
             }
-        }
-        if let Some(inc) = &self.extra_include {
-            if inc.is_empty() || !Self::matches_any(inc, d, r) {
+            if !decided.unwrap_or(inc.is_none()) {
                 return false;
             }
         }

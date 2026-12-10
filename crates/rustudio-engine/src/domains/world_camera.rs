@@ -402,7 +402,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
         "SetCameraPanMode" => (|| {
             let v = arg(args, 1);
             if matches!(v, Value::Nil) {
-                return Err(missing(1));
+                return none();
             }
             let ok = match &v {
                 Value::UserData(_) => opt_ud::<LEnumItem>(&v).is_some_and(|e| e.enum_type == "CameraPanMode"),
@@ -562,6 +562,141 @@ pub fn call(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) ->
             })?;
             none()
         })(),
+        "WorldToViewportPoint" | "WorldToScreenPoint" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera.rs View::project).
+            let point = vector3_argument(args, 1)?;
+            let (cf, vs, full, off, ortho_half, inset) = {
+                let (vw, vh) = viewport_raw(lua, this)?;
+                let w = world(lua)?;
+                let d = w.d();
+                let cf = xf(d, this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                let dev = w.input.device;
+                let (fw, fh, ox, oy) = if dev.simulated {
+                    let [sw, sh] = dev.screen_or(w.input.view_size);
+                    if sw > 0.0 && (dev.safe[0] != 0.0 || dev.safe[1] != 0.0 || sw != vw || sh != vh) {
+                        (sw, sh, dev.safe[0], dev.safe[1])
+                    } else {
+                        (vw, vh, 0.0, 0.0)
+                    }
+                } else {
+                    (vw, vh, 0.0, 0.0)
+                };
+                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
+                let ortho = if is_ortho {
+                    let a = vw / vh.max(1.0);
+                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
+                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
+                    let h = match mode {
+                        1 => s / a,
+                        2 if a >= 1.0 => s / a,
+                        3 => s / (1.0 + a * a).sqrt(),
+                        _ => s,
+                    };
+                    let stretch = f32p(d, this, "ViewStretch", 1.0);
+                    Some((h * a * stretch, h))
+                } else {
+                    None
+                };
+                let edit = w.mode == RunMode::Edit;
+                let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
+                (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
+            };
+            let (vx, vy, depth, visible) = if let Some((ow, oh)) = ortho_half {
+                let lp = cf.rot.transpose() * (point - cf.pos);
+                let z = -lp.z;
+                let x = (lp.x / ow + 1.0) * 0.5 * vs.0;
+                let y = (1.0 - lp.y / oh) * 0.5 * vs.1;
+                let vis = z > 0.0 && x >= 0.0 && x <= vs.0 && y >= 0.0 && y <= vs.1;
+                (x, y, z, vis)
+            } else {
+                let tan_y = (fov_radians(lua, this)? * 0.5).tan();
+                let m = cf.rot;
+                let c = cf.pos;
+                let rows = [m.x_axis, m.y_axis, m.z_axis];
+                let shift = |row: Vec3| -((row.x * c.x + row.y * c.y) + row.z * c.z);
+                let f = 1.0 / tan_y;
+                let sx = f / (full.0 / full.1);
+                let m0 = [sx * rows[0].x, sx * rows[0].y, sx * rows[0].z, sx * shift(rows[0])];
+                let m1 = [f * rows[1].x, f * rows[1].y, f * rows[1].z, f * shift(rows[1])];
+                let m3 = [-rows[2].x, -rows[2].y, -rows[2].z, -shift(rows[2])];
+                let dot = |r: [f32; 4]| ((r[0] * point.x + r[1] * point.y) + r[2] * point.z) + r[3];
+                let (cx, cy, cw) = (dot(m0), dot(m1), dot(m3));
+                let iw = 1.0 / cw;
+                let x = (cx * iw * 0.5 + 0.5) * full.0 - off.0;
+                let y = (0.5 - cy * iw * 0.5) * full.1 - off.1;
+                let vis = cw > 0.0 && (0.0..=vs.0).contains(&x) && (0.0..=vs.1).contains(&y);
+                (x, y, cw, vis)
+            };
+            let out_y = if name == "WorldToScreenPoint" { vy - inset } else { vy };
+            Ok(MultiValue::from_vec(vec![
+                Value::Vector(mlua::Vector::new(vx, out_y, depth)),
+                Value::Boolean(visible),
+            ]))
+        })(),
+        "ViewportPointToRay" | "ScreenPointToRay" => (|| {
+            // Adapted from roblox-engine-emulator (world/camera.rs View::ray).
+            // Cast last-to-first: depth (optional), y, x.
+            let depth = if args.len() >= 4 && !matches!(arg(args, 3), Value::Nil) {
+                float_argument(lua, args, 3)?
+            } else {
+                0.0
+            };
+            let y_in = float_argument(lua, args, 2)?;
+            let x_in = float_argument(lua, args, 1)?;
+            let (cf, vs, full, off, ortho_half, inset) = {
+                let (vw, vh) = viewport_raw(lua, this)?;
+                let w = world(lua)?;
+                let d = w.d();
+                let cf = xf(d, this, "CFrame").unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                let dev = w.input.device;
+                let (fw, fh, ox, oy) = if dev.simulated {
+                    let [sw, sh] = dev.screen_or(w.input.view_size);
+                    if sw > 0.0 && (dev.safe[0] != 0.0 || dev.safe[1] != 0.0 || sw != vw || sh != vh) {
+                        (sw, sh, dev.safe[0], dev.safe[1])
+                    } else {
+                        (vw, vh, 0.0, 0.0)
+                    }
+                } else {
+                    (vw, vh, 0.0, 0.0)
+                };
+                let is_ortho = rustudio_render::scene::enum_u32(d.prop(this, "ProjectionType")) == Some(1);
+                let ortho = if is_ortho {
+                    let a = vw / vh.max(1.0);
+                    let s = f32p(d, this, "OrthographicSize", 35.0) * 0.5;
+                    let mode = rustudio_render::scene::enum_u32(d.prop(this, "OrthographicMode")).unwrap_or(0);
+                    let h = match mode {
+                        1 => s / a,
+                        2 if a >= 1.0 => s / a,
+                        3 => s / (1.0 + a * a).sqrt(),
+                        _ => s,
+                    };
+                    let stretch = f32p(d, this, "ViewStretch", 1.0);
+                    Some((h * a * stretch, h))
+                } else {
+                    None
+                };
+                let edit = w.mode == RunMode::Edit;
+                let top_inset = if edit || (vw <= 1.0 && vh <= 1.0) { 0.0 } else { 58.0 };
+                (cf, (vw, vh), (fw.round().max(1.0), fh.round().max(1.0)), (ox, oy), ortho, top_inset)
+            };
+            let y = if name == "ScreenPointToRay" { y_in + inset } else { y_in };
+            let (origin, direction) = if let Some((ow, oh)) = ortho_half {
+                let look = -cf.rot.z_axis;
+                let o = cf.pos + cf.rot.x_axis * ((2.0 * x_in / vs.0 - 1.0) * ow) + cf.rot.y_axis * ((1.0 - 2.0 * y / vs.1) * oh);
+                (o + look * depth, look)
+            } else {
+                let tan_y = (fov_radians(lua, this)? * 0.5).tan();
+                let near = near_plane(lua, this)?;
+                let focal = (full.1 * 0.5) / tan_y;
+                let raw = [((x_in + off.0) - full.0 * 0.5) / focal, (full.1 * 0.5 - (y + off.1)) / focal, -1.0f32];
+                let len = ((raw[0] * raw[0] + raw[1] * raw[1]) + raw[2] * raw[2]).sqrt();
+                let local = [raw[0] / len, raw[1] / len, raw[2] / len];
+                let dir = cf.rot * Vec3::from_array(local);
+                let along = near / (0.0 - local[2]);
+                (cf.pos + dir * (along + depth), dir)
+            };
+            one(Value::UserData(lua.create_userdata(LRay { origin, direction })?))
+        })(),
         _ => return None,
     })
 }
@@ -630,6 +765,39 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 )));
             };
             write_camera_cframe(lua, r, cf.0)?;
+        }
+        "Focus" => {
+            let Some(cf) = opt_ud::<LCFrame>(value) else {
+                return Err(rt_err(format!(
+                    "Unable to assign property Focus. CoordinateFrame expected, got {}",
+                    crate::cmeta::type_name(value)
+                )));
+            };
+            let next = cf.0.to_cframe();
+            let changed = {
+                let w = world(lua)?;
+                match w.d().prop(r, "Focus") {
+                    Some(Variant::CFrame(old)) => {
+                        let a = Xform::from_cframe(&old);
+                        let b = cf.0;
+                        a.pos.x.to_bits() != b.pos.x.to_bits()
+                            || a.pos.y.to_bits() != b.pos.y.to_bits()
+                            || a.pos.z.to_bits() != b.pos.z.to_bits()
+                            || a.rot.to_cols_array().iter().zip(b.rot.to_cols_array()).any(|(x, y)| x.to_bits() != y.to_bits())
+                    }
+                    _ => true,
+                }
+            };
+            {
+                let mut w = world(lua)?;
+                if let Some(inst) = w.dm().dom.get_by_ref_mut(r) {
+                    inst.properties.insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(next));
+                }
+                w.dm().mark_prop(r, rbx_dom_weak::ustr("Focus"));
+            }
+            if changed {
+                notify_prop_in(lua, r, "Focus");
+            }
         }
         "FieldOfView" => {
             let d = number()?;

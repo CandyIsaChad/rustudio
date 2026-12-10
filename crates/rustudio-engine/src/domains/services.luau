@@ -193,7 +193,10 @@ local function prop_check(self, fname, prop)
 end
 
 function M.IsPropertyModified(self, prop)
-	prop_check(self, "IsPropertyModified", prop)
+	local ro = prop_check(self, "IsPropertyModified", prop)
+	if self.ClassName == "Path" and ro then
+		fail(string.format("Invalid argument to IsPropertyModified(): %s.%s is read-only", self.ClassName, prop))
+	end
 	local d = default_instance(self.ClassName)
 	if not d then return false end
 	if prop == "Name" then return self.Name ~= d.Name end
@@ -205,6 +208,9 @@ function M.IsPropertyModified(self, prop)
 end
 
 function M.ResetPropertyToDefault(self, prop)
+	if self.ClassName == "Path" then
+		fail("ResetPropertyToDefault() cannot be used on Path instances")
+	end
 	local ro = prop_check(self, "ResetPropertyToDefault", prop)
 	if ro then
 		fail(string.format("Invalid argument to ResetPropertyToDefault(): %s.%s is read-only", self.ClassName, prop))
