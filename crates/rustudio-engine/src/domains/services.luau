@@ -537,8 +537,14 @@ q_match_complex = function(inst, steps, root, ctx)
 	return q_steps(inst, steps, #steps, root, ctx)
 end
 
-function M.QueryDescendants(self, selector)
-	if type(selector) ~= "string" then fail("Argument 1 missing or nil") end
+function M.QueryDescendants(self, ...)
+	if select("#", ...) < 1 then error("missing argument #2 (string expected)", 2) end
+	local selector = ...
+	if type(selector) == "number" then
+		selector = tostring(selector)
+	elseif type(selector) ~= "string" then
+		error("invalid argument #2 (string expected, got " .. typeof(selector) .. ")", 2)
+	end
 	local ok, sels = pcall(q_parse, selector)
 	if not ok then
 		-- The selector isn't in the error (Roblox's text has none); log it.

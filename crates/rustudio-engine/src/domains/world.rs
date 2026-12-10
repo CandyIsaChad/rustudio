@@ -80,7 +80,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("TiltUnits", "Camera"),
     ("SetCameraPanMode", "Camera"),
     ("Interpolate", "Camera"),
-    // Constraints, attachments, movers, sensors
+    ("ZoomToExtents", "Camera"),
+    ("GetLargestCutoffDistance", "Camera"),
+    ("GetRoll", "Camera"),
+    ("SetRoll", "Camera"),
     ("GetDebugAppliedForce", "Constraint"),
     ("GetDebugAppliedTorque", "Constraint"),
     ("GetConstraints", "Attachment"),

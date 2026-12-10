@@ -99,8 +99,9 @@ pub fn run_hook(lua: &Lua, name: &str, args: &[Value]) {
     }
 }
 
-/// The Animator's step: tracks (anim_tracks.rs), then IKControls.
+/// The Animator's step: humanoids, tracks (anim_tracks.rs), then IKControls.
 fn animate(lua: &Lua, dt: f64) -> mlua::Result<()> {
+    step_humanoids(lua, dt)?;
     anim_tracks::step(lua, dt)?;
     after(lua, dt as f32)
 }
@@ -120,6 +121,10 @@ pub const METHODS: &[(&str, &str)] = &[
     ("BuildRigFromAttachments", "Humanoid"),
     ("SetStateEnabled", "Humanoid"),
     ("GetStateEnabled", "Humanoid"),
+    ("GetState", "Humanoid"),
+    ("ChangeState", "Humanoid"),
+    ("TakeDamage", "Humanoid"),
+    ("MoveTo", "Humanoid"),
     // Animator / AnimationController / AnimationTrack
     ("GetTrackByAnimationId", "Animator"),
     ("StepAnimations", "Animator"),
@@ -267,36 +272,667 @@ fn arg_at(args: &MultiValue, i: usize) -> Value {
     args.get(i).cloned().unwrap_or(Value::Nil)
 }
 
+/// Per-Humanoid state machine data (adapted from roblox-engine-emulator
+/// world/humanoid.rs).
+#[derive(Clone, Default)]
+struct HumKept {
+    fresh: bool,
+    owned: bool,
+    healthy: [bool; 2],
+    asked: Option<&'static str>,
+    lived: bool,
+    unevaluated: Option<&'static str>,
+    was_in_ws: bool,
+}
+
+#[derive(Default)]
+struct HumStore {
+    doc_id: u64,
+    kept: HashMap<Ref, HumKept>,
+}
+
+fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
+    let doc_id = world(lua)?.d().id;
+    if lua.app_data_ref::<HumStore>().is_none() {
+        lua.set_app_data(HumStore { doc_id, ..Default::default() });
+    }
+    let mut st = lua.app_data_mut::<HumStore>().expect("HumStore");
+    if st.doc_id != doc_id {
+        *st = HumStore { doc_id, ..Default::default() };
+    }
+    Ok(f(&mut st))
+}
+
+fn hum_in_workspace(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    let Some(ws) = d.workspace() else { return false };
+    let mut cur = d.dom.get_by_ref(hum).map_or(Ref::none(), |i| i.parent());
+    while cur.is_some() {
+        if cur == ws {
+            return true;
+        }
+        let Some(inst) = d.dom.get_by_ref(cur) else { return false };
+        if inst.class == "WorldModel" {
+            return false;
+        }
+        cur = inst.parent();
+    }
+    false
+}
+
+fn hum_root(d: &rustudio_core::doc::Document, hum: Ref) -> Option<Ref> {
+    let parent = d.dom.get_by_ref(hum)?.parent();
+    if parent.is_none() {
+        return None;
+    }
+    let pinst = d.dom.get_by_ref(parent)?;
+    let part_named = |target: &str| {
+        pinst.children().iter().copied().find(|&c| {
+            d.dom.get_by_ref(c).is_some_and(|ci| {
+                ci.name == target && rustudio_core::doc::is_a(ci.class.as_str(), "BasePart")
+            })
+        })
+    };
+    if let Some(hrp) = part_named("HumanoidRootPart") {
+        return Some(hrp);
+    }
+    let r15 = rustudio_render::scene::enum_u32(d.prop(hum, "RigType")) == Some(1);
+    part_named(if r15 { "UpperTorso" } else { "Torso" })
+}
+
+fn hum_root_free(d: &rustudio_core::doc::Document, root: Ref) -> bool {
+    if matches!(d.prop(root, "Anchored"), Some(Variant::Bool(true))) {
+        return false;
+    }
+    let Some(parent) = d.dom.get_by_ref(root).map(|i| i.parent()) else { return true };
+    let Some(pinst) = d.dom.get_by_ref(parent) else { return true };
+    // Check connected parts in the character model via joints.
+    for desc in d.dom.descendants_of(parent) {
+        if rustudio_core::doc::is_a(desc.class.as_str(), "JointInstance") {
+            let p0 = match d.prop(desc.referent(), "Part0") {
+                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                _ => None,
+            };
+            let p1 = match d.prop(desc.referent(), "Part1") {
+                Some(Variant::Ref(r)) if r.is_some() => Some(r),
+                _ => None,
+            };
+            if p0 == Some(root) || p1 == Some(root) {
+                for pr in [p0, p1].into_iter().flatten() {
+                    if matches!(d.prop(pr, "Anchored"), Some(Variant::Bool(true))) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let _ = pinst;
+    true
+}
+
+fn hum_protected(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    let Some(root) = hum_root(d, hum) else { return false };
+    let ws = d.workspace();
+    let mut cur = root;
+    while cur.is_some() && Some(cur) != ws {
+        if let Some(inst) = d.dom.get_by_ref(cur) {
+            if inst.children().iter().any(|&c| {
+                d.dom.get_by_ref(c).is_some_and(|ci| ci.class == "ForceField")
+            }) {
+                return true;
+            }
+            cur = inst.parent();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+fn hum_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
+    match d.prop(hum, "Health").or_else(|| d.prop(hum, "Health_XML")) {
+        Some(Variant::Float32(h)) => h,
+        Some(Variant::Float64(h)) => h as f32,
+        _ => hum_max_health(d, hum),
+    }
+}
+
+fn hum_max_health(d: &rustudio_core::doc::Document, hum: Ref) -> f32 {
+    match d.prop(hum, "MaxHealth") {
+        Some(Variant::Float32(m)) => m,
+        Some(Variant::Float64(m)) => m as f32,
+        _ => 100.0,
+    }
+}
+
+fn hum_eval_on(d: &rustudio_core::doc::Document, hum: Ref) -> bool {
+    !matches!(d.prop(hum, "EvaluateStateMachine"), Some(Variant::Bool(false)))
+}
+
+fn hum_state_static(name: &str) -> &'static str {
+    match name {
+        "FallingDown" => "FallingDown",
+        "Ragdoll" => "Ragdoll",
+        "GettingUp" => "GettingUp",
+        "Jumping" => "Jumping",
+        "Swimming" => "Swimming",
+        "Freefall" => "Freefall",
+        "Flying" => "Flying",
+        "Landed" => "Landed",
+        "Running" => "Running",
+        "RunningNoPhysics" => "RunningNoPhysics",
+        "StrafingNoPhysics" => "StrafingNoPhysics",
+        "Climbing" => "Climbing",
+        "Seated" => "Seated",
+        "PlatformStanding" => "PlatformStanding",
+        "Dead" => "Dead",
+        "Physics" => "Physics",
+        _ => "None",
+    }
+}
+
+fn hum_state_arg(args: &MultiValue, at: usize, default: Option<&'static str>) -> mlua::Result<&'static str> {
+    let v = arg_at(args, at);
+    if matches!(v, Value::Nil) {
+        return match default {
+            Some(s) => Ok(s),
+            None => Err(rt_err(format!("Argument {at} missing or nil"))),
+        };
+    }
+    match &v {
+        Value::UserData(_) => {
+            if let Some(e) = opt_ud::<crate::ltypes::LEnumItem>(&v) {
+                if e.enum_type == "HumanoidStateType" {
+                    return Ok(hum_state_static(&e.name));
+                }
+            }
+            Err(rt_err(format!(
+                "Unable to cast {} to HumanoidStateType",
+                crate::runtime::ext::cast_type_name(&v)
+            )))
+        }
+        Value::Integer(n) => u32::try_from(*n)
+            .ok()
+            .and_then(|u| crate::ltypes::LEnumItem::from_value("HumanoidStateType", u))
+            .map(|e| hum_state_static(&e.name))
+            .ok_or_else(|| rt_err("Unable to cast double to HumanoidStateType")),
+        Value::Number(n) => {
+            if n.is_finite() {
+                let tr = n.trunc() as i64;
+                if let Some(e) = u32::try_from(tr)
+                    .ok()
+                    .and_then(|u| crate::ltypes::LEnumItem::from_value("HumanoidStateType", u))
+                {
+                    return Ok(hum_state_static(&e.name));
+                }
+            }
+            Err(rt_err("Unable to cast double to HumanoidStateType"))
+        }
+        Value::String(s) => {
+            let text = s.to_string_lossy();
+            Ok(crate::ltypes::LEnumItem::from_name("HumanoidStateType", &text)
+                .map(|e| hum_state_static(&e.name))
+                .unwrap_or("None"))
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to HumanoidStateType",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn hum_switch_arg(args: &MultiValue, at: usize) -> mlua::Result<bool> {
+    let v = arg_at(args, at);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {at} missing or nil"))),
+        Value::Boolean(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::String(s) => {
+            let b = s.as_bytes();
+            if b.eq_ignore_ascii_case(b"true") {
+                Ok(true)
+            } else if b.eq_ignore_ascii_case(b"false") {
+                Ok(false)
+            } else {
+                Err(rt_err("Unable to cast string to bool"))
+            }
+        }
+        other => Err(rt_err(format!(
+            "Unable to cast {} to bool",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn hum_float_arg(lua: &Lua, args: &MultiValue, at: usize) -> mlua::Result<f32> {
+    let v = arg_at(args, at);
+    match &v {
+        Value::Nil => Err(rt_err(format!("Argument {at} missing or nil"))),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(_) => match lua.coerce_number(v.clone())? {
+            Some(n) => Ok(n as f32),
+            None => Err(rt_err("Unable to cast string to float")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to float",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+fn fire_hum_state_events(lua: &Lua, hum: Ref, from: &'static str, to: &'static str) -> mlua::Result<()> {
+    let fire_one = |ev: &str, active: bool| -> mlua::Result<()> {
+        let args = match ev {
+            "Died" => vec![],
+            "Running" | "Climbing" | "Swimming" => vec![Value::Number(0.0)],
+            _ => vec![Value::Boolean(active)],
+        };
+        world(lua)?.fire(hum, ev, args);
+        Ok(())
+    };
+    let state_event = |s: &str| -> Option<&'static str> {
+        match s {
+            "FallingDown" => Some("FallingDown"),
+            "Ragdoll" => Some("Ragdoll"),
+            "GettingUp" => Some("GettingUp"),
+            "Jumping" => Some("Jumping"),
+            "Swimming" => Some("Swimming"),
+            "Freefall" => Some("FreeFalling"),
+            "Running" => Some("Running"),
+            "Climbing" => Some("Climbing"),
+            "Seated" => Some("Seated"),
+            "PlatformStanding" => Some("PlatformStanding"),
+            "Dead" => Some("Died"),
+            _ => None,
+        }
+    };
+    if let Some(ev) = state_event(from) {
+        if from == "Seated" {
+            world(lua)?.fire(hum, "Seated", vec![Value::Boolean(false), Value::Nil]);
+        } else if from == "Died" || from == "Dead" {
+            fire_one("Died", false)?;
+        } else {
+            fire_one(ev, false)?;
+        }
+    }
+    if let Some(ev) = state_event(to) {
+        if to == "Seated" {
+            world(lua)?.fire(hum, "Seated", vec![Value::Boolean(true), Value::Nil]);
+        } else {
+            fire_one(ev, true)?;
+        }
+    }
+    if let (Some(fe), Some(te)) = (
+        crate::ltypes::LEnumItem::from_name("HumanoidStateType", from),
+        crate::ltypes::LEnumItem::from_name("HumanoidStateType", to),
+    ) {
+        let fv = crate::ltypes::enum_value(lua, fe)?;
+        let tv = crate::ltypes::enum_value(lua, te)?;
+        world(lua)?.fire(hum, "StateChanged", vec![fv, tv]);
+    }
+    Ok(())
+}
+
+fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
+    let hums: Vec<Ref> = {
+        let w = match world(lua) {
+            Ok(w) => w,
+            Err(_) => return Ok(()),
+        };
+        let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok(()) };
+        d.dom
+            .descendants_of(ws)
+            .filter(|i| i.class == "Humanoid" && hum_in_workspace(d, i.referent()))
+            .map(|i| i.referent())
+            .collect()
+    };
+    for h in hums {
+        let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled) = {
+            let w = world(lua)?;
+            let d = w.d();
+            let eval_on = hum_eval_on(d, h);
+            let root = hum_root(d, h);
+            let health = hum_health(d, h);
+            let jump_set = matches!(d.prop(h, "Jump"), Some(Variant::Bool(true)));
+            let sit_set = matches!(d.prop(h, "Sit"), Some(Variant::Bool(true)));
+            let ps_set = matches!(d.prop(h, "PlatformStand"), Some(Variant::Bool(true)));
+            let break_joints = !matches!(d.prop(h, "BreakJointsOnDeath"), Some(Variant::Bool(false)));
+            let use_jp = !matches!(d.prop(h, "UseJumpPower"), Some(Variant::Bool(false)));
+            let jp = match d.prop(h, "JumpPower") {
+                Some(Variant::Float32(v)) => v,
+                _ => 50.0,
+            };
+            let jh = match d.prop(h, "JumpHeight") {
+                Some(Variant::Float32(v)) => v,
+                _ => 7.2,
+            };
+            let jump_ok = if use_jp { jp > 0.0 } else { jh > 0.0 };
+            let cur = w.humanoid_states.get(&h).copied().unwrap_or("Running");
+            let dis = w.states_disabled.get(&h);
+            let dead_dis = dis.is_some_and(|s| s.contains("Dead"));
+            let fall_dis = dis.is_some_and(|s| s.contains("FallingDown"));
+            let jump_dis = dis.is_some_and(|s| s.contains("Jumping"));
+            (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, jump_ok, w.side, cur, dead_dis, fall_dis, jump_dis)
+        };
+        if !eval_on {
+            continue;
+        }
+        let Some(root) = root else { continue };
+        let free_now = {
+            let w = world(lua)?;
+            hum_root_free(w.d(), root)
+        };
+        let (fresh, owned, was_healthy, lived, asked) = with_hums(lua, |st| {
+            let k = st.kept.entry(h).or_insert_with(|| HumKept {
+                fresh: true,
+                was_in_ws: true,
+                ..Default::default()
+            });
+            if !k.was_in_ws {
+                k.fresh = true;
+                k.was_in_ws = true;
+            }
+            if k.fresh && free_now {
+                k.owned = true;
+            }
+            if health > 0.0 {
+                k.lived = true;
+            }
+            let prev_healthy = k.healthy[1];
+            k.healthy = [prev_healthy, health > 0.0];
+            let out = (k.fresh, k.owned, prev_healthy, k.lived, k.asked.take());
+            k.fresh = false;
+            out
+        })?;
+        if !owned {
+            if fresh && !fall_disabled && cur_state != "FallingDown" {
+                if jump_set {
+                    store_prop(lua, h, "Jump", Variant::Bool(false))?;
+                }
+                world(lua)?.humanoid_states.insert(h, "FallingDown");
+                fire_hum_state_events(lua, h, cur_state, "FallingDown")?;
+            }
+            continue;
+        }
+        let mut next: Option<&'static str> = None;
+        if let Some(req) = asked {
+            let norm = match req {
+                "RunningNoPhysics" | "StrafingNoPhysics" => "Running",
+                other => other,
+            };
+            if norm != "None" && norm != cur_state {
+                next = Some(norm);
+            }
+        }
+        if next.is_none() && cur_state != "Dead" && health <= 0.0 && lived && !dead_disabled {
+            next = Some("Dead");
+        }
+        if next.is_none()
+            && jump_set
+            && free_now
+            && matches!(cur_state, "Running" | "Seated" | "PlatformStanding")
+            && !jump_disabled
+            && jump_ok
+        {
+            next = Some("Jumping");
+        }
+        if next.is_none() {
+            if sit_set && cur_state != "Seated" && cur_state != "Dead" {
+                next = Some("Seated");
+            } else if !sit_set && cur_state == "Seated" {
+                next = Some("Running");
+            } else if ps_set && cur_state != "PlatformStanding" && cur_state != "Dead" {
+                next = Some("PlatformStanding");
+            } else if !ps_set && cur_state == "PlatformStanding" {
+                next = Some("Running");
+            }
+        }
+        if let Some(to) = next {
+            if cur_state == "Seated" && sit_set {
+                store_prop(lua, h, "Sit", Variant::Bool(false))?;
+            }
+            if cur_state == "PlatformStanding" && ps_set {
+                store_prop(lua, h, "PlatformStand", Variant::Bool(false))?;
+            }
+            if jump_set {
+                store_prop(lua, h, "Jump", Variant::Bool(false))?;
+            }
+            if to == "Dead" {
+                if break_joints && was_healthy {
+                    let parent = world(lua)?.d().dom.get_by_ref(h).map(|i| i.parent());
+                    if let Some(model) = parent {
+                        if model.is_some() {
+                            let joints: Vec<Ref> = {
+                                let w = world(lua)?;
+                                let d = w.d();
+                                d.dom
+                                    .descendants_of(model)
+                                    .filter(|i| rustudio_core::doc::is_a(i.class.as_str(), "JointInstance"))
+                                    .map(|i| i.referent())
+                                    .collect()
+                            };
+                            for j in joints {
+                                if world(lua)?.d().exists(j) {
+                                    let _ = set_parent(lua, j, Ref::none());
+                                }
+                            }
+                        }
+                    }
+                }
+                if side == Side::Server {
+                    store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+                }
+            }
+            world(lua)?.humanoid_states.insert(h, to);
+            fire_hum_state_events(lua, h, cur_state, to)?;
+        } else if side == Side::Server && cur_state == "Dead" && health != 0.0 {
+            store_prop(lua, h, "Health", Variant::Float32(0.0))?;
+        }
+    }
+    Ok(())
+}
+
 fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) -> mlua::Result<MultiValue> {
     match name {
-        "SetStateEnabled" => {
-            let e = opt_ud::<crate::ltypes::LEnumItem>(&arg_at(args, 1))
-                .filter(|e| e.enum_type == "HumanoidStateType")
-                .ok_or_else(|| rt_err("SetStateEnabled: HumanoidStateType expected"))?;
-            let on = !matches!(arg_at(args, 2), Value::Boolean(false) | Value::Nil);
-            {
-                let mut w = world(lua)?;
-                let set = w.states_disabled.entry(this).or_default();
-                if on {
-                    set.remove(&*e.name);
+        "GetState" => {
+            let state_name = {
+                let w = world(lua)?;
+                let d = w.d();
+                if !hum_eval_on(d, this) {
+                    drop(w);
+                    with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.unevaluated).unwrap_or("FallingDown"))?
+                } else if !hum_in_workspace(d, this) {
+                    drop(w);
+                    with_hums(lua, |st| {
+                        if let Some(k) = st.kept.get_mut(&this) {
+                            k.was_in_ws = false;
+                            k.fresh = true;
+                        }
+                    })?;
+                    "None"
                 } else {
-                    set.insert(e.name.to_string());
+                    w.humanoid_states.get(&this).copied().unwrap_or("Running")
                 }
-                w.requests.state_enabled.push((this, e.name.to_string(), on));
+            };
+            match crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {
+                Some(item) => Ok(MultiValue::from_iter([crate::ltypes::enum_value(lua, item)?])),
+                None => Ok(MultiValue::from_iter([Value::Nil])),
             }
-            // Studio fires StateEnabledChanged on every call, changed or not.
-            let item = crate::ltypes::enum_value(lua, e)?;
-            world(lua)?.fire(this, "StateEnabledChanged", vec![item, Value::Boolean(on)]);
+        }
+        "ChangeState" => {
+            let to = hum_state_arg(args, 1, Some("None"))?;
+            let (eval_on, in_ws) = {
+                let w = world(lua)?;
+                (hum_eval_on(w.d(), this), hum_in_workspace(w.d(), this))
+            };
+            if !eval_on {
+                if to != "None" {
+                    let from = with_hums(lua, |st| {
+                        let k = st.kept.entry(this).or_default();
+                        let prev = k.unevaluated.unwrap_or("Running");
+                        k.unevaluated = Some(to);
+                        prev
+                    })?;
+                    if to != from {
+                        fire_hum_state_events(lua, this, from, to)?;
+                    }
+                }
+                return Ok(MultiValue::new());
+            }
+            if !in_ws {
+                return Ok(MultiValue::new());
+            }
+            with_hums(lua, |st| {
+                st.kept.entry(this).or_insert_with(|| HumKept {
+                    fresh: true,
+                    was_in_ws: true,
+                    ..Default::default()
+                }).asked = Some(to);
+            })?;
+            Ok(MultiValue::new())
+        }
+        "TakeDamage" => {
+            let amount = hum_float_arg(lua, args, 1)?;
+            let (server_rootless, protected, old_h) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let rootless = w.side == Side::Server && hum_root(d, this).is_none();
+                (rootless, hum_protected(d, this), hum_health(d, this))
+            };
+            if server_rootless {
+                // Preserve existing server rootless unit tests (runtime.rs).
+                let shielded = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    d.dom.get_by_ref(this).map(|i| i.parent())
+                        .is_some_and(|p| d.find_child(p, "ForceField").is_some())
+                };
+                if !shielded && old_h > 0.0 {
+                    let next = (old_h - amount).clamp(0.0, hum_max_health(world(lua)?.d(), this));
+                    store_prop(lua, this, "Health", Variant::Float32(next))?;
+                    if next != old_h {
+                        world(lua)?.fire(this, "HealthChanged", vec![Value::Number(f64::from(next))]);
+                        if next <= 0.0 {
+                            world(lua)?.died.push(this);
+                            world(lua)?.fire(this, "Died", vec![]);
+                        }
+                    }
+                }
+                return Ok(MultiValue::new());
+            }
+            if !protected {
+                let hurt = old_h - amount;
+                let changed = if hurt.is_nan() && old_h.is_nan() { false } else { hurt != old_h };
+                if changed {
+                    store_prop(lua, this, "Health", Variant::Float32(hurt))?;
+                    world(lua)?.fire(this, "HealthChanged", vec![Value::Number(f64::from(hurt))]);
+                }
+            }
+            Ok(MultiValue::new())
+        }
+        "MoveTo" => {
+            let part_val = arg_at(args, 2);
+            let part_ref = match &part_val {
+                Value::Nil => None,
+                other => {
+                    let Some(r) = opt_inst(other) else {
+                        return Err(rt_err(format!(
+                            "Unable to cast {} to Object",
+                            crate::runtime::ext::cast_type_name(other)
+                        )));
+                    };
+                    Some(r)
+                }
+            };
+            let pt_val = arg_at(args, 1);
+            if matches!(pt_val, Value::Nil) {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let point = match &pt_val {
+                Value::Vector(v) => Vec3::new(v.x(), v.y(), v.z()),
+                _ => opt_ud::<crate::ltypes::LVector3>(&pt_val)
+                    .map(|lv| lv.0)
+                    .ok_or_else(|| {
+                        rt_err(format!(
+                            "Unable to cast {} to Vector3",
+                            crate::runtime::ext::cast_type_name(&pt_val)
+                        ))
+                    })?,
+            };
+            let (base_part, local) = {
+                let w = world(lua)?;
+                let d = w.d();
+                let bp = part_ref.filter(|&r| {
+                    d.class_of(r).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "BasePart"))
+                });
+                let loc = match bp.and_then(|r| rustudio_render::scene::xform_of(d, r)) {
+                    Some(xf) => {
+                        let off = point - xf.pos;
+                        Vec3::new(xf.rot.x_axis.dot(off), xf.rot.y_axis.dot(off), xf.rot.z_axis.dot(off))
+                    }
+                    None => point,
+                };
+                (bp, loc)
+            };
+            store_prop(lua, this, "WalkToPart", Variant::Ref(base_part.unwrap_or(Ref::none())))?;
+            let prev_pt = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "WalkToPoint"));
+            store_prop(
+                lua,
+                this,
+                "WalkToPoint",
+                Variant::Vector3(rbx_dom_weak::types::Vector3::new(local.x, local.y, local.z)),
+            )?;
+            if prev_pt == Some(local) {
+                notify_prop_in(lua, this, "WalkToPoint");
+            }
+            let prev_md = rustudio_render::scene::vec3_of(world(lua)?.d().prop(this, "MoveDirection")).unwrap_or(Vec3::ZERO);
+            if prev_md != Vec3::ZERO {
+                store_prop(
+                    lua,
+                    this,
+                    "MoveDirection",
+                    Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0)),
+                )?;
+            }
+            world(lua)?.requests.move_to.push((this, point));
+            Ok(MultiValue::new())
+        }
+        "SetStateEnabled" => {
+            // Cast arg 2 (enabled) first, then arg 1 (state), matching Studio.
+            let on = hum_switch_arg(args, 2)?;
+            let state_name = hum_state_arg(args, 1, None)?;
+            if state_name != "None" {
+                {
+                    let mut w = world(lua)?;
+                    let set = w.states_disabled.entry(this).or_default();
+                    if on {
+                        set.remove(state_name);
+                    } else {
+                        set.insert(state_name.to_string());
+                    }
+                    w.requests.state_enabled.push((this, state_name.to_string(), on));
+                }
+                if let Some(e) = crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {
+                    let item = crate::ltypes::enum_value(lua, e)?;
+                    world(lua)?.fire(this, "StateEnabledChanged", vec![item, Value::Boolean(on)]);
+                }
+            }
             Ok(MultiValue::new())
         }
         "GetStateEnabled" => {
-            let off = opt_ud::<crate::ltypes::LEnumItem>(&arg_at(args, 1)).is_some_and(|e| {
-                world(lua)
+            let state_name = hum_state_arg(args, 1, None)?;
+            let on = if state_name == "None" {
+                true
+            } else {
+                !world(lua)
                     .ok()
-                    .and_then(|w| w.states_disabled.get(&this).map(|s| s.contains(&*e.name)))
+                    .and_then(|w| w.states_disabled.get(&this).map(|s| s.contains(state_name)))
                     .unwrap_or(false)
-            });
-            Ok(MultiValue::from_iter([Value::Boolean(!off)]))
+            };
+            Ok(MultiValue::from_iter([Value::Boolean(on)]))
         }
         "SetDesiredAngle" => {
             let v = match arg_at(args, 1) {
@@ -441,12 +1077,67 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
 }
 
 pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua::Result<bool> {
-    match class {
-        "IKControl" | "Motor" | "Motor6D" => {
+    match (class, key) {
+        ("Humanoid", "Health") => {
+            let server_rootless = {
+                let w = world(lua)?;
+                w.side == Side::Server && hum_root(w.d(), r).is_none()
+            };
+            if server_rootless {
+                return Ok(false);
+            }
+            let n = match value {
+                Value::Number(v) => *v as f32,
+                Value::Integer(v) => *v as f32,
+                Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0) as f32,
+                _ => 0.0,
+            };
+            let (old_h, max_h) = {
+                let w = world(lua)?;
+                (hum_health(w.d(), r), hum_max_health(w.d(), r))
+            };
+            let clamped = if n.is_nan() { n } else { n.clamp(0.0, max_h) };
+            if clamped > 0.0 {
+                with_hums(lua, |st| {
+                    st.kept.entry(r).or_insert_with(|| HumKept { fresh: true, ..Default::default() }).lived = true;
+                })?;
+            }
+            if clamped != old_h {
+                store_prop(lua, r, "Health", Variant::Float32(clamped))?;
+                world(lua)?.fire(r, "HealthChanged", vec![Value::Number(f64::from(clamped))]);
+            }
+            Ok(true)
+        }
+        ("Humanoid", "MaxHealth") => {
+            let server_rootless = {
+                let w = world(lua)?;
+                w.side == Side::Server && hum_root(w.d(), r).is_none()
+            };
+            if server_rootless {
+                return Ok(false);
+            }
+            let n = match value {
+                Value::Number(v) => *v as f32,
+                Value::Integer(v) => *v as f32,
+                Value::String(_) => lua.coerce_number(value.clone())?.unwrap_or(0.0) as f32,
+                _ => 0.0,
+            };
+            let clamped = if n.is_nan() { 0.0 } else { n.max(0.0) };
+            let (old_m, cur_h) = {
+                let w = world(lua)?;
+                (hum_max_health(w.d(), r), hum_health(w.d(), r))
+            };
+            if clamped != old_m {
+                store_prop(lua, r, "MaxHealth", Variant::Float32(clamped))?;
+                world(lua)?.fire(r, "HealthChanged", vec![Value::Number(f64::from(cur_h))]);
+            }
+            Ok(true)
+        }
+        ("IKControl" | "Motor" | "Motor6D", _) => {
             state(lua).dirty = true;
             Ok(false)
         }
-        "RTAnimationTracker" | "AnimationStreamTrack" => {
+        ("RTAnimationTracker" | "AnimationStreamTrack", _) => {
             let f: Function = lua.named_registry_value("rs_anim_writes")?;
             f.call((inst_value(lua, r)?, class, key, value.clone()))
         }
