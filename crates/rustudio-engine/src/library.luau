@@ -2020,14 +2020,18 @@ function M.Move(self, dir_arg, rel_arg)
     if relative then
         local cam = workspace.CurrentCamera
         if cam then
-            local look = cam.CFrame.LookVector
-            local sq = look.X * look.X + look.Z * look.Z
-            if sq <= 0 then
-                dir = Vector3.zero
+            if h:GetState() == Enum.HumanoidStateType.Swimming then
+                dir = cam.CFrame:VectorToWorldSpace(dir)
             else
-                local inv = 1 / math.sqrt(sq)
-                local fx, fz = look.X * inv, look.Z * inv
-                dir = Vector3.new(-fz * dir.X + fx * -dir.Z, 0, fx * dir.X + fz * -dir.Z)
+                local look = cam.CFrame.LookVector
+                local sq = look.X * look.X + look.Z * look.Z
+                if sq <= 0 then
+                    dir = Vector3.zero
+                else
+                    local inv = 1 / math.sqrt(sq)
+                    local fx, fz = look.X * inv, look.Z * inv
+                    dir = Vector3.new(-fz * dir.X + fx * -dir.Z, 0, fx * dir.X + fz * -dir.Z)
+                end
             end
         end
     end
@@ -2089,7 +2093,7 @@ function M.SetSharedTable(self, name, t) shared_tables[name] = t end
 ---------------------------------------------------------------- RunService
 -- Bound functions run every frame in priority order (lowest first), before
 -- RenderStepped's own connections; one that yields doesn't hold up the rest.
-local render_steps, render_order, render_conn = {}, {}, nil
+local render_steps, render_order, render_conn, render_ran = {}, {}, nil, false
 local function render_sort()
     render_order = table.clone(render_steps)
     table.sort(render_order, function(a, b)
@@ -2097,6 +2101,24 @@ local function render_sort()
         if a.name ~= b.name then return a.name < b.name end
         return a.n < b.n
     end)
+end
+local function run_render_steps(dt)
+    local snap = render_order
+    for _, e in snap do
+        if e.active then
+            if rs_spawn_with_identity then
+                rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
+            else
+                task.spawn(e.fn, dt)
+            end
+        end
+    end
+end
+__rs_run_render_steps = function(dt)
+    if #render_order > 0 then
+        render_ran = true
+        run_render_steps(dt)
+    end
 end
 local render_seq = 0
 function M.BindToRenderStep(self, name, priority, fn)
@@ -2109,16 +2131,11 @@ function M.BindToRenderStep(self, name, priority, fn)
     render_sort()
     if not render_conn then
         render_conn = self.RenderStepped:Connect(function(dt)
-            local snap = render_order
-            for _, e in snap do
-                if e.active then
-                    if rs_spawn_with_identity then
-                        rs_spawn_with_identity(e.name, e.ident, 0, e.fn, dt)
-                    else
-                        task.spawn(e.fn, dt)
-                    end
-                end
+            if render_ran then
+                render_ran = false
+                return
             end
+            run_render_steps(dt)
         end)
     end
 end

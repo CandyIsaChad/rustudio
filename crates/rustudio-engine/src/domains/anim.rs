@@ -292,8 +292,19 @@ struct HumKept {
 struct HumStore {
     doc_id: u64,
     kept: HashMap<Ref, HumKept>,
+    physics_hums: std::collections::HashSet<Ref>,
 }
 
+/// Registers Humanoids currently simulated by the 3D physics controller
+/// (`play_humanoid.rs` / `play_npc.rs`) so `step_humanoids` does not overwrite
+/// their physics states (`Swimming`, `Climbing`, `Seated`, `Dead`, etc.) and
+/// `GetState` reads `World.humanoid_states`.
+pub fn set_physics_humanoids(lua: &Lua, hums: impl IntoIterator<Item = Ref>) {
+    let _ = with_hums(lua, |st| {
+        st.physics_hums.clear();
+        st.physics_hums.extend(hums);
+    });
+}
 fn with_hums<R>(lua: &Lua, f: impl FnOnce(&mut HumStore) -> R) -> mlua::Result<R> {
     let doc_id = world(lua)?.d().id;
     if lua.app_data_ref::<HumStore>().is_none() {
@@ -592,6 +603,12 @@ fn step_humanoids(lua: &Lua, _dt: f64) -> mlua::Result<()> {
             .map(|i| i.referent())
             .collect()
     };
+    let mut hums = hums;
+    let _ = with_hums(lua, |st| {
+        if !st.physics_hums.is_empty() {
+            hums.retain(|h| !st.physics_hums.contains(h));
+        }
+    });
     for h in hums {
         let (eval_on, root, health, jump_set, sit_set, ps_set, break_joints, requires_neck, has_neck, jump_ok, side, cur_state, dead_disabled, fall_disabled, jump_disabled, sit_disabled, ps_disabled) = {
             let w = world(lua)?;
@@ -874,7 +891,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
                 } else {
                     let fallback = w.humanoid_states.get(&this).copied().unwrap_or("Running");
                     drop(w);
-                    with_hums(lua, |st| st.kept.get(&this).and_then(|k| k.state))?.unwrap_or(fallback)
+                    with_hums(lua, |st| {
+                        if st.physics_hums.contains(&this) {
+                            None
+                        } else {
+                            st.kept.get(&this).and_then(|k| k.state)
+                        }
+                    })?
+                    .unwrap_or(fallback)
                 }
             };
             match crate::ltypes::LEnumItem::from_name("HumanoidStateType", state_name) {
@@ -905,6 +929,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, class: &str, args: &MultiValue) 
             if !in_ws {
                 return Ok(MultiValue::new());
             }
+            world(lua)?.requests.change_state.push((this, to.to_string()));
             with_hums(lua, |st| {
                 st.kept.entry(this).or_insert_with(|| HumKept {
                     fresh: true,
