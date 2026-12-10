@@ -266,7 +266,7 @@ fn is_null_cast(v: &Value) -> bool {
                 || u.is::<LEnums>()
                 || (opt_inst(v).is_none()
                     && crate::ltypes::cframe_of(u).is_none()
-                    && crate::ltypes::userdata_type_name(u) == "userdata")
+                    && crate::cmeta::type_name(v) == "userdata")
         }
         _ => false,
     }
@@ -320,7 +320,7 @@ fn cast_value_name(v: &Value) -> String {
             } else if domains::web_social::user::is_user(u) {
                 "User".into()
             } else {
-                crate::ltypes::userdata_type_name(u)
+                crate::cmeta::type_name(v)
             }
         }
         Value::Vector(_) => "Vector3".into(),
@@ -579,6 +579,13 @@ pub fn prevalidate_method_args(
     }
     if should_full_prevalidate(owner_class, member) || should_full_prevalidate(class, member) {
         return validate_method_args(lua, owner_class, member, args);
+    }
+    // ContextActionService and CollectionService perform their own exact
+    // Roblox argument validation and warnings in their domain handlers.
+    if matches!(owner_class, "ContextActionService" | "CollectionService")
+        || matches!(class, "ContextActionService" | "CollectionService")
+    {
+        return Ok(None);
     }
     // Lightweight string-parameter coercion for any other reflected method when
     // a non-string value is passed to a `string` parameter (zero cost on normal calls).

@@ -2273,7 +2273,8 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         }
         let known = matches!(c, "IntegrityService")
             || rustudio_core::doc::db().classes.contains_key(c)
-            || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(c));
+            || rustudio_core::api::get().is_some_and(|a| a.classes.contains_key(c))
+            || crate::runtime::is_known_reflection_name(c);
         if !known {
             return Err(rt_err(format!("'{c}' is not a valid Service name")));
         }
@@ -2291,14 +2292,14 @@ fn data_model_service_call(lua: &Lua, method: &str, dm: Ref, args: &MultiValue) 
         let r = ensure_dm_service(lua, dm, c)?;
         return ok(inst_value(lua, r)?);
     }
-    let api_class = rustudio_core::api::get().map(|a| a.classes.get(c));
+    let api_class = rustudio_core::api::get().and_then(|a| a.classes.get(c));
     let extra_service = matches!(c, "IntegrityService");
-    if !extra_service && matches!(api_class, Some(None)) {
-        return Err(rt_err(format!("'{c}' is not a valid Service name")));
-    }
     if !extra_service && !rustudio_core::doc::is_service(c) {
-        let known = rustudio_core::doc::db().classes.contains_key(c) || matches!(api_class, Some(Some(_)));
-        if !known {
+        let is_class = rustudio_core::doc::db().classes.contains_key(c) || api_class.is_some();
+        if !is_class {
+            if crate::runtime::is_known_reflection_name(c) {
+                return ok(Value::Nil);
+            }
             return Err(rt_err(format!("'{c}' is not a valid Service name")));
         }
         if method == "GetService" && rustudio_core::doc::is_script_creatable(c) {

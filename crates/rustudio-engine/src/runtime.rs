@@ -6783,7 +6783,7 @@ fn check_attribute_name(n: &str) -> mlua::Result<()> {
     Ok(())
 }
 
-fn is_known_reflection_name(name: &str) -> bool {
+pub(crate) fn is_known_reflection_name(name: &str) -> bool {
     static NAMES: std::sync::LazyLock<rustc_hash::FxHashSet<String>> = std::sync::LazyLock::new(|| {
         let mut s = rustc_hash::FxHashSet::default();
         for &k in &[
@@ -7055,11 +7055,13 @@ fn call_method_routed(
             "Expected ':' not '.' calling member function {name}"
         )));
     }
+    let mut args = args;
     // Domains (src/domains) may take over a core method too.
     if core && (m.domains != 0 || domains::route_check_on()) {
-        let coerced = stubs::prevalidate_method_args(lua, class, name, &args)?;
-        let call_args = coerced.as_ref().unwrap_or(&args);
-        if let Some(r) = domains::call_masked_check(lua, name, this, call_args, m.domains, m.shadowed) {
+        if let Some(coerced) = stubs::prevalidate_method_args(lua, class, name, &args)? {
+            args = coerced;
+        }
+        if let Some(r) = domains::call_masked_check(lua, name, this, &args, m.domains, m.shadowed) {
             return r;
         }
     }
