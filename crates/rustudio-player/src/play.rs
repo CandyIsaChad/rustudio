@@ -6695,12 +6695,14 @@ impl Game {
                     if let Some(sim_dt) = post_simulation_dt(sim_frames, dt) {
                         rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
                     }
-                    rt.fire(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
                 }
                 if let Some(mut w) = rt.world_mut() {
                     w.realtime = realtime;
                 }
                 rt.step(dt as f64);
+                if let Some(rs) = run_service {
+                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![Value::Number(dt as f64)]);
+                }
                 rt.world_mut()
                     .map(|mut w| {
                         (
@@ -7607,19 +7609,29 @@ impl Game {
                     if let Some(sim_dt) = post_simulation_dt(phase.sim_frames, dt) {
                         rt.fire(rs, "PostSimulation", vec![Value::Number(sim_dt)]);
                     }
-                    rt.fire(rs, "Heartbeat", vec![d()]);
                     if let Some(mut w) = rt.world_mut() {
                         w.realtime = realtime;
                     }
                     rt.step(dt as f64);
+                    rt.fire_event_now_then_dispatch(rs, "Heartbeat", vec![d()]);
                     if studio_path() {
                         if let Some(mut w) = rt.world_mut() {
                             hum_glue::scriptable_camera_focus(w.dm());
                         }
                     }
+                    // RenderStepped runs after Heartbeat within the frame; a
+                    // whole-frame delay started here is due one frame later.
+                    let saved_time = rt.world_mut().map(|mut w| {
+                        let t = w.time;
+                        w.time = t + 0.001;
+                        t
+                    });
                     rt.fire(rs, "RenderStepped", vec![d()]);
                     rt.fire(rs, "PreRender", vec![d()]);
                     rt.dispatch();
+                    if let (Some(t), Some(mut w)) = (saved_time, rt.world_mut()) {
+                        w.time = t;
+                    }
                 }
             }
             if let Some(mut w) = rt.world_mut() {

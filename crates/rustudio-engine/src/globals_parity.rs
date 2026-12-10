@@ -980,7 +980,7 @@ mod tests {
             s, e = pcall(DateTime.fromUnixTimestampMillis, 253402300800000)
             assert(not s and e == "Error interpreting timestampMillis as a precise point in time. Fields out of range. UnixTimestampMillis should be between -17987443200000 and 253402300799999.")
             s, e = pcall(DateTime.fromUniversalTime, 1399.9)
-            assert(not s and e == "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.")
+            assert(not s and e == "Below the min DateTime supported: 1400-01-01T00:00:00Z")
             s, e = pcall(DateTime.fromUniversalTime, 5848, 11, 20, 4, -math.huge, 0/0, 0/0)
             assert(not s)
 

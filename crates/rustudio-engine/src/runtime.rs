@@ -47,6 +47,8 @@ pub mod security;
 mod routes;
 #[path = "sim_access.rs"]
 pub mod sim_access;
+#[path = "instance_handle.rs"]
+pub mod instance_handle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunMode {
@@ -1668,7 +1670,29 @@ fn pack_color3uint8(c: Color3) -> Color3uint8 {
 
 /// Converts a Lua value to a property's type. `existing` keeps the stored
 /// representation (Color3uint8 vs Color3).
+fn stored_cframe_for(class: &str, prop: &str, x: Xform) -> Xform {
+    use rustudio_core::math::cf32;
+    if prop == "CFrame" && doc::is_a(class, "BasePart") {
+        cf32::stored_part(x)
+    } else if matches!(prop, "C0" | "C1") && doc::is_a(class, "JointInstance") {
+        cf32::stored_joint(x)
+    } else {
+        x
+    }
+}
+
 fn lua_to_variant(
+    prop: &str,
+    v: &Value,
+    ty: VariantType,
+    enum_name: Option<&str>,
+    existing: Option<&Variant>,
+) -> mlua::Result<Variant> {
+    lua_to_variant_for("", prop, v, ty, enum_name, existing)
+}
+
+fn lua_to_variant_for(
+    class: &str,
     prop: &str,
     v: &Value,
     ty: VariantType,
@@ -1725,7 +1749,7 @@ fn lua_to_variant(
         }
         VariantType::CFrame => {
             let c = opt_ud::<LCFrame>(v).ok_or_else(|| bad_assign(prop, "CFrame", v))?;
-            Variant::CFrame(c.0.orthonormalized().to_cframe())
+            Variant::CFrame(stored_cframe_for(class, prop, c.0).to_cframe())
         }
         VariantType::Color3 | VariantType::Color3uint8 => {
             let c = opt_ud::<LColor3>(v).ok_or_else(|| bad_assign(prop, "Color3", v))?;
@@ -1756,23 +1780,80 @@ fn lua_to_variant(
             let ename = enum_name.unwrap_or("");
             let value = match v {
                 Value::UserData(_) => {
-                    let item =
-                        opt_ud::<LEnumItem>(v).ok_or_else(|| bad_assign(prop, "EnumItem", v))?;
+                    let item = opt_ud::<LEnumItem>(v)
+                        .ok_or_else(|| bad_assign(prop, "EnumItem, number, or string", v))?;
                     if !ename.is_empty() && item.enum_type != ename {
                         return Err(rt_err(format!(
-                            "Unable to assign property {prop}. Enum.{ename} expected, got Enum.{}",
+                            "Unable to assign property {prop}. EnumItem of type {ename} expected, got an EnumItem of type {}",
                             item.enum_type
                         )));
                     }
                     item.value
                 }
-                Value::Number(n) => *n as u32,
-                // A whole number reaches here as an integer (`TopSurface = 0`).
-                Value::Integer(n) => *n as u32,
-                Value::String(s) => LEnumItem::from_name(ename, &s.to_str()?)
-                    .map(|i| i.value)
-                    .ok_or_else(|| bad_assign(prop, "EnumItem", v))?,
-                _ => return Err(bad_assign(prop, "EnumItem", v)),
+                Value::Number(n) => {
+                    let raw = if n.is_finite() { *n as i64 } else { -1 };
+                    if !ename.is_empty() {
+                        if raw >= 0 {
+                            if let Some(item) = LEnumItem::from_value(ename, raw as u32) {
+                                item.value
+                            } else {
+                                return Err(rt_err(format!(
+                                    "Unable to assign property {prop}. Invalid value {raw} for enum {ename}"
+                                )));
+                            }
+                        } else {
+                            return Err(rt_err(format!(
+                                "Unable to assign property {prop}. Invalid value {raw} for enum {ename}"
+                            )));
+                        }
+                    } else {
+                        *n as u32
+                    }
+                }
+                Value::Integer(n) => {
+                    if !ename.is_empty() {
+                        if *n >= 0 {
+                            if let Some(item) = LEnumItem::from_value(ename, *n as u32) {
+                                item.value
+                            } else {
+                                return Err(rt_err(format!(
+                                    "Unable to assign property {prop}. Invalid value {n} for enum {ename}"
+                                )));
+                            }
+                        } else {
+                            return Err(rt_err(format!(
+                                "Unable to assign property {prop}. Invalid value {n} for enum {ename}"
+                            )));
+                        }
+                    } else {
+                        *n as u32
+                    }
+                }
+                Value::String(s) => {
+                    let text = s.to_str()?;
+                    if let Some(item) = LEnumItem::from_name(ename, &text) {
+                        item.value
+                    } else if let Ok(n) = text.trim().parse::<i64>() {
+                        if n >= 0 {
+                            if let Some(item) = LEnumItem::from_value(ename, n as u32) {
+                                item.value
+                            } else {
+                                return Err(rt_err(format!(
+                                    "Unable to assign property {prop}. Invalid value {n} for enum {ename}"
+                                )));
+                            }
+                        } else {
+                            return Err(rt_err(format!(
+                                "Unable to assign property {prop}. Invalid value {n} for enum {ename}"
+                            )));
+                        }
+                    } else {
+                        return Err(rt_err(format!(
+                            "Unable to assign property {prop}. Invalid value \"{text}\" for enum {ename}"
+                        )));
+                    }
+                }
+                _ => return Err(bad_assign(prop, "EnumItem, number, or string", v)),
             };
             Variant::Enum(Enum::from_u32(value))
         }
@@ -1783,13 +1864,15 @@ fn lua_to_variant(
         ),
         VariantType::Ref => match v {
             Value::Nil => Variant::Ref(Ref::none()),
-            // Luau's own argument error, at the assigning line (`p.Parent
-            // = 3`, Studio probes 4): the value is the metamethod's #3.
             _ => Variant::Ref(opt_inst(v).ok_or_else(|| {
-                crate::cmeta::located(format!(
-                    "invalid argument #3 (Instance expected, got {})",
-                    crate::cmeta::type_name(v)
-                ))
+                if prop == "Parent" {
+                    crate::cmeta::located(format!(
+                        "invalid argument #3 (Instance expected, got {})",
+                        crate::cmeta::type_name(v)
+                    ))
+                } else {
+                    bad_assign(prop, "Instance", v)
+                }
             })?),
         },
         // `part.CustomPhysicalProperties = nil` is how a script goes back to
@@ -2568,6 +2651,11 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             None => Ok((Fv::V(Value::Nil), true)),
             Some(Variant::Float64(value)) => Ok((Fv::V(Value::Number(*value)), true)),
             Some(Variant::Bool(value)) => Ok((Fv::V(Value::Boolean(*value)), true)),
+            Some(Variant::Ref(target)) => {
+                let target = (!target.is_none()).then_some(*target);
+                drop(w);
+                instance_handle::make_handle(lua, target).map(|value| (Fv::V(value), true))
+            }
             Some(value) => {
                 let value = value.clone();
                 drop(w);
@@ -2612,13 +2700,15 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
             find_ancestor(lua, r, |i| i.class == c).map(|f| (Fv::Inst(f.unwrap_or_else(Ref::none)), true))
         }
         "IsDescendantOf" => {
-            let other = match args.first() {
-                None | Some(NArg::Nil) => None,
-                Some(NArg::Inst(o)) => Some(*o),
+            match args.first() {
+                None => return None,
+                Some(NArg::Nil) => Ok((Fv::V(Value::Boolean(true)), true)),
+                Some(NArg::Inst(o)) => {
+                    let w = world(lua).ok()?;
+                    Ok((Fv::V(Value::Boolean(w.d().is_ancestor(*o, r))), true))
+                }
                 _ => return None,
-            };
-            let w = world(lua).ok()?;
-            Ok((Fv::V(Value::Boolean(other.is_some_and(|o| w.d().is_ancestor(o, r)))), true))
+            }
         }
         "GetService" | "FindService" => {
             let c = str1()?;
@@ -2838,7 +2928,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n as i64),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
         (VariantType::Vector3, FastVal::Vec3(v)) => Variant::Vector3(Vector3::new(v.x, v.y, v.z)),
-        (VariantType::CFrame, FastVal::CFrame(x)) => Variant::CFrame(x.orthonormalized().to_cframe()),
+        (VariantType::CFrame, FastVal::CFrame(x)) => Variant::CFrame(stored_cframe_for(class, canon, x).to_cframe()),
         (VariantType::Vector2, FastVal::Vec2(v)) => Variant::Vector2(Vector2::new(v.x, v.y)),
         (VariantType::Color3 | VariantType::Color3uint8, FastVal::Color3(c)) => {
             // (As lua_to_variant: a property stored as Color3uint8 stays
@@ -2871,7 +2961,9 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         crate::lua_bridge::plain_write(lua, class, canon);
     }
     let no_dispatch = w.now.is_empty();
-    if instance.properties.get(&info.canon) == Some(&value) {
+    if instance.properties.get(&info.canon) == Some(&value)
+        || (matches!(value, Variant::CFrame(_)) && w.d().prop_key(r, info.canon).as_ref() == Some(&value))
+    {
         return Some(Ok(no_dispatch));
     }
     // A part's CFrame carries its assembly (carry_assembly, after the store).
@@ -4202,6 +4294,9 @@ fn store_prop_in_world(
             }
         }
     }
+    if matches!(v, Variant::CFrame(_)) && w.d().prop_key(r, key).as_ref() == Some(&v) {
+        return Ok(());
+    }
     let changed = {
         let Some(inst) = w.dm().dom.get_by_ref_mut(r) else {
             return Err(rt_err("the Instance no longer exists"));
@@ -4839,10 +4934,14 @@ fn newindex_routed(
     // as given while it isn't on a part, like Roblox), with Studio's exact
     // Changed property fan-out order.
     if rt.set_attachment && key == "CFrame" {
-        let cf = opt_ud::<LCFrame>(&value)
+        let written = opt_ud::<LCFrame>(&value)
             .ok_or_else(|| bad_assign(key, "CFrame", &value))?
-            .0
-            .orthonormalized();
+            .0;
+        let held = match world(lua)?.d().prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            _ => Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+        };
+        let cf = rustudio_core::math::cf32::stored_attachment(held, written);
         return store_attachment_cframe(lua, r, key, cf);
     }
     if rt.set_attachment && key == "Position" {
@@ -4861,7 +4960,8 @@ fn newindex_routed(
             "WorldCFrame" => {
                 let cf =
                     opt_ud::<LCFrame>(&value).ok_or_else(|| bad_assign(key, "CFrame", &value))?;
-                compose(&part.inverse(), &cf.0).orthonormalized()
+                let rel = compose(&part.inverse(), &cf.0);
+                rustudio_core::math::cf32::stored_attachment(local, rel)
             }
             _ => {
                 let v = opt_ud::<LVector3>(&value)
@@ -5037,7 +5137,7 @@ fn newindex_routed(
     } else {
         None
     };
-    let mut v = lua_to_variant(key, &value, ty, enum_name, existing.as_ref())?;
+    let mut v = lua_to_variant_for(class, key, &value, ty, enum_name, existing.as_ref())?;
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
@@ -6515,7 +6615,12 @@ fn attribute_value(v: &Value) -> mlua::Result<Option<Variant>> {
                 Some(Variant::Color3(Color3::new(c.0[0], c.0[1], c.0[2])))
             } else if let Some(c) = opt_ud::<LCFrame>(v) {
                 Some(Variant::CFrame(c.0.to_cframe()))
+            } else if let Some(r) = opt_inst(v) {
+                Some(Variant::Ref(r))
+            } else if let Some(h) = instance_handle::handle_of(v) {
+                Some(Variant::Ref(h.unwrap_or(Ref::none())))
             } else {
+                crate::sharedtable::mark(v);
                 return Err(rt_err(format!(
                     "{} is not a supported attribute type",
                     v.type_name()
@@ -6638,18 +6743,32 @@ fn call_method_routed(
             one(Value::Boolean(doc::is_a(&class, &c)))
         }
         "IsDescendantOf" => {
-            let other = opt_inst(&arg(&args, 1));
+            if args.len() < 2 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let a = arg(&args, 1);
+            if a.is_nil() || matches!(&a, Value::UserData(u) if table_copy::is_script_proxy(u)) {
+                return one(Value::Boolean(true));
+            }
+            let Some(o) = opt_inst(&a) else {
+                return Err(rt_err("Unable to cast value to Object"));
+            };
             let w = world(lua)?;
-            one(Value::Boolean(
-                other.is_some_and(|o| w.d().is_ancestor(o, this)),
-            ))
+            one(Value::Boolean(w.d().is_ancestor(o, this)))
         }
         "IsAncestorOf" => {
-            let other = opt_inst(&arg(&args, 1));
+            if args.len() < 2 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let a = arg(&args, 1);
+            if a.is_nil() || matches!(&a, Value::UserData(u) if table_copy::is_script_proxy(u)) {
+                return one(Value::Boolean(false));
+            }
+            let Some(o) = opt_inst(&a) else {
+                return Err(rt_err("Unable to cast value to Object"));
+            };
             let w = world(lua)?;
-            one(Value::Boolean(
-                other.is_some_and(|o| w.d().is_ancestor(this, o)),
-            ))
+            one(Value::Boolean(w.d().is_ancestor(this, o)))
         }
         "Clone" => {
             if matches!(
@@ -6771,15 +6890,28 @@ fn call_method_routed(
                 }
             };
             one(match v {
+                Some(Variant::Ref(r)) => {
+                    instance_handle::make_handle(lua, (!r.is_none()).then_some(r))?
+                }
                 Some(v) => variant_to_lua(lua, &v, None)?,
                 None => Value::Nil,
             })
         }
         "GetAttributes" => {
+            let attrs = match world(lua)?.d().prop(this, "Attributes") {
+                Some(Variant::Attributes(a)) => Some(a),
+                _ => None,
+            };
             let t = lua.create_table()?;
-            if let Some(Variant::Attributes(a)) = world(lua)?.d().prop(this, "Attributes") {
+            if let Some(a) = attrs {
                 for (k, v) in a.iter() {
-                    t.set(k.as_str(), variant_to_lua(lua, v, None)?)?;
+                    let lv = match v {
+                        Variant::Ref(r) => {
+                            instance_handle::make_handle(lua, (!r.is_none()).then_some(*r))?
+                        }
+                        other => variant_to_lua(lua, other, None)?,
+                    };
+                    t.set(k.as_str(), lv)?;
                 }
             }
             one(Value::Table(t))
@@ -7524,7 +7656,7 @@ pub(crate) mod table_copy {
     impl UserData for SentArg {}
 
     #[inline]
-    fn is_script_proxy(u: &AnyUserData) -> bool {
+    pub(super) fn is_script_proxy(u: &AnyUserData) -> bool {
         u.type_id().is_none() && crate::ltypes::cframe_of(u).is_none()
     }
 
@@ -7533,8 +7665,6 @@ pub(crate) mod table_copy {
         matches!(v, Value::UserData(u) if u.is::<SentArg>())
     }
 
-    /// Captures `v` for cross-invocation delivery. Primitives/Instances/functions
-    /// pass straight through with zero heap allocation.
     pub fn capture_value(lua: &Lua, v: &Value, height: usize) -> mlua::Result<Value> {
         match v {
             Value::Table(_) => {
@@ -7549,7 +7679,14 @@ pub(crate) mod table_copy {
             }
             Value::Thread(_) => Ok(Value::Nil),
             Value::UserData(u) if is_script_proxy(u) => Ok(Value::Nil),
-            _ => Ok(v.clone()),
+            Value::UserData(u) if u.is::<instance_handle::LInstanceHandle>() => {
+                let sent = SentVal::Raw(v.clone());
+                Ok(Value::UserData(lua.create_userdata(SentArg(Rc::new(sent)))?))
+            }
+            _ => {
+                crate::sharedtable::mark(v);
+                Ok(v.clone())
+            }
         }
     }
 
@@ -7625,12 +7762,18 @@ pub(crate) mod table_copy {
             Value::Buffer(b) => Ok(SentVal::Buffer(Rc::from(b.to_vec()))),
             Value::Thread(_) => Ok(SentVal::Raw(Value::Nil)),
             Value::UserData(u) if is_script_proxy(u) => Ok(SentVal::Raw(Value::Nil)),
-            other => Ok(SentVal::Raw(other.clone())),
+            other => {
+                crate::sharedtable::mark(other);
+                Ok(SentVal::Raw(other.clone()))
+            }
         }
     }
 
     fn rebuild(lua: &Lua, s: &SentVal) -> mlua::Result<Value> {
         match s {
+            SentVal::Raw(Value::UserData(u)) if u.is::<instance_handle::LInstanceHandle>() => {
+                instance_handle::copy_handle(lua, u)
+            }
             SentVal::Raw(v) => Ok(v.clone()),
             SentVal::Buffer(bytes) => Ok(Value::Buffer(lua.create_buffer(bytes.as_ref())?)),
             SentVal::Table(entries) => {
@@ -7863,6 +8006,11 @@ impl Runtime {
         let inst = lua.create_table()?;
         let inst_new = lua.create_function(|lua, (class, parent): (String, Value)| {
                 let class = class.split('\0').next().unwrap_or(&class).to_string();
+                if class == "RealtimeMedia" {
+                    return Err(rt_err(
+                        "The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",
+                    ));
+                }
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
                     return Err(rt_err(format!(
@@ -7918,7 +8066,13 @@ impl Runtime {
                 if !recycled {
                     domains::assets_cloud::scene::track_instance(lua, r)?;
                 }
-                if let Some(p) = opt_inst(&parent) {
+                if !parent.is_nil() {
+                    let Some(p) = opt_inst(&parent) else {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #2 to 'new' (Instance expected, got {})",
+                            crate::cmeta::type_name(&parent)
+                        )));
+                    };
                     set_parent(lua, r, p)?;
                 }
                 inst_value(lua, r)
@@ -8906,7 +9060,7 @@ impl Runtime {
                     DataType::Enum(e) => (VariantType::Enum, Some(e.to_string())),
                     _ => return Err(rt_err(format!("Unable to assign property {key}"))),
                 };
-                let v = lua_to_variant(&key, &value, ty, en.as_deref(), existing.as_ref())?;
+                let v = lua_to_variant_for(&class, &key, &value, ty, en.as_deref(), existing.as_ref())?;
                 store_prop(lua, inst.0, canon, v)
             })?,
         )?;
@@ -8916,6 +9070,17 @@ impl Runtime {
             .call((rs_create, rs_fire))?;
         if let Some(stop_fn) = stop_lua_signals {
             lua.set_named_registry_value("rs_stop_lua_signals", stop_fn)?;
+        }
+        if let Ok(lm) = g.get::<Table>("__rs_lua_methods") {
+            if let Ok(orig) = lm.get::<Function>("SetSharedTable") {
+                let wrapped = lua.create_function(move |_, args: mlua::MultiValue| {
+                    if let Some(st) = args.get(2) {
+                        crate::sharedtable::mark(st);
+                    }
+                    orig.call::<mlua::MultiValue>(args)
+                })?;
+                lm.set("SetSharedTable", wrapped)?;
+            }
         }
         g.set("__rs_call_action", Value::Nil)?;
         g.set("__rs_get_script_owner", Value::Nil)?;
@@ -8933,6 +9098,7 @@ impl Runtime {
         lua.set_named_registry_value("rs_user_game_settings", ugs_tbl)?;
         editable::install(lua)?;
         domains::install(lua)?;
+        instance_handle::install(lua, &g)?;
         crate::dtmeta::install_all(lua)?;
         security::seal(lua)?;
 
@@ -9421,21 +9587,34 @@ impl Runtime {
         }
     }
 
+    /// Advances simulation time and scheduler step counter for a new frame.
+    pub fn advance_time(&self, dt: f64) {
+        let lua = &self.lua;
+        if let Some(mut w) = lua.app_data_mut::<World>() {
+            w.time += dt;
+        }
+        if let Ok(mut s) = sched(lua) {
+            s.step += 1;
+        }
+    }
+
     /// Advances time: resumes due waits and delays, then dispatches.
     pub fn step(&self, dt: f64) {
+        self.advance_time(dt);
+        self.step_timers_body(dt);
+    }
+
+    /// Runs domain step, pending dispatches, and due timers using the current frame time.
+    pub fn step_timers_body(&self, dt: f64) {
         let lua = &self.lua;
         let (now, realtime) = {
-            let Some(mut w) = lua.app_data_mut::<World>() else {
+            let Some(w) = lua.app_data_ref::<World>() else {
                 return;
             };
-            w.time += dt;
             (w.time, w.realtime)
         };
         // RUSTUDIO_FIXED_DT Play (test runs): no wall clock in what resumes when.
         let fixed_step = !realtime && fixed_dt_env();
-        if let Ok(mut s) = sched(lua) {
-            s.step += 1;
-        }
         native_drain(lua);
         crate::script_profiler::vm_frame(lua);
         {
@@ -9500,7 +9679,7 @@ impl Runtime {
         }
         drop(_st);
         let _s2 = rustudio_core::bench::scope("rt_dispatch2");
-        self.dispatch();
+        self.dispatch_rounds(1);
         drop(_s2);
         ext::flush_terrain(lua);
     }
@@ -9796,8 +9975,13 @@ impl Runtime {
 
     /// Runs deferred threads and queued signal fires until both are empty.
     pub fn dispatch(&self) {
+        self.dispatch_rounds(mech::MAX_DISPATCH_ROUNDS);
+    }
+
+    /// Runs deferred threads and queued signal fires for at most `max_rounds` rounds.
+    pub fn dispatch_rounds(&self, max_rounds: usize) {
         let lua = &self.lua;
-        for _ in 0..mech::MAX_DISPATCH_ROUNDS {
+        for _ in 0..max_rounds {
             let starting: Vec<Ref> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.to_start))
@@ -9861,12 +10045,33 @@ impl Runtime {
                 signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
             }
         }
-        if let Some(mut w) = lua.app_data_mut::<World>() {
-            w.output.push((
-                Level::Warn,
-                "Too many chained signal fires in one frame; the rest run next frame".into(),
-            ));
+        if max_rounds >= mech::MAX_DISPATCH_ROUNDS {
+            if let Some(mut w) = lua.app_data_mut::<World>() {
+                w.output.push((
+                    Level::Warn,
+                    "Too many chained signal fires in one frame; the rest run next frame".into(),
+                ));
+            }
         }
+    }
+
+    /// Fires an event and immediately delivers its deferred listeners before
+    /// draining any remaining deferred threads/events (used for Heartbeat).
+    pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
+        self.fire(r, name, args);
+        let events: Vec<(Ref, String, Vec<Value>, u64, u32)> = self
+            .lua
+            .app_data_mut::<World>()
+            .map(|mut w| std::mem::take(&mut w.events))
+            .unwrap_or_default();
+        for (er, ename, eargs, seq, depth) in events {
+            if ename.starts_with('\0') {
+                domains::anim::run_hook(&self.lua, &ename, &eargs);
+                continue;
+            }
+            signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
+        }
+        self.dispatch();
     }
 }
 

@@ -4069,6 +4069,8 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
                 "token".into()
             } else if u.is::<crate::ltypes::LSignal>() {
                 "EventInstance".into()
+            } else if u.is::<crate::runtime::instance_handle::LInstanceHandle>() {
+                "InstanceRef".into()
             } else if opt_inst(k).is_some() {
                 "Instance".into()
             } else {

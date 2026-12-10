@@ -8,7 +8,7 @@
 //! [`datatype_to_variant`] / [`variant_to_datatype`] convert the property
 //! datatypes to and from rbx_types `Variant`s.
 
-use glam::{EulerRot, Mat3, Quat, Vec2, Vec3};
+use glam::{Mat3, Vec2, Vec3};
 use mlua::{
     FromLua, IntoLua, Lua, MetaMethod, Result as LResult, Table, UserData, UserDataFields, UserDataMethods,
     Value,
@@ -479,26 +479,23 @@ pub use rustudio_core::math::{cf_inv, cf_mul};
 /// exactly parallel up falls back to look × X (straight down: right +Z,
 /// up +X; straight up: right −Z, up +X; the same with up = X given).
 pub fn look_at(pos: Vec3, target: Vec3, up: Vec3) -> Xform {
-    look_at_eps(pos, target, up, 0.0)
-}
-
-/// The two-Vector3 CFrame.new(pos, lookAt): the older constructor already
-/// takes the fallback 1e-5 off vertical (Studio: right (0, −1e-5, 1) there).
-pub fn look_at_legacy(pos: Vec3, target: Vec3) -> Xform {
-    look_at_eps(pos, target, Vec3::Y, 1e-8)
-}
-
-fn look_at_eps(pos: Vec3, target: Vec3, up: Vec3, eps: f32) -> Xform {
-    let look = (target - pos).normalize_or(Vec3::NEG_Z);
-    let mut right = look.cross(up);
-    if right.length_squared() <= eps {
-        right = look.cross(Vec3::X);
-    }
-    let right = right.normalize_or(Vec3::X);
-    let up2 = right.cross(look);
+    let dir = target - pos;
     Xform {
         pos,
-        rot: Mat3::from_cols(right, up2, -look),
+        rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_along(
+            [dir.x, dir.y, dir.z],
+            [up.x, up.y, up.z],
+        )),
+    }
+}
+
+pub fn look_at_legacy(pos: Vec3, target: Vec3) -> Xform {
+    let dir = target - pos;
+    Xform {
+        pos,
+        rot: rustudio_core::math::cf32::mat3_of(rustudio_core::math::cf32::look_g3d([
+            dir.x, dir.y, dir.z,
+        ])),
     }
 }
 
@@ -539,18 +536,32 @@ impl LCFrame {
         m.add_method("Inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("inverse", |_, this, ()| Ok(LCFrame(cf_inv(&this.0))));
         m.add_method("Lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
-            Ok(LCFrame(Xform {
-                pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
-            }))
+            use rustudio_core::math::cf32;
+            let pos = Vec3::new(
+                cf32::lerp(this.0.pos.x, o.0.pos.x, a),
+                cf32::lerp(this.0.pos.y, o.0.pos.y, a),
+                cf32::lerp(this.0.pos.z, o.0.pos.z, a),
+            );
+            let rot = cf32::mat3_of(cf32::lerp_rotation(
+                &cf32::rot_of(&this.0.rot),
+                &cf32::rot_of(&o.0.rot),
+                a,
+            ));
+            Ok(LCFrame(Xform { pos, rot }))
         });
         m.add_method("lerp", |_, this, (o, a): (LCFrame, f32)| {
-            let q = Quat::from_mat3(&this.0.rot).slerp(Quat::from_mat3(&o.0.rot), a);
-            Ok(LCFrame(Xform {
-                pos: this.0.pos.lerp(o.0.pos, a),
-                rot: Mat3::from_quat(q),
-            }))
+            use rustudio_core::math::cf32;
+            let pos = Vec3::new(
+                cf32::lerp(this.0.pos.x, o.0.pos.x, a),
+                cf32::lerp(this.0.pos.y, o.0.pos.y, a),
+                cf32::lerp(this.0.pos.z, o.0.pos.z, a),
+            );
+            let rot = cf32::mat3_of(cf32::lerp_rotation(
+                &cf32::rot_of(&this.0.rot),
+                &cf32::rot_of(&o.0.rot),
+                a,
+            ));
+            Ok(LCFrame(Xform { pos, rot }))
         });
         m.add_method("ToWorldSpace", |_, this, o: LCFrame| {
             Ok(LCFrame(cf_mul(&this.0, &o.0)))
@@ -559,20 +570,23 @@ impl LCFrame {
             Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
         });
         m.add_method("PointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
+            use rustudio_core::math::cf32;
+            let rv = cf32::mat_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]);
+            Ok(LVector3(Vec3::new(rv[0] + this.0.pos.x, rv[1] + this.0.pos.y, rv[2] + this.0.pos.z)))
         });
         m.add_method("PointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
+            use rustudio_core::math::cf32;
+            let d = [v.0.x - this.0.pos.x, v.0.y - this.0.pos.y, v.0.z - this.0.pos.z];
+            Ok(LVector3(Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&this.0.rot), d))))
         });
         m.add_method("VectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
+            use rustudio_core::math::cf32;
+            Ok(LVector3(Vec3::from_array(cf32::mat_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]))))
         });
         m.add_method("VectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
+            use rustudio_core::math::cf32;
+            Ok(LVector3(Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]))))
         });
-        // Deprecated spellings still used by Roblox's own scripts (round 19:
-        // Studio also answers lerp, toAxisAngle, toEulerAngles(XYZ / YXZ)
-        // and toOrientation; Place B's Poppercam calls toAxisAngle).
         m.add_method("toWorldSpace", |_, this, o: LCFrame| {
             Ok(LCFrame(cf_mul(&this.0, &o.0)))
         });
@@ -580,16 +594,22 @@ impl LCFrame {
             Ok(LCFrame(cf_mul(&cf_inv(&this.0), &o.0)))
         });
         m.add_method("pointToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.pos + this.0.rot * v.0))
+            use rustudio_core::math::cf32;
+            let rv = cf32::mat_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]);
+            Ok(LVector3(Vec3::new(rv[0] + this.0.pos.x, rv[1] + this.0.pos.y, rv[2] + this.0.pos.z)))
         });
         m.add_method("pointToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * (v.0 - this.0.pos)))
+            use rustudio_core::math::cf32;
+            let d = [v.0.x - this.0.pos.x, v.0.y - this.0.pos.y, v.0.z - this.0.pos.z];
+            Ok(LVector3(Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&this.0.rot), d))))
         });
         m.add_method("vectorToWorldSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot * v.0))
+            use rustudio_core::math::cf32;
+            Ok(LVector3(Vec3::from_array(cf32::mat_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]))))
         });
         m.add_method("vectorToObjectSpace", |_, this, v: LVector3| {
-            Ok(LVector3(this.0.rot.transpose() * v.0))
+            use rustudio_core::math::cf32;
+            Ok(LVector3(Vec3::from_array(cf32::mat_t_vec(&cf32::rot_of(&this.0.rot), [v.0.x, v.0.y, v.0.z]))))
         });
         m.add_method("GetComponents", |_, this, ()| {
             Ok(mlua::Variadic::from_iter(components(&this.0)))
@@ -598,71 +618,125 @@ impl LCFrame {
             Ok(mlua::Variadic::from_iter(components(&this.0)))
         });
         m.add_method("ToEulerAnglesXYZ", |_, this, ()| {
-            let (x, y, z) = this.0.rot.to_euler(EulerRot::XYZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("XYZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toEulerAnglesXYZ", |_, this, ()| {
-            let (x, y, z) = this.0.rot.to_euler(EulerRot::XYZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("XYZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToOrientation", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toOrientation", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToEulerAnglesYXZ", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toEulerAnglesYXZ", |_, this, ()| {
-            let (y, x, z) = this.0.rot.to_euler(EulerRot::YXZ);
+            let (x, y, z) = rustudio_core::math::cf32::to_euler("YXZ", &rustudio_core::math::cf32::rot_of(&this.0.rot));
             Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToEulerAngles", |_, this, order: Option<Value>| {
             let order = rotation_order(order.as_ref())?;
-            let a = this.0.rot.to_euler(euler_rot(&order));
-            let mut out = [0.0f64; 3];
-            for (i, c) in order.chars().enumerate() {
-                out[(c as u8 - b'X') as usize] = [a.0, a.1, a.2][i] as f64;
-            }
-            Ok((out[0], out[1], out[2]))
+            let (x, y, z) = rustudio_core::math::cf32::to_euler(&order, &rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("toEulerAngles", |_, this, order: Option<Value>| {
             let order = rotation_order(order.as_ref())?;
-            let a = this.0.rot.to_euler(euler_rot(&order));
-            let mut out = [0.0f64; 3];
-            for (i, c) in order.chars().enumerate() {
-                out[(c as u8 - b'X') as usize] = [a.0, a.1, a.2][i] as f64;
-            }
-            Ok((out[0], out[1], out[2]))
+            let (x, y, z) = rustudio_core::math::cf32::to_euler(&order, &rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((x as f64, y as f64, z as f64))
         });
         m.add_method("ToAxisAngle", |_, this, ()| {
-            let (axis, angle) = Quat::from_mat3(&this.0.rot).to_axis_angle();
-            Ok((LVector3(axis), angle as f64))
+            let (axis, angle) = rustudio_core::math::cf32::to_axis_angle(&rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((LVector3(Vec3::from_array(axis)), angle as f64))
         });
         m.add_method("toAxisAngle", |_, this, ()| {
-            let (axis, angle) = Quat::from_mat3(&this.0.rot).to_axis_angle();
-            Ok((LVector3(axis), angle as f64))
+            let (axis, angle) = rustudio_core::math::cf32::to_axis_angle(&rustudio_core::math::cf32::rot_of(&this.0.rot));
+            Ok((LVector3(Vec3::from_array(axis)), angle as f64))
         });
         m.add_method("Orthonormalize", |_, this, ()| {
-            let x = this.0.rot.x_axis.normalize_or(Vec3::X);
-            let y = (this.0.rot.y_axis - x * x.dot(this.0.rot.y_axis))
-                .normalize_or(x.any_orthonormal_vector());
-            Ok(LCFrame(Xform {
-                pos: this.0.pos,
-                rot: Mat3::from_cols(x, y, x.cross(y)),
-            }))
+            use rustudio_core::math::cf32;
+            let rot = cf32::mat3_of(cf32::orthonormalize(&cf32::rot_of(&this.0.rot)));
+            Ok(LCFrame(Xform { pos: this.0.pos, rot }))
         });
-        m.add_method("FuzzyEq", |_, this, (o, eps): (LCFrame, Option<f32>)| {
-            let eps = eps.unwrap_or(1e-5);
-            let close = |a: Vec3, b: Vec3| (a - b).abs().max_element() <= eps;
-            Ok(close(this.0.pos, o.0.pos)
-                && close(this.0.rot.x_axis, o.0.rot.x_axis)
-                && close(this.0.rot.y_axis, o.0.rot.y_axis)
-                && close(this.0.rot.z_axis, o.0.rot.z_axis))
+        m.add_function("AngleBetween", |_, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let count = args.len();
+            if count != 2 {
+                return Err(rt_err(format!(
+                    "Invalid number of arguments. CFrame:AngleBetween expected 2, got {count}."
+                )));
+            }
+            let a = match args.front().and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #1 to 'AngleBetween' (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.front().unwrap())
+                    )));
+                }
+            };
+            let b = match args.get(1).and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.get(1).unwrap())
+                    )));
+                }
+            };
+            Ok(cf32::angle_between(&cf32::rot_of(&a.0.rot), &cf32::rot_of(&b.0.rot)))
+        });
+        m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
+            use rustudio_core::math::cf32;
+            let count = args.len();
+            if count < 2 {
+                return Err(rt_err(format!(
+                    "Invalid number of arguments: {count}, CFrame.FuzzyEq expects 2 or 3."
+                )));
+            }
+            let a = match args.front().and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #1 to 'FuzzyEq' (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.front().unwrap())
+                    )));
+                }
+            };
+            let b = match args.get(1).and_then(ud::<LCFrame>) {
+                Some(cf) => cf,
+                None => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (CFrame expected, got {})",
+                        crate::cmeta::type_name(args.get(1).unwrap())
+                    )));
+                }
+            };
+            let eps = match args.get(2) {
+                None => 1e-5f32,
+                Some(v) => match lua.coerce_number(v.clone())? {
+                    Some(n) => n as f32,
+                    None => {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #3 (number expected, got {})",
+                            crate::cmeta::type_name(v)
+                        )));
+                    }
+                },
+            };
+            if eps.abs() > 0.1 {
+                return Err(rt_err(
+                    "The eps value provided to FuzzyEq should be a small positive value <= 0.1",
+                ));
+            }
+            Ok(cf32::fuzzy_eq_position(a.0.pos, b.0.pos, eps)
+                && cf32::fuzzy_eq_rotation(&a.0.rot, &b.0.rot, eps))
         });
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             let c = components(&this.0);
@@ -862,16 +936,38 @@ impl UserData for LColor3 {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_method("Lerp", |_, this, (o, a): (LColor3, f32)| {
+        let c3_lerp = |lua: &Lua, args: mlua::MultiValue| -> LResult<LColor3> {
+            let this = match args.front() {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+                Some(v) => ud::<LColor3>(v).ok_or_else(|| {
+                    rt_err(format!("Unable to cast {} to Color3", reflected_cast_name(v)))
+                })?,
+            };
+            let alpha = match args.get(2) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 3 missing or nil")),
+                Some(Value::Boolean(b)) => if *b { 1.0f32 } else { 0.0f32 },
+                Some(v) => match lua.coerce_number(v.clone())? {
+                    Some(n) => n as f32,
+                    None => {
+                        return Err(rt_err(format!(
+                            "Unable to cast {} to float",
+                            reflected_cast_name(v)
+                        )));
+                    }
+                },
+            };
+            let goal = match args.get(1) {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 2 missing or nil")),
+                Some(v) => ud::<LColor3>(v).ok_or_else(|| {
+                    rt_err(format!("Unable to cast {} to Color3", reflected_cast_name(v)))
+                })?,
+            };
             Ok(LColor3(
-                [0, 1, 2].map(|i| this.0[i] + (o.0[i] - this.0[i]) * a),
+                [0, 1, 2].map(|i| this.0[i] + (goal.0[i] - this.0[i]) * alpha),
             ))
-        });
-        m.add_method("lerp", |_, this, (o, a): (LColor3, f32)| {
-            Ok(LColor3(
-                [0, 1, 2].map(|i| this.0[i] + (o.0[i] - this.0[i]) * a),
-            ))
-        });
+        };
+        m.add_function("Lerp", c3_lerp);
+        m.add_function("lerp", c3_lerp);
         m.add_method("ToHSV", |_, this, ()| {
             let (h, s, v) = rgb_to_hsv(this.0);
             Ok((h as f64, s as f64, v as f64))
@@ -1522,10 +1618,16 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
                     rot: Mat3::IDENTITY,
                 },
                 7 => {
-                    let q = Quat::from_xyzw(f(&a[3]), f(&a[4]), f(&a[5]), f(&a[6])).normalize();
+                    use rustudio_core::math::cf32;
+                    let rot = cf32::mat3_of(cf32::rot_from_quat([
+                        f(&a[3]),
+                        f(&a[4]),
+                        f(&a[5]),
+                        f(&a[6]),
+                    ]));
                     Xform {
                         pos: Vec3::new(f(&a[0]), f(&a[1]), f(&a[2])),
-                        rot: Mat3::from_quat(q),
+                        rot,
                     }
                 }
                 12 => {
@@ -1539,26 +1641,24 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
                         ),
                     }
                 }
-                n => {
-                    return Err(rt_err(format!(
-                        "invalid number of arguments to CFrame.new: {n}"
-                    )))
-                }
+                n => return Err(rt_err(format!("Invalid number of arguments: {n}"))),
             }))
         })?,
     )?;
     let angles = lua.create_function(|_, (x, y, z): (f32, f32, f32)| {
+        use rustudio_core::math::cf32;
         Ok(LCFrame(Xform {
             pos: Vec3::ZERO,
-            rot: Mat3::from_euler(EulerRot::XYZ, x, y, z),
+            rot: cf32::mat3_of(cf32::from_euler("XYZ", x, y, z)),
         }))
     })?;
     cf.set("Angles", angles.clone())?;
     cf.set("fromEulerAnglesXYZ", angles)?;
     let orient = lua.create_function(|_, (x, y, z): (f32, f32, f32)| {
+        use rustudio_core::math::cf32;
         Ok(LCFrame(Xform {
             pos: Vec3::ZERO,
-            rot: Mat3::from_euler(EulerRot::YXZ, y, x, z),
+            rot: cf32::mat3_of(cf32::from_euler("YXZ", x, y, z)),
         }))
     })?;
     cf.set("fromOrientation", orient.clone())?;
@@ -1566,10 +1666,11 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     cf.set(
         "fromEulerAngles",
         lua.create_function(|_, (x, y, z, order): (f32, f32, f32, Option<Value>)| {
+            use rustudio_core::math::cf32;
             let order = rotation_order(order.as_ref())?;
             Ok(LCFrame(Xform {
                 pos: Vec3::ZERO,
-                rot: euler_mat(&order, [x, y, z]),
+                rot: cf32::mat3_of(cf32::from_euler(&order, x, y, z)),
             }))
         })?,
     )?;
@@ -1577,12 +1678,23 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
         "fromMatrix",
         lua.create_function(
             |_, (p, vx, vy, vz): (LVector3, LVector3, LVector3, Option<LVector3>)| {
-                let vz = vz
-                    .map(|v| v.0)
-                    .unwrap_or_else(|| vx.0.cross(vy.0).normalize_or_zero());
+                use rustudio_core::math::cf32;
+                let x = [vx.0.x, vx.0.y, vx.0.z];
+                let y = [vy.0.x, vy.0.y, vy.0.z];
+                let z = match vz {
+                    Some(v) => [v.0.x, v.0.y, v.0.z],
+                    None => {
+                        let c = cf32::cross3(x, y);
+                        if cf32::dot3(c, c) > 1e-12 {
+                            cf32::unit3(c)
+                        } else {
+                            c
+                        }
+                    }
+                };
                 Ok(LCFrame(Xform {
                     pos: p.0,
-                    rot: Mat3::from_cols(vx.0, vy.0, vz),
+                    rot: cf32::mat3_of(cf32::from_columns(x, y, z)),
                 }))
             },
         )?,
@@ -1590,45 +1702,35 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
     cf.set(
         "lookAlong",
         lua.create_function(|_, (p, dir, up): (LVector3, LVector3, Option<LVector3>)| {
-            Ok(LCFrame(look_at(
-                p.0,
-                p.0 + dir.0,
-                up.map(|u| u.0).unwrap_or(Vec3::Y),
-            )))
+            use rustudio_core::math::cf32;
+            let u = up.map(|u| u.0).unwrap_or(Vec3::Y);
+            Ok(LCFrame(Xform {
+                pos: p.0,
+                rot: cf32::mat3_of(cf32::look_along(
+                    [dir.0.x, dir.0.y, dir.0.z],
+                    [u.x, u.y, u.z],
+                )),
+            }))
         })?,
     )?;
     cf.set(
         "fromAxisAngle",
         lua.create_function(|_, (axis, a): (LVector3, f32)| {
+            use rustudio_core::math::cf32;
             Ok(LCFrame(Xform {
                 pos: Vec3::ZERO,
-                rot: Mat3::from_axis_angle(axis.0.normalize_or(Vec3::Y), a),
+                rot: cf32::mat3_of(cf32::from_axis_angle([axis.0.x, axis.0.y, axis.0.z], a)),
             }))
         })?,
     )?;
     cf.set(
         "fromRotationBetweenVectors",
         lua.create_function(|_, (from, to): (LVector3, LVector3)| {
-            let a = from.0;
-            let b = to.0;
-            let rot = if a.length_squared() <= 1e-12 || b.length_squared() <= 1e-12 {
-                Mat3::IDENTITY
-            } else {
-                let a = a.normalize();
-                let b = b.normalize();
-                let dot = a.dot(b);
-                if dot >= 1.0 - 1e-6 {
-                    Mat3::IDENTITY
-                } else if dot <= -1.0 + 1e-6 {
-                    let mut axis = Vec3::X.cross(a);
-                    if axis.length_squared() <= 1e-6 {
-                        axis = Vec3::Y.cross(a);
-                    }
-                    Mat3::from_axis_angle(axis.normalize(), std::f32::consts::PI)
-                } else {
-                    Mat3::from_quat(glam::Quat::from_rotation_arc(a, b))
-                }
-            };
+            use rustudio_core::math::cf32;
+            let rot = cf32::mat3_of(cf32::rotation_between(
+                [from.0.x, from.0.y, from.0.z],
+                [to.0.x, to.0.y, to.0.z],
+            ));
             Ok(LCFrame(Xform { pos: Vec3::ZERO, rot }))
         })?,
     )?;
@@ -1874,41 +1976,39 @@ fn fnum(x: f32) -> String {
     fmt_num(x)
 }
 
-/// `Enum.RotationOrder` argument (EnumItem, name string or nil → "XYZ").
-fn rotation_order(v: Option<&Value>) -> LResult<String> {
-    let name = match v {
-        None | Some(Value::Nil) => return Ok("XYZ".into()),
-        Some(Value::String(s)) => s.to_str()?.to_string(),
-        Some(v) => ud::<LEnumItem>(v)
-            .map(|e| e.name)
-            .ok_or_else(|| rt_err("Enum.RotationOrder expected"))?,
-    };
-    match name.as_str() {
-        "XYZ" | "XZY" | "YXZ" | "YZX" | "ZXY" | "ZYX" => Ok(name),
-        _ => Err(rt_err(format!("invalid rotation order '{name}'"))),
+/// `Enum.RotationOrder` argument (EnumItem or omitted → "XYZ").
+fn rotation_order(v: Option<&Value>) -> LResult<&'static str> {
+    match v {
+        None => Ok("XYZ"),
+        Some(v) => match ud::<LEnumItem>(v) {
+            Some(e) if e.enum_type == "RotationOrder" => match e.name.as_str() {
+                "XYZ" => Ok("XYZ"),
+                "XZY" => Ok("XZY"),
+                "YXZ" => Ok("YXZ"),
+                "YZX" => Ok("YZX"),
+                "ZXY" => Ok("ZXY"),
+                "ZYX" => Ok("ZYX"),
+                _ => Err(rt_err("Invalid value for enum 'RotationOrder'")),
+            },
+            Some(e) => Err(rt_err(format!(
+                "Invalid type '{}' for enum 'RotationOrder'",
+                e.enum_type
+            ))),
+            None => Err(rt_err("Invalid value for enum 'RotationOrder'")),
+        },
     }
 }
 
-fn euler_rot(order: &str) -> EulerRot {
-    match order {
-        "XZY" => EulerRot::XZY,
-        "YXZ" => EulerRot::YXZ,
-        "YZX" => EulerRot::YZX,
-        "ZXY" => EulerRot::ZXY,
-        "ZYX" => EulerRot::ZYX,
-        _ => EulerRot::XYZ,
+fn reflected_cast_name(v: &Value) -> String {
+    match v {
+        Value::Number(_) | Value::Integer(_) => "double".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::String(_) => "string".into(),
+        Value::Table(_) => "Dictionary".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => userdata_type_name(u),
+        other => other.type_name().into(),
     }
-}
-
-/// R = R_a * R_b * R_c for order "abc" (so "XYZ" matches CFrame.Angles).
-fn euler_mat(order: &str, xyz: [f32; 3]) -> Mat3 {
-    order.chars().fold(Mat3::IDENTITY, |m, c| {
-        m * match c {
-            'X' => Mat3::from_rotation_x(xyz[0]),
-            'Y' => Mat3::from_rotation_y(xyz[1]),
-            _ => Mat3::from_rotation_z(xyz[2]),
-        }
-    })
 }
 
 /// An EnumItem argument of `enum_type`, accepting the item, its name or its
@@ -2432,14 +2532,10 @@ fn check_keypoints(name: &str, times: &[f32]) -> LResult<()> {
         return Err(rt_err(format!("{name}: requires at least 2 keypoints")));
     }
     if times.len() > 20 {
-        return Err(rt_err(format!(
-            "{name}: table is too long (max 20 keypoints)"
-        )));
+        return Err(rt_err(format!("{name}.new(): table is too long.")));
     }
     if times.windows(2).any(|w| w[1] < w[0]) {
-        return Err(rt_err(format!(
-            "{name}: all keypoints must be ordered by time"
-        )));
+        return Err(rt_err(format!("{name}: all keypoints must be ordered by time")));
     }
     if times[0].abs() > 1e-4 {
         return Err(rt_err(format!("{name} must start at time=0.0")));
@@ -2450,14 +2546,25 @@ fn check_keypoints(name: &str, times: &[f32]) -> LResult<()> {
     Ok(())
 }
 
-fn keypoint_list<T: 'static + Clone>(t: &Table, what: &str) -> LResult<Vec<T>> {
-    t.sequence_values::<Value>()
-        .map(|v| {
-            v.and_then(|v| {
-                ud::<T>(&v).ok_or_else(|| rt_err(format!("{what} expected, got {}", v.type_name())))
-            })
-        })
-        .collect()
+fn keypoint_list<T: 'static + Clone>(t: &Table, kind: &str) -> LResult<Vec<T>> {
+    let count = t.raw_len();
+    if count > 20 {
+        return Err(rt_err(format!("{kind}.new(): table is too long.")));
+    }
+    let stop = if kind == "ColorSequence" { "." } else { "" };
+    let mut out = Vec::with_capacity(count);
+    for idx in 1..=count {
+        let v: Value = t.raw_get(idx)?;
+        match ud::<T>(&v) {
+            Some(kp) => out.push(kp),
+            None => {
+                return Err(rt_err(format!(
+                    "{kind}.new(): expected '{kind}Keypoint' at index {idx}{stop}"
+                )));
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------- Rect
@@ -2675,15 +2782,40 @@ impl LRandom {
     /// Uniform integer in [min, max], both inclusive: one 32-bit draw
     /// scaled by the span (Studio's NextInteger, matched to its sequence;
     /// wider spans take 64 bits).
+    /// Uniform integer in [min, max], both inclusive, matching Roblox's
+    /// 32-bit/64-bit split multiply (adapted from roblox-engine-emulator).
     pub fn next_int(&mut self, min: i64, max: i64) -> i64 {
-        let span = (max.wrapping_sub(min) as u64).wrapping_add(1);
-        if span == 0 {
-            return self.next_u64() as i64;
+        let (lo, hi) = if min > max { (max, min) } else { (min, max) };
+        let count = (hi as i128 - lo as i128 + 1) as u64;
+        if count < u32::MAX as u64 {
+            let offset = (count * self.next_u32() as u64) >> 32;
+            return lo.wrapping_add(offset as i64);
         }
-        if span <= 1 << 32 {
-            return min.wrapping_add(((self.next_u32() as u64 * span) >> 32) as i64);
+        let (x_low, x_high) = (self.next_u32() as u64, self.next_u32() as u64);
+        let (c_low, c_high) = (count & 0xFFFF_FFFF, count >> 32);
+        let offset = c_high
+            .wrapping_mul(x_high)
+            .wrapping_add((c_high.wrapping_mul(x_low)) >> 32)
+            .wrapping_add((c_low.wrapping_mul(x_high)) >> 32);
+        lo.wrapping_add(offset as i64)
+    }
+
+    pub fn seed_bits(seed: f64) -> u64 {
+        if seed.is_nan() {
+            1u64 << 63
+        } else if seed.abs() >= 9_007_199_254_740_992.0 {
+            0
+        } else {
+            seed as i64 as u64
         }
-        min.wrapping_add(((self.next_u64() as u128 * span as u128) >> 64) as i64)
+    }
+
+    fn int64_cast(v: f64) -> i64 {
+        if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&v) {
+            v as i64
+        } else {
+            i64::MIN
+        }
     }
 }
 
@@ -2695,31 +2827,79 @@ impl UserData for LRandom {
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_method_mut(
             "NextNumber",
-            |_, this, (a, b): (Option<f64>, Option<f64>)| {
-                match (a, b) {
-                    (None, None) => Ok(this.next_unit()),
-                    (Some(lo), Some(hi)) => Ok(this.next_range(lo, hi)),
-                    _ => Err(rt_err("Random:NextNumber requires 0 or 2 arguments")),
+            |lua, this, args: mlua::Variadic<Value>| match args.len() {
+                0 => Ok(this.next_unit()),
+                1 => Err(crate::cmeta::located("Random:NextNumber requires 0 or 2 arguments")),
+                _ => {
+                    let lo = lua.coerce_number(args[0].clone())?.ok_or_else(|| {
+                        crate::cmeta::located(format!(
+                            "invalid argument #2 (number expected, got {})",
+                            crate::cmeta::type_name(&args[0])
+                        ))
+                    })?;
+                    let hi = lua.coerce_number(args[1].clone())?.ok_or_else(|| {
+                        crate::cmeta::located(format!(
+                            "invalid argument #3 (number expected, got {})",
+                            crate::cmeta::type_name(&args[1])
+                        ))
+                    })?;
+                    Ok(this.next_range(lo, hi))
                 }
             },
         );
-        m.add_method_mut("NextInteger", |_, this, (a, b): (f64, f64)| {
-            let (lo, hi) = (a.floor() as i64, b.floor() as i64);
-            if hi < lo {
-                return Err(rt_err(
-                    "invalid argument #2 to 'NextInteger' (interval is empty)",
-                ));
-            }
+        m.add_method_mut("NextInteger", |lua, this, args: mlua::Variadic<Value>| {
+            let a = match args.first() {
+                None => return Err(crate::cmeta::located("missing argument #2 (number expected)")),
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #2 (number expected, got {})",
+                        crate::cmeta::type_name(v)
+                    ))
+                })?,
+            };
+            let b = match args.get(1) {
+                None => return Err(crate::cmeta::located("missing argument #3 (number expected)")),
+                Some(v) => lua.coerce_number(v.clone())?.ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #3 (number expected, got {})",
+                        crate::cmeta::type_name(v)
+                    ))
+                })?,
+            };
+            let (lo, hi) = (LRandom::int64_cast(a), LRandom::int64_cast(b));
             Ok(this.next_int(lo, hi) as f64)
         });
         m.add_method_mut("NextUnitVector", |_, this, ()| {
-            let phi = (this.next_u32() as f32) * (-32f32).exp2() * std::f32::consts::TAU;
-            let z = (this.next_u32() as f32) * (-32f32).exp2() * 2.0 - 1.0;
-            let r = (1.0 - z * z).max(0.0).sqrt();
-            Ok(LVector3(Vec3::new(r * phi.cos(), r * phi.sin(), z)))
+            const TWO32: f64 = 4_294_967_296.0;
+            let u = (this.next_u32() as f64 / TWO32) as f32;
+            let v = (this.next_u32() as f64 / TWO32) as f32;
+            let angle = std::f32::consts::TAU * u;
+            let z = 2.0f32 * v - 1.0;
+            let r = (1.0f32 - z * z).max(0.0).sqrt();
+            let x = r * ((angle as f64).cos() as f32);
+            let y = r * ((angle as f64).sin() as f32);
+            Ok(LVector3(Vec3::new(x, y, z)))
         });
-        m.add_method_mut("Shuffle", |_, this, t: Table| {
-            let mut i = t.raw_len() as i64;
+        m.add_method_mut("Shuffle", |_, this, args: mlua::Variadic<Value>| {
+            let t = match args.first() {
+                None => return Err(crate::cmeta::located("missing argument #2 (table expected)")),
+                Some(Value::Table(t)) => t,
+                Some(v) => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #2 (table expected, got {})",
+                        crate::cmeta::type_name(v)
+                    )));
+                }
+            };
+            let len = t.raw_len() as i64;
+            for idx in 1..=len {
+                if t.raw_get::<Value>(idx)?.is_nil() {
+                    return Err(rt_err(
+                        "Attempted to shuffle table containing nil values. This is not allowed because the table length may change.",
+                    ));
+                }
+            }
+            let mut i = len;
             while i > 1 {
                 let j = this.next_int(1, i);
                 if j != i {
@@ -2851,10 +3031,16 @@ impl LDateTime {
         s: i64,
         ms: i64,
     ) -> LResult<Self> {
-        if !(1400..=9999).contains(&y) || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
+        if y < 0 || !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) {
             return Err(rt_err(
                 "Error interpreting year, month, day, hour, minute, second as a precise point in time. Fields out of range.",
             ));
+        }
+        if y > 9999 {
+            return Err(rt_err("Over the max DateTime supported: 9999-12-31T23:59:59Z"));
+        }
+        if y < 1400 {
+            return Err(rt_err("Below the min DateTime supported: 1400-01-01T00:00:00Z"));
         }
         let days = days_from_civil(y, mo, d) as i128;
         let total = days * 86_400_000
@@ -2902,17 +3088,13 @@ impl LDateTime {
 
     /// ISO 8601, e.g. `2020-01-02T10:30:45Z` (milliseconds appended only when
     /// non-zero — estimated).
+    /// ISO 8601 without fractional seconds, matching Roblox's `DateTime:ToIsoDate()`.
     pub fn iso(&self) -> String {
         let c = self.civil();
-        let mut s = format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
             c.year, c.month, c.day, c.hour, c.minute, c.second
-        );
-        if c.milli != 0 {
-            s.push_str(&format!(".{:03}", c.milli));
-        }
-        s.push('Z');
-        s
+        )
     }
 
     /// Parses `YYYY-MM-DD[THH:MM[:SS[.fff]]][Z|±HH[:MM]]`.
@@ -2966,7 +3148,6 @@ impl LDateTime {
                 let rest = s.get(i + 3..)?;
                 let om = match rest.len() {
                     0 => 0,
-                    2 => int(i + 3..i + 5)?,
                     3 if rest.starts_with(':') => int(i + 4..i + 6)?,
                     _ => return None,
                 };
@@ -2985,37 +3166,158 @@ impl LDateTime {
 
     /// Moment.js-style formatting (the token set the reference lists), en-us
     /// only; `[text]` is literal.
-    pub fn format(&self, fmt: &str) -> String {
-        const MONTHS: [&str; 12] = [
-            "January",
-            "February",
-            "March",
-            "April",
-            "May",
-            "June",
-            "July",
-            "August",
-            "September",
-            "October",
-            "November",
-            "December",
+    /// Moment.js-style formatting with locale support (en-us, en-gb, fr-fr, de-de, ja-jp).
+    pub fn format_locale(&self, fmt: &str, locale: &str) -> String {
+        struct DateLocale {
+            months: [&'static str; 12],
+            months_short: [&'static str; 12],
+            days: [&'static str; 7],
+            days_short: [&'static str; 7],
+            days_min: [&'static str; 7],
+            am: (&'static str, &'static str),
+            pm: (&'static str, &'static str),
+            formats: [(&'static str, &'static str); 10],
+        }
+        const EN_MONTHS: [&str; 12] = [
+            "January", "February", "March", "April", "May", "June",
+            "July", "August", "September", "October", "November", "December",
         ];
-        const DAYS: [&str; 7] = [
-            "Sunday",
-            "Monday",
-            "Tuesday",
-            "Wednesday",
-            "Thursday",
-            "Friday",
-            "Saturday",
+        const EN_MONTHS_SHORT: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        const TOKENS: &[&str] = &[
-            "LLLL", "llll", "LLL", "lll", "LTS", "LL", "ll", "LT", "L", "l", "YYYY", "YY", "MMMM",
-            "MMM", "MM", "M", "DDDD", "DDD", "DD", "D", "dddd", "ddd", "dd", "d", "HH", "H", "hh",
-            "h", "mm", "m", "ss", "s", "SSS", "SS", "S", "A", "a",
+        const EN_DAYS: [&str; 7] = [
+            "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+        ];
+        const EN_DAYS_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const EN_DAYS_MIN: [&str; 7] = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+        const LOC_EN_US: DateLocale = DateLocale {
+            months: EN_MONTHS, months_short: EN_MONTHS_SHORT,
+            days: EN_DAYS, days_short: EN_DAYS_SHORT, days_min: EN_DAYS_MIN,
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, MMMM D, YYYY h:mm A"), ("llll", "ddd, MMM D, YYYY h:mm A"),
+                ("LTS", "h:mm:ss A"), ("LLL", "MMMM D, YYYY h:mm A"), ("lll", "MMM D, YYYY h:mm A"),
+                ("LL", "MMMM D, YYYY"), ("ll", "MMM D, YYYY"), ("LT", "h:mm A"),
+                ("L", "MM/DD/YYYY"), ("l", "M/D/YYYY"),
+            ],
+        };
+        const LOC_EN_GB: DateLocale = DateLocale {
+            months: EN_MONTHS, months_short: EN_MONTHS_SHORT,
+            days: EN_DAYS, days_short: EN_DAYS_SHORT, days_min: EN_DAYS_MIN,
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, D MMMM YYYY HH:mm"), ("llll", "ddd, D MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D MMMM YYYY HH:mm"), ("lll", "D MMM YYYY HH:mm"),
+                ("LL", "D MMMM YYYY"), ("ll", "D MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD/MM/YYYY"), ("l", "D/M/YYYY"),
+            ],
+        };
+        const LOC_FR_FR: DateLocale = DateLocale {
+            months: ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"],
+            months_short: ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."],
+            days: ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"],
+            days_short: ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."],
+            days_min: ["di", "lu", "ma", "me", "je", "ve", "sa"],
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd D MMMM YYYY HH:mm"), ("llll", "ddd D MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D MMMM YYYY HH:mm"), ("lll", "D MMM YYYY HH:mm"),
+                ("LL", "D MMMM YYYY"), ("ll", "D MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD/MM/YYYY"), ("l", "D/M/YYYY"),
+            ],
+        };
+        const LOC_DE_DE: DateLocale = DateLocale {
+            months: ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"],
+            months_short: ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez."],
+            days: ["Sonntag", "Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag"],
+            days_short: ["So.", "Mo.", "Di.", "Mi.", "Do.", "Fr.", "Sa."],
+            days_min: ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"],
+            am: ("AM", "am"), pm: ("PM", "pm"),
+            formats: [
+                ("LLLL", "dddd, D. MMMM YYYY HH:mm"), ("llll", "ddd, D. MMM YYYY HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "D. MMMM YYYY HH:mm"), ("lll", "D. MMM YYYY HH:mm"),
+                ("LL", "D. MMMM YYYY"), ("ll", "D. MMM YYYY"), ("LT", "HH:mm"),
+                ("L", "DD.MM.YYYY"), ("l", "D.M.YYYY"),
+            ],
+        };
+        const LOC_JA_JP: DateLocale = DateLocale {
+            months: ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"],
+            months_short: ["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月"],
+            days: ["日曜日", "月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日"],
+            days_short: ["日", "月", "火", "水", "木", "金", "土"],
+            days_min: ["日", "月", "火", "水", "木", "金", "土"],
+            am: ("午前", "午前"), pm: ("午後", "午後"),
+            formats: [
+                ("LLLL", "YYYY年M月D日 dddd HH:mm"), ("llll", "YYYY年M月D日(ddd) HH:mm"),
+                ("LTS", "HH:mm:ss"), ("LLL", "YYYY年M月D日 HH:mm"), ("lll", "YYYY年M月D日 HH:mm"),
+                ("LL", "YYYY年M月D日"), ("ll", "YYYY年M月D日"), ("LT", "HH:mm"),
+                ("L", "YYYY/MM/DD"), ("l", "YYYY/MM/DD"),
+            ],
+        };
+        let loc = if locale.eq_ignore_ascii_case("en-gb") {
+            &LOC_EN_GB
+        } else if locale.eq_ignore_ascii_case("fr-fr") {
+            &LOC_FR_FR
+        } else if locale.eq_ignore_ascii_case("de-de") {
+            &LOC_DE_DE
+        } else if locale.eq_ignore_ascii_case("ja-jp") {
+            &LOC_JA_JP
+        } else {
+            &LOC_EN_US
+        };
+        const SIMPLE_TOKENS: &[&str] = &[
+            "YYYY", "MMMM", "DDDD", "dddd", "MMM", "DDD", "ddd", "SSS", "YY", "MM", "DD", "dd",
+            "HH", "hh", "mm", "ss", "SS", "M", "D", "d", "H", "h", "m", "s", "S", "A", "a",
         ];
         let c = self.civil();
         let h12 = if c.hour % 12 == 0 { 12 } else { c.hour % 12 };
+        let mi = (c.month - 1).clamp(0, 11) as usize;
+        let wd = c.weekday as usize;
+        let emit_tok = |tok: &str, out: &mut String| {
+            use std::fmt::Write;
+            match tok {
+                "YYYY" => { let _ = write!(out, "{:04}", c.year); }
+                "YY" => { let _ = write!(out, "{:02}", c.year.rem_euclid(100)); }
+                "MMMM" => out.push_str(loc.months[mi]),
+                "MMM" => out.push_str(loc.months_short[mi]),
+                "MM" => { let _ = write!(out, "{:02}", c.month); }
+                "M" => { let _ = write!(out, "{}", c.month); }
+                "DDDD" => { let _ = write!(out, "{:03}", c.yday); }
+                "DDD" => { let _ = write!(out, "{}", c.yday); }
+                "DD" => { let _ = write!(out, "{:02}", c.day); }
+                "D" => { let _ = write!(out, "{}", c.day); }
+                "dddd" => out.push_str(loc.days[wd]),
+                "ddd" => out.push_str(loc.days_short[wd]),
+                "dd" => out.push_str(loc.days_min[wd]),
+                "d" => { let _ = write!(out, "{wd}"); }
+                "HH" => { let _ = write!(out, "{:02}", c.hour); }
+                "H" => { let _ = write!(out, "{}", c.hour); }
+                "hh" => { let _ = write!(out, "{:02}", h12); }
+                "h" => { let _ = write!(out, "{h12}"); }
+                "mm" => { let _ = write!(out, "{:02}", c.minute); }
+                "m" => { let _ = write!(out, "{}", c.minute); }
+                "ss" => { let _ = write!(out, "{:02}", c.second); }
+                "s" => { let _ = write!(out, "{}", c.second); }
+                "SSS" => { let _ = write!(out, "{:03}", c.milli); }
+                "SS" => { let _ = write!(out, "{:02}", c.milli / 10); }
+                "S" => { let _ = write!(out, "{}", c.milli / 100); }
+                "A" => out.push_str(if c.hour < 12 { loc.am.0 } else { loc.pm.0 }),
+                _ => out.push_str(if c.hour < 12 { loc.am.1 } else { loc.pm.1 }),
+            }
+        };
+        let emit_simple = |s: &str, out: &mut String| {
+            let mut rest = s;
+            while let Some(ch) = rest.chars().next() {
+                if let Some(tok) = SIMPLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                    emit_tok(tok, out);
+                    rest = &rest[tok.len()..];
+                } else {
+                    out.push(ch);
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        };
         let mut out = String::new();
         let mut rest = fmt;
         while let Some(ch) = rest.chars().next() {
@@ -3026,54 +3328,24 @@ impl LDateTime {
                     continue;
                 }
             }
-            let Some(tok) = TOKENS.iter().find(|t| rest.starts_with(**t)) else {
-                out.push(ch);
-                rest = &rest[ch.len_utf8()..];
+            if let Some((tok, exp)) = loc.formats.iter().find(|(t, _)| rest.starts_with(*t)) {
+                emit_simple(exp, &mut out);
+                rest = &rest[tok.len()..];
                 continue;
-            };
-            rest = &rest[tok.len()..];
-            let text = match *tok {
-                "LT" => self.format("h:mm A"),
-                "LTS" => self.format("h:mm:ss A"),
-                "L" => self.format("MM/DD/YYYY"),
-                "l" => self.format("M/D/YYYY"),
-                "LL" => self.format("MMMM D, YYYY"),
-                "ll" => self.format("MMM D, YYYY"),
-                "LLL" => self.format("MMMM D, YYYY h:mm A"),
-                "lll" => self.format("MMM D, YYYY h:mm A"),
-                "LLLL" => self.format("dddd, MMMM D, YYYY h:mm A"),
-                "llll" => self.format("ddd, MMM D, YYYY h:mm A"),
-                "YYYY" => format!("{:04}", c.year),
-                "YY" => format!("{:02}", c.year.rem_euclid(100)),
-                "MMMM" => MONTHS[(c.month - 1) as usize].to_string(),
-                "MMM" => MONTHS[(c.month - 1) as usize][..3].to_string(),
-                "MM" => format!("{:02}", c.month),
-                "M" => c.month.to_string(),
-                "DDDD" => format!("{:03}", c.yday),
-                "DDD" => c.yday.to_string(),
-                "DD" => format!("{:02}", c.day),
-                "D" => c.day.to_string(),
-                "dddd" => DAYS[c.weekday as usize].to_string(),
-                "ddd" => DAYS[c.weekday as usize][..3].to_string(),
-                "dd" => DAYS[c.weekday as usize][..2].to_string(),
-                "d" => c.weekday.to_string(),
-                "HH" => format!("{:02}", c.hour),
-                "H" => c.hour.to_string(),
-                "hh" => format!("{:02}", h12),
-                "h" => h12.to_string(),
-                "mm" => format!("{:02}", c.minute),
-                "m" => c.minute.to_string(),
-                "ss" => format!("{:02}", c.second),
-                "s" => c.second.to_string(),
-                "SSS" => format!("{:03}", c.milli),
-                "SS" => format!("{:02}", c.milli / 10),
-                "S" => (c.milli / 100).to_string(),
-                "A" => (if c.hour < 12 { "AM" } else { "PM" }).to_string(),
-                _ => (if c.hour < 12 { "am" } else { "pm" }).to_string(),
-            };
-            out.push_str(&text);
+            }
+            if let Some(tok) = SIMPLE_TOKENS.iter().find(|t| rest.starts_with(**t)) {
+                emit_tok(tok, &mut out);
+                rest = &rest[tok.len()..];
+                continue;
+            }
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
         }
         out
+    }
+
+    pub fn format(&self, fmt: &str) -> String {
+        self.format_locale(fmt, "en-us")
     }
 
     fn table(&self, lua: &Lua) -> LResult<Table> {
@@ -3098,7 +3370,7 @@ impl UserData for LDateTime {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "DateTime");
         f.add_field_method_get("UnixTimestamp", |_, this| {
-            Ok(this.millis.div_euclid(1000) as f64)
+            Ok((this.millis / 1000) as f64)
         });
         f.add_field_method_get("UnixTimestampMillis", |_, this| Ok(this.millis as f64));
     }
@@ -3126,22 +3398,15 @@ impl UserData for LDateTime {
         m.add_method("ToIsoDate", |_, this, ()| Ok(this.iso()));
         m.add_method(
             "FormatUniversalTime",
-            |_, this, (fmt, _locale): (String, Option<String>)| Ok(this.format(&fmt)),
+            |_, this, (fmt, locale): (String, String)| Ok(this.format_locale(&fmt, &locale)),
         );
         m.add_method(
             "FormatLocalTime",
-            |_, this, (fmt, _locale): (String, Option<String>)| Ok(this.local().format(&fmt)),
+            |_, this, (fmt, locale): (String, String)| Ok(this.local().format_locale(&fmt, &locale)),
         );
         // Studio prints the Unix time in milliseconds (`DateTime.fromUnixTimestamp(0)` → "0").
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.millis.to_string()));
         m.add_meta_method(MetaMethod::Eq, |_, this, o: LDateTime| Ok(*this == o));
-        m.add_meta_function(
-            MetaMethod::Lt,
-            |_, (a, b): (LDateTime, LDateTime)| Ok(a < b),
-        );
-        m.add_meta_function(MetaMethod::Le, |_, (a, b): (LDateTime, LDateTime)| {
-            Ok(a <= b)
-        });
     }
 }
 
@@ -3994,13 +4259,17 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let ns = lua.create_table()?;
     ns.set("new", lua.create_function(|_, a: mlua::Variadic<Value>| {
         let kp = |time, value| LNumberSequenceKeypoint { time, value, envelope: 0.0 };
-        let keypoints = match (a.first(), a.get(1)) {
-            (Some(Value::Table(t)), _) => keypoint_list::<LNumberSequenceKeypoint>(t, "NumberSequenceKeypoint")?,
+        let mut keypoints = match (a.first(), a.get(1)) {
+            (Some(Value::Table(t)), _) => keypoint_list::<LNumberSequenceKeypoint>(t, "NumberSequence")?,
             (Some(x), None) if num(x).is_some() => vec![kp(0.0, arg_f32(&a, 0)), kp(1.0, arg_f32(&a, 0))],
             (Some(x), Some(y)) if num(x).is_some() && num(y).is_some() => vec![kp(0.0, arg_f32(&a, 0)), kp(1.0, arg_f32(&a, 1))],
             _ => return Err(rt_err("NumberSequence.new(): table of NumberSequenceKeypoints expected.")),
         };
         check_keypoints("NumberSequence", &keypoints.iter().map(|k| k.time).collect::<Vec<_>>())?;
+        keypoints[0].time = 0.0;
+        if let Some(last) = keypoints.last_mut() {
+            last.time = 1.0;
+        }
         Ok(LNumberSequence { keypoints })
     })?)?;
     g.set("NumberSequence", ns)?;
@@ -4020,8 +4289,8 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let cs = lua.create_table()?;
     cs.set("new", lua.create_function(|_, a: mlua::Variadic<Value>| {
         let kp = |time, c: LColor3| LColorSequenceKeypoint { time, value: c.0 };
-        let keypoints = match (a.first(), a.first().and_then(ud::<LColor3>)) {
-            (Some(Value::Table(t)), _) => keypoint_list::<LColorSequenceKeypoint>(t, "ColorSequenceKeypoint")?,
+        let mut keypoints = match (a.first(), a.first().and_then(ud::<LColor3>)) {
+            (Some(Value::Table(t)), _) => keypoint_list::<LColorSequenceKeypoint>(t, "ColorSequence")?,
             (_, Some(c0)) => {
                 let c1 = a.get(1).and_then(ud::<LColor3>).unwrap_or(c0);
                 vec![kp(0.0, c0), kp(1.0, c1)]
@@ -4029,6 +4298,10 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
             _ => return Err(rt_err("ColorSequence.new(): table expected.")),
         };
         check_keypoints("ColorSequence", &keypoints.iter().map(|k| k.time).collect::<Vec<_>>())?;
+        keypoints[0].time = 0.0;
+        if let Some(last) = keypoints.last_mut() {
+            last.time = 1.0;
+        }
         Ok(LColorSequence { keypoints })
     })?)?;
     g.set("ColorSequence", cs)?;
@@ -4122,11 +4395,17 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
     let rnd = lua.create_table()?;
     rnd.set(
         "new",
-        lua.create_function(|lua, seed: Option<f64>| {
-            Ok(match seed {
-                Some(s) if s.is_finite() => LRandom::new(s.trunc() as i64 as u64),
-                _ => LRandom::from_entropy(lua),
-            })
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.is_empty() || matches!(args.first(), Some(Value::Nil)) {
+                return Ok(LRandom::from_entropy(lua));
+            }
+            match lua.coerce_number(args[0].clone())? {
+                Some(s) => Ok(LRandom::new(LRandom::seed_bits(s))),
+                None => Err(crate::cmeta::located(format!(
+                    "invalid argument #1 to 'new' (number expected, got {})",
+                    crate::cmeta::type_name(&args[0])
+                ))),
+            }
         })?,
     )?;
     g.set("Random", rnd)?;
@@ -4670,7 +4949,7 @@ mod tests {
             local sum = 0
             for i = 1, 8 do sum += t[i]; assert(t[i] == t2[i]) end
             assert(sum == 36)
-            assert(not pcall(function() a:NextInteger(5, 1) end))
+            local sw = a:NextInteger(5, 1); assert(sw >= 1 and sw <= 5)
             return tostring(Random.new(1):NextInteger(1, 1e9) == Random.new(1):NextInteger(1, 1e9))
                 .. tostring(Random.new(1):NextNumber() ~= Random.new(2):NextNumber())
             "#,
@@ -4699,7 +4978,7 @@ mod tests {
             table.insert(out, tostring(pcall(DateTime.fromUniversalTime, 2021, 2, 29)))
             table.insert(out, DateTime.fromUniversalTime(2024, 2, 29, 25):ToIsoDate())
             table.insert(out, DateTime.fromUniversalTime(1969, 12, 31, 23, 59, 59, 500).UnixTimestampMillis)
-            table.insert(out, tostring(DateTime.fromUnixTimestamp(0) < DateTime.now()))
+            table.insert(out, tostring(DateTime.fromUnixTimestamp(0).UnixTimestampMillis < DateTime.now().UnixTimestampMillis))
             return table.concat(out, ";")
             "#,
         );
