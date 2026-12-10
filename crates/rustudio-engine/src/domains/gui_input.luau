@@ -2078,23 +2078,36 @@ local function conds_of(q)
 end
 methods["StyleQuery.GetCondition"] = function(q, name) return conds_of(q)[tostring(name)] end
 methods["StyleQuery.GetConditions"] = function(q) return copy(conds_of(q)) end
-methods["StyleQuery.SetCondition"] = function(q, name, v)
-    conds_of(q)[tostring(name)] = v
-    query_gen += 1
-    styles_dirty = true
-    sheets_dirty = true
+do
+    local QUERY_CONDITIONS = { MinSize = true, MaxSize = true, AspectRatioRange = true, PreferredInput = true, PreferredTextSize = true, ReducedMotionEnabled = true, ViewportDisplaySize = true }
+    methods["StyleQuery.SetCondition"] = function(q, name, v)
+        if q == nil then error("Argument 1 missing or nil", 0) end
+        local key = tostring(name)
+        if not QUERY_CONDITIONS[key] then return end
+        conds_of(q)[key] = v
+        query_gen += 1
+        styles_dirty = true
+        sheets_dirty = true
+    end
+    methods["StyleQuery.SetConditions"] = function(q, t)
+        if q == nil then error("Argument 1 missing or nil", 0) end
+        if type(t) ~= "table" then
+            local tn = type(t) == "number" and "double" or type(t) == "boolean" and "bool" or typeof(t)
+            error("Unable to cast " .. tn .. " to Dictionary", 0)
+        end
+        local o = {}
+        for k, v in t do
+            if type(k) ~= "string" then error("Unable to cast Array to Dictionary", 0) end
+            if QUERY_CONDITIONS[k] then o[k] = v end
+        end
+        query_conds[q] = o
+        query_gen += 1
+        styles_dirty = true
+        sheets_dirty = true
+    end
 end
-methods["StyleQuery.SetConditions"] = function(q, t)
-    if type(t) ~= "table" then error("Unable to cast value to Dictionary", 0) end
-    local o = {}
-    for k, v in t do o[tostring(k)] = v end
-    query_conds[q] = o
-    query_gen += 1
-    styles_dirty = true
-    sheets_dirty = true
-end
--- Active when it is in a styled tree and its size conditions hold for the
--- screen (MinSize / MaxSize / AspectRatioRange).
+-- Active when its size conditions hold for the given size (MinSize / MaxSize /
+-- AspectRatioRange).
 local function query_active(q, screen)
     if not screen then return false end
     local any = false
@@ -2109,15 +2122,21 @@ local function query_active(q, screen)
             if ar < v.Min or ar > v.Max then return false end
         elseif k == "ReducedMotionEnabled" then
             if v ~= (get["GuiService.ReducedMotionEnabled"]() == true) then return false end
+        elseif k == "PreferredInput" then
+            if v ~= svc("UserInputService").PreferredInput then return false end
+        elseif k == "PreferredTextSize" then
+            if v ~= get["GuiService.PreferredTextSize"]() then return false end
+        elseif k == "ViewportDisplaySize" then
+            if v ~= get["GuiService.ViewportDisplaySize"]() then return false end
         end
     end
     return any
 end
+-- A query is active against its GuiBase2d parent's size; anywhere else it is never active.
 get["StyleQuery.IsActive"] = function(q)
-    local sheet = q:FindFirstAncestorWhichIsA("StyleSheet")
-    if not sheet or not G.is_client() then return false end
-    local w, h = G.view()
-    return query_active(q, Vector2.new(w, h - 58))
+    local parent = q.Parent
+    if not parent or not parent:IsA("GuiBase2d") or not G.is_client() then return false end
+    return query_active(q, parent.AbsoluteSize)
 end
 
 -- Selectors: "A, B" lists of compounds joined by descendant (space) or
@@ -2454,7 +2473,6 @@ function step_styles(style_rev, w, h, hover_sig)
     styles_dirty = false
     last_style_rev, last_style_w, last_style_h, last_hover_sig = style_rev, w, h, hover_sig
     styles_need_hover = false
-    local screen = Vector2.new(w, h - 58)
     -- Rules per sheet, cached across restyles until a sheet/rule/derive/query changes.
     local function sheet_rules(sheet)
         local mm = sheet_cache[sheet]
@@ -2492,7 +2510,9 @@ function step_styles(style_rev, w, h, hover_sig)
         for i, e in rules do
             specs[i] = { sel = e.sel, parent = e.parent_idx, active = true, emit = false }
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {} }
+        local has_query = false
+        for _, e in rules do if e.query then has_query = true end end
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query }
         sheet_cache[sheet] = mm
         return mm
     end
@@ -2532,14 +2552,14 @@ function step_styles(style_rev, w, h, hover_sig)
         if not al.skip and not ran_set[al.link] then
             table.insert(ran, al.link)
             ran_set[al.link] = true
-            if mm.spec_key ~= spec_key then
+            if mm.spec_key ~= spec_key or mm.has_query then
                 mm.spec_key = spec_key
                 local changed = false
                 local specs = mm.specs
                 for i, e in mm.rules do
                     local s = specs[i]
                     local q = e.query
-                    local active = not q or query_active(q, screen)
+                    local active = not q or get["StyleQuery.IsActive"](q)
                     local props = rule_props[e.rule]
                     local emit = props ~= nil and next(props) ~= nil
                     if s.active ~= active or s.emit ~= emit then
