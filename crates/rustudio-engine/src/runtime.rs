@@ -1579,6 +1579,9 @@ const LUA_METHODS: &[(&str, &str)] = &[
 /// (Scriptability::None, or tagged NotScriptable: Instance.Attributes and
 /// Tags are Custom + NotScriptable): Studio's `inst.name` finds a child.
 pub(super) fn prop_hidden_from_scripts(class: &str, name: &str) -> bool {
+    if class == "Workspace" && name == "AuthorityMode" {
+        return false;
+    }
     let db = doc::db();
     let Some(c) = db.classes.get(class) else { return false };
     db.superclasses_iter(c)

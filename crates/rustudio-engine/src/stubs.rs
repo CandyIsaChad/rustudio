@@ -523,6 +523,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("BadgeService", "AwardBadge" | "AwardBadgeAsync" | "CheckUserBadgesAsync" | "GetBadgeInfoAsync" | "GetUserBadgesAsync" | "IsDisabled" | "IsLegal" | "UserHasBadge" | "UserHasBadgeAsync")
             | ("BasePart", "ApplyAngularImpulse" | "ApplyImpulse" | "ApplyImpulseAtPosition" | "BindToCollisionSummaries" | "CanCollideWith" | "IntersectAsync" | "Resize" | "SubtractAsync" | "UnionAsync")
             | ("CaptureService", "CaptureScreenshot" | "PromptSaveCapturesToGallery" | "PromptShareCapture" | "StartVideoCaptureAsync" | "TakeScreenshotCaptureAsync")
+            | ("ChangeHistoryService", "FinishRecording")
             | ("Chat", "CanUserChatAsync" | "CanUsersChatAsync" | "FilterStringAsync" | "FilterStringForBroadcast" | "FilterStringForPlayerAsync" | "InvokeChatCallback" | "RegisterChatCallback" | "SetBubbleChatSettings")
             | ("CollectionService", "GetCollections")
             | ("ConfigService", "GetConfigForPlayerAsync" | "SetTestingValue")
