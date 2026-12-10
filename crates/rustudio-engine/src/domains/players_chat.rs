@@ -1820,24 +1820,35 @@ local function player_locale(p)
     return ok and l or "en-us"
 end
 M.GetTranslatorForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
     task.wait()
     -- (Studio, measured: an unpublished place has no cloud tables.)
     if game.GameId == 0 then error("Publishing the game is required to use GetTranslatorForPlayerAsync API.", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForPlayer = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Player cannot be nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     return __rs_pc_translator(nil, player_locale(player))
 end
 M.GetTranslatorForLocaleAsync = function(self, locale)
-    if type(locale) ~= "string" then error("Argument 1 missing or nil", 0) end
+    if locale == nil then error("Argument 1 missing or nil", 0) end
+    local s
+    if type(locale) == "string" then s = locale
+    elseif type(locale) == "table" then s = "{}"
+    else s = tostring(locale) end
+    if #s < 2 then error("Too few characters in locale id!", 0) end
     task.wait()
-    return __rs_pc_translator(nil, locale)
+    return __rs_pc_translator(nil, s)
 end
 -- The player's country from their locale (Studio's test player: US).
 M.GetCountryRegionForPlayerAsync = function(self, player)
-    if typeof(player) ~= "Instance" or not player:IsA("Player") then error("Unable to cast value to Object", 0) end
+    if player == nil then error("Argument 1 missing or nil", 0) end
+    if typeof(player) ~= "Instance" then error("Unable to cast value to Object", 0) end
+    if not player:IsA("Player") then error("Instance was not a player", 0) end
     task.wait()
     local l = player_locale(player)
     local region = l:match("%-(%a%a)$")

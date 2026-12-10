@@ -221,12 +221,7 @@ fn parse(text: &str) -> Option<Rules> {
                 None => (0, 0),
             };
             let (rc, wc) = match m.get("Capabilities") {
-                // Write-side Capabilities alone are unmeasured (RunState's
-                // write fails on its Read list): not enforced.
-                Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), {
-                    let _ = o.get("Write");
-                    0
-                }),
+                Some(serde_json::Value::Object(o)) => (sandbox_of(o.get("Read")), sandbox_of(o.get("Write"))),
                 Some(l) => (sandbox_of(Some(l)), 0),
                 None => (0, 0),
             };

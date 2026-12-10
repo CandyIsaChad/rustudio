@@ -363,12 +363,10 @@ end
 -- Pause / Cancel, PlaybackState / Instance / TweenInfo, the frame step.
 -- `ease` above stays for pose easing (its Elastic period is 0.3).
 M.GetValue = function(self, alpha, style, direction) return __rs_tween_ease(alpha, style, direction) end
-function M.Create(self, inst, info, goals)
-    if typeof(inst) ~= "Instance" then error("TweenService:Create: Unable to cast value to Object", 2) end
-    if type(goals) ~= "table" then error("TweenService:Create: property table expected", 2) end
+function M.Create(self, ...)
     -- Frame events (and with them the tween step) go to RunService.
     game:GetService("RunService")
-    return __rs_tween_create(inst, info, goals)
+    return __rs_tween_create(...)
 end
 
 -- GuiObject:TweenPosition / TweenSize / TweenSizeAndPosition (Roblox docs):
@@ -376,7 +374,33 @@ end
 -- false, callback(Enum.TweenStatus)). A running GUI tween of the object is
 -- only replaced when `override` is true; returns whether it started.
 local gui_tweens = setmetatable({}, { __mode = "k" })
+local function gui_cast_name(v)
+    local t = typeof(v)
+    if t == "number" then return "double"
+    elseif t == "boolean" then return "bool"
+    elseif t == "table" then return if #v > 0 or next(v) == nil then "Array" else "Dictionary"
+    elseif t == "function" then return "Function"
+    elseif t == "CFrame" then return "CoordinateFrame"
+    elseif t == "Enum" or t == "Enums" or t == "thread" or t == "userdata" then return "null"
+    else return t end
+end
 local function gui_tween(obj, goals, dir, style, t, override, cb)
+    if cb ~= nil and type(cb) ~= "function" then
+        local cn = gui_cast_name(cb)
+        if cn ~= "null" then
+            error("Unable to cast " .. cn .. " to Function", 0)
+        end
+        cb = nil
+    end
+    if override ~= nil then
+        if type(override) == "boolean" then
+            -- ok
+        elseif type(override) == "string" and (override:lower() == "true" or override:lower() == "false") then
+            override = override:lower() == "true"
+        else
+            error("Unable to cast " .. gui_cast_name(override) .. " to bool", 0)
+        end
+    end
     local running = gui_tweens[obj]
     if running and not running.done then
         if not override then return false end

@@ -1190,6 +1190,9 @@ impl World {
             if cur == root {
                 break;
             }
+            if !parts.is_empty() && matches!(i.class.as_str(), "GlobalSettings" | "UserSettings") {
+                break;
+            }
             parts.push(i.name.clone());
             cur = i.parent();
             if cur.is_none() {
@@ -1616,6 +1619,23 @@ fn prop_desc(class: &str, name: &str) -> Option<(&'static str, DataType<'static>
         }
     }
     None
+}
+
+/// Reflected property metadata for `TweenService:Create` validation.
+pub(crate) fn tween_prop_info(
+    class: &str,
+    key: &str,
+) -> Option<(&'static str, VariantType, bool)> {
+    if prop_hidden_from_scripts(class, key) {
+        return None;
+    }
+    let (canon, dt, read_only) = prop_desc(class, key)?;
+    let vt = match dt {
+        DataType::Value(v) => v,
+        DataType::Enum(_) => VariantType::Enum,
+        _ => return None,
+    };
+    Some((canon, vt, read_only))
 }
 
 // ------------------------------------------------------- value conversion
@@ -2256,7 +2276,9 @@ pub fn error_message(e: &mlua::Error) -> String {
 /// `error_message`, keeping cmeta's LOCATED mark for the C bridge.
 fn raw_error_message(e: &mlua::Error) -> String {
     match e {
-        mlua::Error::RuntimeError(m) => m.lines().next().unwrap_or("").to_string(),
+        mlua::Error::RuntimeError(m) => {
+            m.split("\nstack traceback:").next().unwrap_or(m).to_string()
+        }
         mlua::Error::SyntaxError { message, .. } => {
             message.lines().next().unwrap_or("").to_string()
         }
@@ -2813,10 +2835,10 @@ pub(crate) fn native_call(lua: &Lua, r: Ref, name: &str, atom: i32, args: &[NArg
 /// assigning the parent it has is a no-op, answered in one borrow.
 /// Returns whether the write was quiet (nothing changed or fired).
 fn parent_write(lua: &Lua, r: Ref, key: &str, atom: i32, p: Ref) -> Option<mlua::Result<bool>> {
-    let (class_u, same) = {
+    let (class_u, same, old_is_root) = {
         let w = world(lua).ok()?;
         let i = w.d().dom.get_by_ref(r)?;
-        (i.class, i.parent() == p)
+        (i.class, i.parent() == p, i.parent() == w.d().dom.root_ref())
     };
     let rt = routes::route(class_u, key, atom);
     if !rt.plain_parent_write {
@@ -2835,7 +2857,7 @@ fn parent_write(lua: &Lua, r: Ref, key: &str, atom: i32, p: Ref) -> Option<mlua:
             Err(e) => return Some(Err(e)),
         }
     }
-    if same {
+    if same && !is_class_parent_locked(class_u.as_str(), old_is_root, security::internal(lua)) {
         return Some(Ok(true));
     }
     Some(script_set_parent(lua, r, p).map(|_| false))
@@ -2939,6 +2961,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         || route.ni_ext
         || route.special != routes::Special::None
         || route.set_attachment
+        || route.prop.is_some_and(|p| p.hidden)
         || info.read_only
         // (sets all four corner radii too: newindex_routed)
         || class_u == "UICorner"
@@ -3543,7 +3566,7 @@ fn prop_get_plain(
     // Instance.Attributes): a child of that name answers, as in Studio.
     // A game's `require(Packages.Attributes)` got nil here and its
     // whole player setup failed (2026-11-21).
-    if prop.is_some_and(|p| p.hidden) && find_named_child(lua, r, key)?.is_some() {
+    if prop.is_some_and(|p| p.hidden) && !security::internal(lua) {
         return Ok(None);
     }
     let (enum_name, value, defaulted) = match prop {
@@ -3625,6 +3648,34 @@ fn prop_get_plain(
     }
 }
 
+const INSTANCE_LOCKED_SERVICES: &[&str] = &[
+    "AnimationClipProvider", "AssetService", "CollectionService", "ContentProvider",
+    "ContextActionService", "CookiesService", "Debris", "GuidRegistryService",
+    "HeightmapImporterService", "KeyboardService", "KeyframeSequenceProvider",
+    "MemoryStoreService", "PermissionsService", "PhysicsService", "Players",
+    "ProximityPromptService", "RunService", "ScriptService", "Selection",
+    "SpawnerService", "StarterGui", "StarterPack", "Stats", "TeleportService",
+    "TestService", "TextService", "TouchInputService", "TweenService",
+    "VirtualInputManager", "Workspace",
+];
+
+const CLASS_LOCKED_PARENTS: &[&str] = &[
+    "BubbleChatConfiguration", "ChannelTabsConfiguration", "ChatInputBarConfiguration",
+    "ChatWindowConfiguration", "ClientReplicator", "PlayerGui", "PlayerScripts",
+    "ScreenshotHud", "ServerReplicator", "StarterCharacterScripts",
+    "StarterPlayerScripts", "Terrain", "TextFilterResult", "Translator",
+    "UserGameSettings",
+];
+
+fn is_class_parent_locked(class_str: &str, old_is_root: bool, is_internal: bool) -> bool {
+    if is_internal {
+        return false;
+    }
+    let is_svc = doc::is_service(class_str)
+        || matches!(class_str, "FeatureMatchingService" | "IntegrityService");
+    CLASS_LOCKED_PARENTS.contains(&class_str)
+        || (old_is_root && is_svc && !INSTANCE_LOCKED_SERVICES.contains(&class_str))
+}
 pub fn set_parent(lua: &Lua, r: Ref, new_parent: Ref) -> mlua::Result<()> {
     set_parent_opts(lua, r, new_parent, true, true, domains::world::part::EnterPose::Full)
 }
@@ -3638,34 +3689,111 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
             .get_by_ref(r)
             .map(|i| i.parent())
             .unwrap_or_else(Ref::none);
+        // Studio 0.747 parent locks & parent rules (credit: roblox-engine-emulator):
+        // 1) Class-locked instances/services refuse every write (even same/self).
+        // 2) Same-parent write is a no-op.
+        // 3) Instance-locked instances (destroyed, DataModel, 30 instance-locked
+        //    services, PlayerMouse, GetTextBoundsParams) refuse naming current/new parent.
+        let root = w.d().dom.root_ref();
+        let (class_str, inst_name) = w
+            .d()
+            .dom
+            .get_by_ref(r)
+            .map(|i| (i.class.as_str(), i.name.clone()))
+            .unwrap_or(("", String::new()));
+        let is_service = doc::is_service(class_str);
+        if is_class_parent_locked(class_str, old == root, security::internal(lua)) {
+            return Err(rt_err(format!("Cannot change Parent of type {class_str}")));
+        }
         // Assigning the existing parent is a no-op, including nil after
         // Destroy(). Index cleanup repeats Parent=nil on stripped book parts.
         if old == new_parent {
             return Ok(());
         }
-        if w.destroyed.contains(&r) {
-            let name = w
-                .d()
-                .dom
-                .get_by_ref(r)
-                .map(|i| i.name.clone())
-                .unwrap_or_default();
+        let parent_name = |d: &Document, p: Ref| -> String {
+            if p.is_none() {
+                "NULL".into()
+            } else {
+                d.dom.get_by_ref(p).map(|i| i.name.clone()).unwrap_or_else(|| "NULL".into())
+            }
+        };
+        let inst_locked = w.destroyed.contains(&r)
+            || r == root
+            || (old == root && is_service && INSTANCE_LOCKED_SERVICES.contains(&class_str))
+            || matches!(class_str, "PlayerMouse" | "GetTextBoundsParams");
+        if inst_locked {
+            let cur = parent_name(w.d(), old);
+            let dst = parent_name(w.d(), new_parent);
             return Err(rt_err(format!(
-                "The Parent property of {name} is locked, current parent: NULL, new parent {}",
-                w.full_name(new_parent)
+                "The Parent property of {inst_name} is locked, current parent: {cur}, new parent {dst}"
             )));
         }
-        if r == w.d().dom.root_ref() {
-            return Err(rt_err("The Parent property of game is locked"));
-        }
         if new_parent.is_some() {
-            if new_parent == r || w.d().is_ancestor(r, new_parent) {
+            if new_parent == r {
+                let full = w.full_name(r);
+                let shown = if full.is_empty() { inst_name.clone() } else { full };
+                return Err(rt_err(format!("Attempt to set {shown} as its own parent")));
+            }
+            if class_str == "UserSettings" && security::current(lua) < security::CORE && !security::internal(lua) {
+                return Err(rt_err(
+                    "The current thread cannot set 'UserSettings parent' (lacking capability RobloxScript)",
+                ));
+            }
+            if w.d().is_ancestor(r, new_parent) {
                 return Err(rt_err(
                     "Attempt to set parent of an Instance to itself or one of its descendants",
                 ));
             }
-            if w.d().dom.get_by_ref(new_parent).is_none() {
+            let Some(p_inst) = w.d().dom.get_by_ref(new_parent) else {
                 return Err(rt_err("The new parent no longer exists"));
+            };
+            let p_class = p_inst.class.as_str();
+            if p_class == "TextChannelWindow"
+                && !matches!(
+                    class_str,
+                    "Script"
+                        | "LocalScript"
+                        | "ModuleScript"
+                        | "UICorner"
+                        | "UIAspectRatioConstraint"
+                        | "UISizeConstraint"
+                )
+            {
+                return Err(rt_err("TextChannelWindow only accepts Script, LocalScript, ModuleScript, UICorner, UIAspectRatioConstraint, or UISizeConstraint as children"));
+            }
+            if class_str == "AdPortal" && p_class != "Part" {
+                return Err(rt_err("AdPortal must be parented to a Part."));
+            }
+            if class_str == "Animator"
+                && !doc::is_a(p_class, "Humanoid")
+                && !doc::is_a(p_class, "AnimationController")
+            {
+                return Err(rt_err("Animator has to be placed under Humanoid or AnimationController!"));
+            }
+            if class_str == "Bone" && !doc::is_a(p_class, "BasePart") && !doc::is_a(p_class, "Bone") {
+                return Err(rt_err("Bones must be parented to a BasePart or another Bone."));
+            }
+            if doc::is_a(class_str, "BaseWrap") && !doc::is_a(p_class, "MeshPart") {
+                return Err(rt_err("BaseWrap must be parented to a MeshPart."));
+            }
+            let allowed_settings_parent = (p_class == "GlobalSettings"
+                && matches!(
+                    class_str,
+                    "GameSettings"
+                        | "LuaSettings"
+                        | "DebugSettings"
+                        | "PhysicsSettings"
+                        | "NetworkSettings"
+                        | "RenderSettings"
+                        | "TaskScheduler"
+                        | "Studio"
+                ))
+                || (p_class == "UserSettings" && class_str == "UserGameSettings");
+            if is_service && new_parent != root && !allowed_settings_parent {
+                return Err(rt_err(format!(
+                    "Invalid parent for Service. {class_str} cannot be parented to {} .",
+                    p_inst.name
+                )));
             }
         }
         let was_in = w.mode == RunMode::Edit && w.d().records_change(r);
@@ -3673,6 +3801,7 @@ fn set_parent_opts(lua: &Lua, r: Ref, new_parent: Ref, replicate: bool, stop_scr
         let enters_ws = !in_ws(w.d(), old) && in_ws(w.d(), new_parent);
         let lost = primary_parts_leaving(&w, r, old, new_parent);
         let root = w.d().dom.root_ref();
+
         if replicate && w.mode != RunMode::Edit && (w.side == Side::Client || !w.has_peer)
             && w.d().is_ancestor(root, r) && new_parent != root && !w.d().is_ancestor(root, new_parent)
         {
@@ -5221,8 +5350,10 @@ fn newindex_routed(
         store_prop(lua, r, "Color", Variant::BrickColor(b.0))?;
         return store_prop(lua, r, "Color3", Variant::Color3(c3));
     }
+    if rt.prop.is_some_and(|p| p.hidden) && !security::internal(lua) {
+        return Err(not_member(lua, r, class, key));
+    }
     let Some(info) = rt.set else {
-        // Only allow lowercase property writes when the lowercase name itself
         // is a deprecated property in Roblox's reflection (e.g. `archivable`,
         // `brickColor`, `name`, `parent`, `className`, `localPlayer`), not
         // arbitrary auto-capitalized properties like `part.position`.
@@ -5777,7 +5908,7 @@ fn capture_script_stack_lines(lua: &Lua) -> Vec<String> {
 /// Emits Studio's `argument #<n> expects a string, but <typeof> was passed`
 /// warning (with the script stack) into session output / `LogService.MessageOut`.
 pub(crate) fn warn_string_param(lua: &Lua, value: &Value, arg_idx: usize) {
-    let ty = crate::cmeta::type_name(value);
+    let ty = crate::cmeta::lua_typeof(lua, value);
     let header = format!("argument #{arg_idx} expects a string, but {ty} was passed");
     let frames = capture_script_stack_lines(lua);
     let full = if frames.is_empty() {
@@ -6448,6 +6579,10 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     if r == world(lua)?.d().dom.root_ref() {
         return Err(rt_err("game cannot be destroyed"));
     }
+    let class_str = world(lua)?.d().class_of(r).unwrap_or_default();
+    if class_str == "Terrain" {
+        return Err(rt_err("Cannot Destroy() Terrain"));
+    }
     // Destroying what is already destroyed (a descendant of a destroyed
     // instance, as Place D's preview strip loop over GetDescendants does) is a
     // no-op in Roblox, not the locked-Parent error.
@@ -6464,7 +6599,18 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         // the client still has the pair when it gets here.
         w.record(RepOp::Destroy(r));
     }
-    set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full)?;
+    if matches!(class_str.as_str(), "PlayerGui" | "PlayerScripts" | "Translator") {
+        let mut w = world(lua)?;
+        let old = w.d().dom.get_by_ref(r).map(|i| i.parent()).unwrap_or(Ref::none());
+        if old.is_some() {
+            w.dm().dom.transfer_within(r, Ref::none());
+            w.orphans.insert(r);
+            w.dm().mark_tree(r);
+            w.structure_changed = true;
+        }
+    } else {
+        set_parent_opts(lua, r, Ref::none(), true, false, domains::world::part::EnterPose::Full)?;
+    }
     let immediate = {
         let mut w = world(lua)?;
         if w.mode == RunMode::Edit {
@@ -7179,6 +7325,9 @@ fn call_method_routed(
             one(Value::Boolean(w.d().is_ancestor(this, o)))
         }
         "Clone" => {
+            if class == "Terrain" {
+                return Err(rt_err("Cannot Clone() Terrain"));
+            }
             if matches!(
                 world(lua)?.d().prop(this, "Archivable"),
                 Some(Variant::Bool(false))
@@ -7381,7 +7530,16 @@ fn call_method_routed(
             one(LCFrame(xf).into_lua(lua)?)
         }
         "PivotTo" | "SetPrimaryPartCFrame" => {
-            let cf = opt_ud::<LCFrame>(&arg(&args, 1)).ok_or_else(|| rt_err("CFrame expected"))?;
+            let a1 = arg(&args, 1);
+            let cf = match &a1 {
+                Value::Nil => return Err(rt_err("Argument 1 missing or nil")),
+                _ => opt_ud::<LCFrame>(&a1).ok_or_else(|| {
+                    rt_err(format!(
+                        "Unable to cast {} to CoordinateFrame",
+                        stubs::cast_value_name(lua, &a1)
+                    ))
+                })?,
+            };
             if name == "SetPrimaryPartCFrame" {
                 let primary = primary_part_frame(lua, this, name)?;
                 move_model(lua, this, cf.0, Some(primary), true)?;
@@ -7719,14 +7877,24 @@ local function require_path(path, ctx)
         node, rest = ctx.Parent and ctx.Parent.Parent, path:sub(4)
     elseif path:sub(1, 1) == "@" then
         local alias
-        alias, rest = path:match("^@([^/]*)/?(.*)$")
-        if alias == "self" then node = ctx
-        elseif alias == "game" then node = game
-        elseif alias == "rbx" then
+        alias, rest = path:match("^@([^/\\]*)[/\\]?(.*)$")
+        local lower_alias = alias and alias:lower() or ""
+        if lower_alias == "self" then node = ctx
+        elseif lower_alias == "game" then node = game
+        elseif lower_alias == "rbx" and rest ~= "" then
+            local first = rest:match("^([^/\\]+)") or rest
             local pl = game:FindFirstChild("PlatformLibraries") or game:FindService("PlatformLibraries")
-            node = pl and pl:FindFirstChild("rbx")
-            if not node then fail('could not resolve alias "rbx"') end
-        else fail('could not resolve alias "' .. tostring(alias) .. '"') end
+            local rbx = pl and pl:FindFirstChild("rbx")
+            if rbx and rbx:FindFirstChild(first) then
+                node = rbx
+            else
+                error("Unsupported rbx library '" .. first .. "'", 0)
+            end
+        else
+            local ok_r, res = __rs_resolve_alias(ctx, alias, path)
+            if not ok_r then error(res, 0) end
+            node = res
+        end
     else
         fail("require path must start with a valid prefix: ./, ../, or @")
     end
@@ -7744,7 +7912,9 @@ local function require_path(path, ctx)
     return node
 end
 local function require_impl(m, script)
+    local raw_path = nil
     if type(m) == "string" then
+        raw_path = m
         -- The requiring script: the calling function's environment's `script`.
         m = require_path(m, script or __rs_caller_script())
     end
@@ -7790,7 +7960,14 @@ local function require_impl(m, script)
         m = main
     end
     if typeof(m) ~= "Instance" or not m:IsA("ModuleScript") then
+        if raw_path ~= nil then
+            error("Unable to require module from given path '" .. raw_path .. "'", 0)
+        end
         error("Attempted to call require with invalid argument(s).", 0)
+    end
+    if m.Name == ".config" then
+        local label = if raw_path ~= nil then raw_path else m:GetFullName()
+        error("cannot require '" .. label .. "': .config modules are configuration scripts and cannot be required directly", 0)
     end
     local ident = rs_identity()
     local vm = __rs_caller_vm()
@@ -8565,8 +8742,25 @@ impl Runtime {
         install(lua, &g)?;
 
         let inst = lua.create_table()?;
-        let inst_new = lua.create_function(|lua, (class, parent): (String, Value)| {
-                let class = class.split('\0').next().unwrap_or(&class).to_string();
+        let inst_new = lua.create_function(|lua, args: MultiValue| {
+                let raw_class = match args.front() {
+                    None => {
+                        return Err(crate::cmeta::located(
+                            "missing argument #1 to 'new' (string expected)",
+                        ))
+                    }
+                    Some(Value::String(s)) => lua_text(s),
+                    Some(Value::Number(n)) => n.to_string(),
+                    Some(Value::Integer(n)) => n.to_string(),
+                    Some(other) => {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #1 to 'new' (string expected, got {})",
+                            crate::cmeta::type_name(other)
+                        )))
+                    }
+                };
+                let parent = args.get(1).cloned().unwrap_or(Value::Nil);
+                let class = raw_class.split('\0').next().unwrap_or(&raw_class).to_string();
                 if class == "RealtimeMedia" {
                     return Err(rt_err(
                         "The current thread cannot create 'RealtimeMedia' (lacking capability InternalTest)",
@@ -9097,6 +9291,13 @@ impl Runtime {
         let rs_cast_str = lua.create_function(|lua, v: Value| {
             string_param(lua, &v, 1, false, 2)
         })?;
+        let rs_resolve_alias = lua.create_function(|lua, (ctx, alias, full_path): (LInst, String, String)| {
+            match resolve_require_alias(lua, ctx.0, &alias, &full_path) {
+                Ok(r) => Ok((true, inst_value(lua, r)?)),
+                Err(msg) => Ok((false, Value::String(lua.create_string(&msg)?))),
+            }
+        })?;
+        lua.globals().set("__rs_resolve_alias", rs_resolve_alias)?;
         let (inst_index, inst_newindex, wrap): (Function, Function, Function) =
             lua.load(PRELUDE).set_name("=rustudio.prelude").call((
                 rs_wait,
@@ -9118,11 +9319,371 @@ impl Runtime {
         let _ = (inst_index, inst_newindex);
         let _ = wrap;
         use crate::cmeta::INSTANCE;
+
+// ------------------------------------------ require-by-string .config aliases
+
+#[derive(Default)]
+struct AliasConfigCache {
+    by_source: HashMap<String, Option<std::rc::Rc<std::collections::BTreeMap<String, String>>>>,
+}
+
+const CONFIG_LINT_RULES: &[&str] = &[
+    "*", "UnknownGlobal", "DeprecatedGlobal", "GlobalUsedAsLocal", "LocalShadow",
+    "SameLineStatement", "MultiLineStatement", "LocalUnused", "FunctionUnused",
+    "ImportUnused", "BuiltinGlobalWrite", "PlaceholderRead", "UnreachableCode",
+    "UnknownType", "ForRange", "UnbalancedAssignment", "ImplicitReturn",
+    "DuplicateLocal", "FormatString", "TableLiteral", "UninitializedLocal",
+    "DuplicateFunction", "DeprecatedApi", "TableOperations", "DuplicateCondition",
+    "MisleadingAndOr", "CommentDirective", "IntegerParsing", "ComparisonPrecedence",
+    "RedundantNativeAttribute",
+];
+
+fn alias_c_str(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]
+}
+
+fn alias_valid_name(name: &[u8]) -> bool {
+    if name == b"@" {
+        return true;
+    }
+    if name.is_empty() || name == b"." || name == b".." {
+        return false;
+    }
+    let rest = name.strip_prefix(b"@").unwrap_or(name);
+    rest.iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn alias_convertible(v: &Value, depth: usize) -> bool {
+    match v {
+        Value::Nil | Value::Boolean(_) | Value::Integer(_) | Value::Number(_) | Value::String(_) => true,
+        Value::Table(t) if depth < 100 => t.pairs::<Value, Value>().all(|p| match p {
+            Ok((k, v)) => {
+                matches!(k, Value::String(_) | Value::Integer(_) | Value::Number(_))
+                    && alias_convertible(&v, depth + 1)
+            }
+            Err(_) => false,
+        }),
+        _ => false,
+    }
+}
+
+fn alias_parse_table(v: Value) -> Option<std::collections::BTreeMap<String, String>> {
+    let Value::Table(root) = v else { return None };
+    for pair in root.pairs::<Value, Value>() {
+        let (k, val) = pair.ok()?;
+        if !matches!(k, Value::String(_) | Value::Integer(_) | Value::Number(_)) || !alias_convertible(&val, 0) {
+            return None;
+        }
+    }
+    let Value::Table(luau) = root.raw_get::<Value>("luau").ok()? else {
+        return None;
+    };
+    let mut names = std::collections::BTreeMap::new();
+    for pair in luau.pairs::<Value, Value>() {
+        let (k, val) = pair.ok()?;
+        let Value::String(k) = k else { return None };
+        match &*k.as_bytes() {
+            b"aliases" => {
+                let Value::Table(at) = val else { return None };
+                let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
+                for ap in at.pairs::<Value, Value>() {
+                    let (Value::String(nm), Value::String(path)) = ap.ok()? else {
+                        return None;
+                    };
+                    let nm = alias_c_str(&nm.as_bytes()).to_vec();
+                    if !alias_valid_name(&nm) {
+                        return None;
+                    }
+                    entries.push((
+                        nm,
+                        String::from_utf8_lossy(alias_c_str(&path.as_bytes())).into_owned(),
+                    ));
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (nm, path) in entries {
+                    names
+                        .entry(String::from_utf8_lossy(&nm).to_ascii_lowercase())
+                        .or_insert(path);
+                }
+            }
+            b"languagemode" => match &val {
+                Value::String(m) if matches!(&*m.as_bytes(), b"strict" | b"nonstrict" | b"nocheck") => {}
+                _ => return None,
+            },
+            b"lint" => {
+                let Value::Table(lt) = val else { return None };
+                for lp in lt.pairs::<Value, Value>() {
+                    let (Value::String(rule), Value::Boolean(_)) = lp.ok()? else {
+                        return None;
+                    };
+                    if !CONFIG_LINT_RULES.iter().any(|k| k.as_bytes() == &*rule.as_bytes()) {
+                        return None;
+                    }
+                }
+            }
+            b"globals" => {
+                let Value::Table(gt) = val else { return None };
+                let len = gt.raw_len();
+                let mut count = 0usize;
+                for gp in gt.pairs::<Value, Value>() {
+                    let (Value::Integer(idx), Value::String(_)) = gp.ok()? else {
+                        return None;
+                    };
+                    if idx < 1 || idx as usize > len {
+                        return None;
+                    }
+                    count += 1;
+                }
+                if count != len {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(names)
+}
+
+fn alias_config_env(lua: &Lua) -> mlua::Result<Table> {
+    const GLOBALS: &[&str] = &[
+        "_VERSION", "assert", "bit32", "buffer", "coroutine", "error", "gcinfo",
+        "getfenv", "getmetatable", "ipairs", "math", "newproxy", "next", "pairs",
+        "pcall", "rawequal", "rawget", "rawlen", "rawset", "select", "setfenv",
+        "setmetatable", "string", "table", "tonumber", "tostring", "type",
+        "unpack", "utf8", "vector", "xpcall",
+    ];
+    let g = lua.globals();
+    let env = lua.create_table()?;
+    for name in GLOBALS {
+        env.raw_set(*name, g.raw_get::<Value>(*name)?)?;
+    }
+    for (lib, names) in [
+        ("os", &["clock", "date", "difftime", "time"][..]),
+        ("debug", &["info", "traceback"][..]),
+    ] {
+        let kept = lua.create_table()?;
+        if let Value::Table(full) = g.raw_get::<Value>(lib)? {
+            for n in names {
+                kept.raw_set(*n, full.raw_get::<Value>(*n)?)?;
+            }
+        }
+        env.raw_set(lib, kept)?;
+    }
+    env.raw_set("print", lua.create_function(|_, _: MultiValue| Ok(()))?)?;
+    let game_typeof = g.raw_get::<Function>("typeof")?;
+    let cfg_typeof = lua.create_function(move |lua, v: Value| match v {
+        Value::Vector(_) => Ok(Value::String(lua.create_string("vector")?)),
+        other => game_typeof.call::<Value>(other),
+    })?;
+    env.raw_set("typeof", cfg_typeof)?;
+    env.raw_set("_G", env.clone())?;
+    env.set_readonly(true);
+    Ok(env)
+}
+
+fn eval_alias_config(lua: &Lua, source: &str) -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
+    if lua.app_data_ref::<AliasConfigCache>().is_none() {
+        lua.set_app_data(AliasConfigCache::default());
+    }
+    if let Some(hit) = lua
+        .app_data_ref::<AliasConfigCache>()
+        .and_then(|c| c.by_source.get(source).cloned())
+    {
+        return hit;
+    }
+    let parsed = (|| -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
+        let env = alias_config_env(lua).ok()?;
+        let bytecode = mlua::chunk::Compiler::new().compile(source).ok()?;
+        let chunk = lua
+            .load(&bytecode[..])
+            .set_mode(mlua::chunk::ChunkMode::Binary)
+            .set_name("config")
+            .set_environment(env)
+            .into_function()
+            .ok()?;
+        let th = lua.create_thread(chunk).ok()?;
+        let mut ret = th.resume::<MultiValue>(()).ok()?;
+        if th.status() != ThreadStatus::Finished || ret.len() != 1 {
+            return None;
+        }
+        alias_parse_table(ret.pop_front()?).map(std::rc::Rc::new)
+    })();
+    if let Some(mut c) = lua.app_data_mut::<AliasConfigCache>() {
+        c.by_source.insert(source.to_string(), parsed.clone());
+    }
+    parsed
+}
+
+fn alias_config_of(lua: &Lua, dir: Ref) -> Option<(Ref, String)> {
+    let w = world(lua).ok()?;
+    let d = w.d();
+    let child = d
+        .dom
+        .get_by_ref(dir)?
+        .children()
+        .iter()
+        .copied()
+        .find(|&c| d.dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))?;
+    let inst = d.dom.get_by_ref(child)?;
+    if inst.class != "ModuleScript" {
+        return None;
+    }
+    let src = match d.prop(child, "Source") {
+        Some(Variant::String(s)) => s,
+        _ => String::new(),
+    };
+    Some((child, src))
+}
+
+fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, String> {
+    let fail = |why: String| format!("error requiring \"{full_path}\": {why}");
+    let mut node = start;
+    let rest = if let Some(r) = rel.strip_prefix("./") {
+        r
+    } else if let Some(r) = rel.strip_prefix("../") {
+        let w = world(lua).map_err(|_| fail("could not get parent of requiring context".into()))?;
+        let p = w.d().dom.get_by_ref(node).map(|i| i.parent()).unwrap_or(Ref::none());
+        if p.is_none() {
+            return Err(fail("could not get parent of component \"..\"".into()));
+        }
+        node = p;
+        r
+    } else {
+        rel
+    };
+    let w = world(lua).map_err(|_| fail("could not get requiring context".into()))?;
+    let d = w.d();
+    for comp in rest.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            let p = d.dom.get_by_ref(node).map(|i| i.parent()).unwrap_or(Ref::none());
+            if p.is_none() {
+                return Err(fail("could not get parent of component \"..\"".into()));
+            }
+            node = p;
+        } else {
+            let c = d
+                .dom
+                .get_by_ref(node)
+                .and_then(|i| i.children().iter().copied().find(|&ch| d.dom.get_by_ref(ch).is_some_and(|ci| ci.name == comp)));
+            let Some(c) = c else {
+                return Err(fail(format!("could not resolve child component \"{comp}\"")));
+            };
+            node = c;
+        }
+    }
+    Ok(node)
+}
+
+fn alias_find(lua: &Lua, start_dir: Ref, lower_name: &str) -> (Option<(String, Ref)>, bool) {
+    let mut any_config = false;
+    let mut dir = start_dir;
+    while dir.is_some() {
+        if let Some((cfg, src)) = alias_config_of(lua, dir) {
+            any_config = true;
+            if let Some(val) = eval_alias_config(lua, &src).and_then(|t| t.get(lower_name).cloned()) {
+                return (Some((val, cfg)), any_config);
+            }
+        }
+        dir = world(lua)
+            .ok()
+            .and_then(|w| w.d().dom.get_by_ref(dir).map(|i| i.parent()))
+            .unwrap_or(Ref::none());
+    }
+    (None, any_config)
+}
+
+fn alias_resolve_value(
+    lua: &Lua,
+    value: &str,
+    config: Ref,
+    current: &str,
+    full_path: &str,
+) -> Result<Ref, String> {
+    let fail = |why: String| format!("error requiring \"{full_path}\": {why}");
+    let dir = world(lua)
+        .ok()
+        .and_then(|w| w.d().dom.get_by_ref(config).map(|i| i.parent()))
+        .unwrap_or(Ref::none());
+    if value.starts_with("./") || value.starts_with("../") {
+        if dir.is_none() {
+            return Err(fail("could not get parent of requiring context".into()));
+        }
+        return alias_walk(lua, dir, value, full_path);
+    }
+    let Some(alias) = value.strip_prefix('@') else {
+        return Err(fail(format!("could not jump to alias \"{value}\"")));
+    };
+    let (name, rest) = match alias.find('/') {
+        Some(at) => (&alias[..at], &alias[at + 1..]),
+        None => (alias, ""),
+    };
+    match name {
+        "game" => {
+            let root = world(lua).map_err(|_| fail("could not get requiring context".into()))?.d().dom.root_ref();
+            alias_walk(lua, root, rest, full_path)
+        }
+        "rbx" | "roblox" | "std" => Err(fail(format!("@{name} is not a valid alias (ambiguous)"))),
+        _ if name == current => Err(fail(format!("detected alias cycle (@{current} -> @{current})"))),
+        _ => {
+            let parent_dir = world(lua)
+                .ok()
+                .and_then(|w| w.d().dom.get_by_ref(dir).map(|i| i.parent()))
+                .unwrap_or(Ref::none());
+            let (found, any_cfg) = alias_find(lua, parent_dir, name);
+            match found {
+                Some((v, cfg)) => {
+                    let start = alias_resolve_value(lua, &v, cfg, name, full_path)?;
+                    alias_walk(lua, start, rest, full_path)
+                }
+                None => Err(fail(if any_cfg {
+                    format!("could not resolve alias \"{name}\"")
+                } else {
+                    format!("@{name} is not a valid alias")
+                })),
+            }
+        }
+    }
+}
+
+fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) -> Result<Ref, String> {
+    let fail = |why: String| format!("error requiring \"{full_path}\": {why}");
+    let lower = raw_alias.to_ascii_lowercase();
+    if matches!(lower.as_str(), "rbx" | "roblox" | "std") {
+        if lower == "rbx" {
+            if let Ok(w) = world(lua) {
+                let d = w.d();
+                if let Some(pl) = d.find_child(d.dom.root_ref(), "PlatformLibraries") {
+                    if let Some(rbx) = d.find_child(pl, "rbx") {
+                        return Ok(rbx);
+                    }
+                }
+            }
+        }
+        return Err(fail(format!("@{lower} is not a valid alias (ambiguous)")));
+    }
+    let start_dir = world(lua)
+        .ok()
+        .and_then(|w| w.d().dom.get_by_ref(ctx).map(|i| i.parent()))
+        .unwrap_or(Ref::none());
+    let (found, any_cfg) = alias_find(lua, start_dir, &lower);
+    match found {
+        Some((val, cfg)) => alias_resolve_value(lua, &val, cfg, &lower, full_path),
+        None => Err(fail(if any_cfg {
+            format!("could not resolve alias \"{lower}\"")
+        } else {
+            format!("@{lower} is not a valid alias")
+        })),
+    }
+}
         lua.set_named_registry_value(
             "rs_inst_index",
             crate::cmeta::wrap_meta_atom(lua, rs_index_raw, true, &INSTANCE, None)?,
         )?;
-        lua.set_named_registry_value("rs_inst_newindex", crate::cmeta::wrap_meta_atom(lua, rs_newindex_raw, true, &INSTANCE, None)?)?;
+        lua.set_named_registry_value("rs_inst_newindex", crate::cmeta::wrap_meta_atom(lua, rs_newindex_raw, true, &crate::cmeta::INSTANCE_NEWINDEX, None)?)?;
         let rs_namecall = lua.create_function(|lua, mut args: MultiValue| {
             // The method name: a C string from lua_namecallatom, read now
             // (cmeta::namecall_fn), before anything else can run.
@@ -13594,7 +14155,7 @@ mod legacy_tests {
         let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
         assert!(text.iter().any(|t| t.starts_with("rbx 1.1.0 ok")), "{text:?}");
         assert!(
-            text.iter().any(|t| t.starts_with("miss") && t.contains("could not resolve child component \"DoesNotExist\"")),
+            text.iter().any(|t| t.starts_with("miss") && t.contains("Unsupported rbx library 'DoesNotExist'")),
             "{text:?}"
         );
     }

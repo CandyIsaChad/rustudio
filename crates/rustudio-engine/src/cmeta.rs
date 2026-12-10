@@ -64,7 +64,8 @@ pub struct Spec {
     pub key_first: bool,
 }
 
-pub const INSTANCE: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
+pub static INSTANCE: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
+pub static INSTANCE_NEWINDEX: Spec = Spec { self_types: &[c"Instance", c"Object"], key_first: false };
 
 /// Luau's type name for a value, as its argument errors give it (`number`
 /// for every number, a userdata's `__type`).
@@ -80,8 +81,54 @@ pub fn type_name(v: &Value) -> String {
         Value::Function(_) => "function".into(),
         Value::Thread(_) => "thread".into(),
         Value::Buffer(_) => "buffer".into(),
-        Value::UserData(u) => crate::ltypes::userdata_type_name(u),
+        Value::UserData(u) => {
+            let name = crate::ltypes::userdata_type_name(u);
+            if name != "userdata" {
+                name
+            } else if let Ok(mt) = u.metatable() {
+                mt.get::<mlua::LuaString>("__type")
+                    .ok()
+                    .and_then(|s| s.to_str().ok().map(|t| t.to_string()))
+                    .unwrap_or(name)
+            } else {
+                name
+            }
+        }
         _ => "userdata".into(),
+    }
+}
+
+/// Exact Luau `typeof(v)` via `luaL_typename`, handling both Rust `UserData`
+/// and `newproxy(true)` proxies whose metatable has `__type` (e.g. RaycastParams).
+pub fn lua_typeof(lua: &Lua, v: &Value) -> String {
+    match v {
+        Value::UserData(u) => {
+            let name = crate::ltypes::userdata_type_name(u);
+            if name != "userdata" {
+                return name;
+            }
+            if let Ok(Some(s)) = unsafe {
+                lua.exec_raw::<Option<String>>(v.clone(), |l| {
+                    let mut found = false;
+                    if ffi::lua_getmetatable(l, -1) != 0 {
+                        ffi::lua_rawgetfield(l, -1, c"__type".as_ptr());
+                        if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                            ffi::lua_replace(l, 1);
+                            ffi::lua_settop(l, 1);
+                            found = true;
+                        }
+                    }
+                    if !found {
+                        ffi::lua_settop(l, 0);
+                        ffi::lua_pushnil(l);
+                    }
+                })
+            } {
+                return s;
+            }
+            "userdata".into()
+        }
+        _ => type_name(v),
     }
 }
 
@@ -97,12 +144,12 @@ unsafe fn check_self(l: *mut ffi::lua_State, types: &[&CStr]) {
     }
 }
 
-unsafe fn check_key(l: *mut ffi::lua_State) {
+unsafe fn check_key(l: *mut ffi::lua_State, allow_number: bool) {
     unsafe {
         match ffi::lua_type(l, 2) {
             ffi::LUA_TSTRING => {}
-            // `o[1]`: "1 is not a valid member of …"
-            ffi::LUA_TNUMBER => {
+            // `o[1]`: "1 is not a valid member of …" on reads; writes require string.
+            ffi::LUA_TNUMBER if allow_number => {
                 ffi::lua_tolstring(l, 2, std::ptr::null_mut());
             }
             _ => ffi::luaL_typeerror(l, 2, c"string".as_ptr()),
@@ -161,14 +208,15 @@ unsafe extern "C-unwind" fn meta_trampoline(l: *mut ffi::lua_State) -> c_int {
                 }
             }
         }
-        let spec = ffi::lua_touserdata(l, ffi::lua_upvalueindex(4)) as *const Spec;
-        if let Some(spec) = spec.as_ref() {
+        let spec_ptr = ffi::lua_touserdata(l, ffi::lua_upvalueindex(4)) as *const Spec;
+        if let Some(spec) = spec_ptr.as_ref() {
+            let allow_number = !std::ptr::eq(spec_ptr, &INSTANCE_NEWINDEX);
             if spec.key_first {
-                check_key(l);
+                check_key(l, allow_number);
                 check_self(l, spec.self_types);
             } else {
                 check_self(l, spec.self_types);
-                check_key(l);
+                check_key(l, allow_number);
             }
         }
         let mut n = ffi::lua_gettop(l);

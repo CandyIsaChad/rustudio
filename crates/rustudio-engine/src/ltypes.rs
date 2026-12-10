@@ -1257,7 +1257,18 @@ impl LEnumItem {
     /// All items of an enum, sorted by value.
     pub fn items(enum_type: &str) -> Option<Vec<(String, u32)>> {
         let mut v: Vec<(String, u32)> = match doc::db().enums.get(enum_type) {
-            Some(e) => e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+            Some(e) => {
+                let mut list: Vec<(String, u32)> =
+                    e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+                if let Some(dump) = Self::dump_items(enum_type) {
+                    for (n, val) in dump {
+                        if !list.iter().any(|(en, _)| en == n) {
+                            list.push((n.clone(), *val));
+                        }
+                    }
+                }
+                list
+            }
             None => Self::dump_items(enum_type)?.clone(),
         };
         v.sort_by_key(|(_, v)| *v);
@@ -2775,10 +2786,17 @@ impl UserData for LTweenInfo {
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| {
+            let fmt_ti = |x: f32| -> String {
+                if x.is_nan() && x.is_sign_negative() {
+                    "-nan(ind)".into()
+                } else {
+                    g6(x)
+                }
+            };
             Ok(format!(
                 "Time:{} DelayTime:{} RepeatCount:{} Reverses:{} EasingDirection:{} EasingStyle:{}",
-                g6(this.time as f32),
-                g6(this.delay_time as f32),
+                fmt_ti(this.time as f32),
+                fmt_ti(this.delay_time as f32),
                 this.repeat_count,
                 if this.reverses { "True" } else { "False" },
                 this.easing_direction.name,
@@ -4530,11 +4548,24 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
                 return Err(rt_err("TweenInfo.new first argument expects a number for time."));
             }
             let n = |i: usize, d: f64| a.get(i).and_then(num).unwrap_or(d);
+            let easing_style = enum_arg(a.get(1), "EasingStyle", "Quad")?;
+            if matches!(easing_style.name.as_str(), "Spring" | "Bezier") {
+                return Err(rt_err(
+                    "TweenInfo.new does not support Enum.EasingStyle.Spring or Enum.EasingStyle.Bezier",
+                ));
+            }
+            let easing_direction = enum_arg(a.get(2), "EasingDirection", "Out")?;
+            let rep_f = n(3, 0.0);
+            let repeat_count = if !rep_f.is_finite() || rep_f < i32::MIN as f64 || rep_f >= 2147483648.0 {
+                i32::MIN
+            } else {
+                rep_f as i32
+            };
             Ok(LTweenInfo {
                 time: n(0, 1.0),
-                easing_style: enum_arg(a.get(1), "EasingStyle", "Quad")?,
-                easing_direction: enum_arg(a.get(2), "EasingDirection", "Out")?,
-                repeat_count: n(3, 0.0) as i32,
+                easing_style,
+                easing_direction,
+                repeat_count,
                 reverses: matches!(a.get(4), Some(Value::Boolean(true))),
                 delay_time: n(5, 0.0),
             })
