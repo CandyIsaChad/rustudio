@@ -99,7 +99,7 @@ impl SignalMode {
 
 /// Immediate re-entrancy depth per (instance, event) while its handlers run.
 #[derive(Default)]
-pub struct Reentry(pub rustc_hash::FxHashMap<(Ref, String), u32>);
+pub struct Reentry(pub rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u32>);
 
 /// Whether every piece of runtime state a handler touches is free to borrow.
 fn state_free(lua: &Lua) -> bool {
@@ -157,15 +157,16 @@ fn class_of(lua: &Lua, r: Ref) -> String {
 }
 
 fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64) -> bool {
-    let key = (r, name);
+    let ukey = (r, rbx_dom_weak::ustr(&name));
     let depth = {
         let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() else {
             return false;
         };
-        let d = re.0.entry(key.clone()).or_default();
+        let d = re.0.entry(ukey).or_default();
         *d += 1;
         *d
     };
+    let key = (r, name);
     if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
         let (func, line, src) = signals(lua)
             .ok()
@@ -190,13 +191,13 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
             w.output.push((Level::Error, msg));
         }
     } else {
-        deliver(lua, &key, &args, seq);
+        deliver(lua, &key, args, seq);
     }
     if let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() {
-        if let Some(d) = re.0.get_mut(&key) {
+        if let Some(d) = re.0.get_mut(&ukey) {
             *d -= 1;
             if *d == 0 {
-                re.0.remove(&key);
+                re.0.remove(&ukey);
             }
         }
     }
@@ -222,7 +223,7 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: 
         return;
     }
     let prev = world(lua).map(|mut w| std::mem::replace(&mut w.defer_depth, depth + 1)).ok();
-    deliver(lua, &key, &args, seq);
+    deliver(lua, &key, args, seq);
     if let (Some(p), Ok(mut w)) = (prev, world(lua)) {
         w.defer_depth = p;
     }
@@ -240,6 +241,9 @@ fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
 
 /// Whether any event in `names` has a live connection or waiter on `r`.
 pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
+    if !world(lua).is_ok_and(|w| w.listening.contains(&r)) {
+        return false;
+    }
     signals(lua).is_ok_and(|s| {
         names.iter().any(|&name| {
             let key = (r, name.to_string());
@@ -306,10 +310,151 @@ pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], co
     }
 }
 
+/// Invokes a single event handler on a pooled thread with profiling hooks.
+#[inline]
+fn invoke_handler(
+    lua: &Lua,
+    event: &str,
+    f: Function,
+    ident: u8,
+    owner: Option<Ref>,
+    env: Option<Table>,
+    call_args: Vec<Value>,
+) {
+    let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
+        super::security::set_script(lua, th, owner);
+        crate::globals_parity::set_thread_env(lua, th, env.as_ref());
+    });
+    match th {
+        Ok((th, reusable)) => {
+            if rustudio_core::bench::lua_prof_on() {
+                rustudio_core::bench::lua_timed(
+                    f.to_pointer() as usize ^ name_key(event),
+                    || format!("{} {}", function_label(&f), event),
+                    || resume(lua, &th, call_args),
+                )
+            } else {
+                crate::script_profiler::with_entry(
+                    crate::script_profiler::EntryKind::Event,
+                    || (Some(function_label(&f)), Some(event.to_string())),
+                    || resume(lua, &th, call_args),
+                )
+            }
+            if reusable {
+                domains::assets_cloud::scene::recycle(lua, th);
+            }
+        }
+        Err(e) => report(lua, &e),
+    }
+}
+
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
-fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
-    // Collect handlers and waiters with `id <= seq`, then interleave in LIFO
-    // (newest-connected first) order, matching Roblox's RBXScriptSignal order.
+fn deliver(lua: &Lua, key: &(Ref, String), args: Vec<Value>, seq: u64) {
+    // Fast path: no waiters and no retired AncestryChanged handlers (the 99% case:
+    // Heartbeat, RenderStepped, Changed, BindableEvent:Fire, etc.).
+    enum FastPlan {
+        Empty,
+        One {
+            func: Function,
+            ident: u8,
+            owner: Option<Ref>,
+            env: Option<Table>,
+            removed: bool,
+        },
+        Many(Vec<(u64, Function, u8, Option<Ref>, Option<Table>, bool)>),
+        Fallback,
+    }
+    let plan = {
+        let Ok(mut s) = signals(lua) else { return };
+        let has_waiters = s.waiters.get(key).is_some_and(|w| !w.is_empty());
+        let has_retired = key.1 == "AncestryChanged"
+            && s.destroyed_ancestry
+                .get(&key.0)
+                .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
+        if has_waiters || has_retired {
+            FastPlan::Fallback
+        } else {
+            let count = s
+                .conns
+                .get(key)
+                .map(|v| v.iter().filter(|c| c.id <= seq).count())
+                .unwrap_or(0);
+            if count == 0 {
+                FastPlan::Empty
+            } else if count == 1 {
+                let (id, func, ident, owner, env, once) = {
+                    let c = s.conns.get(key).unwrap().iter().find(|c| c.id <= seq).unwrap();
+                    (c.id, c.func.clone(), c.ident, c.owner, c.env.clone(), c.once)
+                };
+                let removed = if once {
+                    s.remove_connections(key, false, |c| c.id == id)
+                } else {
+                    false
+                };
+                FastPlan::One { func, ident, owner, env, removed }
+            } else {
+                // `s.conns[key]` is appended in ascending `id` order, so `.rev()`
+                // is already exact LIFO without sorting.
+                let v = s.conns.get(key).unwrap();
+                let mut list = Vec::with_capacity(count);
+                for c in v.iter().rev() {
+                    if c.id <= seq {
+                        list.push((c.id, c.func.clone(), c.ident, c.owner, c.env.clone(), c.once));
+                    }
+                }
+                FastPlan::Many(list)
+            }
+        }
+    };
+
+    match plan {
+        FastPlan::Empty => return,
+        FastPlan::One { func, ident, owner, env, removed } => {
+            rustudio_core::bench::add("dis_resumes", 0.0, 1);
+            let call_args = super::table_copy::materialize_args_owned(lua, args);
+            invoke_handler(lua, &key.1, func, ident, owner, env, call_args);
+            if removed {
+                super::prune_listener(lua, key.0);
+            }
+            return;
+        }
+        FastPlan::Many(list) => {
+            let len = list.len();
+            rustudio_core::bench::add("dis_resumes", 0.0, len as u64);
+            let mut removed = false;
+            let mut args_opt = Some(args);
+            for (idx, (id, f, ident, owner, env, once)) in list.into_iter().enumerate() {
+                // First non-Once handler cannot have been disconnected by an earlier handler.
+                if idx > 0 || once {
+                    let still_live = {
+                        let Ok(mut s) = signals(lua) else { continue };
+                        let live = s.conns.get(key).is_some_and(|l| l.iter().any(|c| c.id == id));
+                        if live && once {
+                            removed |= s.remove_connections(key, false, |c| c.id == id);
+                        }
+                        live
+                    };
+                    if !still_live {
+                        continue;
+                    }
+                }
+                let call_args = if idx + 1 == len {
+                    super::table_copy::materialize_args_owned(lua, args_opt.take().unwrap())
+                } else {
+                    super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
+                };
+                invoke_handler(lua, &key.1, f, ident, owner, env, call_args);
+            }
+            if removed {
+                super::prune_listener(lua, key.0);
+            }
+            return;
+        }
+        FastPlan::Fallback => {}
+    }
+
+    // General path: handlers + waiters and/or retired AncestryChanged handlers,
+    // interleaved in LIFO (newest-connected first) order.
     enum Target {
         Handler {
             id: u64,
@@ -379,9 +524,11 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
         };
         id_of(b).cmp(&id_of(a))
     });
-    rustudio_core::bench::add("dis_resumes", 0.0, targets.len() as u64);
+    let len = targets.len();
+    rustudio_core::bench::add("dis_resumes", 0.0, len as u64);
 
-    for target in targets {
+    let mut args_opt = Some(args);
+    for (idx, target) in targets.into_iter().enumerate() {
         match target {
             Target::Handler { id, func: f, ident, owner, env, once, retired } => {
                 // Verify connection was not disconnected by an earlier handler in this fire,
@@ -402,35 +549,19 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: &[Value], seq: u64) {
                 if !still_live {
                     continue;
                 }
-                let call_args = super::table_copy::materialize_args(lua, args);
-                let th = domains::assets_cloud::scene::handler_thread(lua, f.clone(), ident).inspect(|(th, _)| {
-                    super::security::set_script(lua, th, owner);
-                    crate::globals_parity::set_thread_env(lua, th, env.as_ref());
-                });
-                match th {
-                    Ok((th, reusable)) => {
-                        if rustudio_core::bench::lua_prof_on() {
-                            rustudio_core::bench::lua_timed(
-                                f.to_pointer() as usize ^ name_key(&key.1),
-                                || format!("{} {}", function_label(&f), key.1),
-                                || resume(lua, &th, call_args),
-                            )
-                        } else {
-                            crate::script_profiler::with_entry(
-                                crate::script_profiler::EntryKind::Event,
-                                || (Some(function_label(&f)), Some(key.1.to_string())),
-                                || resume(lua, &th, call_args),
-                            )
-                        }
-                        if reusable {
-                            domains::assets_cloud::scene::recycle(lua, th);
-                        }
-                    }
-                    Err(e) => report(lua, &e),
-                }
+                let call_args = if idx + 1 == len {
+                    super::table_copy::materialize_args_owned(lua, args_opt.take().unwrap())
+                } else {
+                    super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
+                };
+                invoke_handler(lua, &key.1, f, ident, owner, env, call_args);
             }
             Target::Waiter { th, .. } => {
-                let call_args = super::table_copy::materialize_args(lua, args);
+                let call_args = if idx + 1 == len {
+                    super::table_copy::materialize_args_owned(lua, args_opt.take().unwrap())
+                } else {
+                    super::table_copy::materialize_args(lua, args_opt.as_deref().unwrap())
+                };
                 if rustudio_core::bench::lua_prof_on() {
                     rustudio_core::bench::lua_timed(
                         name_key(&key.1),

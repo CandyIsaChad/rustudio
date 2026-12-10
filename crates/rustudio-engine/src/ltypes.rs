@@ -5384,6 +5384,33 @@ impl UserData for LSignal {
                 crate::cmeta::wrap_meta(lua, inner, false, &SIGNAL)
             })
         });
+        f.add_meta_field_with("__namecall", |lua| {
+            crate::cmeta::cached(lua, "rs_signal_namecall", |lua| {
+                let dispatch = lua.create_function(
+                    |lua, (name_ptr, this): (mlua::LightUserData, mlua::AnyUserData)| {
+                        let key = unsafe {
+                            std::ffi::CStr::from_ptr(name_ptr.0 as *const std::ffi::c_char)
+                                .to_string_lossy()
+                        };
+                        let key = key.split('\0').next().unwrap_or(&key);
+                        let this = this.borrow::<LSignal>()?;
+                        if let Value::Function(f) = this.methods.raw_get::<Value>(key)? {
+                            return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                        }
+                        if let Value::Function(f) = this.data.raw_get::<Value>(key)? {
+                            return Ok(mlua::MultiValue::from_iter([Value::Function(f)]));
+                        }
+                        Ok(mlua::MultiValue::from_iter([
+                            Value::Boolean(false),
+                            Value::String(lua.create_string(format!(
+                                "{key} is not a valid member of RBXScriptSignal"
+                            ))?),
+                        ]))
+                    },
+                )?;
+                crate::cmeta::simple_namecall(lua, dispatch, Some("RBXScriptSignal"))
+            })
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {

@@ -584,3 +584,68 @@ pub fn method(
         })
     }
 }
+
+/// Lightweight C `__namecall` for `LConn` / `LSignal`: avoids allocating a
+/// fresh `method()` C closure on every `sig:Connect(fn)` or `conn:Disconnect()`.
+/// Upvalues: 1 `dispatch(name_ptr, self)` returning either a `Function` to
+/// tail-call with `(self, ...)` (yieldable via `call_lua`), `(true, ...)`, or
+/// `(false, msg)`; 2 `errtext`; 3 optional `__type` for `self` check (skipped
+/// for `ConnectParallel` / `connectParallel` whose Actor check runs first).
+unsafe extern "C-unwind" fn simple_namecall_fn(l: *mut ffi::lua_State) -> c_int {
+    unsafe {
+        let name = ffi::lua_namecallatom(l, std::ptr::null_mut());
+        if name.is_null() {
+            ffi::lua_pushstring(l, c"attempt to call a nil value".as_ptr());
+            fail(l, ffi::lua_upvalueindex(2));
+        }
+        let name_bytes = CStr::from_ptr(name).to_bytes();
+        if ffi::lua_type(l, ffi::lua_upvalueindex(3)) == ffi::LUA_TSTRING
+            && !matches!(name_bytes, b"ConnectParallel" | b"connectParallel")
+        {
+            let want = CStr::from_ptr(ffi::lua_tolstring(
+                l,
+                ffi::lua_upvalueindex(3),
+                std::ptr::null_mut(),
+            ));
+            check_self(l, &[want]);
+        }
+        let n = ffi::lua_gettop(l);
+        ffi::luaL_checkstack(l, 4, std::ptr::null());
+        ffi::lua_pushvalue(l, ffi::lua_upvalueindex(1));
+        ffi::lua_pushlightuserdata(l, name as *mut std::ffi::c_void);
+        ffi::lua_pushvalue(l, 1);
+        if ffi::lua_pcall(l, 2, ffi::LUA_MULTRET, 0) != 0 {
+            fail(l, ffi::lua_upvalueindex(2));
+        }
+        let first = n + 1;
+        match ffi::lua_type(l, first) {
+            ffi::LUA_TFUNCTION => {
+                ffi::lua_settop(l, first);
+                ffi::lua_insert(l, 1);
+                call_lua(l, n)
+            }
+            _ if ffi::lua_toboolean(l, first) == 0 => {
+                ffi::lua_settop(l, first + 1);
+                fail(l, ffi::lua_upvalueindex(2));
+            }
+            _ => ffi::lua_gettop(l) - first,
+        }
+    }
+}
+
+pub fn simple_namecall(
+    lua: &Lua,
+    dispatch: Function,
+    self_type: Option<&str>,
+) -> mlua::Result<Function> {
+    let errtext = error_text(lua)?;
+    let self_type = match self_type {
+        Some(t) => Value::String(lua.create_string(t)?),
+        None => Value::Nil,
+    };
+    unsafe {
+        lua.exec_raw::<Function>((dispatch, errtext, self_type), |l| {
+            ffi::lua_pushcclosurek(l, simple_namecall_fn, std::ptr::null(), 3, Some(call_cont));
+        })
+    }
+}
