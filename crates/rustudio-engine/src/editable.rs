@@ -248,17 +248,56 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     t.set(
         "fromAssetId",
-        lua.create_function(|_, id: Value| {
-            let n = num(&id).ok_or_else(|| rt_err("Content.fromAssetId: number expected"))?;
-            Ok(LContent(Content::from(format!("rbxassetid://{}", n as u64))))
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let v = &args[0];
+            let n = match v {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::String(_) => lua.coerce_number(v.clone())?,
+                _ => None,
+            };
+            let Some(n) = n else {
+                return Err(crate::cmeta::located(format!(
+                    "invalid argument #1 to 'fromAssetId' (number expected, got {})",
+                    crate::cmeta::type_name(v)
+                )));
+            };
+            if !n.is_finite() {
+                return Err(rt_err("Invalid id. Expected a finite value."));
+            }
+            const LIMIT: f64 = 9_223_372_036_854_775_808.0;
+            let rounded = n.round();
+            let id = if rounded > LIMIT || rounded < -LIMIT {
+                0
+            } else if rounded == LIMIT {
+                i64::MIN
+            } else {
+                rounded as i64
+            };
+            Ok(LContent(Content::from(format!("rbxassetid://{id}"))))
         })?,
     )?;
     t.set(
         "fromObject",
-        lua.create_function(|_, obj: Value| {
-            let r = opt_inst(&obj).filter(|r| is_editable_image(*r) || is_editable_mesh(*r)).ok_or_else(|| {
-                rt_err("Content.fromObject: EditableImage or EditableMesh expected")
-            })?;
+        lua.create_function(|_, args: mlua::Variadic<Value>| {
+            if args.is_empty() {
+                return Err(rt_err("Invalid number of arguments."));
+            }
+            let obj = &args[0];
+            if obj.is_nil() {
+                return Err(rt_err("Expected Object, got nil."));
+            }
+            let r = opt_inst(obj)
+                .filter(|r| is_editable_image(*r) || is_editable_mesh(*r))
+                .ok_or_else(|| {
+                    crate::cmeta::located(format!(
+                        "invalid argument #1 to 'fromObject' (Object expected, got {})",
+                        crate::cmeta::type_name(obj)
+                    ))
+                })?;
             Ok(LContent(Content::from_referent(r)))
         })?,
     )?;

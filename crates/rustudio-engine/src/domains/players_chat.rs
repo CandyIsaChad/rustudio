@@ -584,11 +584,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Resu
             one(opt_ref_value(lua, found)?)
         }
         "GetUserThumbnailAsync" => {
-            let id = match arg(args, 1) {
-                Value::Number(n) => n as i64,
-                Value::Integer(n) => n as i64,
-                _ => return Err(rt_err("Argument 1 missing or nil")),
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let kind = opt_ud::<LEnumItem>(&arg(args, 2)).ok_or_else(|| rt_err("Argument 2 missing or nil"))?;
             let size = opt_ud::<LEnumItem>(&arg(args, 3)).ok_or_else(|| rt_err("Argument 3 missing or nil"))?;
             let t = match kind.name.as_str() {
@@ -1161,8 +1157,6 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             }
             Ok(Some(v))
         }
-        // The User value of a Studio test player (tostring as Studio prints it).
-        ("Player", "User") => Ok(Some(Value::String(lua.create_string("U1.AQAAAAAAAAAAAAAAAAAAAAA")?))),
         ("Player", "ChatAvailabilityStatus") => stored_or(lua, r, key, None, || Ok(Value::String(lua.create_string("AllUsers")?))),
         ("Player", "ChatMode") => stored_or(lua, r, key, Some("ChatMode"), || enum_val(lua, "ChatMode", "TextAndMenu")),
         ("Player", "ThirdPartyTextChatRestrictionStatus") => stored_or(lua, r, key, Some("ChatRestrictionStatus"), || enum_val(lua, "ChatRestrictionStatus", "NotRestricted")),

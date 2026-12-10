@@ -89,7 +89,7 @@ impl TypeMeta {
 /// `method.*` rows; `index.namecall.same` true = quoted family).
 pub static TYPES: &[TypeMeta] = &[
     TypeMeta { assign_any: true, ..TypeMeta::new("Vector3", false) },
-    TypeMeta::new("Vector2", false).reflect("Vector2", &[]),
+    TypeMeta::new("Vector2", false).reflect("Vector2", &["Abs", "Ceil", "Floor", "Sign", "Min", "Max", "Angle", "FuzzyEq"]),
     TypeMeta::new("Vector3int16", true),
     TypeMeta::new("Vector2int16", true),
     TypeMeta::new("CFrame", false).reflect("CoordinateFrame", &["GetComponents", "components"]),
@@ -314,7 +314,7 @@ unsafe extern "C-unwind" fn index_fn(l: *mut ffi::lua_State) -> c_int {
         if meta.self_first {
             check_self(l, meta, 6);
         }
-        if meta.name == "InstanceHandle" {
+        if matches!(meta.name, "InstanceHandle" | "Vector2" | "User") {
             if ffi::lua_type(l, 2) != ffi::LUA_TSTRING {
                 ffi::luaL_typeerror(l, 2, c"string".as_ptr());
             }
@@ -954,6 +954,15 @@ unsafe fn v3_method_fast(l: *mut ffi::lua_State, name: &[u8], n: c_int) -> Optio
             (b"Min", 2) => vec_out(a.min(vec_at(l, 2)?)),
             (b"Max", 2) => vec_out(a.max(vec_at(l, 2)?)),
             (b"Angle", 2) => num_out(a.angle_between(vec_at(l, 2)?)),
+            (b"Angle", 3) => {
+                let o = vec_at(l, 2)?;
+                let ax = vec_at(l, 3)?;
+                let mut ang = a.angle_between(o);
+                if a.cross(o).dot(ax) < 0.0 {
+                    ang = -ang;
+                }
+                num_out(ang)
+            }
             (b"FuzzyEq", 2) => {
                 ffi::lua_pushboolean(l, ((a - vec_at(l, 2)?).abs().max_element() <= 1e-5) as c_int);
                 Some(1)

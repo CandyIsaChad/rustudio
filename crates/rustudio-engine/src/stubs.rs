@@ -156,14 +156,16 @@ fn function(lua: &Lua, s: &'static Stub) -> mlua::Result<Value> {
     }
     let raw = lua.create_function(move |lua, args: MultiValue| {
         let this = opt_inst(&arg(&args, 0)).unwrap_or_else(Ref::none);
-        crate::lua_bridge::gap(lua, "stub-call", s.class, s.member);
-        warn_stub_once(lua, s);
-        let r = value(lua, this, s).map(|v| {
-            if s.default.is_empty() {
-                MultiValue::new()
-            } else {
-                MultiValue::from_iter([v])
-            }
+        let r = validate_method_args(lua, s.class, s.member, &args).and_then(|()| {
+            crate::lua_bridge::gap(lua, "stub-call", s.class, s.member);
+            warn_stub_once(lua, s);
+            value(lua, this, s).map(|v| {
+                if s.default.is_empty() {
+                    MultiValue::new()
+                } else {
+                    MultiValue::from_iter([v])
+                }
+            })
         });
         checked(lua, r)
     })?;
@@ -234,8 +236,15 @@ pub fn assign(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlua:
 
 /// A declared method whose call has no implementation: the stub's empty
 /// value when there is one, else the "not implemented" error as before.
-pub fn unimplemented_call(lua: &Lua, this: Ref, class: &str, name: &str) -> mlua::Result<MultiValue> {
+pub fn unimplemented_call(
+    lua: &Lua,
+    this: Ref,
+    class: &str,
+    name: &str,
+    args: &MultiValue,
+) -> mlua::Result<MultiValue> {
     if let Some(s) = lookup(class, name).filter(|s| s.kind == Kind::Function) {
+        validate_method_args(lua, s.class, s.member, args)?;
         crate::lua_bridge::gap(lua, "stub-call", s.class, s.member);
         warn_stub_once(lua, s);
         let v = value(lua, this, s)?;
@@ -247,4 +256,208 @@ pub fn unimplemented_call(lua: &Lua, this: Ref, class: &str, name: &str) -> mlua
     }
     crate::lua_bridge::gap(lua, "call-unimplemented", class, name);
     Err(rt_err(format!("{name} is not implemented in rustudio yet")))
+}
+
+fn cast_value_name(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::Integer(_) | Value::Number(_) => "double".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::UserData(u) => {
+            if let Ok(e) = u.borrow::<LEnumItem>() {
+                e.enum_type.clone()
+            } else if opt_inst(v).is_some() {
+                "Instance".into()
+            } else if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else {
+                crate::ltypes::userdata_type_name(u)
+            }
+        }
+        Value::Vector(_) => "Vector3".into(),
+        other => other.type_name().into(),
+    }
+}
+
+fn check_table_keys(t: &Table) -> mlua::Result<()> {
+    for pair in t.pairs::<Value, Value>() {
+        let (k, _) = pair?;
+        if matches!(
+            k,
+            Value::Boolean(_)
+                | Value::Thread(_)
+                | Value::Nil
+                | Value::LightUserData(_)
+                | Value::Error(_)
+                | Value::Other(..)
+        ) {
+            return Err(rt_err("Invalid table key type used"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates method arguments against Roblox's API dump signature (right-to-left,
+/// matching Roblox's reflection bridge).
+pub fn validate_method_args(
+    lua: &Lua,
+    class: &str,
+    member: &str,
+    args: &MultiValue,
+) -> mlua::Result<()> {
+    let Some(api) = rustudio_core::api::get() else {
+        return Ok(());
+    };
+    let Some((_, m)) = api.lookup(class, member) else {
+        return Ok(());
+    };
+    if m.params.is_empty() {
+        return Ok(());
+    }
+    for (i, param) in m.params.iter().enumerate().rev() {
+        let pos = i + 1;
+        let v = args.get(pos);
+        let is_nil = v.is_none() || v.is_some_and(Value::is_nil);
+        let cat = param.category.as_str();
+        let ty = param.type_name.as_str();
+        if matches!(ty, "Variant" | "Tuple") {
+            continue;
+        }
+        if is_nil {
+            if param.optional {
+                continue;
+            }
+            return Err(rt_err(format!("Argument {pos} missing or nil")));
+        }
+        let v = v.unwrap();
+        match (cat, ty) {
+            ("Primitive", "int64" | "int" | "int32" | "uint") => match v {
+                Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {}
+                Value::String(s) => {
+                    let bytes = s.as_bytes();
+                    let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+                    let start = bytes.iter().position(|b| !space(b)).unwrap_or(bytes.len());
+                    let end = bytes.iter().rposition(|b| !space(b)).map_or(start, |l| l + 1);
+                    let trimmed = &bytes[start..end];
+                    let digits = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+                    let ok = !digits.is_empty()
+                        && digits.iter().all(u8::is_ascii_digit)
+                        && std::str::from_utf8(trimmed)
+                            .ok()
+                            .and_then(|t| t.parse::<i64>().ok())
+                            .is_some();
+                    if !ok {
+                        return Err(rt_err(format!("Unable to cast string to {ty}")));
+                    }
+                }
+                Value::Table(t) => {
+                    check_table_keys(t)?;
+                    return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v))));
+                }
+                _ => return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v)))),
+            },
+            ("Primitive", "float" | "double") => match v {
+                Value::Integer(_) | Value::Number(_) => {}
+                Value::String(_) if lua.coerce_number(v.clone())?.is_some() => {}
+                Value::Table(t) => {
+                    check_table_keys(t)?;
+                    return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v))));
+                }
+                _ => return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v)))),
+            },
+            ("Primitive", "bool") => match v {
+                Value::Boolean(_) | Value::Integer(_) | Value::Number(_) => {}
+                Value::Table(t) => {
+                    check_table_keys(t)?;
+                    return Err(rt_err(format!("Unable to cast {} to bool", cast_value_name(v))));
+                }
+                _ => return Err(rt_err(format!("Unable to cast {} to bool", cast_value_name(v)))),
+            },
+            ("Primitive", "string") | ("DataType", "ContentId" | "BinaryString" | "ProtectedString") => {
+                match v {
+                    Value::String(_) | Value::Integer(_) | Value::Number(_) => {}
+                    Value::Table(t) => {
+                        check_table_keys(t)?;
+                        return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v))));
+                    }
+                    _ => return Err(rt_err(format!("Unable to cast {} to {ty}", cast_value_name(v)))),
+                }
+            }
+            ("Class", _) => {
+                if opt_inst(v).is_none() {
+                    return Err(rt_err("Unable to cast value to Object"));
+                }
+            }
+            ("Enum", en) => {
+                let ok = match v {
+                    Value::UserData(u) => u.borrow::<LEnumItem>().is_ok_and(|e| e.enum_type == en),
+                    Value::String(s) => LEnumItem::from_name(en, &s.to_string_lossy()).is_some(),
+                    Value::Integer(n) => (*n >= 0) && LEnumItem::from_value(en, *n as u32).is_some(),
+                    Value::Number(n) => {
+                        n.is_finite()
+                            && *n >= 0.0
+                            && LEnumItem::from_value(en, n.trunc() as u32).is_some()
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    if let Value::Table(t) = v {
+                        check_table_keys(t)?;
+                    }
+                    return Err(rt_err(format!("Unable to cast {} to {en}", cast_value_name(v))));
+                }
+            }
+            ("DataType", "Function") => {
+                if !matches!(v, Value::Function(_)) {
+                    if let Value::Table(t) = v {
+                        check_table_keys(t)?;
+                    }
+                    return Err(rt_err(format!("Unable to cast {} to Function", cast_value_name(v))));
+                }
+            }
+            ("DataType", "Array" | "Objects" | "Instances") => match v {
+                Value::Table(t) => check_table_keys(t)?,
+                _ => return Err(rt_err(format!("Unable to cast {} to Array", cast_value_name(v)))),
+            },
+            ("DataType", "Dictionary") => match v {
+                Value::Table(t) => check_table_keys(t)?,
+                _ => return Err(rt_err(format!("Unable to cast {} to Dictionary", cast_value_name(v)))),
+            },
+            ("DataType", "Content") => {
+                if opt_ud::<editable::LContent>(v).is_none() {
+                    if let Value::Table(t) = v {
+                        check_table_keys(t)?;
+                    }
+                    return Err(rt_err(format!("Unable to cast {} to Content", cast_value_name(v))));
+                }
+            }
+            ("DataType", "Vector3") => {
+                if opt_ud::<LVector3>(v).is_none() {
+                    if let Value::Table(t) = v {
+                        check_table_keys(t)?;
+                    }
+                    return Err(rt_err(format!("Unable to cast {} to Vector3", cast_value_name(v))));
+                }
+            }
+            ("DataType", "CFrame" | "CoordinateFrame") => {
+                if opt_ud::<LCFrame>(v).is_none() {
+                    if let Value::Table(t) = v {
+                        check_table_keys(t)?;
+                    }
+                    return Err(rt_err(format!("Unable to cast {} to CoordinateFrame", cast_value_name(v))));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

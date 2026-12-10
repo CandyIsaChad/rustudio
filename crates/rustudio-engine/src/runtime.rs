@@ -1726,18 +1726,13 @@ fn lua_to_variant_for(
         },
         VariantType::ContentId => match v {
             Value::String(s) => Variant::ContentId(ContentId::from(lua_text(s))),
-            Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => Variant::ContentId(ContentId::from(
-                opt_ud::<editable::LContent>(v).and_then(|c| c.0.as_uri().map(str::to_string)).unwrap_or_default(),
-            )),
-            _ => return Err(bad_assign(prop, "string", v)),
+            Value::Number(n) => Variant::ContentId(ContentId::from(n.to_string())),
+            Value::Integer(n) => Variant::ContentId(ContentId::from(n.to_string())),
+            _ => return Err(bad_assign(prop, "ContentId", v)),
         },
-        VariantType::Content => match v {
-            Value::String(s) => Variant::Content(Content::from(lua_text(s))),
-            Value::Nil => Variant::Content(Content::none()),
-            Value::UserData(_) if opt_ud::<editable::LContent>(v).is_some() => {
-                opt_ud::<editable::LContent>(v).map(|c| c.variant()).unwrap_or(Variant::Content(Content::none()))
-            }
-            _ => return Err(bad_assign(prop, "string", v)),
+        VariantType::Content => match opt_ud::<editable::LContent>(v) {
+            Some(c) => c.variant(),
+            None => return Err(bad_assign(prop, "Content", v)),
         },
         VariantType::Vector3 => {
             let p = opt_ud::<LVector3>(v).ok_or_else(|| bad_assign(prop, "Vector3", v))?;
@@ -1748,7 +1743,7 @@ fn lua_to_variant_for(
             Variant::Vector2(Vector2::new(p.0.x, p.0.y))
         }
         VariantType::CFrame => {
-            let c = opt_ud::<LCFrame>(v).ok_or_else(|| bad_assign(prop, "CFrame", v))?;
+            let c = opt_ud::<LCFrame>(v).ok_or_else(|| bad_assign(prop, "CoordinateFrame", v))?;
             Variant::CFrame(stored_cframe_for(class, prop, c.0).to_cframe())
         }
         VariantType::Color3 | VariantType::Color3uint8 => {
@@ -1882,14 +1877,13 @@ fn lua_to_variant_for(
             Variant::PhysicalProperties(rbx_types::PhysicalProperties::Default)
         }
         other => match crate::ltypes::datatype_to_variant(v) {
-            Some(var) => var,
-            None if matches!(v, Value::Nil) => {
-                return Err(bad_assign(prop, &format!("{other:?}"), v))
-            }
-            None => {
-                return Err(rt_err(format!(
-                "Unable to assign property {prop}: {other:?} values can't be set from scripts yet"
-            )))
+            Some(var) if var.ty() == other => var,
+            _ => {
+                let name = match other {
+                    VariantType::Rect => "Rect2D".to_string(),
+                    _ => format!("{other:?}"),
+                };
+                return Err(bad_assign(prop, &name, v));
             }
         },
     })
@@ -2927,7 +2921,20 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
         (VariantType::Int32, FastVal::Num(n)) => Variant::Int32(n as i32),
         (VariantType::Int64, FastVal::Num(n)) => Variant::Int64(n as i64),
         (VariantType::Bool, FastVal::Bool(b)) => Variant::Bool(b),
-        (VariantType::Vector3, FastVal::Vec3(v)) => Variant::Vector3(Vector3::new(v.x, v.y, v.z)),
+        (VariantType::Vector3, FastVal::Vec3(v)) => {
+            if canon == "Size" && doc::is_a(class, "BasePart") {
+                if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+                    return Some(Ok(w.now.is_empty()));
+                }
+                Variant::Vector3(Vector3::new(
+                    v.x.clamp(0.001, 2048.0),
+                    v.y.clamp(0.001, 2048.0),
+                    v.z.clamp(0.001, 2048.0),
+                ))
+            } else {
+                Variant::Vector3(Vector3::new(v.x, v.y, v.z))
+            }
+        }
         (VariantType::CFrame, FastVal::CFrame(x)) => Variant::CFrame(stored_cframe_for(class, canon, x).to_cframe()),
         (VariantType::Vector2, FastVal::Vec2(v)) => Variant::Vector2(Vector2::new(v.x, v.y)),
         (VariantType::Color3 | VariantType::Color3uint8, FastVal::Color3(c)) => {
@@ -4958,8 +4965,8 @@ fn newindex_routed(
         let worldf = compose(&part, &local);
         let new_local = match key {
             "WorldCFrame" => {
-                let cf =
-                    opt_ud::<LCFrame>(&value).ok_or_else(|| bad_assign(key, "CFrame", &value))?;
+                let cf = opt_ud::<LCFrame>(&value)
+                    .ok_or_else(|| bad_assign(key, "CoordinateFrame", &value))?;
                 let rel = compose(&part.inverse(), &cf.0);
                 rustudio_core::math::cf32::stored_attachment(local, rel)
             }
@@ -5091,11 +5098,53 @@ fn newindex_routed(
         return Err(not_member(lua, r, class, key));
     };
     let canon = info.canon.as_str();
+    let Some((ty, enum_name)) = info.ty else {
+        if info.read_only {
+            return Err(rt_err(format!(
+                "Unable to assign property {key}. Property is read only"
+            )));
+        }
+        return Err(rt_err(format!("Unable to assign property {key}")));
+    };
+    // Validate Ref class and value type BEFORE read-only check (matches Roblox).
+    if ty == VariantType::Ref && !value.is_nil() {
+        let want = rustudio_core::api::get()
+            .and_then(|a| a.prop_value_class(class, canon));
+        match opt_inst(&value) {
+            Some(ir) => {
+                if let Some(want) = want {
+                    if let Some(actual) = world(lua)?.d().class_of(ir) {
+                        if !doc::is_a(actual.as_str(), want) {
+                            return Err(rt_err(format!(
+                                "Expected {want} got {actual} for {class}.{key}."
+                            )));
+                        }
+                    }
+                }
+            }
+            None => {
+                if key == "Parent" {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #3 (Instance expected, got {})",
+                        crate::cmeta::type_name(&value)
+                    )));
+                }
+                let expected = match want {
+                    Some("Object") | None => "Instance",
+                    Some(w) => w,
+                };
+                return Err(bad_assign(key, expected, &value));
+            }
+        }
+    }
+    // (Only a Color3 conversion looks at what is stored now.)
+    let existing = if matches!(ty, VariantType::Color3 | VariantType::Color3uint8) {
+        world(lua)?.d().prop_key(r, info.canon)
+    } else {
+        None
+    };
+    let mut v = lua_to_variant_for(class, key, &value, ty, enum_name, existing.as_ref())?;
     if info.read_only {
-        // Properties that are only NotScriptable or Read-only-to-game-scripts
-        // (`Scriptability::None | Scriptability::Read`, NOT `PropertyTag::ReadOnly`
-        // — e.g. `TextBox.OverlayNativeInput` or `TextChatService.ChatTranslationEnabled`)
-        // are writable by RobloxScript (`security::CORE`).
         let core_ok = security::current(lua) >= security::CORE && {
             let db = doc::db();
             db.classes
@@ -5107,19 +5156,6 @@ fn newindex_routed(
                 })
         };
         if !core_ok {
-            if matches!(info.ty, Some((VariantType::Ref, _))) && !value.is_nil() {
-                if let Some(want) = rustudio_core::api::get()
-                    .and_then(|a| a.lookup(class, canon))
-                    .and_then(|(_, m)| m.value_class.as_deref())
-                {
-                    let ok = opt_inst(&value)
-                        .and_then(|ir| world(lua).ok()?.d().class_of(ir))
-                        .is_some_and(|c| doc::is_a(c.as_str(), want));
-                    if !ok {
-                        return Err(bad_assign(key, want, &value));
-                    }
-                }
-            }
             return Err(rt_err(format!(
                 "Unable to assign property {key}. Property is read only"
             )));
@@ -5128,20 +5164,22 @@ fn newindex_routed(
     if !info.acts {
         crate::lua_bridge::plain_write(lua, class, canon);
     }
-    let Some((ty, enum_name)) = info.ty else {
-        return Err(rt_err(format!("Unable to assign property {key}")));
-    };
-    // (Only a Color3 conversion looks at what is stored now.)
-    let existing = if matches!(ty, VariantType::Color3 | VariantType::Color3uint8) {
-        world(lua)?.d().prop_key(r, info.canon)
-    } else {
-        None
-    };
-    let mut v = lua_to_variant_for(class, key, &value, ty, enum_name, existing.as_ref())?;
     // Studio's own setters clamp these (mech::setter_clamp, with addresses).
     if let Variant::Float32(f) = v {
         if let Some(c) = mech::setter_clamp(class, canon, f) {
             v = Variant::Float32(c);
+        }
+    }
+    if canon == "Size" && doc::is_a(class, "BasePart") {
+        if let Variant::Vector3(s) = v {
+            if !s.x.is_finite() || !s.y.is_finite() || !s.z.is_finite() {
+                return Ok(());
+            }
+            v = Variant::Vector3(Vector3::new(
+                s.x.clamp(0.001, 2048.0),
+                s.y.clamp(0.001, 2048.0),
+                s.z.clamp(0.001, 2048.0),
+            ));
         }
     }
     // A write to either zoom limit is bounded by the other limit.
@@ -6669,7 +6707,7 @@ fn call_method_routed(
     }
     if !core && extended {
         return Some(ext::call_routed(lua, name, this, &args, m.domains))
-            .unwrap_or_else(|| stubs::unimplemented_call(lua, this, class, name));
+            .unwrap_or_else(|| stubs::unimplemented_call(lua, this, class, name, &args));
     }
     let one = |v: Value| -> mlua::Result<MultiValue> { Ok(MultiValue::from_iter([v])) };
     let none = || -> mlua::Result<MultiValue> { Ok(MultiValue::new()) };
@@ -7679,7 +7717,7 @@ pub(crate) mod table_copy {
             }
             Value::Thread(_) => Ok(Value::Nil),
             Value::UserData(u) if is_script_proxy(u) => Ok(Value::Nil),
-            Value::UserData(u) if u.is::<instance_handle::LInstanceHandle>() => {
+            Value::UserData(u) if u.is::<instance_handle::LInstanceHandle>() || domains::web_social::user::is_user(u) => {
                 let sent = SentVal::Raw(v.clone());
                 Ok(Value::UserData(lua.create_userdata(SentArg(Rc::new(sent)))?))
             }
@@ -7774,6 +7812,9 @@ pub(crate) mod table_copy {
             SentVal::Raw(Value::UserData(u)) if u.is::<instance_handle::LInstanceHandle>() => {
                 instance_handle::copy_handle(lua, u)
             }
+            SentVal::Raw(Value::UserData(u)) if domains::web_social::user::is_user(u) => {
+                domains::web_social::user::copy_user(lua, u)
+            }
             SentVal::Raw(v) => Ok(v.clone()),
             SentVal::Buffer(bytes) => Ok(Value::Buffer(lua.create_buffer(bytes.as_ref())?)),
             SentVal::Table(entries) => {
@@ -7818,6 +7859,133 @@ pub(crate) mod table_copy {
         let captured = capture_value(lua, v, height)?;
         materialize_value(lua, &captured)
     }
+}
+
+/// C's `strtod`-style leading number parser (credit: roblox-engine-emulator).
+fn leading_number(text: &[u8]) -> Option<f64> {
+    let start = text.iter().position(|b| !matches!(b, b' ' | b'\t'..=b'\r'))?;
+    let text = &text[start..];
+    let sign = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let body = &text[sign..];
+    let starts = |w: &[u8]| body.len() >= w.len() && body[..w.len()].eq_ignore_ascii_case(w);
+    let number = if starts(b"inf") {
+        f64::INFINITY
+    } else if starts(b"nan") {
+        f64::NAN
+    } else if starts(b"0x") && body.get(2).is_some_and(u8::is_ascii_hexdigit) {
+        body[2..]
+            .iter()
+            .map_while(|b| (*b as char).to_digit(16))
+            .fold(0.0, |sum, d| sum * 16.0 + f64::from(d))
+    } else {
+        let digits = |from: usize| body[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+        let whole = digits(0);
+        let point = usize::from(body.get(whole) == Some(&b'.'));
+        let fraction = if point == 1 { digits(whole + 1) } else { 0 };
+        if whole + fraction == 0 {
+            return None;
+        }
+        let mut end = whole + point + fraction;
+        if matches!(body.get(end), Some(b'e' | b'E')) {
+            let exp = end + 1 + usize::from(matches!(body.get(end + 1), Some(b'+' | b'-')));
+            let count = if exp <= body.len() { digits(exp) } else { 0 };
+            if count > 0 {
+                end = exp + count;
+            }
+        }
+        std::str::from_utf8(&body[..end]).ok()?.parse().ok()?
+    };
+    Some(if text.first() == Some(&b'-') { -number } else { number })
+}
+
+/// Parses Roblox's string-to-UDim2 format (credit: roblox-engine-emulator).
+fn parse_udim2_text(text: &[u8]) -> Option<LUDim2> {
+    let parts = |t: &[u8]| -> Vec<Vec<u8>> { t.split(|b| matches!(b, b',' | b';')).map(<[u8]>::to_vec).collect() };
+    let mut axes: Vec<Vec<u8>> = Vec::new();
+    let mut rest = text;
+    if rest.contains(&b'{') {
+        for _ in 0..2 {
+            let open = rest.iter().position(|&b| b == b'{')? + 1;
+            let close = open + rest[open..].iter().position(|&b| b == b'}')?;
+            let group = parts(&rest[open..close]);
+            if group.len() < 2 {
+                return None;
+            }
+            axes.extend(group.into_iter().take(2));
+            rest = &rest[close + 1..];
+        }
+    } else {
+        axes = parts(rest);
+        if axes.len() < 4 {
+            return None;
+        }
+    }
+    let scale = |p: &[u8]| leading_number(p).unwrap_or(0.0) as f32;
+    let offset = |p: &[u8]| {
+        let start = p.iter().position(|b| !matches!(b, b' ' | b'\t'..=b'\r')).unwrap_or(p.len());
+        let sign = usize::from(matches!(p.get(start), Some(b'+' | b'-')));
+        let end = start + sign + p[start + sign..].iter().take_while(|b| b.is_ascii_digit()).count();
+        std::str::from_utf8(&p[start..end]).ok().and_then(|d| d.parse::<i32>().ok()).unwrap_or(0)
+    };
+    Some(LUDim2 {
+        x: LUDim { scale: scale(&axes[0]), offset: offset(&axes[1]) },
+        y: LUDim { scale: scale(&axes[2]), offset: offset(&axes[3]) },
+    })
+}
+
+fn convert_udim2_arg(lua: &Lua, v: Value, idx: usize) -> mlua::Result<Value> {
+    if opt_ud::<LUDim2>(&v).is_some() {
+        return Ok(v);
+    }
+    if v.is_nil() {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    if let Value::String(ref s) = v {
+        if let Some(u) = parse_udim2_text(&s.as_bytes()) {
+            return Ok(Value::UserData(lua.create_userdata(u)?));
+        }
+        return Err(rt_err("Unable to cast string to UDim2"));
+    }
+    let tn = match &v {
+        Value::Boolean(_) => "bool".to_string(),
+        Value::Number(_) | Value::Integer(_) => "double".to_string(),
+        Value::Function(_) => "Function".to_string(),
+        Value::Table(t) => if t.raw_len() > 0 || t.is_empty() { "Array".to_string() } else { "Dictionary".to_string() },
+        _ => crate::cmeta::type_name(&v),
+    };
+    Err(rt_err(format!("Unable to cast {tn} to UDim2")))
+}
+
+fn install_udim2_tween_hooks(lua: &Lua, lm: &Table) -> mlua::Result<()> {
+    for (name, count) in [
+        ("TweenPosition", 1usize),
+        ("TweenPositionInternal", 1),
+        ("TweenSize", 1),
+        ("TweenSizeInternal", 1),
+        ("TweenSizeAndPosition", 2),
+        ("TweenSizeAndPositionInternal", 2),
+    ] {
+        if let Ok(orig) = lm.get::<Function>(name) {
+            let wrapped = lua.create_function(move |lua, args: MultiValue| {
+                let mut vec: Vec<Value> = args.into_iter().collect();
+                for i in (1..=count).rev() {
+                    let val = vec.get(i).cloned().unwrap_or(Value::Nil);
+                    let conv = convert_udim2_arg(lua, val, i)?;
+                    if i < vec.len() {
+                        vec[i] = conv;
+                    } else {
+                        while vec.len() < i {
+                            vec.push(Value::Nil);
+                        }
+                        vec.push(conv);
+                    }
+                }
+                orig.call::<MultiValue>(MultiValue::from_vec(vec))
+            })?;
+            lm.set(name, wrapped)?;
+        }
+    }
+    Ok(())
 }
 
 fn thread_arg(lua: &Lua, v: Option<Value>, func: &str, pos: usize) -> mlua::Result<(Thread, bool)> {
@@ -9081,6 +9249,7 @@ impl Runtime {
                 })?;
                 lm.set("SetSharedTable", wrapped)?;
             }
+            install_udim2_tween_hooks(lua, &lm)?;
         }
         g.set("__rs_call_action", Value::Nil)?;
         g.set("__rs_get_script_owner", Value::Nil)?;
@@ -14732,12 +14901,12 @@ mod weld_offset_tests {
             local Players = game:GetService("Players")
             local p1 = Players:GetPlayerByUserId(111067068)
             local p2 = Players:GetPlayerByUserId("111067068")
-            local p3 = Players:GetPlayerByUserId("not-a-number")
-            print("RES", p1 and p1.Name, p2 and p2.Name, tostring(p3))
+            local ok, err = pcall(Players.GetPlayerByUserId, Players, "not-a-number")
+            print("RES", p1 and p1.Name, p2 and p2.Name, ok, err)
             "#,
         );
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
-        assert_eq!(line(&out, "RES"), "Alice Alice nil", "{out:?}");
+        assert_eq!(line(&out, "RES"), "Alice Alice false Unable to cast string to User", "{out:?}");
     }
 
     #[test]

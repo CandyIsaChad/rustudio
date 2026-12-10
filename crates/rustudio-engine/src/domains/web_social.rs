@@ -30,7 +30,7 @@ mod moderation;
 mod group;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_user.rs"]
-mod user;
+pub(crate) mod user;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_cancel_subscription.rs"]
 mod cancel_subscription;

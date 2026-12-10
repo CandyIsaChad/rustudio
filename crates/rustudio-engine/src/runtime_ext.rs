@@ -4071,6 +4071,8 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
                 "EventInstance".into()
             } else if u.is::<crate::runtime::instance_handle::LInstanceHandle>() {
                 "InstanceRef".into()
+            } else if crate::runtime::domains::web_social::user::is_user(u) {
+                "User".into()
             } else if opt_inst(k).is_some() {
                 "Instance".into()
             } else {
@@ -7328,6 +7330,30 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 return stored_or(lua, r, key, |_| Ok(Value::Boolean(false)))
             }
             "userId" => return index_alias(lua, r, "UserId"),
+            "User" => {
+                let (game_id, uid, is_server) = {
+                    let w = world(lua)?;
+                    let d = w.d();
+                    let gid = d
+                        .dom
+                        .get_by_ref(d.dom.root_ref())
+                        .and_then(|i| i.properties.get(&"GameId".into()))
+                        .and_then(|v| match v {
+                            Variant::Int64(n) => Some(*n),
+                            Variant::Int32(n) => Some(*n as i64),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    let uid = match d.prop(r, "UserId") {
+                        Some(Variant::Int64(n)) => n,
+                        Some(Variant::Int32(n)) => n as i64,
+                        _ => 0,
+                    };
+                    (gid, uid, w.side == Side::Server)
+                };
+                return crate::runtime::domains::web_social::user::player_user(lua, game_id, uid, is_server)
+                    .map(Some);
+            }
             _ => None,
         };
         if v.is_some() {
@@ -8869,21 +8895,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, found)?))
         }
         "GetPlayerByUserId" => {
-            let id = match arg(args, 1) {
-                Value::Integer(i) => i as i64,
-                Value::Number(n) => n as i64,
-                Value::String(s) => s
-                    .to_str()
-                    .ok()
-                    .and_then(|t| {
-                        let t = t.trim();
-                        t.parse::<i64>()
-                            .ok()
-                            .or_else(|| t.parse::<f64>().ok().map(|f| f as i64))
-                    })
-                    .unwrap_or(-1),
-                _ => -1,
-            };
+            let id = crate::runtime::domains::web_social::user::parse_user_arg(&arg(args, 1), 1)?;
             let found = {
                 let w = world(lua)?;
                 let d = w.d();
@@ -9408,7 +9420,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         "GetTestArgs" => none(),
         _ => {
             let class = inst_meta(lua, this)?.0;
-            super::stubs::unimplemented_call(lua, this, &class, name)
+            super::stubs::unimplemented_call(lua, this, &class, name, args)
         }
     }
 }

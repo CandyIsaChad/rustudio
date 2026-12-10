@@ -79,6 +79,7 @@ pub fn type_name(v: &Value) -> String {
         Value::Table(_) => "table".into(),
         Value::Function(_) => "function".into(),
         Value::Thread(_) => "thread".into(),
+        Value::Buffer(_) => "buffer".into(),
         Value::UserData(u) => crate::ltypes::userdata_type_name(u),
         _ => "userdata".into(),
     }

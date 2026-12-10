@@ -180,7 +180,15 @@ pub fn install_vector3(lua: &Lua) -> LResult<()> {
     });
     method!("Min", LVector3, |a, o| Ok(LVector3(a.min(o.0)).into_value()));
     method!("Max", LVector3, |a, o| Ok(LVector3(a.max(o.0)).into_value()));
-    method!("Angle", LVector3, |a, o| Ok(Value::Number(a.angle_between(o.0) as f64)));
+    method!("Angle", (LVector3, Option<LVector3>), |a, (o, axis)| {
+        let mut ang = a.angle_between(o.0);
+        if let Some(ax) = axis {
+            if a.cross(o.0).dot(ax.0) < 0.0 {
+                ang = -ang;
+            }
+        }
+        Ok(Value::Number(ang as f64))
+    });
     method!("FuzzyEq", (LVector3, Option<f32>), |a, (o, eps)| {
         Ok(Value::Boolean((a - o.0).abs().max_element() <= eps.unwrap_or(1e-5)))
     });
@@ -194,7 +202,8 @@ pub struct LVector2(pub Vec2);
 
 impl FromLua for LVector2 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LVector2>(&v).ok_or_else(|| rt_err(format!("Vector2 expected, got {}", v.type_name())))
+        ud::<LVector2>(&v)
+            .ok_or_else(|| rt_err(format!("Vector2 expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -260,8 +269,10 @@ impl UserData for LVector2 {
         m.add_meta_function(MetaMethod::Sub, |_, (a, b): (LVector2, LVector2)| {
             Ok(LVector2(a.0 - b.0))
         });
-        m.add_meta_function(MetaMethod::Mul, |_, (a, b): (Value, Value)| {
-            match (ud::<LVector2>(&a), ud::<LVector2>(&b), num(&a), num(&b)) {
+        m.add_meta_function(MetaMethod::Mul, |lua, (a, b): (Value, Value)| {
+            let na = lua.coerce_number(a.clone())?;
+            let nb = lua.coerce_number(b.clone())?;
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), na, nb) {
                 (Some(x), Some(y), _, _) => Ok(LVector2(x.0 * y.0)),
                 (Some(x), None, _, Some(k)) => Ok(LVector2(x.0 * k as f32)),
                 (None, Some(y), Some(k), _) => Ok(LVector2(y.0 * k as f32)),
@@ -269,20 +280,20 @@ impl UserData for LVector2 {
                 _ => Err(rt_err("attempt to multiply a Vector2 with an incompatible value type or nil")),
             }
         });
-        m.add_meta_function(MetaMethod::Div, |_, (a, b): (LVector2, Value)| {
-            match (ud::<LVector2>(&b), num(&b)) {
-                (Some(y), _) => Ok(LVector2(a.0 / y.0)),
+        m.add_meta_function(MetaMethod::Div, |lua, (a, b): (Value, Value)| {
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), lua.coerce_number(b.clone())?) {
+                (Some(x), Some(y), _) => Ok(LVector2(x.0 / y.0)),
                 // Studio multiplies by the reciprocal: Vector2.new(1/3, 2/3) / 7
                 // is 0.0476190522 there (as * (1/7)), not 0.0476190485.
-                (None, Some(k)) => Ok(LVector2(a.0 * (1.0 / k) as f32)),
+                (Some(x), None, Some(k)) => Ok(LVector2(x.0 * (1.0 / k) as f32)),
                 _ => Err(rt_err("attempt to divide a Vector2 with an incompatible value type or nil")),
             }
         });
-        m.add_meta_function(MetaMethod::IDiv, |_, (a, b): (LVector2, Value)| {
-            match (ud::<LVector2>(&b), num(&b)) {
-                (Some(y), _) => Ok(LVector2((a.0 / y.0).floor())),
-                (None, Some(k)) => Ok(LVector2((a.0 / k as f32).floor())),
-                _ => Err(rt_err("attempt to divide a Vector2 with an incompatible value type or nil")),
+        m.add_meta_function(MetaMethod::IDiv, |lua, (a, b): (Value, Value)| {
+            match (ud::<LVector2>(&a), ud::<LVector2>(&b), lua.coerce_number(b.clone())?) {
+                (Some(x), Some(y), _) => Ok(LVector2((x.0 / y.0).floor())),
+                (Some(x), None, Some(k)) => Ok(LVector2((x.0 / k as f32).floor())),
+                _ => Err(rt_err("attempt to floor divide a Vector2 with an incompatible value type or nil")),
             }
         });
     }
@@ -416,7 +427,7 @@ impl FromLua for LCFrame {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         cframe_value(&v)
             .map(LCFrame)
-            .ok_or_else(|| rt_err(format!("CFrame expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("CFrame expected, got {}", crate::cmeta::type_name(&v))))
     }
 
     unsafe fn from_stack(idx: std::ffi::c_int, lua: &mlua::state::RawLua) -> LResult<Self> {
@@ -825,7 +836,8 @@ pub struct LColor3(pub [f32; 3]);
 
 impl FromLua for LColor3 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LColor3>(&v).ok_or_else(|| rt_err(format!("Color3 expected, got {}", v.type_name())))
+        ud::<LColor3>(&v)
+            .ok_or_else(|| rt_err(format!("Color3 expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -1008,31 +1020,51 @@ pub struct LBrickColor(pub BrickColor);
 impl FromLua for LBrickColor {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         ud::<LBrickColor>(&v)
-            .ok_or_else(|| rt_err(format!("BrickColor expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("BrickColor expected, got {}", crate::cmeta::type_name(&v))))
     }
+}
+
+/// Roblox's 128-entry `BrickColor.palette(0..127)` table.
+const BRICK_COLOR_PALETTE: &[u16] = &[
+    141, 301, 107, 26, 1012, 303, 1011, 304, 28, 1018, 302, 305, 306, 307, 308, 1021, 309, 310,
+    1019, 135, 102, 23, 1010, 312, 313, 37, 1022, 1020, 1027, 311, 315, 1023, 1031, 316, 151, 317,
+    318, 319, 1024, 314, 1013, 1006, 321, 322, 104, 1008, 119, 323, 324, 325, 320, 11, 1026, 1016,
+    1032, 1015, 327, 1005, 1009, 29, 328, 1028, 208, 45, 329, 330, 331, 1004, 21, 332, 333, 24,
+    334, 226, 1029, 335, 336, 342, 343, 338, 1007, 339, 133, 106, 340, 341, 1001, 1, 9, 1025, 337,
+    344, 345, 1014, 105, 346, 347, 348, 349, 1030, 125, 101, 350, 192, 351, 352, 353, 354, 1002, 5,
+    18, 217, 355, 356, 153, 357, 358, 359, 360, 38, 361, 362, 199, 194, 363, 364, 365, 1003,
+];
+
+/// Nearest BrickColor to float32 0..1 RGB components using Roblox's float32 L1
+/// distance with `1.0f32 / 255.0` scaling and lowest number winning ties
+/// (credit: roblox-engine-emulator).
+pub fn nearest_brick_f32(rgb: [f32; 3]) -> BrickColor {
+    let unit = 1.0f32 / 255.0;
+    let mut best_dist = f32::INFINITY;
+    let mut best = BrickColor::from_number(194).expect("medium stone grey");
+    for n in 1..=1032u16 {
+        if let Some(b) = BrickColor::from_number(n) {
+            let c = b.to_color3uint8();
+            let dist = (rgb[0] - f32::from(c.r) * unit).abs()
+                + (rgb[1] - f32::from(c.g) * unit).abs()
+                + (rgb[2] - f32::from(c.b) * unit).abs();
+            if dist < best_dist {
+                best_dist = dist;
+                best = b;
+            }
+        }
+    }
+    best
 }
 
 /// The BrickColor closest to an RGB colour (how Roblox derives BrickColor from Color).
 pub fn nearest_brick(rgb: [u8; 3]) -> BrickColor {
-    let mut best = (
-        u32::MAX,
-        BrickColor::from_number(194).expect("medium stone grey"),
-    );
-    for n in 1..=1032u16 {
-        if let Some(b) = BrickColor::from_number(n) {
-            let c = b.to_color3uint8();
-            let d = [
-                c.r as i32 - rgb[0] as i32,
-                c.g as i32 - rgb[1] as i32,
-                c.b as i32 - rgb[2] as i32,
-            ];
-            let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) as u32;
-            if dist < best.0 {
-                best = (dist, b);
-            }
-        }
-    }
-    best.1
+    let unit = 1.0f32 / 255.0;
+    nearest_brick_f32([
+        f32::from(rgb[0]) * unit,
+        f32::from(rgb[1]) * unit,
+        f32::from(rgb[2]) * unit,
+    ])
 }
 
 impl UserData for LBrickColor {
@@ -1042,16 +1074,18 @@ impl UserData for LBrickColor {
         f.add_field_method_get("Number", |_, this| Ok(this.0 as u16 as f64));
         f.add_field_method_get("Color", |_, this| {
             let c = this.0.to_color3uint8();
+            let unit = 1.0f32 / 255.0;
             Ok(LColor3([
-                c.r as f32 / 255.0,
-                c.g as f32 / 255.0,
-                c.b as f32 / 255.0,
+                f32::from(c.r) * unit,
+                f32::from(c.g) * unit,
+                f32::from(c.b) * unit,
             ]))
         });
         for (name, i) in [("r", 0), ("g", 1), ("b", 2)] {
             f.add_field_method_get(name, move |_, this| {
                 let c = this.0.to_color3uint8();
-                Ok([c.r, c.g, c.b][i] as f64 / 255.0)
+                let unit = 1.0f32 / 255.0;
+                Ok((f32::from([c.r, c.g, c.b][i]) * unit) as f64)
             });
         }
     }
@@ -1072,7 +1106,8 @@ pub struct LUDim {
 
 impl FromLua for LUDim {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LUDim>(&v).ok_or_else(|| rt_err(format!("UDim expected, got {}", v.type_name())))
+        ud::<LUDim>(&v)
+            .ok_or_else(|| rt_err(format!("UDim expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -1114,7 +1149,8 @@ pub struct LUDim2 {
 
 impl FromLua for LUDim2 {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
-        ud::<LUDim2>(&v).ok_or_else(|| rt_err(format!("UDim2 expected, got {}", v.type_name())))
+        ud::<LUDim2>(&v)
+            .ok_or_else(|| rt_err(format!("UDim2 expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -1193,7 +1229,7 @@ pub struct LEnumItem {
 impl FromLua for LEnumItem {
     fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
         ud::<LEnumItem>(&v)
-            .ok_or_else(|| rt_err(format!("EnumItem expected, got {}", v.type_name())))
+            .ok_or_else(|| rt_err(format!("EnumItem expected, got {}", crate::cmeta::type_name(&v))))
     }
 }
 
@@ -1812,34 +1848,85 @@ pub fn install(lua: &Lua, g: &Table) -> LResult<()> {
 
     // BrickColor
     let bc = lua.create_table()?;
-    bc.set(
-        "new",
-        lua.create_function(|_, a: mlua::Variadic<Value>| {
-            let b = match (a.first(), a.len()) {
-                (Some(Value::String(s)), _) => BrickColor::from_name(&s.to_str()?),
-                (Some(v), 1) if num(v).is_some() => {
-                    BrickColor::from_number(num(v).unwrap_or(0.0) as u16)
+    let bc_new = lua.create_function(|lua, a: mlua::Variadic<Value>| {
+        let default_bc = || BrickColor::from_number(194).expect("default brick");
+        let from_f64 = |n: f64| {
+            let t = n.trunc();
+            if t.is_finite() && (0.0..=f64::from(u16::MAX)).contains(&t) {
+                BrickColor::from_number(t as u16).unwrap_or_else(default_bc)
+            } else {
+                default_bc()
+            }
+        };
+        let b = match a.len() {
+            0 => BrickColor::from_number(1003).expect("really black"),
+            1 => match &a[0] {
+                Value::Number(n) => from_f64(*n),
+                Value::Integer(n) => u16::try_from(*n)
+                    .ok()
+                    .and_then(BrickColor::from_number)
+                    .unwrap_or_else(default_bc),
+                Value::String(s) => {
+                    if let Some(n) = lua.coerce_number(Value::String(s.clone()))? {
+                        from_f64(n)
+                    } else {
+                        BrickColor::from_name(&s.to_string_lossy()).unwrap_or_else(default_bc)
+                    }
                 }
-                (Some(v), 1) => ud::<LColor3>(v)
-                    .map(|c| nearest_brick(c.0.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8))),
-                (Some(_), 3) => Some(nearest_brick(
-                    [f(&a[0]), f(&a[1]), f(&a[2])]
-                        .map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8),
-                )),
-                _ => None,
-            };
-            Ok(LBrickColor(b.unwrap_or_else(|| {
-                BrickColor::from_number(194).expect("default brick")
-            })))
-        })?,
-    )?;
+                other => match ud::<LColor3>(other) {
+                    Some(c) => nearest_brick_f32(c.0),
+                    None => {
+                        return Err(crate::cmeta::located(format!(
+                            "invalid argument #1 to 'new' (Color3 expected, got {})",
+                            crate::cmeta::type_name(other)
+                        )));
+                    }
+                },
+            },
+            _ => {
+                let comp = |i: usize| {
+                    a.get(i)
+                        .and_then(|v| lua.coerce_number(v.clone()).ok().flatten())
+                        .unwrap_or(0.0) as f32
+                };
+                nearest_brick_f32([comp(0), comp(1), comp(2)])
+            }
+        };
+        Ok(LBrickColor(b))
+    })?;
+    bc.set("new", bc_new.clone())?;
+    bc.set("New", bc_new)?;
     bc.set(
         "palette",
-        lua.create_function(|_, i: u16| {
-            Ok(LBrickColor(
-                BrickColor::from_number(i.max(1))
-                    .unwrap_or_else(|| BrickColor::from_number(194).expect("default")),
-            ))
+        lua.create_function(|lua, a: mlua::Variadic<Value>| {
+            let v = match a.first() {
+                None | Some(Value::Nil) => return Err(rt_err("Argument 1 missing or nil")),
+                Some(v) => v,
+            };
+            let idx = match v {
+                Value::Number(n) => Some(*n),
+                Value::Integer(n) => Some(*n as f64),
+                Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+                Value::String(_) => lua.coerce_number(v.clone())?,
+                _ => None,
+            }
+            .ok_or_else(|| {
+                let tn = match v {
+                    Value::Table(t) => if t.raw_len() > 0 || t.is_empty() { "Array".to_string() } else { "Dictionary".to_string() },
+                    Value::Function(_) => "Function".to_string(),
+                    _ => crate::cmeta::type_name(v),
+                };
+                rt_err(format!("Unable to cast {tn} to int"))
+            })?
+            .trunc();
+            if idx >= 0.0 && idx < BRICK_COLOR_PALETTE.len() as f64 {
+                Ok(LBrickColor(
+                    BrickColor::from_number(BRICK_COLOR_PALETTE[idx as usize])
+                        .unwrap_or_else(|| BrickColor::from_number(194).expect("default")),
+                ))
+            } else {
+                Err(rt_err(format!("palette index out of bounds ({})", idx as i64)))
+            }
         })?,
     )?;
     let random_brick = lua.create_function(|lua, ()| {
@@ -1965,7 +2052,7 @@ macro_rules! from_ud {
         impl FromLua for $t {
             fn from_lua(v: Value, _: &Lua) -> LResult<Self> {
                 ud::<$t>(&v).ok_or_else(|| {
-                    rt_err(format!(concat!($name, " expected, got {}"), v.type_name()))
+                    rt_err(format!(concat!($name, " expected, got {}"), crate::cmeta::type_name(&v)))
                 })
             }
         }
@@ -2041,7 +2128,7 @@ pub fn enum_arg(v: Option<&Value>, enum_type: &str, default: &str) -> LResult<LE
             ))),
             None => Err(rt_err(format!(
                 "Enum.{enum_type} expected, got {}",
-                v.type_name()
+                crate::cmeta::type_name(v)
             ))),
         },
     }
@@ -3098,70 +3185,133 @@ impl LDateTime {
     }
 
     /// Parses `YYYY-MM-DD[THH:MM[:SS[.fff]]][Z|±HH[:MM]]`.
-    pub fn parse_iso(s: &str) -> Option<Self> {
-        let s = s.trim();
-        let b = s.as_bytes();
-        let int = |r: std::ops::Range<usize>| -> Option<i64> {
-            let t = s.get(r)?;
-            if t.is_empty() || !t.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
+    /// Parses ISO-8601 date strings matching Roblox Studio 0.747 (credit: roblox-engine-emulator).
+    pub fn parse_iso(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
+        let alpha = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+        let digits = |at: &mut usize, least: usize, most: usize| -> Option<u32> {
+            let (mut count, mut value) = (0, 0u32);
+            while count < most && bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                value = value * 10 + u32::from(bytes[*at] - b'0');
+                *at += 1;
+                count += 1;
             }
-            t.parse().ok()
+            (count >= least).then_some(value)
         };
-        if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-            return None;
-        }
-        let (y, mo, d) = (int(0..4)?, int(5..7)?, int(8..10)?);
-        let (mut h, mut mi, mut sec, mut ms) = (0, 0, 0, 0);
-        let mut i = 10;
-        if i < b.len() && (b[i] == b'T' || b[i] == b't' || b[i] == b' ') {
-            h = int(i + 1..i + 3)?;
-            if b.get(i + 3) != Some(&b':') {
-                return None;
+        let skip_space = |at: &mut usize| {
+            while bytes.get(*at).copied().is_some_and(space) {
+                *at += 1;
             }
-            mi = int(i + 4..i + 6)?;
-            i += 6;
-            if b.get(i) == Some(&b':') {
-                sec = int(i + 1..i + 3)?;
-                i += 3;
-                if b.get(i) == Some(&b'.') || b.get(i) == Some(&b',') {
-                    let start = i + 1;
-                    let mut end = start;
-                    while end < b.len() && b[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end == start {
-                        return None;
-                    }
-                    let frac = &s[start..end.min(start + 3)];
-                    ms = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
-                    i = end;
+        };
+        let separator = |at: &mut usize| -> bool {
+            if *at >= bytes.len() {
+                return false;
+            }
+            *at += 1;
+            *at < bytes.len()
+        };
+        let mut at = 0;
+        skip_space(&mut at);
+        let year = digits(&mut at, 4, 4)? as i64;
+        let (mut month, mut day, mut hour, mut minute, mut second, mut millis, mut offset) =
+            (1i64, 1i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+        'fields: {
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            skip_space(&mut at);
+            month = digits(&mut at, 1, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            day = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            hour = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            minute = digits(&mut at, 2, 2)? as i64;
+            if !separator(&mut at) {
+                break 'fields;
+            }
+            second = digits(&mut at, 2, 2)? as i64;
+            if bytes.get(at) == Some(&b'.') {
+                at += 1;
+                let start = at;
+                while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                    at += 1;
+                }
+                let fraction = &bytes[start..at.min(start + 3)];
+                let value = fraction.iter().fold(0i64, |v, d| v * 10 + i64::from(d - b'0'));
+                millis = value * 10i64.pow(3 - fraction.len() as u32);
+            }
+            skip_space(&mut at);
+            if alpha(at) {
+                while alpha(at) {
+                    at += 1;
+                }
+                if !matches!(bytes.get(at), Some(b'+' | b'-')) {
+                    break 'fields;
                 }
             }
-        }
-        let mut offset = 0i64;
-        match b.get(i) {
-            None => {}
-            Some(b'Z') | Some(b'z') if i + 1 == b.len() => {}
-            Some(&sign @ (b'+' | b'-')) => {
-                let oh = int(i + 1..i + 3)?;
-                let rest = s.get(i + 3..)?;
-                let om = match rest.len() {
-                    0 => 0,
-                    3 if rest.starts_with(':') => int(i + 4..i + 6)?,
-                    _ => return None,
-                };
-                offset = (oh * 60 + om) * if sign == b'+' { 1 } else { -1 };
+            let Some(&sign) = bytes.get(at) else { break 'fields };
+            if !matches!(sign, b'+' | b',' | b'-' | b':') {
+                return None;
             }
-            _ => return None,
+            at += 1;
+            if sign == b',' {
+                let from = at;
+                while alpha(at) || bytes.get(at) == Some(&b',') {
+                    at += 1;
+                }
+                if !bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                    if at > from {
+                        break 'fields;
+                    }
+                    return None;
+                }
+            }
+            let (mut hours, mut parts) = (0u32, [0u32; 2]);
+            match digits(&mut at, 1, 2) {
+                Some(value) => {
+                    hours = value;
+                    let mut index = 0;
+                    while matches!(bytes.get(at), Some(b':' | b'-')) {
+                        at += 1;
+                        let value = digits(&mut at, 0, 2).unwrap_or(0);
+                        if let Some(part) = parts.get_mut(index) {
+                            *part = value;
+                        }
+                        index += 1;
+                    }
+                }
+                None if sign == b'-' => {}
+                None => return None,
+            }
+            let seconds = i64::from(hours * 3600 + parts[0] * 60 + parts[1]);
+            if seconds > if sign == b'-' { 12 * 3600 } else { 14 * 3600 } {
+                return None;
+            }
+            offset = seconds * 1000 * if sign == b'-' { -1 } else { 1 };
+            if bytes.get(at).is_some_and(|byte| !space(*byte)) {
+                return None;
+            }
         }
-        if h > 24 || mi > 59 || sec > 60 {
+        if year < 1400 || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
             return None;
         }
-        let dt = LDateTime::from_universal(y, mo, d, h, mi, sec, ms)?;
-        Some(LDateTime {
-            millis: dt.millis - offset * 60_000,
-        })
+        let instant = (days_from_civil(year, month, day) as i128) * 86_400_000
+            + (hour as i128) * 3_600_000
+            + (minute as i128) * 60_000
+            + (second as i128) * 1000
+            + (millis as i128)
+            - (offset as i128);
+        (Self::MIN_MILLIS as i128..=Self::MAX_MILLIS as i128)
+            .contains(&instant)
+            .then_some(LDateTime { millis: instant as i64 })
     }
 
     /// Moment.js-style formatting (the token set the reference lists), en-us
@@ -4221,7 +4371,7 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         lua.create_function(|_, (lo, hi): (f32, Option<f32>)| {
             let hi = hi.unwrap_or(lo);
             if hi < lo {
-                return Err(rt_err("NumberRange: invalid range (max must be >= min)"));
+                return Err(rt_err("NumberRange: invalid range"));
             }
             Ok(LNumberRange { min: lo, max: hi })
         })?,
@@ -4445,27 +4595,38 @@ fn install_datatypes(lua: &Lua, g: &Table) -> LResult<()> {
         })?,
     )?;
     let from_parts = lua.create_function(|_, a: mlua::Variadic<Value>| {
-        let p = |i: usize, d: f64| -> i64 {
-            let v = a.get(i).and_then(num).unwrap_or(d);
-            if v.is_nan() {
-                0
-            } else if v >= i64::MAX as f64 {
-                i64::MAX
-            } else if v <= i64::MIN as f64 {
-                i64::MIN
+        let i32_unit = |v: f64| -> i32 {
+            let w = v.trunc();
+            if (-2_147_483_648.0..=2_147_483_647.0).contains(&w) {
+                w as i32
             } else {
-                v.trunc() as i64
+                i32::MIN
             }
         };
-        LDateTime::from_universal_checked(
-            p(0, 1970.0),
-            p(1, 1.0),
-            p(2, 1.0),
-            p(3, 0.0),
-            p(4, 0.0),
-            p(5, 0.0),
-            p(6, 0.0),
-        )
+        let y = a.first().and_then(num).map_or(1970, i32_unit) as i64;
+        let mo = a.get(1).and_then(num).map_or(1, i32_unit) as i64;
+        let d = a.get(2).and_then(num).map_or(1, i32_unit) as i64;
+        let time_unit = |idx: usize| -> i64 {
+            match a.get(idx).and_then(num).map_or(0, i32_unit) {
+                i32::MIN => 2_147_483_648,
+                n => n as i64,
+            }
+        };
+        let h = time_unit(3);
+        let mi = time_unit(4);
+        let s = time_unit(5);
+        let ms = match a.get(6).and_then(num) {
+            None => 0i64,
+            Some(m) => {
+                let micros = m.trunc() * 1000.0;
+                if (-2_147_483_648.0..=2_147_483_647.0).contains(&micros) {
+                    (micros as i64).div_euclid(1000)
+                } else {
+                    (-2_147_483_648_i64).div_euclid(1000)
+                }
+            }
+        };
+        LDateTime::from_universal_checked(y, mo, d, h, mi, s, ms)
     })?;
     dt.set("fromUniversalTime", from_parts.clone())?;
     dt.set("fromLocalTime", from_parts)?;
@@ -5292,16 +5453,20 @@ pub fn install_font(lua: &Lua, g: &Table) -> LResult<()> {
     t.set(
         "fromEnum",
         lua.create_function(|_, e: Value| {
-            // Studio's face for the item (font_enum.rs): Arial.json and
-            // GothamSSm.json, as a TextLabel's FontFace gets them.
-            let item = ud::<LEnumItem>(&e)
-                .filter(|i| i.enum_type == "Font")
-                .unwrap_or_else(|| LEnumItem::from_name("Font", "SourceSans").expect("Enum.Font.SourceSans"));
+            let item = match ud::<LEnumItem>(&e) {
+                Some(i) if i.enum_type == "Font" => i,
+                Some(i) => {
+                    return Err(rt_err(format!(
+                        "Invalid type '{}' for enum 'Font'",
+                        i.enum_type
+                    )));
+                }
+                None => return Err(rt_err("Invalid value for enum 'Font'")),
+            };
             let Some(face) = crate::font_enum::face_of_enum(item.value) else {
                 return Err(rt_err(format!("Enum.Font.{} can't be passed to Font.fromEnum", item.name)));
             };
-            let f = LFont(face);
-            Ok(f)
+            Ok(LFont(face))
         })?,
     )?;
     g.set("Font", t)?;
@@ -5431,7 +5596,7 @@ mod direct_call_tests {
 
 /// An enum argument as Roblox reads one: the EnumItem, its name, or its value.
 fn enum_arg_named(v: &Value, en: &str, func: &str) -> mlua::Result<LEnumItem> {
-    let bad = || mlua::Error::runtime(format!("invalid argument #1 to '{func}' (EnumItem expected, got {})", v.type_name()));
+    let bad = || mlua::Error::runtime(format!("invalid argument #1 to '{func}' (EnumItem expected, got {})", crate::cmeta::type_name(v)));
     match v {
         Value::UserData(u) => u.borrow::<LEnumItem>().map(|e| e.clone()).map_err(|_| bad()),
         Value::String(s) => LEnumItem::from_name(en, &s.to_string_lossy()).ok_or_else(bad),
