@@ -4962,7 +4962,12 @@ impl UserData for LSignal {
         });
         m.add_meta_method(mlua::MetaMethod::ToString, |_, this, ()| {
             let name: Option<String> = this.data.raw_get("__name")?;
-            Ok(format!("Signal {}", name.as_deref().unwrap_or("Event")))
+            let raw = name.as_deref().unwrap_or("Event");
+            if let Some(prop) = raw.strip_prefix("Changed:") {
+                Ok(format!("Signal {prop}Changed"))
+            } else {
+                Ok(format!("Signal {raw}"))
+            }
         });
     }
 }

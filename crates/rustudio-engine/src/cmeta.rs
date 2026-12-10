@@ -207,12 +207,26 @@ fn error_text(lua: &Lua) -> mlua::Result<Function> {
     }
     let f = lua.create_function(|_, v: Value| {
         Ok(match v {
-            Value::Error(e) => crate::runtime::describe_error(&e),
+            Value::Error(e) => crate::dtmeta::studio_text(&e),
             Value::String(s) => s.to_string_lossy(),
             other => format!("invalid argument ({})", other.type_name()),
         })
     })?;
     lua.set_named_registry_value("rs_cmeta_errtext", f.clone())?;
+    Ok(f)
+}
+
+fn mlua_error_text(lua: &Lua) -> mlua::Result<Function> {
+    if let Ok(f) = lua.named_registry_value::<Function>("rs_cmeta_mlua_errtext") {
+        return Ok(f);
+    }
+    let f = lua.create_function(|_, v: Value| {
+        Ok(match v {
+            Value::Error(e) => Some(crate::dtmeta::studio_text(&e)),
+            _ => None,
+        })
+    })?;
+    lua.set_named_registry_value("rs_cmeta_mlua_errtext", f.clone())?;
     Ok(f)
 }
 
@@ -225,6 +239,22 @@ pub fn wrap(lua: &Lua, inner: Function, checked: bool) -> mlua::Result<Function>
             (inner, errtext, checked, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
             |l| {
                 ffi::lua_pushcclosurek(l, meta_trampoline, std::ptr::null(), 10, None);
+            },
+        )
+    }
+}
+
+/// `inner` as a named C function (`debug.info(f, "n") == name`) that converts
+/// `mlua::Error` failures into clean Roblox-style string errors without
+/// leaking `"runtime error: ..."` or mlua stack tracebacks into `pcall`.
+pub fn wrap_named(lua: &Lua, name: &str, inner: Function) -> mlua::Result<Function> {
+    let errtext = error_text(lua)?;
+    let cname = CString::new(name).unwrap_or_default();
+    unsafe {
+        lua.exec_raw::<Function>(
+            (inner, errtext, false, Value::Nil, false, Value::Nil, Value::Nil, Value::Nil, Value::Nil, Value::Nil),
+            |l| {
+                ffi::lua_pushcclosurek(l, meta_trampoline, cname.as_ptr(), 10, None);
             },
         )
     }
@@ -311,6 +341,42 @@ pub fn cached(
 unsafe extern "C-unwind" fn call_cont(l: *mut ffi::lua_State, status: c_int) -> c_int {
     unsafe {
         if status != ffi::LUA_OK {
+            // If a Lua-written engine method threw an mlua::Error userdata
+            // (from calling an internal Rust helper), convert it to a clean
+            // Roblox error string so raw "runtime error: ...\nstack traceback:"
+            // never leaks into script pcall. Script-thrown tables/nil/userdata
+            // are preserved untouched.
+            if ffi::lua_type(l, -1) == ffi::LUA_TUSERDATA {
+                let lua = Lua::get_or_init_from_ptr(l);
+                let converted = lua.with_current_state(l, || {
+                    mlua_error_text(lua).ok()
+                });
+                if let Some(conv) = converted {
+                    let _ = conv;
+                }
+                // Use upvalue 2 (`errtext`), but only convert if it's an mlua::Error:
+                // check via the registry helper `rs_cmeta_mlua_errtext`.
+                ffi::lua_pushstring(l, c"rs_cmeta_mlua_errtext".as_ptr());
+                ffi::lua_rawget(l, ffi::LUA_REGISTRYINDEX);
+                if ffi::lua_type(l, -1) == ffi::LUA_TFUNCTION {
+                    ffi::lua_pushvalue(l, -2);
+                    if ffi::lua_pcall(l, 1, 1, 0) == 0 && ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
+                        ffi::lua_remove(l, -2);
+                        let mut len = 0usize;
+                        let s = ffi::lua_tolstring(l, -1, &mut len);
+                        if len > 0 && *s == LOCATED as u8 as c_char {
+                            ffi::lua_pushlstring(l, s.add(1), len - 1);
+                            ffi::luaL_where(l, 1);
+                            ffi::lua_insert(l, -2);
+                            ffi::lua_concat(l, 2);
+                        }
+                    } else {
+                        ffi::lua_pop(l, 1);
+                    }
+                } else {
+                    ffi::lua_pop(l, 1);
+                }
+            }
             ffi::lua_error(l);
         }
         ffi::lua_gettop(l)

@@ -273,6 +273,11 @@ pub struct World {
     pub server_humanoids: rustc_hash::FxHashSet<Ref>,
     /// Instances with at least one connection or waiter (fires on others are dropped early).
     pub listening: rustc_hash::FxHashSet<Ref>,
+    /// Instances that have at least one `Once` connection (zero cost for others).
+    pub has_once: rustc_hash::FxHashSet<Ref>,
+    /// Highest `conn_seq` at which `(r, event)` was fired while `has_once` contained `r`,
+    /// so `RBXScriptConnection.Connected` immediately reads `false` after `Fire()`.
+    pub once_fired: rustc_hash::FxHashMap<(Ref, String), u64>,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -600,6 +605,18 @@ impl Sched {
             scheduled_step: self.step,
             child_wait: None,
         });
+    }
+
+    fn thread_state(&self, th: &Thread) -> Option<&'static str> {
+        if self.deferred.iter().any(|(t, _)| t == th) {
+            return Some("deferred");
+        }
+        for t in self.timers.iter().chain(self.ready.iter()) {
+            if !t.legacy && t.thread == *th && t.child_wait.is_none() {
+                return Some(if t.args.is_some() { "delayed" } else { "waiting" });
+            }
+        }
+        None
     }
 }
 
@@ -977,6 +994,8 @@ impl World {
             desc_rig: HashMap::new(),
             server_humanoids: Default::default(),
             listening: Default::default(),
+            has_once: Default::default(),
+            once_fired: Default::default(),
             touch_refs: Default::default(),
             touch_rev: 0,
             item_changed: false,
@@ -1135,6 +1154,9 @@ impl World {
         // Nobody connected to anything on this instance: nothing to queue.
         if !self.listening.contains(&r) {
             return;
+        }
+        if self.has_once.contains(&r) {
+            self.once_fired.insert((r, name.to_string()), seq);
         }
         if self.signal_mode.defers(name, &args) {
             self.events.push((r, name.to_string(), args, seq, self.defer_depth));
@@ -1357,12 +1379,25 @@ impl UserData for LConn {
                     let key = key.split('\0').next().unwrap_or(&key);
                     let this = this.borrow::<LConn>()?.clone();
                     match key {
-                        "Connected" | "connected" => Ok(Value::Boolean(
-                            signals(lua)?
+                        "Connected" | "connected" => {
+                            let conn = signals(lua)?
                                 .conns
                                 .get(&this.key)
-                                .is_some_and(|v| v.iter().any(|c| c.id == this.id)),
-                        )),
+                                .and_then(|v| v.iter().find(|c| c.id == this.id))
+                                .map(|c| c.once);
+                            let alive = match conn {
+                                None => false,
+                                Some(false) => true,
+                                Some(true) => {
+                                    let cutoff = world(lua)
+                                        .ok()
+                                        .and_then(|w| w.once_fired.get(&this.key).copied())
+                                        .unwrap_or(0);
+                                    this.id > cutoff
+                                }
+                            };
+                            Ok(Value::Boolean(alive))
+                        }
                         // (`disconnect` is the deprecated spelling Animate
                         // still uses.) A new function each read, as Studio's.
                         "Disconnect" | "disconnect" => {
@@ -6882,7 +6917,11 @@ fn call_method_routed(
             none()
         }
         "Fire" => {
-            let rest: Vec<Value> = args.iter().skip(1).cloned().collect();
+            let base_height = args.len();
+            let mut rest = Vec::with_capacity(args.len().saturating_sub(1));
+            for v in args.iter().skip(1) {
+                rest.push(table_copy::capture_value(lua, v, base_height)?);
+            }
             world(lua)?.fire(this, "Event", rest);
             none()
         }
@@ -7020,8 +7059,8 @@ local yield, running = coroutine.yield, coroutine.running
 -- its thread was next [measured: a large game's PlayerSocial thread was
 -- resumed ~1700 times a frame].
 local isyieldable = coroutine.isyieldable
-local function can_yield()
-    if not isyieldable() then error("attempt to yield across metamethod/C-call boundary", 0) end
+local function can_yield(msg)
+    if not isyieldable() then error(msg or "thread is not yieldable", 0) end
 end
 
 -- Engine calls return (ok, ...) and errors are rethrown here without a
@@ -7074,7 +7113,7 @@ end
 Signal.connectParallel = Signal.ConnectParallel
 function Signal:Wait()
     gate(self, "wait")
-    can_yield()
+    can_yield("thread cannot be yielded to Wait")
     rs_wait_signal(self.__inst, self.__name, running())
     return yield()
 end
@@ -7084,13 +7123,19 @@ function __rs_new_signal(inst, name)
 end
 
 function task.wait(t)
-    can_yield()
-    rs_wait(running(), tonumber(t) or 0, false)
+    can_yield("thread is not yieldable")
+    if t ~= nil and type(t) ~= "number" then
+        error("invalid argument #1 to 'wait' (number expected, got " .. typeof(t) .. ")", 2)
+    end
+    rs_wait(running(), t or 0, false)
     return yield()
 end
 function wait(t)
-    can_yield()
-    rs_wait(running(), tonumber(t) or 0, true)
+    can_yield("thread is not yieldable")
+    if t ~= nil and type(t) ~= "number" then
+        error("invalid argument #1 to 'wait' (number expected, got " .. typeof(t) .. ")", 2)
+    end
+    rs_wait(running(), t or 0, true)
     local elapsed = yield()
     return elapsed, time()
 end
@@ -7368,10 +7413,14 @@ function __rs_invoke_callback(cb, ident, owner, ...)
     end
     error(res[2], 0)
 end
+local rs_copy_invoke = __rs_copy_invoke
 function __rs_lua_methods.Invoke(self, ...)
     member(self, "BindableFunction", "Invoke")
     local cb, ident, owner = __rs_wait_callback(self, "OnInvoke")
-    return __rs_invoke_callback(cb, ident, owner, ...)
+    local n = select("#", ...)
+    local args = table.pack(rs_copy_invoke(n + 1, ...))
+    local res = table.pack(__rs_invoke_callback(cb, ident, owner, table.unpack(args, 1, args.n)))
+    return rs_copy_invoke(res.n, table.unpack(res, 1, res.n))
 end
 function __rs_lua_methods.InvokeServer(self, ...)
     member(self, "RemoteFunction", "InvokeServer")
@@ -7448,27 +7497,211 @@ fn callback_origin(e: &mlua::Error) -> Option<(String, u32)> {
     None
 }
 
-fn thread_arg(lua: &Lua, v: Option<Value>, what: &str) -> mlua::Result<Thread> {
-    match v {
-        Some(Value::Function(f)) => domains::assets_cloud::scene::create_thread(lua,f),
-        Some(Value::Thread(t)) => Ok(t),
-        _ => Err(rt_err(format!("{what} expects a function or thread"))),
+/// Deep-copy & Roblox stack-slot depth validation for BindableEvent:Fire,
+/// BindableFunction:Invoke, and ValueCurveKey (stack-height accounting credit:
+/// roblox-engine-emulator).
+pub(crate) mod table_copy {
+    use super::*;
+    use std::rc::Rc;
+
+    pub const STACK_LIMIT: usize = 300;
+    pub const STACK_FULL: &str = "Max lua stack size reached";
+    const COPY_VALUES: u64 = 1 << 22;
+
+    pub enum SentKey {
+        Index(i64),
+        Name(String),
+    }
+
+    pub enum SentVal {
+        Raw(Value),
+        Buffer(Rc<[u8]>),
+        Table(Rc<Vec<(SentKey, SentVal)>>),
+    }
+
+    #[derive(Clone)]
+    struct SentArg(Rc<SentVal>);
+    impl UserData for SentArg {}
+
+    #[inline]
+    fn is_script_proxy(u: &AnyUserData) -> bool {
+        u.type_id().is_none() && crate::ltypes::cframe_of(u).is_none()
+    }
+
+    #[inline]
+    pub fn is_sent_arg(v: &Value) -> bool {
+        matches!(v, Value::UserData(u) if u.is::<SentArg>())
+    }
+
+    /// Captures `v` for cross-invocation delivery. Primitives/Instances/functions
+    /// pass straight through with zero heap allocation.
+    pub fn capture_value(lua: &Lua, v: &Value, height: usize) -> mlua::Result<Value> {
+        match v {
+            Value::Table(_) => {
+                let mut path = Vec::new();
+                let mut tally = 0u64;
+                let sent = capture_inner(lua, v, height, true, &mut path, &mut tally)?;
+                Ok(Value::UserData(lua.create_userdata(SentArg(Rc::new(sent)))?))
+            }
+            Value::Buffer(b) => {
+                let sent = SentVal::Buffer(Rc::from(b.to_vec()));
+                Ok(Value::UserData(lua.create_userdata(SentArg(Rc::new(sent)))?))
+            }
+            Value::Thread(_) => Ok(Value::Nil),
+            Value::UserData(u) if is_script_proxy(u) => Ok(Value::Nil),
+            _ => Ok(v.clone()),
+        }
+    }
+
+    fn capture_inner(
+        lua: &Lua,
+        v: &Value,
+        height: usize,
+        is_root: bool,
+        path: &mut Vec<*const std::ffi::c_void>,
+        tally: &mut u64,
+    ) -> mlua::Result<SentVal> {
+        *tally += 1;
+        if *tally > COPY_VALUES {
+            return Err(rt_err("table too large"));
+        }
+        match v {
+            Value::Table(t) => {
+                if !is_root && height > STACK_LIMIT {
+                    return Err(rt_err(STACK_FULL));
+                }
+                let ptr = t.to_pointer();
+                if path.contains(&ptr) {
+                    return Err(rt_err("tables cannot be cyclic"));
+                }
+                path.push(ptr);
+                let n = t.raw_len();
+                let mut entries = Vec::new();
+                if n > 0 {
+                    entries.reserve(n);
+                    for i in 1..=n {
+                        let elem: Value = t.raw_get(i)?;
+                        let copied = capture_inner(lua, &elem, height + 1, false, path, tally)?;
+                        entries.push((SentKey::Index(i as i64), copied));
+                    }
+                } else {
+                    for pair in t.pairs::<Value, Value>() {
+                        let (k, val) = pair?;
+                        let key = match &k {
+                            Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
+                            Value::Integer(i) => i.to_string(),
+                            Value::Number(n) => {
+                                let i = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                                    n.trunc() as i64
+                                } else {
+                                    i64::MIN
+                                };
+                                i.to_string()
+                            }
+                            Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+                                path.pop();
+                                return Err(rt_err("Invalid table key type used"));
+                            }
+                            _ => {
+                                let tostring: Function = lua.globals().get("tostring")?;
+                                let text: String = match tostring.call(k.clone()) {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        path.pop();
+                                        return Err(e);
+                                    }
+                                };
+                                let tag = ext::table_key_type_tag(&k);
+                                format!("<{tag}> ({text})")
+                            }
+                        };
+                        let copied = capture_inner(lua, &val, height + 2, false, path, tally)?;
+                        entries.push((SentKey::Name(key), copied));
+                    }
+                }
+                path.pop();
+                Ok(SentVal::Table(Rc::new(entries)))
+            }
+            Value::Buffer(b) => Ok(SentVal::Buffer(Rc::from(b.to_vec()))),
+            Value::Thread(_) => Ok(SentVal::Raw(Value::Nil)),
+            Value::UserData(u) if is_script_proxy(u) => Ok(SentVal::Raw(Value::Nil)),
+            other => Ok(SentVal::Raw(other.clone())),
+        }
+    }
+
+    fn rebuild(lua: &Lua, s: &SentVal) -> mlua::Result<Value> {
+        match s {
+            SentVal::Raw(v) => Ok(v.clone()),
+            SentVal::Buffer(bytes) => Ok(Value::Buffer(lua.create_buffer(bytes.as_ref())?)),
+            SentVal::Table(entries) => {
+                let t = lua.create_table()?;
+                for (k, v) in entries.iter() {
+                    let lv = rebuild(lua, v)?;
+                    match k {
+                        SentKey::Index(i) => t.raw_set(*i, lv)?,
+                        SentKey::Name(name) => {
+                            if !matches!(lv, Value::Nil) {
+                                t.raw_set(name.as_str(), lv)?;
+                            }
+                        }
+                    }
+                }
+                Ok(Value::Table(t))
+            }
+        }
+    }
+
+    pub fn materialize_value(lua: &Lua, v: &Value) -> mlua::Result<Value> {
+        if let Value::UserData(u) = v {
+            if let Ok(sent) = u.borrow::<SentArg>() {
+                let inner = Rc::clone(&sent.0);
+                drop(sent);
+                return rebuild(lua, &inner);
+            }
+        }
+        Ok(v.clone())
+    }
+
+    pub fn materialize_args(lua: &Lua, args: &[Value]) -> Vec<Value> {
+        if !args.iter().any(is_sent_arg) {
+            return args.to_vec();
+        }
+        args.iter()
+            .map(|v| materialize_value(lua, v).unwrap_or_else(|_| v.clone()))
+            .collect()
+    }
+
+    pub fn clone_value(lua: &Lua, v: &Value, height: usize) -> mlua::Result<Value> {
+        let captured = capture_value(lua, v, height)?;
+        materialize_value(lua, &captured)
     }
 }
 
-/// Luau feature flags Roblox ships on. The compiler flags reuse a dead
-/// local's register (Luau 745); without them a big script like Place A'
-/// Weapons client fails with "Out of local registers".
-/// LuauTableFindImprovement: table.find scans the array part in one tight
-/// loop when the value has no __eq (an Instance, a number, a string)
-/// instead of a lookup and a generic comparison per element, and table
-/// lookups compare keys by tag [verified: Roblox's client settings turn it
-/// on]. Flags are global and must be set before any VM exists or compiles,
-/// so this runs once.
+fn thread_arg(lua: &Lua, v: Option<Value>, func: &str, pos: usize) -> mlua::Result<(Thread, bool)> {
+    match v {
+        Some(Value::Function(f)) => Ok((domains::assets_cloud::scene::create_thread(lua, f)?, false)),
+        Some(Value::Thread(t)) => Ok((t, true)),
+        _ => Err(crate::cmeta::located(format!(
+            "invalid argument #{pos} to '{func}' (function or thread expected)"
+        ))),
+    }
+}
+
+/// Luau feature flags Roblox ships on.
 pub fn luau_flags() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        for f in ["LuauCompileReuseLocalRegs", "LuauCompileReuseLowersLimit", "LuauTableFindImprovement"] {
+        for f in [
+            "LuauCompileReuseLocalRegs",
+            "LuauCompileReuseLowersLimit",
+            "LuauTableFindImprovement",
+            "DebugLuauWhileLocalSyntax",
+            "LuauCompileTableBuiltinsCreateClear",
+            "LuauCompileTableFoldFix",
+            "LuauPcallErrorContinuationReentry",
+            "LuauSandboxFreezesVectorMetatable",
+            "LuauSkipDebugLocked",
+        ] {
             if Lua::set_fflag(f, true).is_err() {
                 eprintln!("rustudio: Luau flag {f} missing");
             }
@@ -7628,9 +7861,7 @@ impl Runtime {
         install(lua, &g)?;
 
         let inst = lua.create_table()?;
-        inst.set(
-            "new",
-            lua.create_function(|lua, (class, parent): (String, Value)| {
+        let inst_new = lua.create_function(|lua, (class, parent): (String, Value)| {
                 let class = class.split('\0').next().unwrap_or(&class).to_string();
                 security::check_create(lua, &class)?;
                 if !doc::is_script_creatable(&class) {
@@ -7691,14 +7922,12 @@ impl Runtime {
                     set_parent(lua, r, p)?;
                 }
                 inst_value(lua, r)
-            })?,
-        )?;
+            })?;
+        inst.set("new", crate::cmeta::wrap_named(lua, "new", inst_new)?)?;
         // Instance.fromExisting(x): a new instance of x's class with x's
         // properties (not its children), parentless (Studio: Name and
         // values kept, Parent nil).
-        inst.set(
-            "fromExisting",
-            lua.create_function(|lua, v: Value| {
+        let inst_from_existing = lua.create_function(|lua, v: Value| {
                 let src = opt_inst(&v).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 let class = world(lua)?.d().class_of(src).ok_or_else(|| rt_err("Argument 1 missing or nil"))?;
                 security::check_create(lua, &class)?;
@@ -7748,119 +7977,140 @@ impl Runtime {
                     domains::assets_cloud::scene::track_instance(lua, r)?;
                 }
                 inst_value(lua, r)
-            })?,
-        )?;
+            })?;
+        inst.set("fromExisting", crate::cmeta::wrap_named(lua, "fromExisting", inst_from_existing)?)?;
         g.set("Instance", inst)?;
 
         let task = lua.create_table()?;
         let task_spawn = lua.create_function(|lua, args: Variadic<Value>| {
             let mut it = args.into_iter();
-            let th = thread_arg(lua, it.next(), "task.spawn")?;
-            {
-                let s = sched(lua)?;
-                if s.timers.iter().any(|t| t.thread == th && t.child_wait.is_none())
-                    || s.ready.iter().any(|t| t.thread == th && t.child_wait.is_none())
-                {
-                    return Err(rt_err(
-                        "Cannot call task.spawn on a thread that is already 'waiting' in the task library",
-                    ));
-                }
-                if s.deferred.iter().any(|(t, _)| *t == th) {
-                    return Err(rt_err(
-                        "Cannot call task.spawn on a thread that is already 'deferred' in the task library",
-                    ));
+            let (th, was_thread) = thread_arg(lua, it.next(), "spawn", 1)?;
+            if let Some(st) = sched(lua)?.thread_state(&th) {
+                return Err(rt_err(format!(
+                    "Cannot call task.spawn on a thread that is already '{st}' in the task library"
+                )));
+            }
+            let rest: Vec<Value> = it.collect();
+            if was_thread {
+                let status = th.status();
+                let is_normal = unsafe {
+                    let cur = lua.current_thread().to_pointer() as *mut mlua::ffi::lua_State;
+                    let co = th.to_pointer() as *mut mlua::ffi::lua_State;
+                    mlua::ffi::lua_costatus(cur, co) == mlua::ffi::LUA_CONOR
+                };
+                if status != ThreadStatus::Resumable || is_normal {
+                    if !rest.is_empty() {
+                        return Err(rt_err("cannot spawn non-suspended coroutine with arguments"));
+                    }
+                    if is_normal || matches!(status, ThreadStatus::Running | ThreadStatus::Error) {
+                        report_frames(
+                            lua,
+                            &mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
+                            thread_frames(lua, &th),
+                        );
+                    }
+                    return Ok(th);
                 }
             }
             crate::script_profiler::with_entry(
                 crate::script_profiler::EntryKind::Spawn,
                 || (None, None),
-                || resume(lua, &th, it.collect()),
+                || resume(lua, &th, rest),
             );
             Ok(th)
         })?;
-        task.set("spawn", crate::cmeta::wrap(lua, task_spawn, false)?)?;
-        task.set(
-            "defer",
-            lua.create_function(|lua, args: Variadic<Value>| {
-                let mut it = args.into_iter();
-                let th = thread_arg(lua, it.next(), "task.defer")?;
-                sched(lua)?.deferred.push_back((th.clone(), it.collect()));
-                Ok(th)
-            })?,
-        )?;
-        task.set(
-            "delay",
-            lua.create_function(|lua, args: Variadic<Value>| {
-                let mut it = args.into_iter();
-                let t = it.next().and_then(|v| num(&v)).unwrap_or(0.0);
-                let th = thread_arg(lua, it.next(), "task.delay")?;
-                let now = world(lua)?.time;
-                sched(lua)?.schedule(now, t, th.clone(), Some(it.collect()), false);
-                Ok(th)
-            })?,
-        )?;
-        // task.cancel closes the thread: it never resumes, whatever it waits
-        // on (a timer, a signal's :Wait(), WaitForChild…), and
-        // coroutine.status reads "dead" [verified: Roblox's task library
-        // reference, "Cancels a thread and closes it, preventing it from
-        // resuming"; a game's FOV tween loop (`while … do … FieldOfView =
-        // lerp …; RenderStepped:Wait() end`) relies on it, its next tween
-        // cancelling the last]. Dropping only queued timers left a thread in
-        // a signal's waiters to run on beside its replacement.
+        task.set("spawn", crate::cmeta::wrap_named(lua, "spawn", task_spawn)?)?;
+        let task_defer = lua.create_function(|lua, args: Variadic<Value>| {
+            let mut it = args.into_iter();
+            let (th, _) = thread_arg(lua, it.next(), "defer", 1)?;
+            if let Some(st) = sched(lua)?.thread_state(&th) {
+                return Err(rt_err(format!(
+                    "Cannot call task.defer on a thread that is already '{st}' in the task library"
+                )));
+            }
+            sched(lua)?.deferred.push_back((th.clone(), it.collect()));
+            Ok(th)
+        })?;
+        task.set("defer", crate::cmeta::wrap_named(lua, "defer", task_defer)?)?;
+        let task_delay = lua.create_function(|lua, args: Variadic<Value>| {
+            let mut it = args.into_iter();
+            let t_val = it.next().unwrap_or(Value::Nil);
+            let t = match &t_val {
+                Value::Nil => 0.0,
+                Value::Number(n) => *n,
+                Value::Integer(n) => *n as f64,
+                other => {
+                    return Err(crate::cmeta::located(format!(
+                        "invalid argument #1 to 'delay' (number expected, got {})",
+                        crate::cmeta::type_name(other)
+                    )));
+                }
+            };
+            let (th, _) = thread_arg(lua, it.next(), "delay", 2)?;
+            if let Some(st) = sched(lua)?.thread_state(&th) {
+                return Err(rt_err(format!(
+                    "Cannot call task.delay on a thread that is already '{st}' in the task library"
+                )));
+            }
+            let now = world(lua)?.time;
+            sched(lua)?.schedule(now, t, th.clone(), Some(it.collect()), false);
+            Ok(th)
+        })?;
+        task.set("delay", crate::cmeta::wrap_named(lua, "delay", task_delay)?)?;
         let close: Function = g.get::<Table>("coroutine")?.get("close")?;
-        task.set(
-            "cancel",
-            lua.create_function(move |lua, th: Thread| {
-                {
-                    let mut s = sched(lua)?;
-                    // (a WaitForChild's tick stays: it disconnects the
-                    // waiter's ChildAdded once it sees the thread dead)
-                    s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
-                    s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
-                    s.deferred.retain(|(t, _)| *t != th);
-                }
-                let mut changed = Vec::new();
-                if let Ok(mut sigs) = signals(lua) {
-                    sigs.waiters.retain(|key, list| {
-                        let before = list.len();
-                        list.retain(|(_, t)| *t != th);
-                        if before != 0 && list.is_empty() {
-                            changed.push(key.0);
-                        }
-                        !list.is_empty()
-                    });
-                }
-                for r in changed {
-                    prune_listener(lua, r);
-                }
-                if let Some(mut inv) = lua.app_data_mut::<Invokes>() {
-                    inv.waiting.retain(|_, t| *t != th);
-                }
-                // (A thread that died of an error closes to false, its error.)
-                close.call::<MultiValue>(&th)?;
-                Ok(())
-            })?,
-        )?;
+        let task_cancel_inner = lua.create_function(move |lua, th: Thread| {
+            {
+                let mut s = sched(lua)?;
+                s.timers.retain(|t| t.thread != th || t.child_wait.is_some());
+                s.ready.retain(|t| t.thread != th || t.child_wait.is_some());
+                s.deferred.retain(|(t, _)| *t != th);
+            }
+            let mut changed = Vec::new();
+            if let Ok(mut sigs) = signals(lua) {
+                sigs.waiters.retain(|key, list| {
+                    let before = list.len();
+                    list.retain(|(_, t)| *t != th);
+                    if before != 0 && list.is_empty() {
+                        changed.push(key.0);
+                    }
+                    !list.is_empty()
+                });
+            }
+            for r in changed {
+                prune_listener(lua, r);
+            }
+            if let Some(mut inv) = lua.app_data_mut::<Invokes>() {
+                inv.waiting.retain(|_, t| *t != th);
+            }
+            close.call::<MultiValue>(&th)?;
+            Ok(())
+        })?;
+        task.set("cancel", crate::cmeta::wrap_named(lua, "cancel", task_cancel_inner)?)?;
         g.set("task", task)?;
-        g.set(
-            "spawn",
-            lua.create_function(|lua, f: Function| {
-                let th = domains::assets_cloud::scene::create_thread(lua, f)?;
-                let now = world(lua)?.time;
-                sched(lua)?.schedule(now, 0.0, th, Some(Vec::new()), true);
-                Ok(())
-            })?,
-        )?;
-        g.set(
-            "delay",
-            lua.create_function(|lua, (t, f): (f64, Function)| {
-                let th = domains::assets_cloud::scene::create_thread(lua,f)?;
-                let now = world(lua)?.time;
-                sched(lua)?.schedule(now, t, th, Some(Vec::new()), true);
-                Ok(())
-            })?,
-        )?;
-        // (time() stays 0 in Studio's edit DataModel: .)
+        let legacy_spawn = lua.create_function(|lua, f: Function| {
+            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+            let now = world(lua)?.time;
+            sched(lua)?.schedule(now, 0.0, th, Some(Vec::new()), true);
+            Ok(())
+        })?;
+        g.set("spawn", crate::cmeta::wrap_named(lua, "spawn", legacy_spawn)?)?;
+        let legacy_delay = lua.create_function(|lua, (t, f): (f64, Function)| {
+            let th = domains::assets_cloud::scene::create_thread(lua, f)?;
+            let now = world(lua)?.time;
+            sched(lua)?.schedule(now, t, th, Some(Vec::new()), true);
+            Ok(())
+        })?;
+        g.set("delay", crate::cmeta::wrap_named(lua, "delay", legacy_delay)?)?;
+        let rs_copy_invoke = lua.create_function(|lua, args: Variadic<Value>| {
+            let mut it = args.into_iter();
+            let height = it.next().and_then(|v| num(&v)).unwrap_or(1.0) as usize;
+            let mut out = MultiValue::new();
+            for v in it {
+                out.push_back(table_copy::clone_value(lua, &v, height)?);
+            }
+            Ok(out)
+        })?;
+        g.set("__rs_copy_invoke", rs_copy_invoke)?;
         g.set(
             "time",
             lua.create_function(|lua, ()| {
@@ -7894,10 +8144,18 @@ impl Runtime {
         g.set("shared", lua.create_table()?)?;
 
         let rs_wait = lua.create_function(|lua, (th, t, legacy): (Thread, f64, bool)| {
+            if !legacy {
+                if let Some(st) = sched(lua)?.thread_state(&th) {
+                    return Err(rt_err(format!(
+                        "Cannot call task.wait on a thread that is already '{st}' in the task library"
+                    )));
+                }
+            }
             let now = world(lua)?.time;
             sched(lua)?.schedule(now, t, th, None, legacy);
             Ok(())
         })?;
+        let rs_wait = crate::cmeta::wrap(lua, rs_wait, false)?;
         // A WaitForChild still waiting (the prelude's): its once-a-frame
         // check, a timer the scheduler runs natively (`child_wait_tick`) the
         // way the Lua ticker's `task.wait()` was run. Returns its id, for
@@ -8065,6 +8323,9 @@ impl Runtime {
                 if let Some(mut w) = lua.app_data_mut::<World>() {
                     w.conn_seq = id;
                     w.item_changed |= name == "ItemChanged";
+                    if once {
+                        w.has_once.insert(inst.0);
+                    }
                     w.note_touch_interest(inst.0, &name);
                     w.note_listener(inst.0, true);
                     for vals in pending {
@@ -8788,24 +9049,20 @@ impl Runtime {
             // on the simulated clock.
             if rustudio_core::sim_clock::on() {
                 let date: Function = os.get("date")?;
-                os.set(
-                    "date",
-                    lua.create_function(move |_, (fmt, t): (Value, Option<f64>)| {
-                        let t = t.unwrap_or_else(|| rustudio_core::sim_clock::epoch_secs().floor());
-                        date.call::<mlua::MultiValue>((fmt, t))
-                    })?,
-                )?;
+                let date_wrapped = lua.create_function(move |_, (fmt, t): (Value, Option<f64>)| {
+                    let t = t.unwrap_or_else(|| rustudio_core::sim_clock::epoch_secs().floor());
+                    date.call::<mlua::MultiValue>((fmt, t))
+                })?;
+                os.set("date", crate::cmeta::wrap_named(lua, "date", date_wrapped)?)?;
                 let orig: Function = os.get("time")?;
-                os.set(
-                    "time",
-                    lua.create_function(move |_, t: mlua::MultiValue| {
-                        if t.is_empty() || matches!(t.front(), Some(Value::Nil)) {
-                            Ok(Value::Number(rustudio_core::sim_clock::epoch_secs().floor()))
-                        } else {
-                            orig.call::<Value>(t)
-                        }
-                    })?,
-                )?;
+                let time_wrapped = lua.create_function(move |_, t: mlua::MultiValue| {
+                    if t.is_empty() || matches!(t.front(), Some(Value::Nil)) {
+                        Ok(Value::Number(rustudio_core::sim_clock::epoch_secs().floor()))
+                    } else {
+                        orig.call::<Value>(t)
+                    }
+                })?;
+                os.set("time", crate::cmeta::wrap_named(lua, "time", time_wrapped)?)?;
             }
         }
         crate::globals_parity::sync(lua)?;
@@ -9876,7 +10133,20 @@ fn child_wait_tick(lua: &Lua, th: Thread, mut cw: Box<ChildWait>) {
 
 /// Resumes a coroutine under the script timeout, routing errors to Output.
 pub fn resume(lua: &Lua, th: &Thread, args: Vec<Value>) {
-    if th.status() != ThreadStatus::Resumable {
+    let status = th.status();
+    let is_normal = unsafe {
+        let cur = lua.current_thread().to_pointer() as *mut mlua::ffi::lua_State;
+        let co = th.to_pointer() as *mut mlua::ffi::lua_State;
+        mlua::ffi::lua_costatus(cur, co) == mlua::ffi::LUA_CONOR
+    };
+    if status != ThreadStatus::Resumable || is_normal {
+        if is_normal || matches!(status, ThreadStatus::Running | ThreadStatus::Error) {
+            report_frames(
+                lua,
+                &mlua::Error::RuntimeError("cannot resume non-suspended coroutine".into()),
+                thread_frames(lua, th),
+            );
+        }
         return;
     }
     // (One borrow: the outermost resume starts the timeout budget.)
@@ -14442,7 +14712,7 @@ mod weld_offset_tests {
         assert!(out.iter().all(|(l, _)| *l != Level::Error), "{out:?}");
         assert_eq!(
             line(&out, "LOG"),
-            "once:1,wait:2,c1:3,c1:4,c1:5,c2:5",
+            "once:1,wait:2,c1:3,c1:4,c2:5,c1:5",
             "{out:?}"
         );
         assert_eq!(line(&out, "UNRELIABLE"), "0", "{out:?}");

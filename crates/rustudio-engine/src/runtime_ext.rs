@@ -1231,6 +1231,157 @@ fn vec3_arg(args: &MultiValue, i: usize, what: &str) -> mlua::Result<Vec3> {
         .ok_or_else(|| rt_err(format!("{what}: Vector3 expected")))
 }
 
+pub(crate) fn roblox_cast_type(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil".into(),
+        Value::Boolean(_) => "bool".into(),
+        Value::Integer(_) | Value::Number(_) => "double".into(),
+        Value::String(_) => "string".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Thread(_) => "thread".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Table(t) => {
+            if t.raw_len() > 0 || t.is_empty() {
+                "Array".into()
+            } else {
+                "Dictionary".into()
+            }
+        }
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if let Ok(item) = u.borrow::<LEnumItem>() {
+                item.enum_type.clone()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if opt_inst(v).is_some() {
+                "Instance".into()
+            } else {
+                crate::ltypes::userdata_type_name(u)
+            }
+        }
+        other => other.type_name().into(),
+    }
+}
+
+fn cast_vec3(v: &Value, idx: usize) -> mlua::Result<Vec3> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LVector3>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to Vector3", roblox_cast_type(v))))
+}
+
+fn cast_cframe(v: &Value, idx: usize) -> mlua::Result<Xform> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    opt_ud::<LCFrame>(v)
+        .map(|x| x.0)
+        .ok_or_else(|| rt_err(format!("Unable to cast {} to CoordinateFrame", roblox_cast_type(v))))
+}
+
+fn cast_f32_arg(v: &Value, idx: usize) -> mlua::Result<f32> {
+    match v {
+        Value::Nil => Err(rt_err(format!("Argument {idx} missing or nil"))),
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        Value::Boolean(b) => Ok(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .map(|n| n as f32)
+            .ok_or_else(|| rt_err("Unable to cast string to float")),
+        other => Err(rt_err(format!("Unable to cast {} to float", roblox_cast_type(other)))),
+    }
+}
+
+fn cast_opt_bool(v: &Value) -> mlua::Result<bool> {
+    match v {
+        Value::Nil => Ok(false),
+        Value::Boolean(b) => Ok(*b),
+        Value::Number(n) => Ok(*n != 0.0),
+        Value::Integer(n) => Ok(*n != 0),
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("true") => Ok(true),
+            Some("false") => Ok(false),
+            _ => Err(rt_err("Unable to cast string to bool")),
+        },
+        other => Err(rt_err(format!("Unable to cast {} to bool", roblox_cast_type(other)))),
+    }
+}
+
+fn cast_opt_raycast_params(v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LRaycastParams>(v).is_some() => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to RaycastParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_opt_overlap_params(v: &Value) -> mlua::Result<Option<Value>> {
+    match v {
+        Value::Nil => Ok(None),
+        _ if opt_ud::<crate::ltypes::LOverlapParams>(v).is_some() => Ok(Some(v.clone())),
+        other => Err(rt_err(format!(
+            "Unable to cast {} to OverlapParams",
+            roblox_cast_type(other)
+        ))),
+    }
+}
+
+fn cast_ray_arg(v: &Value, idx: usize) -> mlua::Result<(Vec3, Vec3)> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {idx} missing or nil")));
+    }
+    if let Some(r) = opt_ud::<crate::ltypes::LRay>(v) {
+        return Ok((r.origin, r.direction));
+    }
+    Err(rt_err(format!("Unable to cast {} to Ray", roblox_cast_type(v))))
+}
+
+fn cast_instance_list(v: &Value, arg_present: bool) -> mlua::Result<Vec<Ref>> {
+    if !arg_present {
+        return Err(rt_err("Argument 2 missing or nil"));
+    }
+    let Value::Table(t) = v else {
+        return Err(rt_err(format!(
+            "Expected table argument, got {}",
+            crate::cmeta::type_name(v)
+        )));
+    };
+    let mut out = Vec::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, item) = pair?;
+        let is_arr_idx = matches!(k, Value::Integer(i) if i >= 1)
+            || matches!(k, Value::Number(n) if n >= 1.0 && n.fract() == 0.0);
+        if !is_arr_idx {
+            continue;
+        }
+        if matches!(item, Value::Nil) {
+            continue;
+        }
+        let Some(r) = opt_inst(&item) else {
+            return Err(rt_err("Unable to cast value to Object"));
+        };
+        out.push(r);
+    }
+    Ok(out)
+}
+
+fn xform_is_finite(xf: &Xform) -> bool {
+    xf.pos.is_finite()
+        && xf.rot.x_axis.is_finite()
+        && xf.rot.y_axis.is_finite()
+        && xf.rot.z_axis.is_finite()
+}
+
 fn ud_field<T: Clone + 'static>(v: &Value, key: &str) -> Option<T> {
     match v {
         Value::UserData(ud) => ud.get::<Value>(key).ok().and_then(|x| opt_ud::<T>(&x)),
@@ -1737,6 +1888,9 @@ impl QueryGrid {
     /// Parts whose cells meet a box; None when the box covers too many cells
     /// (the caller scans everything instead).
     fn in_box(&self, lo: Vec3, hi: Vec3) -> Option<rustc_hash::FxHashSet<Ref>> {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return None;
+        }
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -1767,6 +1921,9 @@ impl QueryGrid {
     /// the always-tested big ones and without removing repeats (a ray
     /// testing a part twice gets the same nearest hit), into a reused buffer.
     fn in_box_into(&self, lo: Vec3, hi: Vec3, out: &mut Vec<(Ref, u32)>) -> bool {
+        if !(lo.is_finite() && hi.is_finite()) {
+            return false;
+        }
         let (a, b) = Self::cell_range(lo, hi);
         let count = Self::cells_in(a, b);
         if count > mech::QUERY_GRID_SCAN_CELLS as i64 || count <= 0 {
@@ -2401,9 +2558,12 @@ fn cast_swept_once(
     grow: Vec3,
     probe: Option<(u8, Vec3, glam::Mat3)>,
 ) -> mlua::Result<Option<(Ref, Vec3, Vec3, f32)>> {
+    if !(origin.is_finite() && dir.is_finite() && grow.is_finite()) {
+        return Ok(None);
+    }
     let swept = grow != Vec3::ZERO;
     let len = dir.length();
-    if len < 1e-6 {
+    if !len.is_finite() || len < 1e-6 {
         return Ok(None);
     }
     let ray = rustudio_core::math::Ray {
@@ -2660,7 +2820,7 @@ fn cast_swept_once(
                         }
                         scanned_all = true;
                     }
-                    if best.is_some_and(|(bt, ..)| bt <= t1) {
+                    if best.is_some_and(|(bt, ..)| bt <= t1) || t1 <= t0 {
                         break;
                     }
                     t0 = t1;
@@ -3747,7 +3907,7 @@ pub(crate) fn remove_tag(lua: &Lua, r: Ref, tag: &str) -> mlua::Result<()> {
 pub(crate) fn json_encode(lua: &Lua, v: &Value) -> mlua::Result<String> {
     let mut out = String::new();
     let mut path = Vec::new();
-    json_write(lua, v, &mut out, &mut path)?;
+    json_write(lua, v, &mut out, &mut path, 1)?;
     Ok(out)
 }
 
@@ -3817,6 +3977,7 @@ fn json_write(
     v: &Value,
     out: &mut String,
     path: &mut Vec<*const std::ffi::c_void>,
+    height: usize,
 ) -> mlua::Result<()> {
     match v {
         Value::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -3830,6 +3991,11 @@ fn json_write(
             out.push('}');
         }
         Value::Table(t) => {
+            // Stack-slot depth limit matching Roblox (300 max; credit roblox-engine-emulator):
+            // checked before cycle detection so deep rings hit the stack limit first.
+            if height > 300 {
+                return Err(rt_err("Max lua stack size reached"));
+            }
             let p = t.to_pointer();
             if path.contains(&p) {
                 return Err(rt_err("tables cannot be cyclic"));
@@ -3842,7 +4008,7 @@ fn json_write(
                     if i > 1 {
                         out.push(',');
                     }
-                    json_write(lua, &t.raw_get::<Value>(i)?, out, path)?;
+                    json_write(lua, &t.raw_get::<Value>(i)?, out, path, height + 1)?;
                 }
                 out.push(']');
             } else {
@@ -3851,19 +4017,24 @@ fn json_write(
                     let (k, v) = pair?;
                     let key = match &k {
                         Value::String(s) => String::from_utf8_lossy(&s.as_bytes()).into_owned(),
-                        Value::Number(n) => format!("{}", n.trunc() as i64),
+                        Value::Number(n) => {
+                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
+                                n.trunc() as i64
+                            } else {
+                                i64::MIN
+                            };
+                            i.to_string()
+                        }
                         Value::Integer(i) => i.to_string(),
-                        Value::Boolean(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
                             return Err(rt_err("Invalid table key type used"))
                         }
                         // "<Table> (table: 0x…)", "<Vector3> (1, 2, 3)",
                         // "<Instance> (Workspace)", "<Function> (function: 0x…)".
                         _ => {
                             let g = lua.globals();
-                            let ty = g.get::<mlua::Function>("typeof")?.call::<String>(k.clone())?;
                             let text = g.get::<mlua::Function>("tostring")?.call::<String>(k.clone())?;
-                            let mut ty = ty.chars();
-                            let cap: String = ty.next().map(|c| c.to_uppercase().chain(ty).collect()).unwrap_or_default();
+                            let cap = table_key_type_tag(&k);
                             format!("<{cap}> ({text})")
                         }
                     };
@@ -3871,7 +4042,7 @@ fn json_write(
                     first = false;
                     json_string(key.as_bytes(), out);
                     out.push(':');
-                    json_write(lua, &v, out, path)?;
+                    json_write(lua, &v, out, path, height + 2)?;
                 }
                 // An empty table is "[]" in Roblox's JSONEncode.
                 out.push_str(if first { "[]" } else { "}" });
@@ -3883,6 +4054,35 @@ fn json_write(
         _ => out.push_str("null"),
     }
     Ok(())
+}
+
+pub(crate) fn table_key_type_tag(k: &Value) -> String {
+    match k {
+        Value::Table(_) => "Table".into(),
+        Value::Function(_) => "Function".into(),
+        Value::Buffer(_) => "Buffer".into(),
+        Value::Vector(_) => "Vector3".into(),
+        Value::UserData(u) => {
+            if crate::ltypes::cframe_of(u).is_some() {
+                "CoordinateFrame".into()
+            } else if u.is::<LEnumItem>() {
+                "token".into()
+            } else if u.is::<crate::ltypes::LSignal>() {
+                "EventInstance".into()
+            } else if opt_inst(k).is_some() {
+                "Instance".into()
+            } else {
+                let s = crate::ltypes::userdata_type_name(u);
+                if s == "userdata" {
+                    s
+                } else {
+                    let mut ch = s.chars();
+                    ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
+                }
+            }
+        }
+        _ => k.type_name().into(),
+    }
 }
 
 pub(crate) fn from_json(lua: &Lua, v: &serde_json::Value) -> mlua::Result<Value> {
@@ -7713,11 +7913,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(vec3_value(lua, v)?)
         }
         "Raycast" => {
-            let origin = vec3_arg(args, 1, "Raycast")?;
-            let dir = vec3_arg(args, 2, "Raycast")?;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            // Check arguments right-to-left (params, direction, origin), matching Roblox reflection.
+            let params = cast_opt_raycast_params(&arg(args, 3))?;
+            let dir = cast_vec3(&arg(args, 2), 2)?;
+            let origin = cast_vec3(&arg(args, 1), 1)?;
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
             match cast(lua, origin, dir, &filter)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -7810,19 +8012,27 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
         // Blockcast(cframe, size, direction, params), Shapecast(part,
         // direction, params): the shape swept along `direction`.
         "Spherecast" | "Blockcast" | "Shapecast" => {
+            let check_dir = |dir: Vec3| -> mlua::Result<bool> {
+                if dir.x.is_infinite() || dir.y.is_infinite() || dir.z.is_infinite() {
+                    return Err(rt_err("Invalid direction. Must contain finite values."));
+                }
+                let dlen = dir.length();
+                if dlen > mech::SHAPECAST_MAX_DISTANCE {
+                    return Err(rt_err(format!(
+                        "Attempt to shapecast with distance {dlen:.6}. The maximum distance is {}.",
+                        mech::SHAPECAST_MAX_DISTANCE as i32
+                    )));
+                }
+                // NaN direction is not an error in Roblox; it returns nil.
+                Ok(!dir.is_nan())
+            };
             let probe: Option<(u8, Vec3, glam::Mat3)>;
-            let (origin, grow, dir, params) = match name {
-                // Studio's checks (Spherecast, Blockcast
-                // Shapecast), with its messages:
-                // finite inputs, radius ≥ 0, sizes up to FInt
-                // ShapecastMaxSize (512; a sphere's diameter), distance up to
-                // ShapecastMaxDistance (1024).
+            let (origin, grow, dir, params, skip_cast, self_part) = match name {
                 "Spherecast" => {
-                    let o = vec3_arg(args, 1, name)?;
-                    if !o.is_finite() {
-                        return Err(rt_err("Invalid position. Must contain finite values."));
-                    }
-                    let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
+                    let params = cast_opt_raycast_params(&arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let r = cast_f32_arg(&arg(args, 2), 2)?;
+                    let o = cast_vec3(&arg(args, 1), 1)?;
                     if !r.is_finite() {
                         return Err(rt_err("Invalid Radius. Must contain finite values."));
                     }
@@ -7837,34 +8047,78 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE * 0.5
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !o.is_finite() {
+                        return Err(rt_err("Invalid position. Must contain finite values."));
+                    }
                     probe = Some((rustudio_physics::query_shapes::BALL, Vec3::splat(r + r), glam::Mat3::IDENTITY));
-                    (o, Vec3::splat(r), vec3_arg(args, 3, name)?, arg(args, 4))
+                    (o, Vec3::splat(r), dir, params, !dir_ok, None)
                 }
                 "Blockcast" => {
-                    let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Blockcast: CFrame expected"))?;
-                    let side = vec3_arg(args, 2, name)?;
+                    let params = cast_opt_raycast_params(&arg(args, 4))?;
+                    let dir = cast_vec3(&arg(args, 3), 3)?;
+                    let side = cast_vec3(&arg(args, 2), 2)?;
+                    let cf = cast_cframe(&arg(args, 1), 1)?;
+                    if !side.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if side.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
-                            "Attempt to blockcast with side length {:.6}. The maximum side length is {:.6}.",
+                            "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
                             side.max_element(),
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&cf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
+                    let neg = side.min_element() < 0.0;
                     let h = side * 0.5;
-                    let r = cf.0.rot;
+                    let r = cf.rot;
                     let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
                     probe = Some((rustudio_physics::query_shapes::BOX, side, r));
-                    (cf.0.pos, ext, vec3_arg(args, 3, name)?, arg(args, 4))
+                    (cf.pos, ext, dir, params, !dir_ok || neg, None)
                 }
                 _ => {
-                    let p = opt_inst(&arg(args, 1))
-                        .ok_or_else(|| rt_err("Shapecast: BasePart expected"))?;
-                    if world(lua)?.d().class_of(p).is_some_and(|c| c == "Terrain") {
+                    let size_ov = match arg(args, 5) {
+                        Value::Nil => None,
+                        ref v => Some(cast_vec3(v, 5)?),
+                    };
+                    let cf_ov = match arg(args, 4) {
+                        Value::Nil => None,
+                        ref v => Some(cast_cframe(v, 4)?),
+                    };
+                    let params = cast_opt_raycast_params(&arg(args, 3))?;
+                    let dir = cast_vec3(&arg(args, 2), 2)?;
+                    let p_val = arg(args, 1);
+                    let p = match &p_val {
+                        Value::Nil => return Err(rt_err("Shapecast argument #1 expects a BasePart")),
+                        _ => match opt_inst(&p_val) {
+                            Some(r) => r,
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let class = world(lua)?.d().class_of(p).map(|c| c.to_string()).unwrap_or_default();
+                    if class == "Terrain" {
                         return Err(rt_err("Shapecasted part cannot be Terrain."));
                     }
-                    let xf = part_xform(lua, p)?;
-                    let size = part_size(lua, p)?;
+                    if !doc::is_a(&class, "BasePart") {
+                        return Err(rt_err("Shapecast argument #1 expects a BasePart"));
+                    }
+                    let xf = cf_ov.unwrap_or(part_xform(lua, p)?);
+                    let size = match size_ov {
+                        Some(s) => {
+                            if s.x < 0.0 || s.y < 0.0 || s.z < 0.0 {
+                                return Err(rt_err("Invalid sizeOverride. Must contain values greater than or equal to 0."));
+                            }
+                            s
+                        }
+                        None => part_size(lua, p)?,
+                    };
+                    if !size.is_finite() {
+                        return Err(rt_err("Invalid size. Must contain finite values."));
+                    }
                     if size.max_element() > mech::SHAPECAST_MAX_SIZE {
                         return Err(rt_err(format!(
                             "Attempt to shapecast with side length {:.6}. The maximum side length is {:.6}.",
@@ -7872,11 +8126,13 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             mech::SHAPECAST_MAX_SIZE
                         )));
                     }
+                    let dir_ok = check_dir(dir)?;
+                    if !xform_is_finite(&xf) {
+                        return Err(rt_err("Invalid CFrame. Must contain finite values."));
+                    }
                     let kind = {
                         let w = world(lua)?;
-                        let d = w.d();
-                        let class = d.class_of(p).map(|c| c.to_string()).unwrap_or_default();
-                        rustudio_physics::query_shapes::kind_of(d, p, &class)
+                        rustudio_physics::query_shapes::kind_of(w.d(), p, &class)
                     };
                     probe = Some((kind, size, xf.rot));
                     let ball = kind == rustudio_physics::query_shapes::BALL;
@@ -7887,29 +8143,20 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                         let r = xf.rot;
                         r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z
                     };
-                    (xf.pos, ext, vec3_arg(args, 2, name)?, arg(args, 3))
+                    (xf.pos, ext, dir, params, !dir_ok, Some(p))
                 }
             };
+            if skip_cast {
+                return one(Value::Nil);
+            }
             let mut filter = match params {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
-            if name == "Shapecast" {
-                if let Some(p) = opt_inst(&arg(args, 1)) {
-                    if !filter.include {
-                        filter.list.insert(p);
-                    }
+            if let Some(p) = self_part {
+                if !filter.include {
+                    filter.list.insert(p);
                 }
-            }
-            if !dir.is_finite() {
-                return Err(rt_err("Invalid direction. Must contain finite values."));
-            }
-            if dir.length() > mech::SHAPECAST_MAX_DISTANCE {
-                return Err(rt_err(format!(
-                    "Attempt to shapecast with distance {:.6}. The maximum distance is {}.",
-                    dir.length(),
-                    mech::SHAPECAST_MAX_DISTANCE as i32
-                )));
             }
             match cast_swept(lua, origin, dir, &filter, grow, probe)? {
                 Some(hit) => one(raycast_result(lua, hit)?),
@@ -7993,24 +8240,41 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, kids)?))
         }
         "FindPartOnRay" | "FindPartOnRayWithIgnoreList" | "FindPartOnRayWithWhitelist" => {
-            let ray = arg(args, 1);
-            let origin = ud_field::<LVector3>(&ray, "Origin")
-                .map(|v| v.0)
-                .ok_or_else(|| rt_err(format!("{name}: Ray expected")))?;
-            let dir = ud_field::<LVector3>(&ray, "Direction")
-                .map(|v| v.0)
-                .unwrap_or(Vec3::ZERO);
-            let list = FilterRefs::from_iter_refs(refs_in(&arg(args, 2)));
-            // FindPartOnRay(ray, ignore, terrainCellsAreCubes, ignoreWater),
-            // ...WithIgnoreList(ray, list, terrainCellsAreCubes, ignoreWater),
-            // ...WithWhitelist(ray, list, ignoreWater).
-            let water_arg = if name == "FindPartOnRayWithWhitelist" { 3 } else { 4 };
+            let (origin, dir, list, ignore_water) = match name {
+                "FindPartOnRay" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig_val = arg(args, 2);
+                    let ig = match &ig_val {
+                        Value::Nil => Vec::new(),
+                        _ => match opt_inst(&ig_val) {
+                            Some(r) => vec![r],
+                            None => return Err(rt_err("Unable to cast value to Object")),
+                        },
+                    };
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                "FindPartOnRayWithIgnoreList" => {
+                    let ignore_water = cast_opt_bool(&arg(args, 4))?;
+                    let _terrain_cubes = cast_opt_bool(&arg(args, 3))?;
+                    let ig = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(ig), ignore_water)
+                }
+                _ => {
+                    let ignore_water = cast_opt_bool(&arg(args, 3))?;
+                    let wl = cast_instance_list(&arg(args, 2), args.len() > 2)?;
+                    let (origin, dir) = cast_ray_arg(&arg(args, 1), 1)?;
+                    (origin, dir, FilterRefs::from_iter_refs(wl), ignore_water)
+                }
+            };
             let filter = Filter {
                 list,
                 include: name == "FindPartOnRayWithWhitelist",
                 respect_collide: false,
                 skip_groups: None,
-                ignore_water: matches!(arg(args, water_arg), Value::Boolean(true)),
+                ignore_water,
             };
             match cast(lua, origin, dir, &filter)? {
                 Some((r, p, n, _)) => {
@@ -8064,50 +8328,95 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInBox" => {
-            let cf = opt_ud::<LCFrame>(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartBoundsInBox: CFrame expected"))?;
-            let size = vec3_arg(args, 2, "GetPartBoundsInBox")?;
-            let h = size * 0.5;
-            let r = cf.0.rot;
-            let ext = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let cf = cast_cframe(&arg(args, 1), 1)?;
+            let size = cast_vec3(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(&arg(args, 3))?;
+            if !xform_is_finite(&cf) {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let r = cf.rot;
+            let axis_aligned = (r.x_axis.abs() - Vec3::X).length_squared() < 1e-6
+                && (r.y_axis.abs() - Vec3::Y).length_squared() < 1e-6
+                && (r.z_axis.abs() - Vec3::Z).length_squared() < 1e-6;
+            let ext = if axis_aligned {
+                Vec3::new(
+                    (size.x * 0.5).max(0.0),
+                    (size.y * 0.5).max(0.0),
+                    (size.z * 0.5).max(0.0),
+                )
+            } else {
+                let h = size * 0.5;
+                let e = r.x_axis.abs() * h.x + r.y_axis.abs() * h.y + r.z_axis.abs() * h.z;
+                if !e.is_finite() || size.min_element() < 0.0 {
+                    return one(Value::Table(lua.create_table()?));
+                }
+                e
             };
-            let max = num(&ud_value(&arg(args, 3), "MaxParts"))
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
+            };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
                 .filter(|n| *n > 0.0)
                 .map(|n| n as usize)
                 .unwrap_or(usize::MAX);
-            let parts = overlap(lua, cf.0.pos - ext, cf.0.pos + ext, None, &filter, max)?;
+            let parts = overlap(lua, cf.pos - ext, cf.pos + ext, None, &filter, max)?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartBoundsInRadius" => {
-            let c = vec3_arg(args, 1, "GetPartBoundsInRadius")?;
-            let r = num(&arg(args, 2)).unwrap_or(0.0) as f32;
-            let filter = match arg(args, 3) {
-                Value::Nil => Filter::none(),
-                p => params_filter_groups(lua, &p),
+            let c = cast_vec3(&arg(args, 1), 1)?;
+            let r = cast_f32_arg(&arg(args, 2), 2)?;
+            let params = cast_opt_overlap_params(&arg(args, 3))?;
+            if !c.is_finite() || r.is_nan() || r < 0.0 {
+                return one(Value::Table(lua.create_table()?));
+            }
+            let filter = match params {
+                Some(ref p) => params_filter_groups(lua, p),
+                None => Filter::none(),
             };
+            let max = params
+                .as_ref()
+                .and_then(|p| num(&ud_value(p, "MaxParts")))
+                .filter(|n| *n > 0.0)
+                .map(|n| n as usize)
+                .unwrap_or(usize::MAX);
             let parts = overlap(
                 lua,
                 c - Vec3::splat(r),
                 c + Vec3::splat(r),
                 Some((c, r)),
                 &filter,
-                usize::MAX,
+                max,
             )?;
             one(Value::Table(list(lua, parts)?))
         }
         "GetPartsInPart" => {
-            let p = opt_inst(&arg(args, 1))
-                .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
-            let xf = part_xform(lua, p)?;
-            let size = part_size(lua, p)?;
-            let (probe_kind, probe_cvx, is_workspace) = {
+            if args.len() <= 1 {
+                return Err(rt_err("Argument 1 missing or nil"));
+            }
+            let p_val = arg(args, 1);
+            let p = match &p_val {
+                Value::Nil => return Err(rt_err("Part parameter must be BasePart")),
+                _ => match opt_inst(&p_val) {
+                    Some(r) => r,
+                    None => return Err(rt_err("Unable to cast value to Object")),
+                },
+            };
+            let (probe_kind, probe_cvx, is_workspace, xf, size) = {
                 let w = world(lua)?;
                 let d = w.d();
-                let class = d.class_of(p).filter(|c| doc::is_a(c, "BasePart"))
-                    .ok_or_else(|| rt_err("GetPartsInPart: BasePart expected"))?;
+                let class = d
+                    .class_of(p)
+                    .filter(|c| doc::is_a(c, "BasePart"))
+                    .ok_or_else(|| rt_err("Part parameter must be BasePart"))?;
+                let _ = cast_opt_overlap_params(&arg(args, 2))?;
+                drop(w);
+                let xf = part_xform(lua, p)?;
+                let size = part_size(lua, p)?;
+                let w = world(lua)?;
+                let d = w.d();
                 let probe_cvx = if class == "MeshPart" || doc::is_a(&class, "PartOperation") {
                     let fidelity = rustudio_physics::physics_mesh::fidelity(d, p);
                     if fidelity != Some(rustudio_physics::physics_mesh::FIDELITY_BOX) {
@@ -8131,7 +8440,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 } else {
                     None
                 };
-                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this))
+                (rustudio_physics::query_shapes::kind_of(d, p, &class), probe_cvx, d.workspace() == Some(this), xf, size)
             };
             let (lo, hi) = part_aabb(&QPart {
                 r: p,

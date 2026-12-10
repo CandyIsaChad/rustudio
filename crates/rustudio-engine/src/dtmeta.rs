@@ -937,7 +937,7 @@ unsafe extern "C-unwind" fn op_fn(l: *mut ffi::lua_State) -> c_int {
 pub fn studio_text(e: &mlua::Error) -> String {
     use mlua::Error as E;
     match e {
-        E::RuntimeError(m) => m.clone(),
+        E::RuntimeError(m) => m.split("\nstack traceback:").next().unwrap_or(m).to_string(),
         E::CallbackError { cause, .. } => studio_text(cause),
         E::WithContext { cause, .. } => studio_text(cause),
         E::BadArgument { to, pos, cause, .. } => {
