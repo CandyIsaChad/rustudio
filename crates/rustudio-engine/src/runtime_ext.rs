@@ -4247,11 +4247,15 @@ pub(crate) fn table_key_type_tag(k: &Value) -> String {
                 "Instance".into()
             } else {
                 let s = crate::ltypes::userdata_type_name(u);
-                if s == "userdata" {
-                    s
-                } else {
-                    let mut ch = s.chars();
-                    ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
+                match s.as_str() {
+                    "BrickColor" => "int".into(),
+                    "Rect" => "Rect2D".into(),
+                    "RBXScriptConnection" => "Connection".into(),
+                    "Enum" | "Enums" | "RotationCurveKey" | "FloatCurveKey" | "ValueCurveKey" | "userdata" => "null".into(),
+                    _ => {
+                        let mut ch = s.chars();
+                        ch.next().map(|c| c.to_uppercase().chain(ch).collect()).unwrap_or(s)
+                    }
                 }
             }
         }
@@ -7991,22 +7995,51 @@ pub(crate) fn cast_number_text(number: f64) -> String {
         format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
     }
 }
+/// Formats a Vector3 with 9 significant digits per component as Roblox string
+/// parameter casts write it (adapted from roblox-engine-emulator lua/convert.rs).
+fn cast_f32_g9(x: f32) -> String {
+    let n = x as f64;
+    if n.is_nan() {
+        return "NAN".into();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "INF" } else { "-INF" }.into();
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let scientific = format!("{n:.8e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trimmed = |digits: &str| {
+        if digits.contains('.') {
+            digits.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..9).contains(&exponent) {
+        trimmed(&format!("{n:.*}", (8 - exponent) as usize))
+    } else {
+        format!("{}e{}{:02}", trimmed(mantissa), if exponent < 0 { '-' } else { '+' }, exponent.abs())
+    }
+}
 
-/// Casts a Lua value to a Roblox string parameter, optionally emitting the
-/// standard warning for non-string/non-number values (adapted from
+/// Casts a Lua value to exact bytes for a Roblox string parameter, optionally
+/// emitting the standard warning for non-string/non-number values (adapted from
 /// roblox-engine-emulator lua/convert.rs).
-pub(crate) fn cast_string_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<String> {
+pub(crate) fn cast_bytes_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<Vec<u8>> {
     if matches!(value, Value::Nil) {
         return Err(rt_err(format!("Argument {arg_idx} missing or nil")));
     }
     if let Value::String(s) = value {
-        return Ok(String::from_utf8_lossy(&s.as_bytes()).into_owned());
+        return Ok(s.as_bytes().to_vec());
     }
     if let Value::Number(n) = value {
-        return Ok(cast_number_text(*n));
+        return Ok(cast_number_text(*n).into_bytes());
     }
     if let Value::Integer(n) = value {
-        return Ok(cast_number_text(*n as f64));
+        return Ok(cast_number_text(*n as f64).into_bytes());
     }
     let tf = crate::cmeta::type_name(value);
     if warn_non_str {
@@ -8032,26 +8065,69 @@ pub(crate) fn cast_string_param(lua: &Lua, value: &Value, arg_idx: usize, warn_n
         world(lua)?.output.push((rustudio_core::log::Level::Warn, msg));
     }
     Ok(match value {
-        Value::Boolean(b) => b.to_string(),
-        Value::Table(_) => "{}".into(),
-        Value::Function(_) => "function".into(),
-        Value::Thread(_) => "nil".into(),
-        Value::Buffer(b) => format!("buffer {{ Size = {} }}", b.len()),
-        Value::Vector(v) => format!("{}, {}, {}", cast_number_text(v.x() as f64), cast_number_text(v.y() as f64), cast_number_text(v.z() as f64)),
+        Value::Boolean(b) => b.to_string().into_bytes(),
+        Value::Table(_) => b"{}".to_vec(),
+        Value::Function(_) => b"function".to_vec(),
+        Value::Thread(_) => b"nil".to_vec(),
+        Value::Buffer(b) => format!("buffer {{ Size = {} }}", b.len()).into_bytes(),
+        Value::Vector(v) => format!("{}, {}, {}", cast_f32_g9(v.x()), cast_f32_g9(v.y()), cast_f32_g9(v.z())).into_bytes(),
         other => match tf.as_str() {
-            "Instance" => "Instance".into(),
-            "Enum" | "Enums" | "userdata" => "nil".into(),
-            "RBXScriptSignal" => "EventInstance".into(),
+            "Instance" => b"Instance".to_vec(),
+            "Enum" | "Enums" | "userdata" => b"nil".to_vec(),
+            "RBXScriptSignal" => b"EventInstance".to_vec(),
             "EnumItem" => opt_ud::<crate::ltypes::LEnumItem>(other)
-                .map(|e| e.name.to_string())
+                .map(|e| e.name.as_bytes().to_vec())
                 .unwrap_or_default(),
             _ => lua
                 .globals()
                 .get::<Function>("tostring")?
-                .call::<String>(other.clone())
+                .call::<mlua::String>(other.clone())
+                .map(|s| s.as_bytes().to_vec())
                 .unwrap_or_default(),
         },
     })
+}
+
+/// Casts a Lua value to a Roblox string parameter, optionally emitting the
+/// standard warning for non-string/non-number values (adapted from
+/// roblox-engine-emulator lua/convert.rs).
+pub(crate) fn cast_string_param(lua: &Lua, value: &Value, arg_idx: usize, warn_non_str: bool) -> mlua::Result<String> {
+    let bytes = cast_bytes_param(lua, value, arg_idx, warn_non_str)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Casts a Lua value to a Roblox int64 method argument (adapted from
+/// roblox-engine-emulator lua/convert.rs int64_argument).
+pub(crate) fn cast_int64_arg(value: &Value, arg_idx: usize) -> mlua::Result<i64> {
+    let number = match value {
+        Value::Nil => return Err(rt_err(format!("Argument {arg_idx} missing or nil"))),
+        Value::Boolean(b) => return Ok(*b as i64),
+        Value::Integer(n) => *n as f64,
+        Value::Number(n) => *n,
+        Value::String(s) => {
+            let bytes = s.as_bytes();
+            let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r');
+            let start = bytes.iter().position(|b| !is_space(b)).unwrap_or(bytes.len());
+            let end = bytes.iter().rposition(|b| !is_space(b)).map_or(start, |i| i + 1);
+            let trimmed = &bytes[start..end];
+            let digits = trimmed.strip_prefix(b"-").unwrap_or(trimmed);
+            let whole = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+            return std::str::from_utf8(trimmed)
+                .ok()
+                .filter(|_| whole)
+                .and_then(|t| t.parse::<i64>().ok())
+                .ok_or_else(|| rt_err("Unable to cast string to int64"));
+        }
+        other => {
+            return Err(rt_err(format!("Unable to cast {} to int64", cast_type_name(other))));
+        }
+    };
+    if !number.is_finite() {
+        return Ok(0);
+    }
+    let rounded = number.round();
+    let least = i64::MIN as f64;
+    Ok(if (least..-least).contains(&rounded) { rounded as i64 } else { i64::MIN })
 }
 
 fn set_core_refuse(lua: &Lua, text: &str) -> mlua::Result<()> {

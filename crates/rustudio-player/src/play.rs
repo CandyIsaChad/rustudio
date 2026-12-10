@@ -1925,7 +1925,7 @@ impl Game {
 
     pub fn start_play(&mut self, mode: RunMode, host: &mut dyn GameHost, clear_output: bool, live_ids: Option<(u64, u64)>) {
         let count = if mode == RunMode::Play { 1 } else { 0 };
-        self.start_play_with_clients(mode, count, false, host, clear_output, live_ids);
+        self.start_play_with_clients(mode, count, false, None, host, clear_output, live_ids);
     }
 
     /// Starts a Local Server + `client_count` Players test session (Studio's
@@ -1938,7 +1938,20 @@ impl Game {
         live_ids: Option<(u64, u64)>,
     ) {
         let count = client_count.min(8);
-        self.start_play_with_clients(RunMode::Play, count, true, host, clear_output, live_ids);
+        self.start_play_with_clients(RunMode::Play, count, true, None, host, clear_output, live_ids);
+    }
+
+    /// Starts a Local Server + multi-client session with explicit `UserId`s
+    /// (e.g. `1..=N` for multi-client parity harnesses).
+    pub fn start_play_multi_with_user_ids(
+        &mut self,
+        user_ids: &[i64],
+        host: &mut dyn GameHost,
+        clear_output: bool,
+        live_ids: Option<(u64, u64)>,
+    ) {
+        let count = user_ids.len().min(8);
+        self.start_play_with_clients(RunMode::Play, count, true, Some(&user_ids[..count]), host, clear_output, live_ids);
     }
 
     fn start_play_with_clients(
@@ -1946,6 +1959,7 @@ impl Game {
         mode: RunMode,
         client_count: usize,
         multi_client: bool,
+        custom_user_ids: Option<&[i64]>,
         host: &mut dyn GameHost,
         clear_output: bool,
         live_ids: Option<(u64, u64)>,
@@ -2189,7 +2203,9 @@ impl Game {
         } else {
             Vec::new()
         };
-        let client_user_ids: Vec<i64> = if multi_client {
+        let client_user_ids: Vec<i64> = if let Some(ids) = custom_user_ids {
+            ids.to_vec()
+        } else if multi_client {
             (0..client_count).map(|i| -(i as i64 + 1)).collect()
         } else {
             Vec::new()
@@ -2395,7 +2411,9 @@ impl Game {
         }
 
         let bind = |rt: &Runtime, _: Option<&Document>, _: &mut RepMap| {
-            if let Err(e) = rt.bind_globals() {
+            if let Err(e) = rt.bind_globals().and_then(|()| {
+                rustudio_engine::runtime::domains::services::wrap_post_bind(&rt.lua)
+            }) {
                 if let Some(mut w) = rt.world_mut() {
                     w.output
                         .push((Level::Error, rustudio_engine::runtime::describe_error(&e)));
@@ -2503,6 +2521,12 @@ impl Game {
             // join snapshot across every client. Server PlayerAdded writes arrive
             // through the next replication phase, after clients start PlayerScripts.
             self.replicate_now();
+            for idx in 0..client_count {
+                self.swap_client(idx);
+                if let Some(s) = self.play.as_mut() {
+                    s.map.joined = true;
+                }
+            }
             // Pass 3: fire Players.PlayerAdded and start Backpack/PlayerGui server scripts.
             let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
             for &(_, player, ref backpack, _) in &joining {
@@ -2741,7 +2765,9 @@ impl Game {
         }
         self.swap_client(new_idx);
         self.with_side(Side::Client, |rt, _, _| {
-            if let Err(e) = rt.bind_globals() {
+            if let Err(e) = rt.bind_globals().and_then(|()| {
+                rustudio_engine::runtime::domains::services::wrap_post_bind(&rt.lua)
+            }) {
                 if let Some(mut w) = rt.world_mut() {
                     w.output
                         .push((Level::Error, rustudio_engine::runtime::describe_error(&e)));
@@ -2994,6 +3020,76 @@ impl Game {
         true
     }
 
+    /// In multi-client sessions (`client_count > 1`), completes server/peer
+    /// cleanup when a player is kicked via `Player:Kick()` (firing
+    /// `PlayerRemoving` on surviving peers, failing pending `InvokeClient`
+    /// calls, and unparenting the kicked `Player` from `Players`).
+    fn finalize_kicked_multi_clients(&mut self) {
+        let Some((client_count, prev_active)) = self.play.as_ref().map(|s| (s.client_count, s.active_client)) else {
+            return;
+        };
+        if client_count <= 1 {
+            return;
+        }
+        let mut to_remove: Vec<(usize, Ref, String)> = Vec::new();
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            let kicked_still_parented = self.play.as_ref().and_then(|s| {
+                if s.game.kicked.is_none() || s.player.is_none() {
+                    return None;
+                }
+                let inst = self.doc.dom.get_by_ref(s.player)?;
+                if inst.parent().is_some() {
+                    Some((idx, s.player, inst.name.clone()))
+                } else {
+                    None
+                }
+            });
+            if let Some(item) = kicked_still_parented {
+                to_remove.push(item);
+            }
+        }
+        if to_remove.is_empty() {
+            self.swap_client(prev_active);
+            return;
+        }
+        let players_svc = self.doc.find_child(self.doc.dom.root_ref(), "Players");
+        for (kicked_idx, player, pname) in to_remove {
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.fail_invokes_for_player(
+                    player,
+                    &format!("Player {pname} disconnected during remote call"),
+                );
+                rt.dispatch();
+            });
+            if let Some(ps) = players_svc {
+                for other_idx in 0..client_count {
+                    if other_idx == kicked_idx {
+                        continue;
+                    }
+                    self.swap_client(other_idx);
+                    let pair = self.play.as_ref().and_then(|s| {
+                        Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&player).copied()?))
+                    });
+                    if let Some((cps, cp)) = pair {
+                        self.with_side(Side::Client, |rt, _, _| {
+                            rt.fire(cps, "PlayerRemoving", vec![rt.inst(cp)]);
+                            rt.dispatch();
+                        });
+                    }
+                }
+            }
+            if self.doc.exists(player) {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.apply_parent(player, Ref::none());
+                    rt.dispatch();
+                });
+            }
+        }
+        self.swap_client(prev_active);
+        self.replicate();
+    }
+
     /// For tests (unit and integration): Play, run the server alone for the
     /// frames of `mech::PLAY_JOIN_DELAY_S`, then join the local player, so a
     /// test starts from the state just after the join (between frames).
@@ -3009,6 +3105,14 @@ impl Game {
     #[doc(hidden)]
     pub fn start_play_multi_joined(&mut self, client_count: usize) {
         self.start_play_multi(client_count, &mut (), false, None);
+        self.finish_join_for_tests();
+    }
+
+    /// For tests/harnesses: start a multi-client session with explicit `UserId`s
+    /// (e.g. `1..=N`), run until `PLAY_JOIN_DELAY_S`, and join all clients.
+    #[doc(hidden)]
+    pub fn start_play_multi_joined_with_user_ids(&mut self, user_ids: &[i64]) {
+        self.start_play_multi_with_user_ids(user_ids, &mut (), false, None);
         self.finish_join_for_tests();
     }
 
@@ -4030,7 +4134,8 @@ impl Game {
                     self.with_side(Side::Server, |rt, _, map| {
                         let m: &RepMap = map;
                         let c2s = |c: Ref| m.c2s.get(&c).copied();
-                        for msg in to_server {
+                        for mut msg in to_server {
+                            replicate::wire_xfer(&mut msg.args);
                             if let RemoteKind::Reply(id, ok) = msg.kind {
                                 rt.finish_invoke(id, ok, &msg.args, &c2s);
                                 continue;
@@ -4107,7 +4212,8 @@ impl Game {
                     self.with_side(Side::Client, |rt, _, map| {
                         let m: &RepMap = map;
                         let s2c = |s: Ref| m.s2c.get(&s).copied();
-                        for msg in to_client {
+                        for mut msg in to_client {
+                            replicate::wire_xfer(&mut msg.args);
                             match msg.kind {
                                 RemoteKind::Event if rustudio_engine::runtime::domains::web_social::is_engine_msg(&msg.args) => {
                                     if let Some(remote) = m.s2c.get(&msg.inst).copied() {
@@ -6867,6 +6973,7 @@ impl Game {
             }
             self.swap_client(viewed_client);
             self.deliver_remotes();
+            self.finalize_kicked_multi_clients();
         }
         drop(sc);
 

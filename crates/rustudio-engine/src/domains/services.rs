@@ -57,6 +57,15 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetPropertyChangedSignal", "IntConstrainedValue"),
     ("GetPropertyChangedSignal", "DoubleConstrainedValue"),
     ("GetFamilyInfoAsync", "TextService"),
+    ("FilterStringAsync", "TextService"),
+    ("FilterAndTranslateStringAsync", "TextService"),
+    ("Clone", "TextFilterResult"),
+    ("FilterStringAsync", "Chat"),
+    ("FilterStringForBroadcast", "Chat"),
+    ("FilterStringForPlayerAsync", "Chat"),
+    ("FireServer", "BaseRemoteEvent"),
+    ("FireClient", "BaseRemoteEvent"),
+    ("FireAllClients", "BaseRemoteEvent"),
     ("GetConnectedWires", "AudioStreamReader"),
     ("GetInputPins", "AudioStreamReader"),
     ("GetOutputPins", "AudioStreamReader"),
@@ -821,6 +830,11 @@ struct State {
     fast_flags: core_members::FastFlags,
     /// Services explicitly created via GetService in this session.
     created_services: HashSet<String>,
+    /// Whether Chat:FilterStringAsync / FilterStringForBroadcast already emitted the client deprecation warning.
+    chat_filter_warned: bool,
+    /// True when started via `Game::start_play` (`wrap_post_bind`), enabling
+    /// full Roblox Play-session server service visibility rules.
+    play_session: bool,
 }
 
 /// A WebStreamClient: its connection (`stream` module) and state.
@@ -948,7 +962,8 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
         .find(|(m, b)| *m == name && rustudio_core::doc::is_a(&class, b))
         .map(|(_, b)| *b)?;
     if owner == "DataModel" && matches!(name, "GetService" | "FindService" | "FindFirstChildOfClass") {
-        let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && w.side == Side::Client)
+        let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
+        let game_play = world(lua).is_ok_and(|w| w.mode != RunMode::Edit && (w.side == Side::Client || play_srv))
             && crate::runtime::security::current(lua) == crate::runtime::security::GAME;
         if !game_play {
             return None;
@@ -1004,6 +1019,15 @@ fn call_inner(lua: &Lua, name: &str, owner: &str, class: &str, this: Ref, args: 
             out.set("Faces", lua.create_table()?)?;
             ok(Value::Table(out))
         }
+        ("TextService", "FilterStringAsync") => text_filter_string_async(lua, args, false),
+        ("TextService", "FilterAndTranslateStringAsync") => text_filter_string_async(lua, args, true),
+        ("TextFilterResult", "Clone") => ok(Value::Nil),
+        ("Chat", "FilterStringAsync") => chat_filter_string(lua, args, ChatFilterKind::Async),
+        ("Chat", "FilterStringForBroadcast") => chat_filter_string(lua, args, ChatFilterKind::Broadcast),
+        ("Chat", "FilterStringForPlayerAsync") => chat_filter_string(lua, args, ChatFilterKind::ForPlayer),
+        ("BaseRemoteEvent", "FireServer") => remote_fire_server(lua, this, args),
+        ("BaseRemoteEvent", "FireClient") => remote_fire_client(lua, this, args),
+        ("BaseRemoteEvent", "FireAllClients") => remote_fire_all_clients(lua, this, args),
         ("AudioStreamReader" | "AudioStreamWriter", "GetConnectedWires" | "GetInputPins" | "GetOutputPins") => {
             ok(Value::Table(lua.create_table()?))
         }
@@ -2213,6 +2237,9 @@ fn ensure_dm_service(lua: &Lua, dm: Ref, class: &str) -> mlua::Result<Ref> {
     let r = w.dm().dom.insert(dm, rbx_dom_weak::InstanceBuilder::new(class).with_name(svc_name));
     w.dm().mark_tree(r);
     w.structure_changed = true;
+    if w.side == Side::Server {
+        w.record(RepOp::Parent(r));
+    }
     Ok(r)
 }
 
@@ -2322,7 +2349,8 @@ fn data_model_service_prop(lua: &Lua, dm: Ref, key: &str) -> mlua::Result<Option
         let w = world(lua)?;
         (w.mode != RunMode::Edit, w.side)
     };
-    if !play || side != Side::Client || crate::runtime::security::current(lua) != crate::runtime::security::GAME {
+    let play_srv = lua.app_data_ref::<State>().is_some_and(|st| st.play_session);
+    if !play || (side != Side::Client && !play_srv) || crate::runtime::security::current(lua) != crate::runtime::security::GAME {
         return Ok(None);
     }
     if HIDDEN_CHILDREN.binary_search(&key).is_ok() || (side == Side::Server && key == "InternalMessagingService") {
@@ -2353,6 +2381,510 @@ fn data_model_service_prop(lua: &Lua, dm: Ref, key: &str) -> mlua::Result<Option
         return Ok(Some(inst_value(lua, r)?));
     }
     Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatFilterKind {
+    Async,
+    Broadcast,
+    ForPlayer,
+}
+
+/// Checks whether a Player with `user_id` is currently connected under `Players`.
+fn player_connected(lua: &Lua, user_id: i64) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    let d = w.d();
+    let Some(ps) = d.find_child(d.dom.root_ref(), "Players") else {
+        return Ok(false);
+    };
+    let Some(pi) = d.dom.get_by_ref(ps) else {
+        return Ok(false);
+    };
+    Ok(pi.children().iter().any(|&c| {
+        d.dom.get_by_ref(c).is_some_and(|ci| {
+            ci.class == "Player"
+                && matches!(ci.properties.get(&rbx_dom_weak::ustr("UserId")), Some(Variant::Int64(id)) if *id == user_id)
+        })
+    }))
+}
+
+/// Casts an optional `Enum.TextFilterContext` argument (adapted from
+/// roblox-engine-emulator services/text_filter.rs & lua/convert.rs).
+fn cast_text_filter_context(v: &Value) -> mlua::Result<u32> {
+    match v {
+        Value::Nil => Ok(1),
+        Value::UserData(ud) => {
+            if let Ok(e) = ud.borrow::<crate::ltypes::LEnumItem>() {
+                if e.enum_type.as_str() == "TextFilterContext" {
+                    return Ok(e.value);
+                }
+                return Err(rt_err(format!("Unable to cast {} to TextFilterContext", e.enum_type)));
+            }
+            Err(rt_err(format!(
+                "Unable to cast {} to TextFilterContext",
+                crate::runtime::ext::cast_type_name(v)
+            )))
+        }
+        Value::Integer(n) => {
+            if *n == 1 || *n == 2 {
+                Ok(*n as u32)
+            } else {
+                Err(rt_err("Unable to cast double to TextFilterContext"))
+            }
+        }
+        Value::Number(n) => {
+            if n.is_finite() {
+                let i = *n as i64;
+                if i == 1 || i == 2 {
+                    return Ok(i as u32);
+                }
+            }
+            Err(rt_err("Unable to cast double to TextFilterContext"))
+        }
+        Value::String(s) => match s.to_str().ok().as_deref() {
+            Some("PublicChat") => Ok(1),
+            Some("PrivateChat") => Ok(2),
+            _ => Err(rt_err("Unable to cast string to TextFilterContext")),
+        },
+        other => Err(rt_err(format!(
+            "Unable to cast {} to TextFilterContext",
+            crate::runtime::ext::cast_type_name(other)
+        ))),
+    }
+}
+
+/// TextService:FilterStringAsync / FilterAndTranslateStringAsync (adapted from
+/// roblox-engine-emulator services/text_filter.rs).
+fn text_filter_string_async(lua: &Lua, args: &MultiValue, translated: bool) -> mlua::Result<MultiValue> {
+    if translated {
+        // (string, int64, ValueArray, Enum.TextFilterContext?) cast last to first.
+        let _ctx = cast_text_filter_context(&arg(args, 4))?;
+        let locales = arg(args, 3);
+        match &locales {
+            Value::Nil => return Err(rt_err("Argument 3 missing or nil")),
+            Value::Table(_) => {}
+            other => {
+                return Err(rt_err(format!(
+                    "Unable to cast {} to Array",
+                    crate::runtime::ext::cast_type_name(other)
+                )));
+            }
+        }
+        let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
+        let _text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+        if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("Must only be called from server scripts"));
+        }
+        if !player_connected(lua, uid)? {
+            return Err(rt_err("The sender must be connected to the current server"));
+        }
+        return ok(Value::Nil);
+    }
+    // (string, int64, Enum.TextFilterContext?) cast last to first.
+    let _ctx = cast_text_filter_context(&arg(args, 3))?;
+    let uid = crate::runtime::ext::cast_int64_arg(&arg(args, 2), 2)?;
+    let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+    if world(lua)?.side != Side::Server && world(lua)?.mode != RunMode::Edit {
+        return Err(rt_err("Must only be called from server scripts"));
+    }
+    if !player_connected(lua, uid)? {
+        return Err(rt_err("The sender must be connected to the current server"));
+    }
+    let r = crate::runtime::ext::create_any(lua, "TextFilterResult")?;
+    let ws_tbl: Table = match lua.named_registry_value::<Table>("web_social.teleport") {
+        Ok(t) => t,
+        Err(_) => {
+            let t = lua.create_table()?;
+            lua.set_named_registry_value("web_social.teleport", t.clone())?;
+            t
+        }
+    };
+    ws_tbl.raw_set(format!("filter:{r:?}:text"), lua.create_string(&text)?)?;
+    ws_tbl.raw_set(format!("filter:{r:?}:sender"), uid)?;
+    ok(inst_value(lua, r)?)
+}
+
+fn check_player_object_arg(lua: &Lua, v: &Value, arg_idx: usize) -> mlua::Result<Ref> {
+    if matches!(v, Value::Nil) {
+        return Err(rt_err(format!("Argument {arg_idx} missing or nil")));
+    }
+    let Some(r) = opt_inst(v) else {
+        return Err(rt_err("Unable to cast value to Object"));
+    };
+    let is_player = world(lua)?.d().dom.get_by_ref(r).is_some_and(|i| i.class == "Player");
+    if !is_player {
+        return Err(rt_err(format!("Argument {arg_idx} is invalid: expected 'Player' instance type")));
+    }
+    Ok(r)
+}
+
+/// Chat:FilterStringAsync / FilterStringForBroadcast / FilterStringForPlayerAsync
+/// (adapted from roblox-engine-emulator services/text_filter.rs).
+fn chat_filter_string(lua: &Lua, args: &MultiValue, kind: ChatFilterKind) -> mlua::Result<MultiValue> {
+    match kind {
+        ChatFilterKind::Async => {
+            let _to = check_player_object_arg(lua, &arg(args, 3), 3)?;
+            let _from = check_player_object_arg(lua, &arg(args, 2), 2)?;
+        }
+        ChatFilterKind::Broadcast | ChatFilterKind::ForPlayer => {
+            let _from = check_player_object_arg(lua, &arg(args, 2), 2)?;
+        }
+    }
+    let text = crate::runtime::ext::cast_bytes_param(lua, &arg(args, 1), 1, false)?;
+    let is_client = world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit;
+    match kind {
+        ChatFilterKind::Async | ChatFilterKind::Broadcast => {
+            if is_client {
+                let should_warn = {
+                    let mut st = state(lua)?;
+                    let first = !st.chat_filter_warned;
+                    st.chat_filter_warned = true;
+                    first
+                };
+                if should_warn {
+                    world(lua)?.output.push((
+                        rustudio_core::log::Level::Warn,
+                        "Calling Chat:FilterStringAsync or Chat:FilterStringForBroadcast from LocalScripts is deprecated and will be disabled in the future. Text filtering should be done from server-side Scripts. For more info see: https://devforum.roblox.com/t/deprecating-text-filtering-from-localscripts/46403".into(),
+                    ));
+                }
+            }
+            ok(Value::String(lua.create_string(&text)?))
+        }
+        ChatFilterKind::ForPlayer => {
+            world(lua)?.output.push((
+                rustudio_core::log::Level::Error,
+                "Chat:FilterStringForPlayer is deprecated. Move to FilterStringAsync or FilterStringForBroadcast depending on your use case.".into(),
+            ));
+            if is_client {
+                return Err(rt_err("ChatService:FilterString called on a client, only works from server."));
+            }
+            ok(Value::String(lua.create_string(&text)?))
+        }
+    }
+}
+
+// -------------------------------------------------------------------- Remotes
+// Adapted from roblox-engine-emulator (loopback/remotes.rs, loopback/wire.rs,
+// lua/bindable.rs): argument validation & table copy order, UnreliableRemoteEvent
+// 1000-byte ceiling (with zstd level-1 buffer compression), and RemoteFunction
+// InvokeServer/InvokeClient pre-validation.
+
+const REMOTE_STACK_LIMIT: usize = 300;
+const REMOTE_COPY_VALUES: u64 = 1 << 22;
+const UNRELIABLE_LIMIT: usize = 1000;
+fn none() -> mlua::Result<MultiValue> {
+    Ok(MultiValue::new())
+}
+
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    v >>= 7;
+    while v > 0 {
+        n += 1;
+        v >>= 7;
+    }
+    n
+}
+
+fn buffer_wire_size(bytes: &[u8]) -> usize {
+    let raw = 2 + varint_len(bytes.len() as u64) + bytes.len();
+    if bytes.is_empty() {
+        return raw;
+    }
+    match zstd::bulk::compress(bytes, 1) {
+        Ok(frame) => {
+            let comp = 1 + varint_len(bytes.len() as u64) + varint_len(frame.len() as u64) + frame.len();
+            if comp < raw { comp } else { raw }
+        }
+        Err(_) => raw,
+    }
+}
+
+fn xfer_size(x: &Xfer, compress: bool) -> usize {
+    match x {
+        Xfer::Nil => 1,
+        Xfer::Bool(_) => 2,
+        Xfer::Num(_) => 9,
+        Xfer::Str(s) => 1 + varint_len(s.len() as u64) + s.len(),
+        Xfer::Buffer(b) if compress => buffer_wire_size(b),
+        Xfer::Buffer(b) => 2 + varint_len(b.len() as u64) + b.len(),
+        Xfer::Inst(_) => 6,
+        Xfer::V3(_) => 13,
+        Xfer::V2(_) => 9,
+        Xfer::CF(_) => 1 + 4 * 12,
+        Xfer::C3(_) => 13,
+        Xfer::Brick(_) => 1 + 4 * 4,
+        Xfer::UDim(_) => 9,
+        Xfer::UDim2(_) => 17,
+        Xfer::EnumItem(_) => 5,
+        Xfer::Table(entries) => {
+            let mut total = 1 + varint_len(entries.len() as u64);
+            for (k, v) in entries {
+                match k {
+                    Xfer::Num(_) => total += xfer_size(v, compress),
+                    Xfer::Str(name) => total += 1 + varint_len(name.len() as u64) + name.len() + xfer_size(v, compress),
+                    _ => total += xfer_size(k, compress) + xfer_size(v, compress),
+                }
+            }
+            total
+        }
+    }
+}
+
+fn encoded_remote_size(args: &[Xfer]) -> usize {
+    let raw: usize = args.iter().map(|x| xfer_size(x, false)).sum();
+    if raw <= UNRELIABLE_LIMIT {
+        raw
+    } else {
+        args.iter().map(|x| xfer_size(x, true)).sum()
+    }
+}
+
+fn export_remote_value(
+    lua: &Lua,
+    v: &Value,
+    height: usize,
+    is_root: bool,
+    path: &mut Vec<*const std::ffi::c_void>,
+    tally: &mut u64,
+) -> mlua::Result<Xfer> {
+    *tally += 1;
+    if *tally > REMOTE_COPY_VALUES {
+        return Err(rt_err("table too large"));
+    }
+    Ok(match v {
+        Value::Nil | Value::Function(_) | Value::Thread(_) | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => Xfer::Nil,
+        Value::Boolean(b) => Xfer::Bool(*b),
+        Value::Integer(i) => Xfer::Num(*i as f64),
+        Value::Number(n) => Xfer::Num(*n),
+        Value::String(s) => Xfer::Str(s.as_bytes().to_vec()),
+        Value::Buffer(b) => Xfer::Buffer(b.to_vec()),
+        Value::Vector(_) => Xfer::V3(crate::ltypes::v3_opt(v).map(|x| x.0).unwrap_or_default()),
+        Value::Table(t) => {
+            if !is_root && height > REMOTE_STACK_LIMIT {
+                return Err(rt_err("Max lua stack size reached"));
+            }
+            let ptr = t.to_pointer();
+            if path.contains(&ptr) {
+                return Err(rt_err("tables cannot be cyclic"));
+            }
+            path.push(ptr);
+            let n = t.raw_len();
+            let mut entries = Vec::new();
+            if n > 0 {
+                entries.reserve(n.min(65536));
+                for i in 1..=n {
+                    let elem: Value = match t.raw_get(i) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            path.pop();
+                            return Err(e);
+                        }
+                    };
+                    if elem.is_nil() {
+                        *tally += 1;
+                        continue;
+                    }
+                    let x = match export_remote_value(lua, &elem, height + 1, false, path, tally) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            path.pop();
+                            return Err(e);
+                        }
+                    };
+                    if !matches!(x, Xfer::Nil) {
+                        entries.push((Xfer::Num(i as f64), x));
+                    }
+                }
+            } else {
+                let tostring: Function = lua.globals().get("tostring")?;
+                let next_fn: Function = lua.globals().get("next")?;
+                let mut cur_key = Value::Nil;
+                loop {
+                    let (k, val): (Value, Value) = match next_fn.call((t.clone(), cur_key)) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            path.pop();
+                            return Err(e);
+                        }
+                    };
+                    if k.is_nil() {
+                        break;
+                    }
+                    cur_key = k.clone();
+                    let key_bytes: Vec<u8> = match &k {
+                        Value::String(s) => s.as_bytes().to_vec(),
+                        Value::Integer(i) => i.to_string().into_bytes(),
+                        Value::Number(n) => {
+                            let i = if n.is_finite() && *n >= i64::MIN as f64 && *n < 9223372036854775808.0 {
+                                n.trunc() as i64
+                            } else {
+                                i64::MIN
+                            };
+                            i.to_string().into_bytes()
+                        }
+                        Value::Boolean(_) | Value::Thread(_) | Value::Nil | Value::LightUserData(_) | Value::Error(_) | Value::Other(..) => {
+                            path.pop();
+                            return Err(rt_err("Invalid table key type used"));
+                        }
+                        _ => {
+                            let text: mlua::String = match tostring.call(k.clone()) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    path.pop();
+                                    return Err(e);
+                                }
+                            };
+                            let tag = crate::runtime::ext::table_key_type_tag(&k);
+                            let mut out = Vec::with_capacity(tag.len() + 4 + text.as_bytes().len());
+                            out.push(b'<');
+                            out.extend_from_slice(tag.as_bytes());
+                            out.extend_from_slice(b"> (");
+                            out.extend_from_slice(&text.as_bytes());
+                            out.push(b')');
+                            out
+                        }
+                    };
+                    let x = match export_remote_value(lua, &val, height + 2, false, path, tally) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            path.pop();
+                            return Err(e);
+                        }
+                    };
+                    if !matches!(x, Xfer::Nil) {
+                        entries.push((Xfer::Str(key_bytes), x));
+                    }
+                }
+            }
+            path.pop();
+            Xfer::Table(entries)
+        }
+        Value::UserData(_) => {
+            if let Some(r) = opt_inst(v) {
+                Xfer::Inst(r)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LVector3>(v) {
+                Xfer::V3(x.0)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LVector2>(v) {
+                Xfer::V2(x.0)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LCFrame>(v) {
+                Xfer::CF(x.0)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LColor3>(v) {
+                Xfer::C3(x.0)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LBrickColor>(v) {
+                Xfer::Brick(x.0)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LUDim>(v) {
+                Xfer::UDim(x)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LUDim2>(v) {
+                Xfer::UDim2(x)
+            } else if let Some(x) = opt_ud::<crate::ltypes::LEnumItem>(v) {
+                Xfer::EnumItem(x)
+            } else {
+                Xfer::Nil
+            }
+        }
+    })
+}
+
+fn capture_remote_payload(lua: &Lua, args: &MultiValue, skip: usize, height: usize) -> mlua::Result<Vec<Xfer>> {
+    let mut out = Vec::with_capacity(args.len().saturating_sub(skip));
+    let mut path = Vec::new();
+    let mut tally = 0u64;
+    for v in args.iter().skip(skip) {
+        out.push(export_remote_value(lua, v, height, true, &mut path, &mut tally)?);
+    }
+    Ok(out)
+}
+
+fn remote_is_parentless(lua: &Lua, r: Ref) -> mlua::Result<bool> {
+    let w = world(lua)?;
+    Ok(w.d().dom.get_by_ref(r).is_none_or(|i| i.parent().is_none()))
+}
+
+fn push_remote_event(lua: &Lua, this: Ref, target: Option<Ref>, payload: Vec<Xfer>, check_recipients: bool) -> mlua::Result<MultiValue> {
+    let mut w = world(lua)?;
+    if !w.has_peer {
+        return none();
+    }
+    if check_recipients {
+        let d = w.d();
+        let has_recipient = d.find_child(d.dom.root_ref(), "Players").is_some_and(|players| {
+            d.dom.get_by_ref(players).is_some_and(|i| {
+                i.children().iter().any(|c| d.class_of(*c).is_some_and(|k| k == "Player"))
+            })
+        });
+        if !has_recipient {
+            return none();
+        }
+    }
+    let unreliable = w.d().class_of(this).is_some_and(|k| k == "UnreliableRemoteEvent");
+    if unreliable {
+        let size = encoded_remote_size(&payload);
+        if size > UNRELIABLE_LIMIT {
+            w.output.push((
+                rustudio_core::log::Level::Warn,
+                format!(
+                    "Unreliable Event dropped as its payload is too large. Consider reducing the total size of the arguments. Payload went over by: {} bytes",
+                    size - UNRELIABLE_LIMIT
+                ),
+            ));
+            return none();
+        }
+    }
+    w.outbox.push(RemoteMsg {
+        inst: this,
+        target,
+        kind: if unreliable { RemoteKind::UnreliableEvent } else { RemoteKind::Event },
+        args: payload,
+    });
+    none()
+}
+
+fn remote_fire_server(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 1, args.len())?;
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Client {
+        return Err(rt_err("FireServer can only be called from the client"));
+    }
+    push_remote_event(lua, this, None, payload, false)
+}
+
+fn remote_fire_all_clients(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 1, args.len())?;
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Server {
+        return Err(rt_err("FireAllClients can only be called from the server"));
+    }
+    push_remote_event(lua, this, None, payload, true)
+}
+
+fn remote_fire_client(lua: &Lua, this: Ref, args: &MultiValue) -> mlua::Result<MultiValue> {
+    let payload = capture_remote_payload(lua, args, 2, args.len())?;
+    if args.len() < 2 {
+        return Err(rt_err("Argument 1 missing or nil"));
+    }
+    let p_val = arg(args, 1);
+    if !p_val.is_nil() && opt_inst(&p_val).is_none() {
+        return Err(rt_err("Unable to cast value to Object"));
+    }
+    if remote_is_parentless(lua, this)? {
+        return none();
+    }
+    if world(lua)?.side != Side::Server {
+        return Err(rt_err("FireClient can only be called from the server"));
+    }
+    let Some(p) = opt_inst(&p_val) else {
+        return Err(rt_err("FireClient: player argument must be a Player object"));
+    };
+    let is_player = world(lua)?.d().class_of(p).is_some_and(|k| k == "Player");
+    if !is_player {
+        return Err(rt_err("FireClient: player argument must be a Player object"));
+    }
+    push_remote_event(lua, this, Some(p), payload, false)
 }
 
 pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Option<Value>> {
@@ -2759,6 +3291,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(next));
                 }
                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                w.record(RepOp::Prop(r, "Value".into()));
             }
             let v = Value::Number(next as f64);
             let mut w = world(lua)?;
@@ -2828,6 +3361,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Int64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept as f64);
                             let mut w = world(lua)?;
@@ -2851,6 +3385,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                     inst.properties.insert(rbx_dom_weak::ustr("Value"), Variant::Float64(kept));
                                 }
                                 w.dm().mark_prop(r, rbx_dom_weak::ustr("Value"));
+                                w.record(RepOp::Prop(r, "Value".into()));
                             }
                             let v = Value::Number(kept);
                             let mut w = world(lua)?;
@@ -2870,6 +3405,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Int64(next));
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
+                            w.record(RepOp::Prop(r, key.to_string()));
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
                     }
@@ -2883,6 +3419,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                                 inst.properties.insert(rbx_dom_weak::ustr(key), Variant::Float64(raw_f64));
                             }
                             w.dm().mark_prop(r, rbx_dom_weak::ustr(key));
+                            w.record(RepOp::Prop(r, key.to_string()));
                         }
                         world(lua)?.fire(r, &format!("Changed:{key}"), vec![]);
                     }
@@ -2890,6 +3427,17 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
                 return Ok(true);
             }
             _ => {}
+        }
+    }
+    if class == "TextFilterResult" && key == "Parent" {
+        return Err(rt_err("Cannot change Parent of type TextFilterResult"));
+    }
+    if class == "RemoteFunction" {
+        if key == "OnServerInvoke" && world(lua)?.side == Side::Client && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("OnServerInvoke can only be implemented on the server"));
+        }
+        if key == "OnClientInvoke" && world(lua)?.side == Side::Server && world(lua)?.mode != RunMode::Edit {
+            return Err(rt_err("OnClientInvoke can only be implemented on the client"));
         }
     }
     match key {
@@ -3187,6 +3735,36 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let _ = lua.set_named_registry_value("rs_install_params", f);
             let _ = lm.raw_set("__rs_install_params", Value::Nil);
         }
+        lm.set(
+            "FilterStringAsync",
+            lua.create_function(|lua, args: MultiValue| {
+                let me = arg(&args, 0);
+                let Some(r) = opt_inst(&me) else {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"));
+                };
+                let cls = class_of(lua, r)?;
+                if cls == "TextService" {
+                    text_filter_string_async(lua, &args, false)
+                } else if cls == "Chat" {
+                    chat_filter_string(lua, &args, ChatFilterKind::Async)
+                } else {
+                    Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"))
+                }
+            })?,
+        )?;
+        lm.set(
+            "FilterAndTranslateStringAsync",
+            lua.create_function(|lua, args: MultiValue| {
+                let me = arg(&args, 0);
+                let Some(r) = opt_inst(&me) else {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+                };
+                if class_of(lua, r)? != "TextService" {
+                    return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+                }
+                text_filter_string_async(lua, &args, true)
+            })?,
+        )?;
     }
     core_members::install(lua, &rs)?;
     lua.load(HTTP_LUA)
@@ -3196,6 +3774,136 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let deser = lua.create_function(deserialize)?;
     lua.load(SER_LUA).set_name("=rustudio.services.serialization").call::<()>((ser, deser))?;
     hydrate_persisted_ugs(lua)?;
+    Ok(())
+}
+
+/// Installs post-`bind_globals` method wrappers on `__rs_lua_methods` after
+/// `runtime.rs::bind_remotes` and `players_chat::install` have registered their
+/// Lua methods (called from Play session startup).
+pub fn wrap_post_bind(lua: &Lua) -> mlua::Result<()> {
+    if let Ok(mut st) = state(lua) {
+        st.play_session = true;
+    }
+    let Ok(lm) = lua.globals().get::<Table>("__rs_lua_methods") else {
+        return Ok(());
+    };
+    lm.set(
+        "FilterStringAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"));
+            };
+            let cls = class_of(lua, r)?;
+            if cls == "TextService" {
+                text_filter_string_async(lua, &args, false)
+            } else if cls == "Chat" {
+                chat_filter_string(lua, &args, ChatFilterKind::Async)
+            } else {
+                Err(rt_err("Expected ':' not '.' calling member function FilterStringAsync"))
+            }
+        })?,
+    )?;
+    lm.set(
+        "FilterStringForBroadcast",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForBroadcast"));
+            };
+            if class_of(lua, r)? != "Chat" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForBroadcast"));
+            }
+            chat_filter_string(lua, &args, ChatFilterKind::Broadcast)
+        })?,
+    )?;
+    lm.set(
+        "FilterStringForPlayerAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForPlayerAsync"));
+            };
+            if class_of(lua, r)? != "Chat" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterStringForPlayerAsync"));
+            }
+            chat_filter_string(lua, &args, ChatFilterKind::ForPlayer)
+        })?,
+    )?;
+    lm.set(
+        "FilterAndTranslateStringAsync",
+        lua.create_function(|lua, args: MultiValue| {
+            let me = arg(&args, 0);
+            let Some(r) = opt_inst(&me) else {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+            };
+            if class_of(lua, r)? != "TextService" {
+                return Err(rt_err("Expected ':' not '.' calling member function FilterAndTranslateStringAsync"));
+            }
+            text_filter_string_async(lua, &args, true)
+        })?,
+    )?;
+    // 2. RemoteFunction InvokeServer / InvokeClient argument validation &
+    //    Roblox check order (adapted from roblox-engine-emulator loopback/remotes.rs).
+    if let (Ok(orig_is), Ok(orig_ic)) = (
+        lm.raw_get::<Function>("InvokeServer"),
+        lm.raw_get::<Function>("InvokeClient"),
+    ) {
+        let validate_invoke = lua.create_function(|lua, args: MultiValue| -> mlua::Result<MultiValue> {
+            let is_client_call = matches!(arg(&args, 0), Value::Boolean(true));
+            let remote_v = arg(&args, 1);
+            let Some(remote) = opt_inst(&remote_v) else {
+                let fname = if is_client_call { "InvokeServer" } else { "InvokeClient" };
+                return Err(rt_err(format!("Expected ':' not '.' calling member function {fname}")));
+            };
+            if !rustudio_core::doc::is_a(&class_of(lua, remote)?, "RemoteFunction") {
+                let fname = if is_client_call { "InvokeServer" } else { "InvokeClient" };
+                return Err(rt_err(format!("Expected ':' not '.' calling member function {fname}")));
+            }
+            let skip = if is_client_call { 2 } else { 3 };
+            let height = args.len().saturating_sub(skip) + if is_client_call { 1 } else { 2 };
+            let _payload = capture_remote_payload(lua, &args, skip, height)?;
+            if !is_client_call {
+                let pv = arg(&args, 2);
+                if pv.is_nil() {
+                    return Err(rt_err("Argument 1 missing or nil"));
+                }
+                let Some(pr) = opt_inst(&pv) else {
+                    return Err(rt_err("Unable to cast value to Object"));
+                };
+                let is_player = world(lua)?.d().class_of(pr).is_some_and(|k| k == "Player");
+                if !is_player {
+                    return Err(rt_err("Argument 1 is invalid: expected 'Player' instance type"));
+                }
+            }
+            let parented = !remote_is_parentless(lua, remote)?;
+            let side = world(lua)?.side;
+            if parented && is_client_call && side == Side::Server {
+                return Err(rt_err("InvokeServer can only be called from the client"));
+            }
+            if parented && !is_client_call && side == Side::Client {
+                return Err(rt_err("InvokeClient can only be called from the server"));
+            }
+            ok(Value::Boolean(parented))
+        })?;
+        lua.load(r#"
+            local lm, validate, orig_is, orig_ic = ...
+            lm.InvokeServer = function(self, ...)
+                local parented = validate(true, self, ...)
+                if not coroutine.isyieldable() then error("thread is not yieldable", 0) end
+                if not parented then return coroutine.yield() end
+                return orig_is(self, ...)
+            end
+            lm.InvokeClient = function(self, player, ...)
+                local parented = validate(false, self, player, ...)
+                if not coroutine.isyieldable() then error("thread is not yieldable", 0) end
+                if not parented then return coroutine.yield() end
+                return orig_ic(self, player, ...)
+            end
+        "#)
+        .set_name("=rustudio.services.remotes_post")
+        .call::<()>((lm, validate_invoke, orig_is, orig_ic))?;
+    }
     Ok(())
 }
 
