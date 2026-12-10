@@ -300,6 +300,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     lua.globals().set("User", table)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn install_service(lua: &Lua) -> mlua::Result<()> {
     let ctx = lua.create_table()?;
     ctx.set(
@@ -335,6 +336,7 @@ pub fn install_service(lua: &Lua) -> mlua::Result<()> {
         .set("GetUserFromGlobalUserIdAsync", f)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SERVICE: &str = r#"
 local ctx=...;local cache={};local window=0;local count=0
 local function resolve(self,global,universe)

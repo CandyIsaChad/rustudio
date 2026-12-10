@@ -28,7 +28,6 @@ mod moderation;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_group.rs"]
 mod group;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_user.rs"]
 pub(crate) mod user;
 #[cfg(not(target_arch = "wasm32"))]
@@ -313,13 +312,13 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     false
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    user::install(lua)?;
     #[cfg(target_arch = "wasm32")]
     {
         return web_http::install(lua);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-    user::install(lua)?;
     http::install(lua)?;
     user::install_service(lua)?;
     group::install(lua)?;
