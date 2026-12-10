@@ -459,6 +459,9 @@ impl ServerPhase {
                             .unwrap_or(Value::Nil)
                     };
                     rt.fire(h, "StateChanged", vec![item(*old), item(*new)]);
+                    if map.is_none() && *new == State::Dead && *old != State::Dead {
+                        rt.fire(h, "Died", vec![]);
+                    }
                     match new {
                         State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(true)]),
                         State::Freefall => rt.fire(h, "FreeFalling", vec![Value::Boolean(true)]),
@@ -6794,6 +6797,10 @@ impl Game {
                     w.velocities.extend(phase.velocities.iter().map(|(k, v)| (*k, *v)));
                     w.humanoid_states.clone_from(&phase.state_names);
                 }
+                rustudio_engine::runtime::domains::anim::set_physics_humanoids(
+                    &rt.lua,
+                    phase.state_names.keys().copied(),
+                );
                 phase.fire_touches(rt, None);
                 phase.fire_humanoid_all(rt, None, false);
                 phase.fire_npcs(rt, None);
@@ -7433,6 +7440,7 @@ impl Game {
                 drop(_s);
                 w.keys_down = keys.clone();
                 w.humanoid_states = client_states;
+                let phys_hums: Vec<Ref> = w.humanoid_states.keys().copied().collect();
                 if !gui_layout.is_empty() {
                     let old = std::mem::replace(&mut w.input.gui_layout, gui_layout);
                     host.keep_play_layout(&old, &mut w.input.gui_layout);
@@ -7440,6 +7448,8 @@ impl Game {
                 }
                 w.input.menu_open = menu_open;
                 w.input.virtual_pad = virtual_pad;
+                drop(w);
+                rustudio_engine::runtime::domains::anim::set_physics_humanoids(&rt.lua, phys_hums);
             }
             {
                 let _s = rustudio_core::bench::scope("p6b_layout_changes");
@@ -7733,6 +7743,9 @@ impl Game {
                         w.time = t + 0.001;
                         t
                     });
+                    if let Ok(run_bound) = rt.lua.globals().get::<mlua::Function>("__rs_run_render_steps") {
+                        let _ = run_bound.call::<()>(d());
+                    }
                     rt.fire(rs, "RenderStepped", vec![d()]);
                     rt.fire(rs, "PreRender", vec![d()]);
                     rt.dispatch();
