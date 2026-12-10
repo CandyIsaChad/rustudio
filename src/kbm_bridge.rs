@@ -1037,9 +1037,6 @@ pub fn drain_into_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) -> bo
         }
     }
 
-    // Keep egui's raw.modifiers synced with the bridge's current modifier state.
-    raw.modifiers = held.current_modifiers();
-
     paste_hydrated
 }
 
