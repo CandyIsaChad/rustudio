@@ -20,6 +20,7 @@
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
+pub mod kbm_bridge; // [kbm-bridge]
 pub mod mobile_ui;
 pub mod virtual_keyboard;
 pub mod virtual_mouse;

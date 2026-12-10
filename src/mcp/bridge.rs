@@ -20,7 +20,26 @@ use super::{sessions, settings};
 
 struct Bridge {
     pid: Option<u64>,
+    /// [lan-mcp] Optional direct remote endpoint (`host:port`, `/path`), e.g. from `--url http://192.168.1.42:44755/mcp`.
+    remote: Option<(String, String)>,
     token: String,
+}
+
+fn parse_http_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("http://").unwrap_or(url);
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/mcp"),
+    };
+    if host_port.is_empty() {
+        return None;
+    }
+    let host_port = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{}", settings::DEFAULT_PORT)
+    };
+    Some((host_port, path.to_string()))
 }
 
 fn result(id: &J, r: J) -> J {
@@ -31,14 +50,14 @@ fn text(t: impl Into<String>, error: bool) -> J {
     json!({ "content": [{ "type": "text", "text": t.into() }], "isError": error })
 }
 
-/// POSTs one JSON-RPC message to a window; its JSON reply.
-fn post(port: u16, token: &str, body: &J) -> Result<J, String> {
-    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("can't reach 127.0.0.1:{port}: {e}"))?;
+/// POSTs one JSON-RPC message to a host:port + path; returns its JSON reply.
+fn post_endpoint(host_port: &str, path: &str, token: &str, body: &J) -> Result<J, String> {
+    let mut s = TcpStream::connect(host_port).map_err(|e| format!("can't reach {host_port}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(25 * 60)));
     let body = body.to_string();
     write!(
         s,
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
     .map_err(|e| e.to_string())?;
@@ -48,12 +67,17 @@ fn post(port: u16, token: &str, body: &J) -> Result<J, String> {
     let (head, body) = text.split_once("\r\n\r\n").ok_or("an empty reply")?;
     let status = head.split_whitespace().nth(1).unwrap_or("");
     if status == "401" {
-        return Err("the window refused the token: the bridge reads it from the MCP settings file; restart the bridge after changing it".into());
+        return Err("the server refused the token: set RUSTUDIO_MCP_TOKEN=<token> (from the iPad MCP panel) or restart after changing it".into());
     }
     if !status.starts_with('2') {
         return Err(format!("HTTP {status}: {body}"));
     }
     serde_json::from_str(body).map_err(|e| format!("a reply that isn't JSON ({e})"))
+}
+
+/// POSTs one JSON-RPC message to a local window; its JSON reply.
+fn post(port: u16, token: &str, body: &J) -> Result<J, String> {
+    post_endpoint(&format!("127.0.0.1:{port}"), "/mcp", token, body)
 }
 
 impl Bridge {
@@ -93,12 +117,22 @@ impl Bridge {
                 }
             }
             _ => {
+                let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+                if let Some((host_port, path)) = &self.remote {
+                    return match post_endpoint(host_port, path, &self.token, &msg) {
+                        Ok(r) => match (r.get("result"), r.get("error")) {
+                            (Some(res), _) => res.clone(),
+                            (_, Some(e)) => text(format!("rustudio: {}", e["message"].as_str().unwrap_or("error")), true),
+                            _ => text("rustudio sent an empty answer", true),
+                        },
+                        Err(e) => text(format!("rustudio ({host_port}): {e}"), true),
+                    };
+                }
                 let w = match self.window() {
                     Ok(w) => w,
                     Err(e) => return text(e, true),
                 };
                 let port = w["port"].as_u64().unwrap_or(0) as u16;
-                let msg = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
                 match post(port, &self.token, &msg) {
                     Ok(r) => match (r.get("result"), r.get("error")) {
                         (Some(res), _) => res.clone(),
@@ -149,8 +183,21 @@ impl Bridge {
 /// Runs the bridge until stdin closes. `argv`: the arguments after `mcp`.
 pub fn run(argv: &[String]) -> i32 {
     let pid = argv.iter().position(|a| a == "--pid").and_then(|i| argv.get(i + 1)).and_then(|p| p.parse().ok());
-    let token = std::env::var("RUSTUDIO_MCP_TOKEN").ok().filter(|t| !t.is_empty()).unwrap_or_else(|| settings::McpSettings::load(settings::path().as_deref()).token);
-    let mut b = Bridge { pid, token };
+    let url = argv
+        .iter()
+        .position(|a| a == "--url")
+        .and_then(|i| argv.get(i + 1))
+        .cloned()
+        .or_else(|| std::env::var("RUSTUDIO_MCP_URL").ok().filter(|u| !u.is_empty()));
+    let remote = url.as_deref().and_then(parse_http_url);
+    let token = argv
+        .iter()
+        .position(|a| a == "--token")
+        .and_then(|i| argv.get(i + 1))
+        .cloned()
+        .or_else(|| std::env::var("RUSTUDIO_MCP_TOKEN").ok().filter(|t| !t.is_empty()))
+        .unwrap_or_else(|| settings::McpSettings::load(settings::path().as_deref()).token);
+    let mut b = Bridge { pid, remote, token };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -179,7 +226,7 @@ mod tests {
     fn the_bridge_lists_tools_without_a_window() {
         let dir = std::env::temp_dir().join(format!("rustudio-mcp-bridge-{}", std::process::id()));
         std::env::set_var("RUSTUDIO_MCP_SESSIONS", &dir);
-        let mut b = Bridge { pid: None, token: "x".into() };
+        let mut b = Bridge { pid: None, remote: None, token: "x".into() };
         let init = b.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } })).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         let list = b.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).unwrap();

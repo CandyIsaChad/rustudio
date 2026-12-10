@@ -907,7 +907,7 @@ impl Editor {
         let screen = ctx.content_rect();
         let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
         let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
-        let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
+        let touch = rustudio_core::rustudio_settings::touch_device() || rustudio_core::rustudio_settings::mobile_ui(); // [kbm-bridge]
         let narrow = screen.width() < 680.0;
 
         if touch || narrow {

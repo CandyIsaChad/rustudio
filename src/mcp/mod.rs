@@ -525,6 +525,28 @@ impl Mcp {
         format!("http://127.0.0.1:{p}/mcp")
     }
 
+    /// [lan-mcp] LAN Streamable HTTP URL (`http://<lan-ip>:<port>/mcp`) when
+    /// `bind_lan` is enabled.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn lan_url(&self) -> Option<String> {
+        if !self.settings.bind_lan {
+            return None;
+        }
+        let p = self.port().unwrap_or(self.env_port.unwrap_or(self.settings.port));
+        let ip = crate::kbm_bridge::local_lan_ip().unwrap_or_else(|| "0.0.0.0".into());
+        Some(format!("http://{ip}:{p}/mcp"))
+    }
+
+    /// [lan-mcp] Display host for status badges (`<lan-ip>` when bound on LAN, else `127.0.0.1`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn bind_host_display(&self) -> String {
+        if self.settings.bind_lan {
+            crate::kbm_bridge::local_lan_ip().unwrap_or_else(|| "0.0.0.0".into())
+        } else {
+            "127.0.0.1".into()
+        }
+    }
+
     pub fn url(&self) -> Option<String> {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
@@ -577,24 +599,28 @@ impl Mcp {
         }
     }
 
-    /// Starts or stops the local `127.0.0.1` HTTP server to match the settings.
+    /// Starts or stops the HTTP server (`127.0.0.1` or `0.0.0.0` when `bind_lan`) to match the settings.
     #[cfg(not(target_arch = "wasm32"))]
     fn sync_server(&mut self, ctx: &egui::Context) {
         let want = self.wanted();
         let port = self.env_port.unwrap_or(self.settings.port);
+        let bind_lan = self.settings.bind_lan;
         {
             let mut s = self.shared.lock().unwrap();
             s.token = self.settings.token.clone();
             s.require_token = self.settings.require_token;
+            s.allow_lan_origins = bind_lan;
             s.ctx = Some(ctx.clone());
         }
-        // A port change restarts it.
-        if self.server.as_ref().is_some_and(|s| !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port)) {
+        // A port or bind-address change restarts it.
+        if self.server.as_ref().is_some_and(|s| {
+            !(port..port.saturating_add(settings::PORT_TRIES)).contains(&s.port) || s.bind_lan != bind_lan
+        }) {
             self.server = None;
             self.shared.lock().unwrap().clients.clear();
         }
         if want && self.server.is_none() && self.error.is_none() {
-            match Server::start(port, settings::PORT_TRIES, self.shared.clone()) {
+            match Server::start(port, settings::PORT_TRIES, bind_lan, self.shared.clone()) {
                 Ok(s) => {
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     {
@@ -604,7 +630,7 @@ impl Mcp {
                 }
                 Err(e) => {
                     #[cfg(any(target_os = "ios", target_os = "android"))]
-                    log::warn!(target: "rustudio::mcp", "local 127.0.0.1 MCP bind failed: {e}");
+                    log::warn!(target: "rustudio::mcp", "HTTP MCP bind failed: {e}");
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     {
                         self.error = Some(e);
@@ -617,6 +643,13 @@ impl Mcp {
         if !want {
             self.error = None;
         }
+        // [lan-mcp] Advertise active LAN MCP port in KBM bridge discovery & status overlay.
+        let advertised_port = self
+            .server
+            .as_ref()
+            .filter(|s| s.bind_lan)
+            .map_or(0, |s| s.port);
+        crate::kbm_bridge::update_metrics(0, 0, 0, 0, advertised_port);
     }
 
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -751,7 +784,11 @@ impl crate::app::Editor {
         self.mcp.sync_server(ctx);
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
-            let info = self.mcp_session_json(0);
+            let info = self.mcp_session_json(self.mcp.port().unwrap_or(0));
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(mut s) = self.mcp.shared.lock() {
+                s.info = info.clone();
+            }
             self.mcp.sync_server_web(ctx, &info);
         }
         self.mcp.output.sync(&self.game.log, self.game.log_drained);

@@ -163,24 +163,28 @@ impl Editor {
                 return (theme::warn(), "Waiting for OK", format!("{n} call(s) waiting for your OK"));
             }
             let local_port = self.mcp.port();
+            #[cfg(not(target_arch = "wasm32"))]
+            let bind_host = self.mcp.bind_host_display();
+            #[cfg(target_arch = "wasm32")]
+            let bind_host = "127.0.0.1".to_string();
             let Some(web) = &self.mcp.web else {
                 if let Some(p) = local_port {
-                    return (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{p}"));
+                    return (STUDIO_GREEN, "Listening", format!("Listening on {bind_host}:{p}"));
                 }
                 return (theme::text_dim(), "Off", "Server is turned off".into());
             };
-            let local_suffix = local_port.map(|p| format!(" · 127.0.0.1:{p}")).unwrap_or_default();
+            let local_suffix = local_port.map(|p| format!(" · {bind_host}:{p}")).unwrap_or_default();
             match web.state() {
                 super::web_transport::WebState::Connecting => {
                     if let Some(p) = local_port {
-                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · connecting to relay…"))
+                        (STUDIO_GREEN, "Listening", format!("{bind_host}:{p} · connecting to relay…"))
                     } else {
                         (theme::warn(), "Connecting", "Connecting to MCP relay…".into())
                     }
                 }
                 super::web_transport::WebState::Reconnecting { attempt, reason } => {
                     if let Some(p) = local_port {
-                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · relay reconnecting (#{attempt})"))
+                        (STUDIO_GREEN, "Listening", format!("{bind_host}:{p} · relay reconnecting (#{attempt})"))
                     } else {
                         (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
                     }
@@ -207,11 +211,12 @@ impl Editor {
                 return (theme::warn(), "Waiting for OK", format!("{n} call(s) waiting for your OK"));
             }
             let clients = self.mcp.clients();
+            let host = self.mcp.bind_host_display();
             if clients.is_empty() {
-                (STUDIO_GREEN, "Listening", format!("Listening on 127.0.0.1:{port} · no clients yet"))
+                (STUDIO_GREEN, "Listening", format!("Listening on {host}:{port} · no clients yet"))
             } else {
                 let names: Vec<String> = clients.iter().map(|c| c.name.clone()).collect();
-                (STUDIO_BLUE, "Active", format!("127.0.0.1:{port} · {} client(s): {}", clients.len(), names.join(", ")))
+                (STUDIO_BLUE, "Active", format!("{host}:{port} · {} client(s): {}", clients.len(), names.join(", ")))
             }
         }
     }
@@ -731,9 +736,25 @@ impl Editor {
             #[cfg(target_arch = "wasm32")]
             ui.label(RichText::new("Streamable HTTP (WebSocket relay + OAuth 2.1)").size(12.5).color(theme::text()));
             #[cfg(any(target_os = "ios", target_os = "android"))]
-            ui.label(RichText::new("Streamable HTTP (Local 127.0.0.1 + Cloud Relay)").size(12.5).color(theme::text()));
+            ui.label(
+                RichText::new(if self.mcp.settings.bind_lan {
+                    "Streamable HTTP (LAN 0.0.0.0 + Cloud Relay)"
+                } else {
+                    "Streamable HTTP (Local 127.0.0.1 + Cloud Relay)"
+                })
+                .size(12.5)
+                .color(theme::text()),
+            );
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-            ui.label(RichText::new("Streamable HTTP (127.0.0.1)").size(12.5).color(theme::text()));
+            ui.label(
+                RichText::new(if self.mcp.settings.bind_lan {
+                    "Streamable HTTP (LAN 0.0.0.0)"
+                } else {
+                    "Streamable HTTP (127.0.0.1)"
+                })
+                .size(12.5)
+                .color(theme::text()),
+            );
         });
         ui.add_space(8.0);
 
@@ -761,6 +782,19 @@ impl Editor {
                         }
                     }
                 });
+            });
+            ui.add_space(8.0);
+            // [lan-mcp] Allow exposing the Streamable HTTP server on LAN (0.0.0.0).
+            setting_row(ui, narrow, "Listen on LAN (0.0.0.0)", |ui| {
+                let hint = if let Some(lan_url) = self.mcp.lan_url() {
+                    format!("Reachable on your Wi-Fi/LAN at {lan_url}")
+                } else {
+                    "Allow other devices on your network (e.g. your laptop) to connect directly using your Bearer token.".into()
+                };
+                if toggle_row(ui, &mut self.mcp.settings.bind_lan, Some(&hint), touch_sized) {
+                    changed = true;
+                    self.mcp.retry();
+                }
             });
             #[cfg(any(target_os = "ios", target_os = "android"))]
             ui.add_space(8.0);
@@ -957,6 +991,15 @@ impl Editor {
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
+            if let Some(lan_url) = self.mcp.lan_url() {
+                let lan_sn = snippets(&lan_url, token);
+                snippet_card(ui, "LAN Streamable HTTP Endpoint (Connect from PC / Laptop)", &lan_url, 1, touch_sized);
+                ui.add_space(10.0);
+                snippet_card(ui, "LAN Streamable HTTP JSON", &lan_sn.json_http, 7, touch_sized);
+                ui.add_space(10.0);
+                snippet_card(ui, "CLI (Direct LAN HTTP)", &lan_sn.claude_http, 1, touch_sized);
+                ui.add_space(10.0);
+            }
             let local_url = self.mcp.local_url();
             let local_sn = snippets(&local_url, token);
             snippet_card(ui, "Local Streamable HTTP Endpoint (Termux / On-Device / adb forward)", &local_url, 1, touch_sized);
@@ -987,6 +1030,13 @@ impl Editor {
 
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         {
+            if let Some(lan_url) = self.mcp.lan_url() {
+                let lan_sn = snippets(&lan_url, token);
+                snippet_card(ui, "LAN Streamable HTTP Endpoint", &lan_url, 1, touch_sized);
+                ui.add_space(10.0);
+                snippet_card(ui, "LAN Streamable HTTP JSON", &lan_sn.json_http, 7, touch_sized);
+                ui.add_space(10.0);
+            }
             snippet_card(ui, "Streamable HTTP JSON", &sn.json_http, 7, touch_sized);
             ui.add_space(10.0);
             snippet_card(ui, "Stdio Bridge JSON (any window)", &sn.json_stdio, 6, touch_sized);

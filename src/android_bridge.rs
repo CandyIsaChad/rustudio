@@ -441,6 +441,10 @@ pub fn keep_keyboard_alive() {
 pub fn show_keyboard_now() {
     #[cfg(target_os = "ios")]
     {
+        // [kbm-bridge] Suppress iOS soft keyboard when Desktop KBM bridge mode is active.
+        if crate::kbm_bridge::suppress_soft_keyboard() {
+            return;
+        }
         rustudio_core::android_telemetry::push("ime", "show_now ios");
         rustudio_core::ios_ffi::show_keyboard();
     }

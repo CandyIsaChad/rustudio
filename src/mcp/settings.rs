@@ -133,6 +133,10 @@ impl Groups {
 pub struct McpSettings {
     pub enabled: bool,
     pub port: u16,
+    /// [lan-mcp] Bind the Streamable HTTP server to `0.0.0.0` so LAN hosts
+    /// (e.g. a Linux laptop connecting to an iPad) can reach `/mcp` directly.
+    #[serde(default = "default_bind_lan")]
+    pub bind_lan: bool,
     /// Stable per-browser session id used for the Web MCP relay URL (`/__mcp/<session_id>`).
     pub session_id: String,
     /// Calls must carry `Authorization: Bearer <token>` (or OAuth 2.1 on Web).
@@ -142,11 +146,16 @@ pub struct McpSettings {
     pub confirm: Confirm,
 }
 
+fn default_bind_lan() -> bool {
+    cfg!(target_os = "ios")
+}
+
 impl Default for McpSettings {
     fn default() -> Self {
         McpSettings {
             enabled: false,
             port: DEFAULT_PORT,
+            bind_lan: default_bind_lan(),
             session_id: String::new(),
             require_token: true,
             token: String::new(),

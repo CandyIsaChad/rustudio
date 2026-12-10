@@ -201,27 +201,75 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
     if !active || hidden {
         return;
     }
-    if ctx.output(|o| o.cursor_icon == egui::CursorIcon::None) {
+    let icon = ctx.output(|o| o.cursor_icon);
+    if icon == egui::CursorIcon::None {
         return;
     }
     let layer = egui::LayerId::new(Order::Debug, Id::new("rustudio_virtual_cursor"));
     let painter = ctx.layer_painter(layer);
-    let p0 = pos;
-    let p1 = pos + Vec2::new(0.0, 17.0);
-    let p2 = pos + Vec2::new(4.2, 13.0);
-    let p3 = pos + Vec2::new(7.0, 19.0);
-    let p4 = pos + Vec2::new(9.6, 17.8);
-    let p5 = pos + Vec2::new(6.8, 12.0);
-    let p6 = pos + Vec2::new(12.2, 12.0);
     let fill = Color32::WHITE;
-    painter.add(Shape::convex_polygon(vec![p0, p1, p2], fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![p0, p2, p5], fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![p0, p5, p6], fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(vec![p2, p3, p4, p5], fill, Stroke::NONE));
-    painter.add(Shape::closed_line(
-        vec![p0, p1, p2, p3, p4, p5, p6],
-        Stroke::new(1.5, Color32::from_rgb(15, 15, 20)),
-    ));
+    let outline = Stroke::new(1.5, Color32::from_rgb(15, 15, 20));
+    match icon {
+        // [kbm-bridge] Desktop-style contextual vector cursors (I-beam, resize, crosshair).
+        egui::CursorIcon::Text => {
+            let h = 8.0;
+            let cap = 3.5;
+            let bg = Stroke::new(3.0, Color32::from_rgb(15, 15, 20));
+            let fg = Stroke::new(1.4, fill);
+            for s in [bg, fg] {
+                painter.line_segment([pos + Vec2::new(0.0, -h), pos + Vec2::new(0.0, h)], s);
+                painter.line_segment([pos + Vec2::new(-cap, -h), pos + Vec2::new(cap, -h)], s);
+                painter.line_segment([pos + Vec2::new(-cap, h), pos + Vec2::new(cap, h)], s);
+            }
+        }
+        egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeColumn => {
+            let bg = Stroke::new(3.2, Color32::from_rgb(15, 15, 20));
+            let fg = Stroke::new(1.5, fill);
+            for s in [bg, fg] {
+                painter.line_segment([pos + Vec2::new(-8.0, 0.0), pos + Vec2::new(8.0, 0.0)], s);
+                painter.line_segment([pos + Vec2::new(-8.0, 0.0), pos + Vec2::new(-4.5, -3.5)], s);
+                painter.line_segment([pos + Vec2::new(-8.0, 0.0), pos + Vec2::new(-4.5, 3.5)], s);
+                painter.line_segment([pos + Vec2::new(8.0, 0.0), pos + Vec2::new(4.5, -3.5)], s);
+                painter.line_segment([pos + Vec2::new(8.0, 0.0), pos + Vec2::new(4.5, 3.5)], s);
+            }
+        }
+        egui::CursorIcon::ResizeVertical | egui::CursorIcon::ResizeRow => {
+            let bg = Stroke::new(3.2, Color32::from_rgb(15, 15, 20));
+            let fg = Stroke::new(1.5, fill);
+            for s in [bg, fg] {
+                painter.line_segment([pos + Vec2::new(0.0, -8.0), pos + Vec2::new(0.0, 8.0)], s);
+                painter.line_segment([pos + Vec2::new(0.0, -8.0), pos + Vec2::new(-3.5, -4.5)], s);
+                painter.line_segment([pos + Vec2::new(0.0, -8.0), pos + Vec2::new(3.5, -4.5)], s);
+                painter.line_segment([pos + Vec2::new(0.0, 8.0), pos + Vec2::new(-3.5, 4.5)], s);
+                painter.line_segment([pos + Vec2::new(0.0, 8.0), pos + Vec2::new(3.5, 4.5)], s);
+            }
+        }
+        egui::CursorIcon::Crosshair => {
+            let bg = Stroke::new(3.0, Color32::from_rgb(15, 15, 20));
+            let fg = Stroke::new(1.4, fill);
+            for s in [bg, fg] {
+                painter.line_segment([pos + Vec2::new(-7.0, 0.0), pos + Vec2::new(7.0, 0.0)], s);
+                painter.line_segment([pos + Vec2::new(0.0, -7.0), pos + Vec2::new(0.0, 7.0)], s);
+            }
+        }
+        _ => {
+            let p0 = pos;
+            let p1 = pos + Vec2::new(0.0, 17.0);
+            let p2 = pos + Vec2::new(4.2, 13.0);
+            let p3 = pos + Vec2::new(7.0, 19.0);
+            let p4 = pos + Vec2::new(9.6, 17.8);
+            let p5 = pos + Vec2::new(6.8, 12.0);
+            let p6 = pos + Vec2::new(12.2, 12.0);
+            painter.add(Shape::convex_polygon(vec![p0, p1, p2], fill, Stroke::NONE));
+            painter.add(Shape::convex_polygon(vec![p0, p2, p5], fill, Stroke::NONE));
+            painter.add(Shape::convex_polygon(vec![p0, p5, p6], fill, Stroke::NONE));
+            painter.add(Shape::convex_polygon(vec![p2, p3, p4, p5], fill, Stroke::NONE));
+            painter.add(Shape::closed_line(
+                vec![p0, p1, p2, p3, p4, p5, p6],
+                outline,
+            ));
+        }
+    }
 }
 
 fn push_op(op: VirtualMouseOp) {

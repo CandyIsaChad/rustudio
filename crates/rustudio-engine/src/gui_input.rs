@@ -383,7 +383,9 @@ impl Gui {
             self.tb_ime_last_focus = Some(r);
             self.tb_focus_at = ui_time(ctx);
             #[cfg(target_os = "ios")]
-            rustudio_core::ios_ffi::show_keyboard();
+            if rustudio_core::rustudio_settings::touch_device() {
+                rustudio_core::ios_ffi::show_keyboard();
+            }
             #[cfg(target_os = "android")]
             rustudio_core::android_ffi::show_keyboard();
         }

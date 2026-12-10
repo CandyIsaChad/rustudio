@@ -90,6 +90,8 @@ pub struct ClientInfo {
 pub struct Shared {
     pub token: String,
     pub require_token: bool,
+    /// [lan-mcp] Allow browser `Origin` headers from private LAN hosts when bound to 0.0.0.0.
+    pub allow_lan_origins: bool,
     /// MCP sessions by Mcp-Session-Id.
     pub clients: HashMap<String, ClientInfo>,
     pub ctx: Option<egui::Context>,
@@ -108,6 +110,7 @@ impl Shared {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct Server {
     pub port: u16,
+    pub bind_lan: bool, // [lan-mcp]
     pub jobs: Receiver<Job>,
     pub shared: Arc<Mutex<Shared>>,
     stop: Arc<AtomicBool>,
@@ -124,19 +127,21 @@ impl Drop for Server {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Server {
-    /// Listens on 127.0.0.1:`port`, or the next free one of `tries` ports.
-    pub fn start(port: u16, tries: u16, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
+    /// Listens on `127.0.0.1:port` (or `0.0.0.0:port` when `bind_lan` is true),
+    /// or the next free one of `tries` ports.
+    pub fn start(port: u16, tries: u16, bind_lan: bool, shared: Arc<Mutex<Shared>>) -> Result<Server, String> {
+        let host = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
         let mut last = String::new();
         for p in port..port.saturating_add(tries.max(1)) {
-            match TcpListener::bind(("127.0.0.1", p)) {
-                Ok(listener) => return Ok(Self::serve(listener, p, shared)),
-                Err(e) => last = format!("127.0.0.1:{p}: {e}"),
+            match TcpListener::bind((host, p)) {
+                Ok(listener) => return Ok(Self::serve(listener, p, bind_lan, shared)),
+                Err(e) => last = format!("{host}:{p}: {e}"),
             }
         }
         Err(format!("no free port from {port} ({last})"))
     }
 
-    fn serve(listener: TcpListener, port: u16, shared: Arc<Mutex<Shared>>) -> Server {
+    fn serve(listener: TcpListener, port: u16, bind_lan: bool, shared: Arc<Mutex<Shared>>) -> Server {
         let (tx, jobs) = channel::<Job>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
@@ -151,8 +156,9 @@ impl Server {
                 let _ = std::thread::Builder::new().name("mcp-conn".into()).spawn(move || connection(stream, &tx, &shared, &stop));
             }
         });
-        log::info!("MCP server listening on 127.0.0.1:{port}");
-        Server { port, jobs, shared, stop }
+        let host = if bind_lan { "0.0.0.0" } else { "127.0.0.1" };
+        log::info!("MCP server listening on {host}:{port}");
+        Server { port, bind_lan, jobs, shared, stop }
     }
 }
 
@@ -237,13 +243,27 @@ fn respond(out: &mut TcpStream, status: &str, headers: &[(&str, String)], body: 
     out.flush()
 }
 
-/// An Origin a page on this machine sends (or none: not a browser).
-pub fn origin_allowed(origin: Option<&str>) -> bool {
+/// An Origin a page on this machine (or private LAN when `allow_lan` is true)
+/// sends, or none (not a browser).
+pub fn origin_allowed(origin: Option<&str>, allow_lan: bool) -> bool {
     let Some(o) = origin else { return true };
     let host = o.split("://").nth(1).unwrap_or(o);
     let host = host.split('/').next().unwrap_or(host);
     let host = if host.starts_with('[') { host.split(']').next().map(|h| &h[1..]).unwrap_or(host) } else { host.split(':').next().unwrap_or(host) };
-    matches!(host, "localhost" | "127.0.0.1" | "::1")
+    if matches!(host, "localhost" | "127.0.0.1" | "::1") {
+        return true;
+    }
+    if allow_lan {
+        if host.ends_with(".local") {
+            return true;
+        }
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            let [a, b, _, _] = ip.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            return ip.is_private() || ip.is_link_local() || is_cgnat;
+        }
+    }
+    false
 }
 
 /// Whether the request carries the token (constant-time compare).
@@ -280,13 +300,13 @@ fn connection(stream: TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>, 
 #[cfg(not(target_arch = "wasm32"))]
 fn handle(req: &Request, out: &mut TcpStream, tx: &Sender<Job>, shared: &Arc<Mutex<Shared>>) -> std::io::Result<()> {
     let path = req.path.split('?').next().unwrap_or("");
-    if !origin_allowed(req.header("origin")) {
+    let (token, require, allow_lan) = {
+        let s = shared.lock().unwrap();
+        (s.token.clone(), s.require_token, s.allow_lan_origins)
+    };
+    if !origin_allowed(req.header("origin"), allow_lan) {
         return respond(out, "403 Forbidden", &[], b"Origin not allowed");
     }
-    let (token, require) = {
-        let s = shared.lock().unwrap();
-        (s.token.clone(), s.require_token)
-    };
     if require && !token_ok(req.header("authorization"), &token) {
         return respond(
             out,
@@ -480,12 +500,17 @@ mod tests {
 
     #[test]
     fn origins_and_tokens() {
-        assert!(origin_allowed(None));
-        assert!(origin_allowed(Some("http://localhost:3000")));
-        assert!(origin_allowed(Some("http://127.0.0.1")));
-        assert!(origin_allowed(Some("http://[::1]:8080")));
-        assert!(!origin_allowed(Some("https://evil.example")));
-        assert!(!origin_allowed(Some("http://localhost.evil.example")));
+        assert!(origin_allowed(None, false));
+        assert!(origin_allowed(Some("http://localhost:3000"), false));
+        assert!(origin_allowed(Some("http://127.0.0.1"), false));
+        assert!(origin_allowed(Some("http://[::1]:8080"), false));
+        assert!(!origin_allowed(Some("https://evil.example"), false));
+        assert!(!origin_allowed(Some("http://localhost.evil.example"), false));
+        assert!(!origin_allowed(Some("http://192.168.1.42:44755"), false));
+        assert!(origin_allowed(Some("http://192.168.1.42:44755"), true));
+        assert!(origin_allowed(Some("http://100.64.1.2:44755"), true));
+        assert!(origin_allowed(Some("http://ipad.local:44755"), true));
+        assert!(!origin_allowed(Some("https://evil.example"), true));
         assert!(token_ok(Some("Bearer abc123"), "abc123"));
         assert!(!token_ok(Some("Bearer abc124"), "abc123"));
         assert!(!token_ok(Some("Bearer abc"), "abc123"));
@@ -496,7 +521,7 @@ mod tests {
     #[test]
     fn http_round_trip_with_token() {
         let shared = Arc::new(Mutex::new(Shared { token: "t0k".into(), require_token: true, ..Default::default() }));
-        let mut server = Server::start(47100, 50, shared.clone()).unwrap();
+        let mut server = Server::start(47100, 50, false, shared.clone()).unwrap();
         let port = server.port;
         // Answer calls from a stand-in UI thread.
         let jobs = std::mem::replace(&mut server.jobs, channel().1);

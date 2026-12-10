@@ -1,0 +1,18 @@
+[workspace]
+
+[package]
+name = "rustudio-kbm-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Low-latency WiFi Keyboard & Mouse UDP bridge for Rustudio iOS/iPadOS"
+
+[dependencies]
+softbuffer = "0.4"
+winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
