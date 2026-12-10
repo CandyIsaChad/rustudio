@@ -13,7 +13,7 @@
 //!   chord: Studio's 141.42 for one that is 149.5 long), and the arc-length
 //!   queries walk that many pixels along the true curve;
 //! - GetBoundingRect is the curve's extent in screen pixels grown by
-//!   ceil(Thickness / 2); with no segment it is ±FLT_MAX.
+//!   Thickness / 2 + 0.5 (none at zero thickness); with no segment it is ±FLT_MAX.
 
 use mlua::{Lua, MetaMethod, MultiValue, ObjectLike, UserData, UserDataFields, UserDataMethods, Value};
 use rbx_dom_weak::types::Ref;
@@ -215,7 +215,7 @@ impl Seg {
             let pm = s.at(tm);
             let chord = p0.distance(p1);
             let split = p0.distance(pm) + pm.distance(p1);
-            if depth >= 18 || split - chord <= 1e-4 * split.max(1.0) {
+            if depth >= 18 || split - chord <= 1e-6 * split.max(1.0) {
                 return split;
             }
             rec(s, t0, p0, tm, pm, depth + 1) + rec(s, tm, pm, t1, p1, depth + 1)
@@ -303,8 +303,8 @@ fn as_udim2(lua: &Lua, p: Vec2, origin: Vec2, size: Vec2) -> mlua::Result<Value>
             .output
             .push((rustudio_core::log::Level::Warn, "Path2D parent rectangle has zero area.".into()));
         LUDim2 {
-            x: LUDim { scale: 0.0, offset: rel.x.round() as i32 },
-            y: LUDim { scale: 0.0, offset: rel.y.round() as i32 },
+            x: LUDim { scale: 0.0, offset: rel.x as i32 },
+            y: LUDim { scale: 0.0, offset: rel.y as i32 },
         }
     } else {
         LUDim2 {
@@ -489,19 +489,26 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
             Ok(MultiValue::new())
         }
         "GetLength" => {
-            if seg_count(lua, this, pts.len()) == 0 {
+            if pts.is_empty() {
                 return one(Value::Number(0.0));
             }
             let (o, s) = parent_box(lua, this)?;
+            if seg_count(lua, this, pts.len()) == 0 {
+                return one(Value::Number(0.0));
+            }
             let len: f32 = segments(lua, this, &pts, o, s).iter().map(Seg::length).sum();
             one(Value::Number(len as f64))
         }
         "GetBoundingRect" => {
-            if seg_count(lua, this, pts.len()) == 0 {
-                let m = f32::MAX;
-                return one(Value::UserData(lua.create_userdata(LRect { min: Vec2::splat(-m), max: Vec2::splat(m) })?));
+            let m = f32::MAX;
+            let unbounded = LRect { min: Vec2::splat(-m), max: Vec2::splat(m) };
+            if pts.is_empty() {
+                return one(Value::UserData(lua.create_userdata(unbounded)?));
             }
             let (o, s) = parent_box(lua, this)?;
+            if seg_count(lua, this, pts.len()) == 0 {
+                return one(Value::UserData(lua.create_userdata(unbounded)?));
+            }
             let segs = segments(lua, this, &pts, o, s);
             let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
             for sg in &segs {
@@ -515,7 +522,7 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Result
                 Some(Variant::Float32(t)) => t,
                 _ => 1.0,
             };
-            let pad = (th * 0.5).ceil();
+            let pad = if th > 0.0 { th * 0.5 + 0.5 } else { 0.0 };
             one(Value::UserData(lua.create_userdata(LRect { min: lo - pad, max: hi + pad })?))
         }
         "GetPositionOnCurve" | "GetTangentOnCurve" | "GetPositionOnCurveArcLength" | "GetTangentOnCurveArcLength" => {
