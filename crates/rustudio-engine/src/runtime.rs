@@ -9842,15 +9842,6 @@ impl Runtime {
                 }
                 return;
             }
-            let _sc = rustudio_core::bench::scope("dis_deferred");
-            for (th, args) in deferred {
-                crate::script_profiler::with_entry(
-                    crate::script_profiler::EntryKind::Deferred,
-                    || (None, None),
-                    || resume_thread_timed(lua, &th, args),
-                );
-            }
-            drop(_sc);
             let _sc = rustudio_core::bench::scope("dis_events");
             rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
             for (r, name, args, seq, depth) in events {
@@ -9860,6 +9851,16 @@ impl Runtime {
                 }
                 signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
             }
+            drop(_sc);
+            let _sc = rustudio_core::bench::scope("dis_deferred");
+            for (th, args) in deferred {
+                crate::script_profiler::with_entry(
+                    crate::script_profiler::EntryKind::Deferred,
+                    || (None, None),
+                    || resume_thread_timed(lua, &th, args),
+                );
+            }
+            drop(_sc);
         }
         if let Some(mut w) = lua.app_data_mut::<World>() {
             w.output.push((
