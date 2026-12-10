@@ -209,10 +209,10 @@ pub struct World {
     /// Signal fires waiting to be dispatched: (instance, event, args, last
     /// connection id at fire time, deferred re-entrancy depth). Handlers
     /// connected later don't get it.
-    events: Vec<(Ref, String, Vec<Value>, u64, u32)>,
+    events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)>,
     /// Fires whose handlers run before the triggering engine call returns
     /// (Workspace.SignalBehavior Immediate): see `signal_timing`.
-    now: Vec<(Ref, String, Vec<Value>, u64)>,
+    now: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64)>,
     /// The place's Workspace.SignalBehavior, read when the world is made.
     pub signal_mode: signal_timing::SignalMode,
     /// The settings Play runs with (Workspace.AuthorityMode Server forces
@@ -279,7 +279,7 @@ pub struct World {
     pub has_once: rustc_hash::FxHashSet<Ref>,
     /// Highest `conn_seq` at which `(r, event)` was fired while `has_once` contained `r`,
     /// so `RBXScriptConnection.Connected` immediately reads `false` after `Fire()`.
-    pub once_fired: rustc_hash::FxHashMap<(Ref, String), u64>,
+    pub once_fired: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), u64>,
     /// Instances something ever connected to (or waited on) for a touch event
     /// (`TOUCH_EVENTS`): Studio gives such a part a TouchTransmitter and only then
     /// tests its overlaps; a Humanoid here wants its limbs' touches (Humanoid.Touched).
@@ -646,40 +646,40 @@ fn is_remote_event_signal(name: &str) -> bool {
 #[derive(Default)]
 struct Signals {
     // (Fx hashing: every fire on a listened instance looks these up.)
-    conns: rustc_hash::FxHashMap<(Ref, String), Vec<Conn>>,
-    waiters: rustc_hash::FxHashMap<(Ref, String), Vec<(u64, Thread)>>,
+    conns: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<Conn>>,
+    waiters: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), Vec<(u64, Thread)>>,
     next_id: u64,
     /// Destroy disconnects these handlers from future fires. A queued
     /// AncestryChanged can still deliver through the last pre-Destroy sequence.
     destroyed_ancestry: rustc_hash::FxHashMap<Ref, (u64, Vec<Conn>)>,
     /// Signal names indexed by instance so Destroy and GUI listener cleanup
     /// can look up handlers without walking the other instances' signals.
-    conn_names: rustc_hash::FxHashMap<Ref, Vec<String>>,
+    conn_names: rustc_hash::FxHashMap<Ref, Vec<rbx_dom_weak::Ustr>>,
     /// Active and queued AncestryChanged handlers by their callback's script.
     /// Destroy can stop a script without inspecting other scripts' callbacks.
-    script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, String), usize>>,
+    script_connections: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), usize>>,
     /// Pre-connect invocations queued for reliable `RemoteEvent`s while no
     /// listener or waiter is attached to `OnClientEvent` / `OnServerEvent`.
-    remote_queue: rustc_hash::FxHashMap<(Ref, String), VecDeque<Vec<Value>>>,
-    remote_queue_warned: rustc_hash::FxHashSet<(Ref, String)>,
+    remote_queue: rustc_hash::FxHashMap<(Ref, rbx_dom_weak::Ustr), VecDeque<Vec<Value>>>,
+    remote_queue_warned: rustc_hash::FxHashSet<(Ref, rbx_dom_weak::Ustr)>,
 }
 
 impl Signals {
-    fn note_name(&mut self, r: Ref, name: &str) {
+    fn note_name(&mut self, r: Ref, name: rbx_dom_weak::Ustr) {
         let names = self.conn_names.entry(r).or_default();
-        if !names.iter().any(|n| n == name) {
-            names.push(name.to_owned());
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
 
-    fn note_connection(&mut self, key: &(Ref, String), owner: Option<Ref>) {
+    fn note_connection(&mut self, key: &(Ref, rbx_dom_weak::Ustr), owner: Option<Ref>) {
         if let Some(owner) = owner {
             let keys = self.script_connections.entry(owner).or_default();
-            *keys.entry(key.clone()).or_default() += 1;
+            *keys.entry(*key).or_default() += 1;
         }
     }
 
-    fn forget_connection(&mut self, key: &(Ref, String), owner: Option<Ref>) {
+    fn forget_connection(&mut self, key: &(Ref, rbx_dom_weak::Ustr), owner: Option<Ref>) {
         let Some(owner) = owner else { return };
         if let Some(keys) = self.script_connections.get_mut(&owner) {
             if let Some(count) = keys.get_mut(key) {
@@ -694,7 +694,7 @@ impl Signals {
         }
     }
 
-    fn remove_connections(&mut self, key: &(Ref, String), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
+    fn remove_connections(&mut self, key: &(Ref, rbx_dom_weak::Ustr), retired: bool, mut remove: impl FnMut(&Conn) -> bool) -> bool {
         let list = if retired {
             self.destroyed_ancestry.get_mut(&key.0).map(|(_, list)| list)
         } else {
@@ -721,8 +721,8 @@ impl Signals {
 
     fn has_listener(&self, r: Ref) -> bool {
         self.conn_names.get(&r).is_some_and(|names| {
-            names.iter().any(|name| {
-                let key = (r, name.clone());
+            names.iter().any(|&name| {
+                let key = (r, name);
                 self.conns.get(&key).is_some_and(|v| !v.is_empty())
                     || self.waiters.get(&key).is_some_and(|v| !v.is_empty())
             })
@@ -1158,13 +1158,14 @@ impl World {
         if !self.listening.contains(&r) {
             return;
         }
+        let uname = ustr(name);
         if self.has_once.contains(&r) {
-            self.once_fired.insert((r, name.to_string()), seq);
+            self.once_fired.insert((r, uname), seq);
         }
         if self.signal_mode.defers(name, &args) {
-            self.events.push((r, name.to_string(), args, seq, self.defer_depth));
+            self.events.push((r, uname, args, seq, self.defer_depth));
         } else {
-            self.now.push((r, name.to_string(), args, seq));
+            self.now.push((r, uname, args, seq));
         }
     }
 
@@ -1172,10 +1173,11 @@ impl World {
     /// the same queue (immediate or deferred) whether or not anything
     /// listens; `signal_timing` runs it at that point.
     pub fn queue_hook(&mut self, r: Ref, after: &str, hook: &str, dt: Value) {
+        let uhook = ustr(hook);
         if self.signal_mode.defers(after, &[]) {
-            self.events.push((r, hook.to_string(), vec![dt], self.conn_seq, self.defer_depth));
+            self.events.push((r, uhook, vec![dt], self.conn_seq, self.defer_depth));
         } else {
-            self.now.push((r, hook.to_string(), vec![dt], self.conn_seq));
+            self.now.push((r, uhook, vec![dt], self.conn_seq));
         }
     }
 
@@ -1365,9 +1367,9 @@ inst_userdata!(LInst, "Instance");
 inst_userdata!(LObj, "Object");
 
 /// An `RBXScriptConnection`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct LConn {
-    key: (Ref, String),
+    key: (Ref, rbx_dom_weak::Ustr),
     id: u64,
 }
 
@@ -1410,7 +1412,7 @@ impl UserData for LConn {
                                     {
                                         let mut s = signals(lua)?;
                                         s.remove_connections(&this.key, false, |c| c.id == this.id);
-                                        if this.key.1 == "AncestryChanged" {
+                                        if this.key.1 == rustudio_core::ukey!("AncestryChanged") {
                                             s.remove_connections(&this.key, true, |c| c.id == this.id);
                                         }
                                     }
@@ -1453,7 +1455,7 @@ impl UserData for LConn {
                         {
                             let mut s = signals(lua)?;
                             s.remove_connections(&this.key, false, |c| c.id == this.id);
-                            if this.key.1 == "AncestryChanged" {
+                            if this.key.1 == rustudio_core::ukey!("AncestryChanged") {
                                 s.remove_connections(&this.key, true, |c| c.id == this.id);
                             }
                         }
@@ -2317,7 +2319,7 @@ pub(crate) fn hears(lua: &Lua, r: Ref, event: &str) -> bool {
     let Ok(Some(s)) = lua.try_app_data_ref::<Signals>() else {
         return true;
     };
-    let key = (r, event.to_string());
+    let key = (r, ustr(event));
     s.conns.get(&key).is_some_and(|v| !v.is_empty()) || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
 }
 
@@ -5555,7 +5557,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool) {
             if s.remove_connections(&key, false, remove) {
                 changed.push(key.0);
             }
-            if include_retired && key.1 == "AncestryChanged" {
+            if include_retired && key.1 == rustudio_core::ukey!("AncestryChanged") {
                 s.remove_connections(&key, true, remove);
             }
         }
@@ -6556,13 +6558,15 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         let mut retired_ancestry = false;
         for &x in &listened {
             let Some(mut names) = s.conn_names.remove(&x) else { continue };
-            names.retain(|name| {
-                if name == "Destroying" {
+            let destroying = rustudio_core::ukey!("Destroying");
+            let ancestry = rustudio_core::ukey!("AncestryChanged");
+            names.retain(|&name| {
+                if name == destroying {
                     return true;
                 }
-                let key = (x, name.clone());
+                let key = (x, name);
                 if let Some(v) = s.conns.remove(&key) {
-                    if name == "AncestryChanged" && !v.is_empty() {
+                    if name == ancestry && !v.is_empty() {
                         if let Some((_, old)) = s.destroyed_ancestry.insert(x, (cutoff, v)) {
                             for conn in old {
                                 s.forget_connection(&key, conn.owner);
@@ -6588,9 +6592,10 @@ fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     if let Ok(mut s) = signals(lua) {
         if !s.remote_queue.is_empty() || !s.remote_queue_warned.is_empty() {
+            let evs = [rustudio_core::ukey!("OnClientEvent"), rustudio_core::ukey!("OnServerEvent")];
             for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
-                for ev in ["OnClientEvent", "OnServerEvent"] {
-                    let key = (x, ev.to_string());
+                for ev in evs {
+                    let key = (x, ev);
                     s.remote_queue.remove(&key);
                     s.remote_queue_warned.remove(&key);
                 }
@@ -7977,7 +7982,7 @@ fn lock_bridge(lua: &Lua) -> mlua::Result<()> {
     use crate::cmeta::lock;
     lock(lua, &lua.create_userdata(LInst(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
     lock(lua, &lua.create_userdata(LObj(Ref::none(), rbx_dom_weak::Ustr::default()))?)?;
-    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), String::new()), id: 0 })?)?;
+    lock(lua, &lua.create_userdata(LConn { key: (Ref::none(), rbx_dom_weak::Ustr::default()), id: 0 })?)?;
     let sig: AnyUserData = lua
         .globals()
         .get::<Function>("__rs_make_signal")?
@@ -8893,15 +8898,16 @@ impl Runtime {
         })?;
         let rs_wait_signal =
             lua.create_function(|lua, (inst, name, th): (LInst, String, Thread)| {
+                let uname = ustr(&name);
                 let (id, item_changed, touch, pending) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
                     let id = s.next_id;
-                    let item_changed = name == "ItemChanged";
+                    let item_changed = uname == rustudio_core::ukey!("ItemChanged");
                     let touch = crate::runtime::TOUCH_EVENTS.contains(&name.as_str());
-                    let key = (inst.0, name.clone());
-                    s.note_name(inst.0, &name);
-                    s.waiters.entry(key.clone()).or_default().push((id, th));
+                    let key = (inst.0, uname);
+                    s.note_name(inst.0, uname);
+                    s.waiters.entry(key).or_default().push((id, th));
                     let pending = if is_remote_event_signal(&name) {
                         let item = s.remote_queue.get_mut(&key).and_then(VecDeque::pop_front);
                         if s.remote_queue.get(&key).is_some_and(VecDeque::is_empty) {
@@ -8922,7 +8928,7 @@ impl Runtime {
                 }
                 w.note_listener(inst.0, false);
                 if let Some(vals) = pending {
-                    w.events.push((inst.0, name, vals, id, 0));
+                    w.events.push((inst.0, uname, vals, id, 0));
                 }
                 Ok(())
             })?;
@@ -8986,12 +8992,13 @@ impl Runtime {
         let rs_connect = lua.create_function(
             |lua, (inst, name, f, once, dead): (LInst, String, Function, bool, Option<bool>)| {
                 let dead = dead.unwrap_or(false);
+                let uname = ustr(&name);
                 let (id, pending) = {
                     let mut s = signals(lua)?;
                     s.next_id += 1;
                     let id = s.next_id;
-                    let key = (inst.0, name.clone());
-                    let list = s.conns.entry(key.clone()).or_default();
+                    let key = (inst.0, uname);
+                    let list = s.conns.entry(key).or_default();
                     let first = list.is_empty();
                     let owner = if security::is_engine_function(&f) {
                         None
@@ -9006,7 +9013,7 @@ impl Runtime {
                     list.push(Conn { id, func: f, owner, once, ident: security::current(lua), env });
                     s.note_connection(&key, owner);
                     if first {
-                        s.note_name(inst.0, &name);
+                        s.note_name(inst.0, uname);
                     }
                     let pending: Vec<Vec<Value>> = if !dead && is_remote_event_signal(&name) {
                         if once {
@@ -9030,18 +9037,18 @@ impl Runtime {
                 };
                 if let Some(mut w) = lua.app_data_mut::<World>() {
                     w.conn_seq = id;
-                    w.item_changed |= name == "ItemChanged";
+                    w.item_changed |= uname == rustudio_core::ukey!("ItemChanged");
                     if once {
                         w.has_once.insert(inst.0);
                     }
                     w.note_touch_interest(inst.0, &name);
                     w.note_listener(inst.0, true);
                     for vals in pending {
-                        w.events.push((inst.0, name.clone(), vals, id, 0));
+                        w.events.push((inst.0, uname, vals, id, 0));
                     }
                 }
                 Ok(LConn {
-                    key: (inst.0, name),
+                    key: (inst.0, uname),
                     id,
                 })
             },
@@ -10566,7 +10573,7 @@ impl Runtime {
                 let _sc = rustudio_core::bench::scope("dis_immediate");
                 signal_timing::flush_immediate(lua);
             }
-            let events: Vec<(Ref, String, Vec<Value>, u64, u32)> = lua
+            let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = lua
                 .app_data_mut::<World>()
                 .map(|mut w| std::mem::take(&mut w.events))
                 .unwrap_or_default();
@@ -10579,8 +10586,9 @@ impl Runtime {
             };
             if deferred.is_empty() && events.is_empty() && !more() {
                 if let Ok(mut s) = signals(lua) {
+                    let ancestry = rustudio_core::ukey!("AncestryChanged");
                     for (r, (_, list)) in std::mem::take(&mut s.destroyed_ancestry) {
-                        let key = (r, "AncestryChanged".to_string());
+                        let key = (r, ancestry);
                         for conn in list {
                             s.forget_connection(&key, conn.owner);
                         }
@@ -10591,8 +10599,8 @@ impl Runtime {
             let _sc = rustudio_core::bench::scope("dis_events");
             rustudio_core::bench::add("count: dis_events_n", events.len() as f64, 1);
             for (r, name, args, seq, depth) in events {
-                if name.starts_with('\0') {
-                    domains::anim::run_hook(lua, &name, &args);
+                if name.as_str().starts_with('\0') {
+                    domains::anim::run_hook(lua, name.as_str(), &args);
                     continue;
                 }
                 signal_timing::deliver_deferred(lua, r, name, args, seq, depth);
@@ -10622,14 +10630,14 @@ impl Runtime {
     /// draining any remaining deferred threads/events (used for Heartbeat).
     pub fn fire_event_now_then_dispatch(&self, r: Ref, name: &str, args: Vec<Value>) {
         self.fire(r, name, args);
-        let events: Vec<(Ref, String, Vec<Value>, u64, u32)> = self
+        let events: Vec<(Ref, rbx_dom_weak::Ustr, Vec<Value>, u64, u32)> = self
             .lua
             .app_data_mut::<World>()
             .map(|mut w| std::mem::take(&mut w.events))
             .unwrap_or_default();
         for (er, ename, eargs, seq, depth) in events {
-            if ename.starts_with('\0') {
-                domains::anim::run_hook(&self.lua, &ename, &eargs);
+            if ename.as_str().starts_with('\0') {
+                domains::anim::run_hook(&self.lua, ename.as_str(), &eargs);
                 continue;
             }
             signal_timing::deliver_deferred(&self.lua, er, ename, eargs, seq, depth);
@@ -11401,7 +11409,7 @@ impl Runtime {
                 .app_data_ref::<World>()
                 .is_some_and(|w| w.d().dom.get_by_ref(remote).is_some_and(|i| i.class == "RemoteEvent"));
             if is_reliable {
-                let key = (remote, event.to_string());
+                let key = (remote, ustr(event));
                 let mut warn_overflow = false;
                 let mut queued = false;
                 if let Some(mut s) = lua.app_data_mut::<Signals>() {
@@ -11409,7 +11417,7 @@ impl Runtime {
                         || s.waiters.get(&key).is_some_and(|v| !v.is_empty());
                     let has_pending = s.remote_queue.get(&key).is_some_and(|q| !q.is_empty());
                     if !has_listener || has_pending {
-                        let q = s.remote_queue.entry(key.clone()).or_default();
+                        let q = s.remote_queue.entry(key).or_default();
                         if q.len() < REMOTE_QUEUE_LIMIT {
                             q.push_back(std::mem::take(&mut vals));
                         } else if s.remote_queue_warned.insert(key) {

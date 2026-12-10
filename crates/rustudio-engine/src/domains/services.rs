@@ -3428,7 +3428,7 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
 /// Fires `name` on `r` now, each handler in its own thread, as Roblox does
 /// for events that fire synchronously (Logger.MessageOut).
 fn fire_sync(lua: &Lua, r: Ref, name: &str, args: Vec<Value>) {
-    let key = (r, name.to_string());
+    let key = (r, rbx_dom_weak::ustr(name));
     let (funcs, waiters) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>)> =
@@ -3481,14 +3481,16 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
         let rs = w.doc.as_ref().and_then(|d| d.find_child(d.dom.root_ref(), "RunService"));
         if let Some(rs) = rs {
             // The fire sits in `now` (Immediate places) or `events` (Deferred).
-            if let Some(i) = w.now.iter().position(|e| e.0 == rs && e.1 == "PostSimulation") {
+            let post_sim = rustudio_core::ukey!("PostSimulation");
+            let svc_sim = rustudio_core::ukey!("__svc_sim");
+            if let Some(i) = w.now.iter().position(|e| e.0 == rs && e.1 == post_sim) {
                 let seq = w.now[i].3;
                 let args = w.now[i].2.clone();
-                w.now.insert(i, (rs, "__svc_sim".to_string(), args, seq));
-            } else if let Some(i) = w.events.iter().position(|e| e.0 == rs && e.1 == "PostSimulation") {
+                w.now.insert(i, (rs, svc_sim, args, seq));
+            } else if let Some(i) = w.events.iter().position(|e| e.0 == rs && e.1 == post_sim) {
                 let (seq, depth) = (w.events[i].3, w.events[i].4);
                 let args = w.events[i].2.clone();
-                w.events.insert(i, (rs, "__svc_sim".to_string(), args, seq, depth));
+                w.events.insert(i, (rs, svc_sim, args, seq, depth));
             }
         }
     }

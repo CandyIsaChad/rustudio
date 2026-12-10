@@ -127,8 +127,8 @@ pub fn flush_immediate(lua: &Lua) {
         let mut it = batch.into_iter();
         while let Some((r, name, args, seq)) = it.next() {
             // A native frame step (domains::anim::hook_after) at its place.
-            if name.starts_with('\0') {
-                domains::anim::run_hook(lua, &name, &args);
+            if name.as_str().starts_with('\0') {
+                domains::anim::run_hook(lua, name.as_str(), &args);
                 continue;
             }
             if !deliver_immediate(lua, r, name, args, seq) {
@@ -156,17 +156,16 @@ fn class_of(lua: &Lua, r: Ref) -> String {
         .unwrap_or_default()
 }
 
-fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64) -> bool {
-    let ukey = (r, rbx_dom_weak::ustr(&name));
+fn deliver_immediate(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64) -> bool {
+    let key = (r, name);
     let depth = {
         let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() else {
             return false;
         };
-        let d = re.0.entry(ukey).or_default();
+        let d = re.0.entry(key).or_default();
         *d += 1;
         *d
     };
-    let key = (r, name);
     if depth > MAX_REENTRANCY && has_handlers(lua, &key, seq) {
         let (func, line, src) = signals(lua)
             .ok()
@@ -182,7 +181,7 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
         let msg = format!(
             "Maximum event re-entrancy depth exceeded for {}.{} when calling {} on line {} in {}",
             class_of(lua, r),
-            event_name(&key.1),
+            event_name(key.1.as_str()),
             func,
             line,
             src
@@ -194,10 +193,10 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
         deliver(lua, &key, args, seq);
     }
     if let Ok(Some(mut re)) = lua.try_app_data_mut::<Reentry>() {
-        if let Some(d) = re.0.get_mut(&ukey) {
+        if let Some(d) = re.0.get_mut(&key) {
             *d -= 1;
             if *d == 0 {
-                re.0.remove(&ukey);
+                re.0.remove(&key);
             }
         }
     }
@@ -206,7 +205,7 @@ fn deliver_immediate(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64
 
 /// Runs a deferred fire's handlers at a resumption point; fires they make
 /// are one level deeper.
-pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: u64, depth: u32) {
+pub fn deliver_deferred(lua: &Lua, r: Ref, name: rbx_dom_weak::Ustr, args: Vec<Value>, seq: u64, depth: u32) {
     let key = (r, name);
     if depth >= MAX_REENTRANCY {
         if !has_handlers(lua, &key, seq) {
@@ -215,7 +214,7 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: 
         let msg = format!(
             "Maximum event re-entrancy depth ({MAX_REENTRANCY}) exceeded for {}.{}",
             class_of(lua, r),
-            event_name(&key.1)
+            event_name(key.1.as_str())
         );
         if let Ok(mut w) = world(lua) {
             w.output.push((Level::Error, msg));
@@ -230,12 +229,14 @@ pub fn deliver_deferred(lua: &Lua, r: Ref, name: String, args: Vec<Value>, seq: 
 }
 
 /// Whether anything is connected to (or waiting on) the event.
-fn has_handlers(lua: &Lua, key: &(Ref, String), seq: u64) -> bool {
+fn has_handlers(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) -> bool {
     signals(lua).is_ok_and(|s| {
         s.conns.get(key).is_some_and(|v| !v.is_empty())
             || s.waiters.get(key).is_some_and(|v| !v.is_empty())
-            || key.1 == "AncestryChanged" && s.destroyed_ancestry.get(&key.0)
-                .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
+            || key.1 == rustudio_core::ukey!("AncestryChanged")
+                && s.destroyed_ancestry
+                    .get(&key.0)
+                    .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty())
     })
 }
 
@@ -246,7 +247,7 @@ pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
     }
     signals(lua).is_ok_and(|s| {
         names.iter().any(|&name| {
-            let key = (r, name.to_string());
+            let key = (r, rbx_dom_weak::ustr(name));
             s.conns.get(&key).is_some_and(|v| !v.is_empty())
                 || s.waiters.get(&key).is_some_and(|v| !v.is_empty())
         })
@@ -260,7 +261,7 @@ pub(crate) fn has_any_handler(lua: &Lua, r: Ref, names: &[&str]) -> bool {
 /// CoreScripts (ExpChat).
 pub(crate) fn deliver_filtered(lua: &Lua, r: Ref, name: &str, args: &[Value], core_only: bool) {
     let seq = world(lua).map(|w| w.conn_seq).unwrap_or(u64::MAX);
-    let key = (r, name.to_string());
+    let key = (r, rbx_dom_weak::ustr(name));
     let (funcs, waiters, removed) = {
         let Ok(mut s) = signals(lua) else { return };
         let funcs: Vec<(Function, u8, Option<Ref>, Option<Table>)> = s
@@ -349,7 +350,7 @@ fn invoke_handler(
 }
 
 /// Resumes the handlers connected (and waiters waiting) when the event fired.
-fn deliver(lua: &Lua, key: &(Ref, String), args: Vec<Value>, seq: u64) {
+fn deliver(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), args: Vec<Value>, seq: u64) {
     // Fast path: no waiters and no retired AncestryChanged handlers (the 99% case:
     // Heartbeat, RenderStepped, Changed, BindableEvent:Fire, etc.).
     enum FastPlan {
@@ -364,10 +365,11 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: Vec<Value>, seq: u64) {
         Many(Vec<(u64, Function, u8, Option<Ref>, Option<Table>, bool)>),
         Fallback,
     }
+    let ancestry = rustudio_core::ukey!("AncestryChanged");
     let plan = {
         let Ok(mut s) = signals(lua) else { return };
         let has_waiters = s.waiters.get(key).is_some_and(|w| !w.is_empty());
-        let has_retired = key.1 == "AncestryChanged"
+        let has_retired = key.1 == ancestry
             && s.destroyed_ancestry
                 .get(&key.0)
                 .is_some_and(|(cutoff, v)| seq <= *cutoff && !v.is_empty());
@@ -486,7 +488,7 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: Vec<Value>, seq: u64) {
                 });
             }
         }
-        if key.1 == "AncestryChanged" {
+        if key.1 == ancestry {
             if let Some((cutoff, v)) = s.destroyed_ancestry.get(&key.0) {
                 if seq <= *cutoff {
                     for c in v.iter().filter(|c| c.id <= seq) {
@@ -508,7 +510,7 @@ fn deliver(lua: &Lua, key: &(Ref, String), args: Vec<Value>, seq: u64) {
             all.into_iter().partition(|(id, _)| *id <= seq);
         let mut removed = false;
         if !later.is_empty() {
-            s.waiters.insert(key.clone(), later);
+            s.waiters.insert(*key, later);
         } else {
             removed |= !now.is_empty();
         }
