@@ -12,6 +12,16 @@ on:
         options:
           - device
           - simulator
+      runner:
+        description: macOS GitHub Actions runner label
+        required: false
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-latest
+          - macos-15
+          - macos-14
 
 permissions:
   contents: read
@@ -21,8 +31,8 @@ env:
 
 jobs:
   ios-build:
-    timeout-minutes: 45
-    runs-on: macos-latest
+    timeout-minutes: 60
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@v5
 
