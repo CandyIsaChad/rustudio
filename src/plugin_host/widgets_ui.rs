@@ -588,6 +588,14 @@ impl PluginUi {
         self.core.flush_deferred_screen(painter);
     }
 
+    /// True when any non-native Luau `DockWidgetPluginGui` panel currently holds
+    /// panel focus (the user clicked inside it and has not clicked outside).
+    pub fn has_focused_widget(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.focused && s.enabled && s.open && s.native_id.is_none())
+    }
+
     /// True when screen point `p` lies inside any currently open plugin
     /// `DockWidgetPluginGui` panel (so Android/iOS `TouchScroll` yields to the
     /// plugin GUI's own drags and `ScrollingFrame` touch-scrolling).
@@ -1667,16 +1675,6 @@ impl Editor {
             } else if wheel < 0.0 {
                 self.plugin_ui.queue.push(In::Mouse("WheelBackward", None));
             }
-            if wheel != 0.0 {
-                self.plugin_ui.queue.push(In::Uis {
-                    state: "Change",
-                    uit: "MouseWheel",
-                    key: "Unknown".into(),
-                    pos: [xy[0], xy[1], wheel.signum()],
-                    delta: [0.0, 0.0],
-                    gp: over_gui,
-                });
-            }
             if ctx.input(|i| i.pointer.primary_down()) {
                 took = true;
             }
@@ -1696,6 +1694,29 @@ impl Editor {
         // UserInputService after the PluginMouse (F57: Button1Down came
         // before UIS.InputBegan); gameProcessed over CoreGui GUI.
         if pointer.is_some() {
+            // Deliver MouseWheel to UserInputService regardless of `over_gui`
+            // (with `gp = over_gui`), matching Roblox Studio so plugins using
+            // CoreGui overlays receive wheel events while PluginMouse stays gated.
+            let uis_wheel: f32 = ctx.input(|i| {
+                i.raw
+                    .events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::MouseWheel { delta, .. } => Some(delta.y),
+                        _ => None,
+                    })
+                    .sum()
+            });
+            if uis_wheel != 0.0 {
+                self.plugin_ui.queue.push(In::Uis {
+                    state: "Change",
+                    uit: "MouseWheel",
+                    key: "Unknown".into(),
+                    pos: [xy[0], xy[1], uis_wheel.signum()],
+                    delta: [0.0, 0.0],
+                    gp: over_gui,
+                });
+            }
             // Pointer motion over the view: UserInputService.InputBegan
             // (MouseMovement) as it comes in (checks/plugins/ref/captures/
             // ui.txt), then InputChanged (MouseMovement) at each move.
@@ -1774,12 +1795,11 @@ impl Editor {
             (mods.alt, "LeftAlt"),
         ];
         // (keys typed into a widget aren't UserInputService's either — except
-        // when the user is hovering/working in the 3D viewport with an active
-        // exclusive user plugin and no widget TextBox has keyboard focus, or
-        // when the Mobile/Tablet Virtual Keyboard injected keys this frame)
-        let vp_exclusive = !text_box
-            && self.plugins.has_exclusive_user_plugin()
-            && self.plugin_ui.view.xy.is_some();
+        // when an active exclusive user plugin owns input and no widget TextBox
+        // has keyboard focus, or when the Mobile/Tablet Virtual Keyboard injected
+        // keys this frame, so hovering between a plugin's DockWidgetPluginGui
+        // and the 3D viewport never drops its UIS shortcuts)
+        let vp_exclusive = !text_box && self.plugins.has_exclusive_user_plugin();
         let vk_active = !text_box && self.mobile_ui.virtual_keyboard.frame_has_virtual_keys;
         let in_widget = !vp_exclusive && !vk_active && self.plugin_ui.slots.iter().any(|s| s.focused);
         if ctx.egui_wants_keyboard_input() && !text_box {

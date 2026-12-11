@@ -3347,6 +3347,39 @@ impl Editor {
             return;
         }
 
+        // Defer viewport/selection/edit shortcuts (Ctrl+Z/Y/C/X/V/D, Delete,
+        // 1-4 tools, F, etc.) when an exclusive user plugin (`plugin:Activate(true)`),
+        // a focused `DockWidgetPluginGui`, or a hovered plugin GUI owns keyboard
+        // input, keeping only app/file-level shortcuts (Save/Open/New/Settings/Fullscreen).
+        let ptr_pos = ctx.input(|i| i.pointer.latest_pos());
+        let over_plugin_ui = ptr_pos.is_some_and(|p| {
+            self.plugin_ui.core_gui_at(p) || self.plugin_ui.open_widget_contains(p)
+        });
+        let plugin_owns_shortcuts = !self.game.play_game_input()
+            && (self.plugins.has_exclusive_user_plugin()
+                || self.plugin_ui.has_focused_widget()
+                || over_plugin_ui);
+        let anim_active = self.anim_editor_active();
+        let is_app_level_shortcut = |action: &str| {
+            matches!(
+                action,
+                "save"
+                    | "save_as"
+                    | "open"
+                    | "new"
+                    | "close"
+                    | "quit"
+                    | "settings"
+                    | "studio_settings"
+                    | "full_screen"
+                    | "command_palette"
+                    | "test"
+                    | "run"
+                    | "stop"
+                    | "server_clients"
+            )
+        };
+
         // Unified built-in shortcut pass (menus + viewport/editor/tools), ordered
         // most-modifiers-first so custom multi-modifier bindings always win.
         let non_global = self.ui.shortcuts.non_global_bindings().to_vec();
@@ -3354,12 +3387,22 @@ impl Editor {
         let os_cut = self.ui.shortcuts.uses_os_clipboard_event("cut");
         let os_paste = self.ui.shortcuts.uses_os_clipboard_event("paste");
         let os_paste_into = self.ui.shortcuts.uses_os_clipboard_event("paste_into");
-        let block_delete = self.props.number_seq_editor.is_some() || self.props.color_seq_editor.is_some();
+        let block_delete = self.props.number_seq_editor.is_some()
+            || self.props.color_seq_editor.is_some()
+            || anim_active;
 
         let mut dispatch_info: Vec<(bool, bool)> = Vec::with_capacity(non_global.len());
         for &(_, action) in &non_global {
             let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
-            let enabled = if is_editor {
+            let deferred_to_plugin = plugin_owns_shortcuts && !is_app_level_shortcut(action);
+            let deferred_to_anim = anim_active
+                && matches!(
+                    action,
+                    "copy" | "cut" | "paste" | "paste_into" | "duplicate" | "delete" | "select_all"
+                );
+            let enabled = if deferred_to_plugin || deferred_to_anim {
+                false
+            } else if is_editor {
                 !(action == "delete" && block_delete)
             } else {
                 self.action_state(action).0
@@ -3403,24 +3446,27 @@ impl Editor {
                     }
                 }
             }
-            // egui turns default Ctrl+C/X/V into clipboard events.
+            // egui turns default Ctrl+C/X/V into clipboard events. Skip Workspace
+            // clipboard actions when a plugin or Animation Editor owns shortcuts.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
-            for ev in &i.events {
-                match ev {
-                    egui::Event::Copy if os_copy => triggered_editor.push("copy"),
-                    egui::Event::Cut if os_cut => triggered_editor.push("cut"),
-                    // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
-                    // raw_input_hook injects an empty Paste when the OS clipboard
-                    // holds only custom binary MIME data); Shift means Paste Into.
-                    egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
-                        if !triggered_editor.contains(&"paste_into") {
-                            triggered_editor.push("paste_into");
+            if !plugin_owns_shortcuts && !anim_active {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Copy if os_copy => triggered_editor.push("copy"),
+                        egui::Event::Cut if os_cut => triggered_editor.push("cut"),
+                        // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
+                        // raw_input_hook injects an empty Paste when the OS clipboard
+                        // holds only custom binary MIME data); Shift means Paste Into.
+                        egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
+                            if !triggered_editor.contains(&"paste_into") {
+                                triggered_editor.push("paste_into");
+                            }
                         }
+                        egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
+                            triggered_editor.push("paste");
+                        }
+                        _ => {}
                     }
-                    egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
-                        triggered_editor.push("paste");
-                    }
-                    _ => {}
                 }
             }
         });

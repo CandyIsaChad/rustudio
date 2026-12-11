@@ -2441,11 +2441,16 @@ impl Editor {
             self.game.release_game_mouse(&ctx);
         }
         let exclusive_user_plugin = !driving && self.plugins.has_exclusive_user_plugin();
+        let over_core_gui = !driving && active_ptr.is_some_and(|p| self.plugin_ui.core_gui_at(p));
+        let over_plugin_widget =
+            !driving && active_ptr.is_some_and(|p| self.plugin_ui.open_widget_contains(p));
         if driving {
             self.game.update_game_mouse(&ctx, &resp, delta, &wheel);
         } else if !context_menu_open
             && !over_selector
             && !over_ui_layer
+            && !over_core_gui
+            && !over_plugin_widget
             && resp.hovered()
             && notches != 0.0
             && !(exclusive_user_plugin && (ctrl || shift || alt))
@@ -2457,7 +2462,8 @@ impl Editor {
                 self.last_zoom = Some((ray.dir, hit));
             }
         }
-        if !driving && !over_selector && !over_ui_layer {
+        let block_cam_drag = (over_core_gui || over_plugin_widget) && self.game.look_grab.is_none();
+        if !driving && !over_selector && !over_ui_layer && !block_cam_drag {
             let prefs = crate::studio_settings::camera_prefs();
             let look = self.game.update_look_grab(&ctx, &resp, delta);
             if let Some(d) = look {
@@ -2497,8 +2503,21 @@ impl Editor {
         // WASD / Q / E fly the camera wherever the mouse is (Studio), except
         // while a text field or the script editor has the keyboard, a game
         // TextBox is focused, the game has the input (Play), an in-app Client
-        // window is focused, or Ctrl is held.
+        // window is focused, or Ctrl is held. When an exclusive user plugin,
+        // focused DockWidgetPluginGui, or hovered plugin GUI owns keyboard
+        // input, keep WASD / Q / E for the plugin unless the user is explicitly
+        // holding Right-Click in the 3D viewport to fly the camera.
         let client_window_focused = self.game.is_multi_window() && self.game.focused_play_client().is_some();
+        let plugin_owns_keys = exclusive_user_plugin
+            || self.plugin_ui.has_focused_widget()
+            || over_core_gui
+            || over_plugin_widget;
+        let rmb_flying = !driving
+            && !over_selector
+            && !over_ui_layer
+            && !block_cam_drag
+            && ctx.input(|i| i.pointer.secondary_down())
+            && (resp.hovered() || self.game.look_grab.is_some());
         let keyboard_ok = !driving
             && !client_window_focused
             && !context_menu_open
@@ -2508,7 +2527,8 @@ impl Editor {
             && !self.plugin_ui.has_text_focus()
             && self.ui.insert_popup.is_none()
             && self.explorer.renaming.is_none()
-            && !ctrl;
+            && !ctrl
+            && (!plugin_owns_keys || rmb_flying);
         let dt = self.game.fixed_dt.unwrap_or(dt);
         let mut moving = false;
         let mut ramp_mag = 0.0_f32;
@@ -2892,6 +2912,22 @@ impl Editor {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.exit_lock_tool();
+        } else if !modal_pick
+            && !in_game
+            && !self.game.doc.selection.is_empty()
+            && !exclusive_user_plugin
+            && !self.anim_editor_active()
+            && !self.plugin_ui.has_focused_widget()
+            && !context_menu_open
+            && !ui_popup_open
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && self.explorer.renaming.is_none()
+            && self.ui.insert_popup.is_none()
+            && !self.props.enum_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.select(Vec::new());
         }
         if modal_pick && resp.hovered() && !in_game {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
