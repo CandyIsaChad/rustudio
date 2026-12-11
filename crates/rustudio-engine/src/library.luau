@@ -962,6 +962,8 @@ local function action_matches(k, input)
 end
 local core_actions = {}
 local action_buttons = {}
+local cas_key_passed = {}
+local cas_key_sunk = {}
 local function action_info_table(a)
     if not a then return {} end
     return {
@@ -984,6 +986,8 @@ local function bind_in(tbl, name, fn, touch, priority, ...)
     action_seq += 1
     local owner = if rs_get_script_owner then rs_get_script_owner(fn) else 0
     tbl[name] = { fn = fn, inputs = { ... }, priority = priority, seq = action_seq, touch = touch, ident = rs_identity(), owner = owner }
+    table.clear(cas_key_passed)
+    table.clear(cas_key_sunk)
     return tbl[name]
 end
 local function bind(self, name, fn, touch, priority, ...)
@@ -1001,6 +1005,8 @@ function M.UnbindAction(self, name)
     local old = actions[name]
     actions[name] = nil
     action_buttons[name] = nil
+    table.clear(cas_key_passed)
+    table.clear(cas_key_sunk)
     if old then
         fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
     end
@@ -1010,6 +1016,8 @@ function M.UnbindAllActions(self)
     for name, a in actions do prev[name] = a end
     table.clear(actions)
     table.clear(action_buttons)
+    table.clear(cas_key_passed)
+    table.clear(cas_key_sunk)
     for name, old in prev do
         fire_cas(self, "BoundActionRemoved", name, action_info_table(old))
     end
@@ -1020,7 +1028,11 @@ end
 function M.BindCoreActionAtPriority(self, name, fn, touch, priority, ...)
     bind_in(core_actions, name, fn, touch, tonumber(priority) or Enum.ContextActionPriority.Medium.Value, ...)
 end
-function M.UnbindCoreAction(self, name) core_actions[name] = nil end
+function M.UnbindCoreAction(self, name)
+    core_actions[name] = nil
+    table.clear(cas_key_passed)
+    table.clear(cas_key_sunk)
+end
 function M.GetBoundCoreActionInfo(self, name)
     return action_info_table(core_actions[name])
 end
@@ -1115,7 +1127,73 @@ local function run_actions(input, state)
     elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
         took[input] = nil
     end
+    if input.UserInputType == Enum.UserInputType.Keyboard then
+        local kname = input.KeyCode and input.KeyCode.Name
+        if kname and kname ~= "Unknown" then
+            if state == Enum.UserInputState.Begin then
+                if sunk then
+                    cas_key_sunk[kname] = true
+                    cas_key_passed[kname] = nil
+                elseif #got > 0 then
+                    cas_key_passed[kname] = true
+                    cas_key_sunk[kname] = nil
+                end
+            elseif state == Enum.UserInputState.End or state == Enum.UserInputState.Cancel then
+                cas_key_sunk[kname] = nil
+                cas_key_passed[kname] = nil
+            end
+        end
+    end
     return sunk
+end
+
+-- Returns an array of Roblox `Enum.KeyCode` names currently claimed by
+-- ContextActionService actions (excluding keys whose Begin handlers explicitly
+-- returned `Enum.ContextActionResult.Pass`), or `nil` when none are claimed.
+function __rs_cas_bound_keys()
+    if next(actions) == nil and next(core_actions) == nil and next(cas_key_sunk) == nil then
+        return nil
+    end
+    local seen = {}
+    local out = {}
+    local function add(name)
+        if name and name ~= "Unknown" and not cas_key_passed[name] and not seen[name] then
+            seen[name] = true
+            table.insert(out, name)
+        end
+    end
+    local function scan(tbl)
+        for _, a in tbl do
+            for _, k in a.inputs do
+                if typeof(k) == "EnumItem" then
+                    if k.EnumType == Enum.KeyCode then
+                        add(k.Name)
+                    else
+                        local keys = player_action_keys[k.Name]
+                        if keys and Enum.PlayerActions[k.Name] == k then
+                            for _, name in keys do
+                                add(name)
+                            end
+                        end
+                    end
+                elseif type(k) == "string" then
+                    local ok, kc = pcall(function() return Enum.KeyCode[k] end)
+                    if ok and kc then
+                        add(kc.Name)
+                    else
+                        add(k)
+                    end
+                end
+            end
+        end
+    end
+    scan(core_actions)
+    scan(actions)
+    for name in cas_key_sunk do
+        add(name)
+    end
+    if #out == 0 then return nil end
+    return out
 end
 
 -------------------------------------------------------------- InputObject

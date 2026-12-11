@@ -3348,17 +3348,23 @@ impl Editor {
         }
 
         // Defer viewport/selection/edit shortcuts (Ctrl+Z/Y/C/X/V/D, Delete,
-        // 1-4 tools, F, etc.) when an exclusive user plugin (`plugin:Activate(true)`),
-        // a focused `DockWidgetPluginGui`, or a hovered plugin GUI owns keyboard
-        // input, keeping only app/file-level shortcuts (Save/Open/New/Settings/Fullscreen).
-        let ptr_pos = ctx.input(|i| i.pointer.latest_pos());
-        let over_plugin_ui = ptr_pos.is_some_and(|p| {
-            self.plugin_ui.core_gui_at(p) || self.plugin_ui.open_widget_contains(p)
-        });
-        let plugin_owns_shortcuts = !self.game.play_game_input()
-            && (self.plugins.has_exclusive_user_plugin()
-                || self.plugin_ui.has_focused_widget()
-                || over_plugin_ui);
+        // 1-4 tools, F, etc.) when an exclusive user plugin (`plugin:Activate(true)`)
+        // is active, keeping app/file-level shortcuts (Save/Open/New/Settings/Fullscreen).
+        // For non-exclusive plugins, only yield individual shortcuts explicitly
+        // claimed via ContextActionService or PluginAction / Customize Shortcuts
+        // so unbound Studio shortcuts continue working normally.
+        let in_edit = !self.game.play_game_input();
+        let plugin_owns_shortcuts = in_edit && self.plugins.has_exclusive_user_plugin();
+        let cas_claimed = if in_edit {
+            self.plugins.cas_claimed_keys()
+        } else {
+            std::collections::HashSet::new()
+        };
+        let plugin_claimed = if in_edit {
+            self.plugin_claimed_shortcuts()
+        } else {
+            Vec::new()
+        };
         let anim_active = self.anim_editor_active();
         let is_app_level_shortcut = |action: &str| {
             matches!(
@@ -3392,9 +3398,16 @@ impl Editor {
             || anim_active;
 
         let mut dispatch_info: Vec<(bool, bool)> = Vec::with_capacity(non_global.len());
-        for &(_, action) in &non_global {
+        for &(ks, action) in &non_global {
             let is_editor = crate::shortcuts::lookup_builtin(action).is_some_and(|a| a.editor_action);
-            let deferred_to_plugin = plugin_owns_shortcuts && !is_app_level_shortcut(action);
+            let claimed_by_plugin = in_edit
+                && !is_app_level_shortcut(action)
+                && (plugin_claimed.contains(&ks)
+                    || (!ks.modifiers.any()
+                        && crate::plugin_host::widgets_ui::key_name(ks.logical_key)
+                            .is_some_and(|name| cas_claimed.contains(name))));
+            let deferred_to_plugin =
+                (plugin_owns_shortcuts && !is_app_level_shortcut(action)) || claimed_by_plugin;
             let deferred_to_anim = anim_active
                 && matches!(
                     action,
@@ -3450,19 +3463,32 @@ impl Editor {
             // clipboard actions when a plugin or Animation Editor owns shortcuts.
             let paste_shift = std::mem::take(&mut self.pending_paste_into);
             if !plugin_owns_shortcuts && !anim_active {
+                let claimed = |mods, key| plugin_claimed.contains(&egui::KeyboardShortcut::new(mods, key));
                 for ev in &i.events {
                     match ev {
-                        egui::Event::Copy if os_copy => triggered_editor.push("copy"),
-                        egui::Event::Cut if os_cut => triggered_editor.push("cut"),
+                        egui::Event::Copy if os_copy && !claimed(egui::Modifiers::COMMAND, egui::Key::C) => {
+                            triggered_editor.push("copy")
+                        }
+                        egui::Event::Cut if os_cut && !claimed(egui::Modifiers::COMMAND, egui::Key::X) => {
+                            triggered_editor.push("cut")
+                        }
                         // egui-winit sends Ctrl+V and Ctrl+Shift+V as Paste (or our
                         // raw_input_hook injects an empty Paste when the OS clipboard
                         // holds only custom binary MIME data); Shift means Paste Into.
-                        egui::Event::Paste(_) if (i.modifiers.shift || paste_shift) && os_paste_into => {
+                        egui::Event::Paste(_)
+                            if (i.modifiers.shift || paste_shift)
+                                && os_paste_into
+                                && !claimed(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::V) =>
+                        {
                             if !triggered_editor.contains(&"paste_into") {
                                 triggered_editor.push("paste_into");
                             }
                         }
-                        egui::Event::Paste(_) if !(i.modifiers.shift || paste_shift) && os_paste => {
+                        egui::Event::Paste(_)
+                            if !(i.modifiers.shift || paste_shift)
+                                && os_paste
+                                && !claimed(egui::Modifiers::COMMAND, egui::Key::V) =>
+                        {
                             triggered_editor.push("paste");
                         }
                         _ => {}

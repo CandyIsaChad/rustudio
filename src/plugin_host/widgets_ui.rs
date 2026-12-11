@@ -746,7 +746,7 @@ fn plugin_mouse_key_char(name: &str) -> Option<String> {
     Some(ch.to_string())
 }
 
-fn key_name(k: egui::Key) -> Option<&'static str> {
+pub(crate) fn key_name(k: egui::Key) -> Option<&'static str> {
     use egui::Key::*;
     Some(match k {
         A => "A",

@@ -114,6 +114,36 @@ pub fn parse(s: &str) -> Option<KeyboardShortcut> {
 }
 
 impl Editor {
+    /// Active shortcuts currently bound to plugin `PluginAction`s or visible
+    /// plugin toolbar buttons (via Customize Shortcuts).
+    pub fn plugin_claimed_shortcuts(&mut self) -> Vec<KeyboardShortcut> {
+        let labels = self.plugin_bar.shortcuts.labels();
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for a in &self.plugin_bar.model.actions {
+            if let Some(s) = labels.get(&a.key) {
+                if let Some(ks) = parse(s) {
+                    out.push(ks);
+                }
+            }
+        }
+        for g in &self.plugin_bar.model.groups {
+            if self.is_hidden_from_plugins_tab(g) {
+                continue;
+            }
+            for b in &g.buttons {
+                if let Some(s) = labels.get(&b.key) {
+                    if let Some(ks) = parse(s) {
+                        out.push(ks);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Bound plugin shortcuts pressed this frame fire their action /
     /// button (not while a text field has the keyboard).
     pub fn plugin_shortcut_keys(&mut self, ctx: &egui::Context) {

@@ -31,6 +31,8 @@ pub enum ShortcutScope {
     Workspace,
     /// Fires inside a focused Script Editor tab.
     ScriptEditor,
+    /// Continuous 3D viewport camera flight movement keys (held while flying).
+    Camera,
 }
 
 impl ShortcutScope {
@@ -39,6 +41,7 @@ impl ShortcutScope {
             ShortcutScope::Global => "Global",
             ShortcutScope::Workspace => "Workspace",
             ShortcutScope::ScriptEditor => "Script Editor",
+            ShortcutScope::Camera => "Camera",
         }
     }
 }
@@ -362,6 +365,71 @@ const EDITOR_ACTIONS: &[BuiltinAction] = &[
     },
 ];
 
+/// Built-in 3D viewport camera flight keys (held keys, individually rebindable
+/// or unbindable in Customize Shortcuts just like Studio's Move Up/Down/WASD).
+const CAMERA_ACTIONS: &[BuiltinAction] = &[
+    BuiltinAction {
+        id: "camera.move_forward",
+        name: "Camera: Move Forward",
+        description: "Move the 3D viewport camera forward",
+        default_shortcut: "W",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "camera.move_backward",
+        name: "Camera: Move Backward",
+        description: "Move the 3D viewport camera backward",
+        default_shortcut: "S",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "camera.move_left",
+        name: "Camera: Move Left",
+        description: "Strafe the 3D viewport camera left",
+        default_shortcut: "A",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "camera.move_right",
+        name: "Camera: Move Right",
+        description: "Strafe the 3D viewport camera right",
+        default_shortcut: "D",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "camera.move_up",
+        name: "Camera: Move Up",
+        description: "Move the 3D viewport camera upward",
+        default_shortcut: "E",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+    BuiltinAction {
+        id: "camera.move_down",
+        name: "Camera: Move Down",
+        description: "Move the 3D viewport camera downward",
+        default_shortcut: "Q",
+        alt_defaults: &[],
+        scope: ShortcutScope::Camera,
+        global: false,
+        editor_action: false,
+    },
+];
+
 /// Full deduplicated catalog of built-in actions (editor/tool actions + all
 /// `studio_ui::MENUS` entries).
 pub fn builtin_actions() -> &'static [BuiltinAction] {
@@ -371,6 +439,7 @@ pub fn builtin_actions() -> &'static [BuiltinAction] {
 
 fn build_catalog() -> Vec<BuiltinAction> {
     let mut out: Vec<BuiltinAction> = EDITOR_ACTIONS.to_vec();
+    out.extend_from_slice(CAMERA_ACTIONS);
     out.extend_from_slice(SCRIPT_EDITOR_ACTIONS);
     #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     out.push(BuiltinAction {
@@ -597,6 +666,8 @@ pub struct ShortcutBindings {
     cached_global: Option<Vec<(KeyboardShortcut, &'static str)>>,
     /// Cached sorted list of `(shortcut, action_id)` for Script Editor actions.
     cached_script_editor: Option<Vec<(KeyboardShortcut, &'static str)>>,
+    /// Cached list of `(shortcut, action_id)` for 3D viewport camera flight keys.
+    cached_camera: Option<Vec<(KeyboardShortcut, &'static str)>>,
     /// Last `crate::addons::keymap_rev()` observed when building the caches.
     cached_keymap_rev: u64,
     // --- Dialog state ---
@@ -624,6 +695,7 @@ impl ShortcutBindings {
         self.cached_non_global = None;
         self.cached_global = None;
         self.cached_script_editor = None;
+        self.cached_camera = None;
     }
 
     fn check_keymap_rev(&mut self) {
@@ -647,12 +719,14 @@ impl ShortcutBindings {
         let mut global = Vec::new();
         let mut non_global = Vec::new();
         let mut script_editor = Vec::new();
+        let mut camera = Vec::new();
 
         for a in builtin_actions() {
             let target = match a.scope {
                 ShortcutScope::Global => &mut global,
                 ShortcutScope::Workspace => &mut non_global,
                 ShortcutScope::ScriptEditor => &mut script_editor,
+                ShortcutScope::Camera => &mut camera,
             };
             if let Some(custom) = overrides.get(a.id) {
                 // 1. User override (empty string = explicitly unbound).
@@ -688,6 +762,7 @@ impl ShortcutBindings {
         self.cached_global = Some(global);
         self.cached_non_global = Some(non_global);
         self.cached_script_editor = Some(script_editor);
+        self.cached_camera = Some(camera);
     }
 
     /// Active global shortcuts (Play / Run / Stop), most modifiers first.
@@ -716,6 +791,15 @@ impl ShortcutBindings {
             self.rebuild_cache();
         }
         self.cached_script_editor.as_deref().unwrap_or(&[])
+    }
+
+    /// Active 3D viewport camera flight key bindings (Move Forward/Backward/Left/Right/Up/Down).
+    pub fn camera_move_bindings(&mut self) -> &[(KeyboardShortcut, &'static str)] {
+        self.check_keymap_rev();
+        if self.cached_camera.is_none() {
+            self.rebuild_cache();
+        }
+        self.cached_camera.as_deref().unwrap_or(&[])
     }
 
     /// Returns true if `action_id` has been overridden by the user (either
@@ -1225,7 +1309,12 @@ impl Editor {
             }
             if let Some(norm) = normalize_shortcut(&r.shortcut) {
                 if r.scope == ShortcutScope::Global {
-                    for sc in [ShortcutScope::Global, ShortcutScope::Workspace, ShortcutScope::ScriptEditor] {
+                    for sc in [
+                        ShortcutScope::Global,
+                        ShortcutScope::Workspace,
+                        ShortcutScope::ScriptEditor,
+                        ShortcutScope::Camera,
+                    ] {
                         by_scope_norm.entry((sc, norm.clone())).or_default().push(r.name.clone());
                     }
                 } else {
@@ -1769,5 +1858,35 @@ mod tests {
             .unwrap()
             .insert(addon_override_key("acme.kit:run"), String::new());
         assert!(sb.addon_command_bindings(&cmds).is_empty());
+    }
+
+    #[test]
+    fn camera_move_bindings_default_unbind_and_rebind() {
+        let mut sb = ShortcutBindings {
+            overrides: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        let cam = sb.camera_move_bindings().to_vec();
+        assert_eq!(cam.len(), 6);
+        assert!(cam.iter().any(|(ks, id)| *id == "camera.move_forward" && ks.logical_key == Key::W));
+        assert!(cam.iter().any(|(ks, id)| *id == "camera.move_up" && ks.logical_key == Key::E));
+        assert!(cam.iter().any(|(ks, id)| *id == "camera.move_down" && ks.logical_key == Key::Q));
+        // Camera bindings must not leak into one-shot Workspace bindings.
+        assert!(!sb.non_global_bindings().iter().any(|(_, id)| id.starts_with("camera.")));
+
+        // Unbinding Q and E leaves WASD intact.
+        let mut custom = BTreeMap::new();
+        apply_override_entry(&mut custom, "camera.move_up", "");
+        apply_override_entry(&mut custom, "camera.move_down", "");
+        apply_override_entry(&mut custom, "camera.move_forward", "Up");
+        sb.overrides = Some(custom);
+        sb.invalidate_cache();
+        let cam2 = sb.camera_move_bindings().to_vec();
+        assert_eq!(cam2.len(), 4);
+        assert!(!cam2.iter().any(|(_, id)| *id == "camera.move_up" || *id == "camera.move_down"));
+        assert!(cam2.iter().any(|(ks, id)| *id == "camera.move_forward" && ks.logical_key == Key::ArrowUp));
+        assert!(cam2.iter().any(|(ks, id)| *id == "camera.move_left" && ks.logical_key == Key::A));
+        assert!(cam2.iter().any(|(ks, id)| *id == "camera.move_backward" && ks.logical_key == Key::S));
+        assert!(cam2.iter().any(|(ks, id)| *id == "camera.move_right" && ks.logical_key == Key::D));
     }
 }

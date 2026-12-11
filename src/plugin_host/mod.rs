@@ -44,7 +44,7 @@ pub mod ui_ribbon;
 pub mod ui_shortcuts;
 pub mod vm;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use mlua::Value;
@@ -886,6 +886,24 @@ impl PluginHost {
             .iter()
             .find(|p| p.id == active)
             .is_some_and(|p| p.activated && p.exclusive_mouse && !p.is_builtin)
+    }
+
+    /// Roblox `Enum.KeyCode` names currently claimed by plugins in the edit VM
+    /// via `ContextActionService:BindAction*` (excluding keys whose Begin
+    /// handlers returned `Enum.ContextActionResult.Pass`).
+    pub fn cas_claimed_keys(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let Some(e) = self.edit.as_ref() else { return out };
+        let Ok(f) = e.rt.lua.globals().get::<mlua::Function>("__rs_cas_bound_keys") else {
+            return out;
+        };
+        let Ok(Value::Table(tbl)) = f.call::<Value>(()) else {
+            return out;
+        };
+        for item in tbl.sequence_values::<String>().flatten() {
+            out.insert(item);
+        }
+        out
     }
 
     /// The edit VM's plugin UI objects (toolbars, buttons, actions, menus,
