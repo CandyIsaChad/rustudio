@@ -11,6 +11,7 @@ pub fn draw_hud(
     width: u32,
     height: u32,
     captured: bool,
+    auto_capture: bool,
     device_label: &str,
     target_addr: &str,
     target_ip: &str,
@@ -82,11 +83,11 @@ pub fn draw_hud(
     draw_text(&mut buf, w, h, 22, 72, 2, 0x93C5FD, &link_line);
 
     let stats_line = format!(
-        "SENS: {:.2}X   RATE: {} HZ   TX: {} PKTS ({} KB)",
+        "SENS: {:.2}X   RATE: {} HZ   AUTO-FOCUS: {}   TX: {} PKTS",
         sens,
         rate_hz,
-        snap.tx_packets,
-        snap.tx_bytes / 1024
+        if auto_capture { "ON" } else { "OFF" },
+        snap.tx_packets
     );
     draw_text(&mut buf, w, h, 22, 102, 2, 0xCBD5E1, &stats_line);
 
@@ -148,6 +149,16 @@ pub fn draw_hud(
         h,
         22,
         248,
+        2,
+        0x94A3B8,
+        "F9                          : TOGGLE PERSISTENT AUTO-FOCUS",
+    );
+    draw_text(
+        &mut buf,
+        w,
+        h,
+        22,
+        276,
         2,
         0x94A3B8,
         "ALT + UP / DOWN             : ADJUST SENSITIVITY",

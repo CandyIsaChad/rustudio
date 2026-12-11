@@ -30,10 +30,13 @@ rustudio-kbm-bridge --host 192.168.1.42
 - `--port <port>` — UDP port (default: `27411`)
 - `--sens <float>` — Mouse sensitivity multiplier (default: `1.0`)
 - `--rate <hz>` — Max mouse frame rate in Hz (`60..1000`, default: `1000`)
+- `--no-auto-capture` — Disable automatic re-capture on window focus (require clicking inside window)
 - `--list` — Discover iPads running Rustudio on LAN (and show their LAN MCP endpoint) and exit
 
 ## Controls
 
-- **Click inside window** — Capture cursor and stream raw KBM input to the iPad
+- **Auto-Focus (on by default)** — `Alt + Tab` back to this window automatically re-captures cursor & keyboard without clicking
+- **`F9`** — Toggle persistent Auto-Focus on/off
+- **Click inside window** — Manually capture cursor & keyboard when paused
 - **`Alt + Tab`** (or **`Right Ctrl + Right Shift`**) — Release all keys/buttons on the iPad and exit focus
 - **`Alt + ArrowUp` / `Alt + ArrowDown`** — Increase / decrease mouse sensitivity live

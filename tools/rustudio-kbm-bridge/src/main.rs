@@ -26,6 +26,7 @@ struct Config {
     port: u16,
     sens: f32,
     rate_hz: u32,
+    auto_capture: bool,
     list_only: bool,
 }
 
@@ -35,6 +36,7 @@ fn parse_args() -> Result<Config, String> {
         port: DEFAULT_PORT,
         sens: 1.0,
         rate_hz: 1000,
+        auto_capture: true,
         list_only: false,
     };
     let mut args = std::env::args().skip(1);
@@ -63,9 +65,10 @@ fn parse_args() -> Result<Config, String> {
                     .clamp(60, 1000);
             }
             "--list" | "-l" => cfg.list_only = true,
+            "--no-auto-capture" => cfg.auto_capture = false,
             "--help" => {
                 println!(
-                    "Usage: rustudio-kbm-bridge [--host <ip>] [--port {}] [--sens 1.0] [--rate 1000] [--list]",
+                    "Usage: rustudio-kbm-bridge [--host <ip>] [--port {}] [--sens 1.0] [--rate 1000] [--no-auto-capture] [--list]",
                     DEFAULT_PORT
                 );
                 std::process::exit(0);
@@ -93,6 +96,9 @@ struct BridgeApp {
     context: Option<Context<Rc<Window>>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
     captured: bool,
+    window_focused: bool,
+    auto_capture: bool,
+    pending_auto_capture: bool,
     modifiers: ModifiersState,
     right_ctrl_held: bool,
     right_shift_held: bool,
@@ -102,7 +108,13 @@ struct BridgeApp {
 }
 
 impl BridgeApp {
-    fn new(sender: InputSender, device_label: String, sens: f32, rate_hz: u32) -> Self {
+    fn new(
+        sender: InputSender,
+        device_label: String,
+        sens: f32,
+        rate_hz: u32,
+        auto_capture: bool,
+    ) -> Self {
         Self {
             sender,
             device_label,
@@ -112,6 +124,9 @@ impl BridgeApp {
             context: None,
             surface: None,
             captured: false,
+            window_focused: false,
+            auto_capture,
+            pending_auto_capture: false,
             modifiers: ModifiersState::empty(),
             right_ctrl_held: false,
             right_shift_held: false,
@@ -121,25 +136,29 @@ impl BridgeApp {
         }
     }
 
-    fn enter_capture(&mut self, window: &Window) {
+    fn enter_capture(&mut self, window: &Window) -> bool {
         if self.captured {
-            return;
+            self.pending_auto_capture = false;
+            return true;
         }
         let grabbed = window
             .set_cursor_grab(CursorGrabMode::Locked)
             .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
             .is_ok();
         if !grabbed {
-            eprintln!("[bridge] Warning: cursor grab denied by compositor; continuing anyway.");
+            return false;
         }
         window.set_cursor_visible(false);
         self.captured = true;
+        self.pending_auto_capture = false;
         self.sender.set_captured(true);
         self.redraw_hud();
+        true
     }
 
     fn exit_focus(&mut self, window: Option<&Window>) {
         self.captured = false;
+        self.pending_auto_capture = false;
         self.right_ctrl_held = false;
         self.right_shift_held = false;
         self.pixel_scroll_accum_x = 0.0;
@@ -169,6 +188,7 @@ impl BridgeApp {
             size.width,
             size.height,
             self.captured,
+            self.auto_capture,
             &self.device_label,
             &addr_str,
             &ip_str,
@@ -186,7 +206,7 @@ impl ApplicationHandler for BridgeApp {
         }
         let attrs = WindowAttributes::default()
             .with_title("Rustudio iOS WiFi KBM Bridge")
-            .with_inner_size(LogicalSize::new(860.0, 290.0));
+            .with_inner_size(LogicalSize::new(860.0, 315.0));
         let win = Rc::new(
             event_loop
                 .create_window(attrs)
@@ -206,9 +226,20 @@ impl ApplicationHandler for BridgeApp {
                 self.sender.release_all();
                 event_loop.exit();
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
                 let win = self.window.clone();
-                self.exit_focus(win.as_deref());
+                if focused {
+                    if self.auto_capture {
+                        if let Some(w) = win.as_deref() {
+                            if !self.enter_capture(w) {
+                                self.pending_auto_capture = true;
+                            }
+                        }
+                    }
+                } else {
+                    self.exit_focus(win.as_deref());
+                }
             }
             WindowEvent::ModifiersChanged(new_mods) => {
                 self.modifiers = new_mods.state();
@@ -220,7 +251,13 @@ impl ApplicationHandler for BridgeApp {
                 if !self.captured {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         if let Some(win) = self.window.clone() {
-                            self.enter_capture(&win);
+                            if !self.enter_capture(&win) {
+                                eprintln!("[bridge] Warning: cursor grab denied by compositor; continuing anyway.");
+                                win.set_cursor_visible(false);
+                                self.captured = true;
+                                self.sender.set_captured(true);
+                                self.redraw_hud();
+                            }
                         }
                     }
                     return;
@@ -269,6 +306,24 @@ impl ApplicationHandler for BridgeApp {
                         self.right_ctrl_held = pressed;
                     } else if code == KeyCode::ShiftRight {
                         self.right_shift_held = pressed;
+                    }
+
+                    // F9 toggles persistent Auto-Focus (seamless Alt+Tab re-capture).
+                    if pressed && !event.repeat && code == KeyCode::F9 && self.modifiers.is_empty() {
+                        self.auto_capture = !self.auto_capture;
+                        let win = self.window.clone();
+                        if !self.auto_capture && self.captured {
+                            self.exit_focus(win.as_deref());
+                        } else if self.auto_capture && self.window_focused && !self.captured {
+                            if let Some(w) = win.as_deref() {
+                                if !self.enter_capture(w) {
+                                    self.pending_auto_capture = true;
+                                }
+                            }
+                        } else {
+                            self.redraw_hud();
+                        }
+                        return;
                     }
 
                     // Bulletproof Alt+Tab (or RightCtrl+RightShift) exit focus.
@@ -333,12 +388,18 @@ impl ApplicationHandler for BridgeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending_auto_capture && self.auto_capture && self.window_focused && !self.captured {
+            if let Some(win) = self.window.clone() {
+                let _ = self.enter_capture(&win);
+            }
+        }
         let now = Instant::now();
         if now.duration_since(self.last_hud_redraw) >= Duration::from_millis(250) {
             self.last_hud_redraw = now;
             self.redraw_hud();
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(250)));
+        let wait_ms = if self.pending_auto_capture { 30 } else { 250 };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(wait_ms)));
     }
 }
 
@@ -413,6 +474,6 @@ fn main() {
     });
 
     let event_loop = EventLoop::new().expect("create winit EventLoop");
-    let mut app = BridgeApp::new(sender, label, cfg.sens, cfg.rate_hz);
+    let mut app = BridgeApp::new(sender, label, cfg.sens, cfg.rate_hz, cfg.auto_capture);
     event_loop.run_app(&mut app).expect("run winit event loop");
 }

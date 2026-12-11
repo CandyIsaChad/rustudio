@@ -16,6 +16,7 @@ pub struct BridgeSnapshot {
     pub rtt_us: u32,
     pub connected: bool,
     pub tx_packets: u64,
+    #[allow(dead_code)]
     pub tx_bytes: u64,
     pub win_w: u16,
     pub win_h: u16,
