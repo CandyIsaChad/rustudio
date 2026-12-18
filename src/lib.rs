@@ -23,6 +23,7 @@ pub mod anim_editor;
 pub mod bee_animate;
 pub mod mobile_ui;
 pub mod virtual_keyboard;
+pub mod kbm_bridge;
 pub mod virtual_mouse;
 pub mod setup_screen;
 pub mod command_bar;
