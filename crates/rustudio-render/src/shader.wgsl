@@ -518,12 +518,12 @@ fn under_water() -> bool {
 fn fog_amount(d: f32) -> f32 {
     if (g.fog.z > 2.5) {
         // Atmosphere: e^(−k·d), kept in exp2 form.
-        return 1.0 - clamp(exp2(g.fog.x - g.fog.y * d), 0.0, 1.0);
+        return 1.0 - clamp(exp2(min(g.fog.x - g.fog.y * d, 8.0)), 0.0, 1.0);
     }
     if (g.fog.z > 1.5) {
-        return 1.0 - clamp(exp2(g.fog.x - g.fog.y * d) - 1.0, 0.0, 1.0);
+        return 1.0 - clamp(exp2(min(g.fog.x - g.fog.y * d, 8.0)) - 1.0, 0.0, 1.0);
     }
-    return 1.0 - clamp(exp2((g.fog.y - d) / max(g.fog.y - g.fog.x, 1e-3)) - 1.0, 0.0, 1.0);
+    return 1.0 - clamp(exp2(min((g.fog.y - d) / max(g.fog.y - g.fog.x, 1e-3), 8.0)) - 1.0, 0.0, 1.0);
 }
 
 /// The fog's colour; under water the WaterColor lit by ambient and sun.
@@ -4225,7 +4225,7 @@ fn fs_ssao(in: PostOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(ssao_in));
     let texel = 1.0 / dims;
     let d = ssao_load(in.uv).x;
-    if (d > 0.99 || g.ssao.w < 0.5) { return vec4<f32>(1.0, d, 0.0, 1.0); }
+    if (d > 0.99 || g.ssao.w <= 0.0) { return vec4<f32>(1.0, d, 0.0, 1.0); }
     let p = ssao_point(in.uv);
     let right = ssao_point(in.uv + vec2<f32>(texel.x, 0.0)) - p;
     let left = p - ssao_point(in.uv - vec2<f32>(texel.x, 0.0));
@@ -4337,10 +4337,11 @@ fn fs_ssao_apply(in: PostOut) -> @location(0) vec4<f32> {
     var y = 0.0;
     if (g.fog.z > 0.5 && raw > 0.0) {
         let uvc = in.uv - vec2<f32>(0.5);
-        let dist = sqrt(dot(uvc, uvc) * 0.5 + 1.0) * (g.ssao.z / raw);
+        let dist = sqrt(dot(uvc, uvc) * 4.0 + 1.0) * (g.ssao.z / raw);
         y = fog_amount(dist);
     }
-    let a = (1.0 - y) * max(ao, 0.5) + y;
+    let ao_scaled = mix(1.0, ao, clamp(g.ssao.w, 0.0, 1.0));
+    let a = (1.0 - y) * max(ao_scaled, 0.5) + y;
     // Native draw498 operates on sqrt(scene * exposure / 4) and multiplies
     // the sqrt-encoded scene buffer directly by q.
     let encoded = textureSampleLevel(ssao_scene, sky_sampler, in.uv, 0.0).rgb;

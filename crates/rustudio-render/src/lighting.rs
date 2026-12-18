@@ -707,9 +707,13 @@ pub fn globals(
             // Studio's SSAOParams.xy: half the projection's diagonal.
             let f = 1.0 / (cam.fov_deg.to_radians() * 0.5).tan();
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+            let ao_intensity = f32_of(get("AmbientOcclusionIntensity"))
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
             // (Off for an orthographic camera: the AO reconstructs a
             // perspective view.)
-            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { 1.0 }]
+            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { ao_intensity }]
         },
         // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
         // sky_level for both default and custom skies, matching Studio.

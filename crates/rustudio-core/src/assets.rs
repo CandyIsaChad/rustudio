@@ -740,7 +740,12 @@ fn texture_asset_uri(a: AssetRef) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+    wrapper_xml_image(bytes, true)
+}
+
+fn wrapper_xml_image(bytes: &[u8], allow_decal: bool) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
@@ -762,6 +767,10 @@ pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveEr
     });
     let inst = targets.next().ok_or_else(|| invalid("no Decal instance"))?;
     if targets.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
+    if !allow_decal && matches!(inst.class.as_str(), "Decal" | "Texture") {
+        let head = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        return Err(TextureResolveError::UnsupportedFormat(head));
+    }
     // Reflection migrations may expose the legacy property or its Content twin.
     let prop_names: &[&str] = match inst.class.as_str() {
         "Shirt" => &["ShirtTemplate", "ShirtTemplateContent"],
@@ -795,8 +804,24 @@ pub struct TextureResolver {
 
 impl TextureResolver {
     /// Ready image bytes, None while the existing downloader is pending.
-    /// The supplied fetch must use the normal authorized asset path.
-    pub fn resolve(&mut self, id: &str, mut fetch: impl FnMut(&str) -> Fetch)
+    /// Unwraps Decal/Texture and classic clothing wrappers (used by import/export
+    /// and editor-side asset replacement).
+    pub fn resolve(&mut self, id: &str, fetch: impl FnMut(&str) -> Fetch)
+        -> Result<Option<Arc<Vec<u8>>>, TextureResolveError>
+    {
+        self.resolve_inner(id, true, fetch)
+    }
+
+    /// Render-time texture resolution: unwraps classic clothing wrappers
+    /// (`Shirt`, `Pants`, `ShirtGraphic`) but rejects `Decal`/`Texture` model
+    /// wrappers so they fail to load at runtime unless replaced at edit time.
+    pub fn resolve_runtime(&mut self, id: &str, fetch: impl FnMut(&str) -> Fetch)
+        -> Result<Option<Arc<Vec<u8>>>, TextureResolveError>
+    {
+        self.resolve_inner(id, false, fetch)
+    }
+
+    fn resolve_inner(&mut self, id: &str, allow_decal: bool, mut fetch: impl FnMut(&str) -> Fetch)
         -> Result<Option<Arc<Vec<u8>>>, TextureResolveError>
     {
         fn check_refusal(a: Option<AssetRef>) -> Result<(), TextureResolveError> {
@@ -839,7 +864,7 @@ impl TextureResolver {
                     return Err(TextureResolveError::UnsupportedFormat(head));
                 }
                 let source = source.ok_or_else(|| TextureResolveError::InvalidWrapper("wrapper is not a cloud asset".into()))?;
-                let target = decal_xml_image(&bytes)?;
+                let target = wrapper_xml_image(&bytes, allow_decal)?;
                 // Compare numeric ids even when the wrapper changes version.
                 let mut visited = HashSet::from([source.id]);
                 if !visited.insert(target.id) { return Err(TextureResolveError::CircularReference); }
@@ -4255,7 +4280,7 @@ impl AssetStore {
         let source = asset_ref(id);
         let mut resolver = std::mem::take(&mut self.texture_resolver);
         let previous = source.and_then(|a| resolver.aliases.get(&a).copied());
-        let resolved = resolver.resolve(id, |uri| self.content(uri, doc_dir));
+        let resolved = resolver.resolve_runtime(id, |uri| self.content(uri, doc_dir));
         if let Some(target) = source.and_then(|a| resolver.aliases.get(&a).copied()) {
             if previous != Some(target) {
                 self.messages.push(format!("Texture {id}: resolving Decal to {}", texture_asset_uri(target)));
@@ -6208,8 +6233,15 @@ mod tests {
         let source = AssetRef { id: 90000001021, version: None };
         let target = AssetRef { id: 90000001022, version: None };
         let uri = texture_asset_uri(source);
-        let xml = texture_wrapper(&texture_asset_uri(target));
-        store.memory.insert(source, xml.clone());
+        // Classic clothing wrappers still unwrap at render time.
+        let shirt_xml = Arc::new(
+            format!(
+                r#"<roblox version="4"><Item class="Shirt"><Properties><Content name="ShirtTemplate"><url>{}</url></Content></Properties></Item></roblox>"#,
+                texture_asset_uri(target),
+            )
+            .into_bytes(),
+        );
+        store.memory.insert(source, shirt_xml.clone());
         store.pending.insert(target);
         let mut cache = TextureCache::default();
         assert!(matches!(store.texture_content(&uri, None), Fetch::Pending));
@@ -6222,7 +6254,14 @@ mod tests {
         assert!(done.contains(&source));
         assert!(cache.can_progress(&uri, &store));
         assert_eq!(cache.fetch_pixels(&uri, None, &mut store).unwrap().pixels, [10, 20, 30, 255]);
-        assert!(matches!(store.content(&uri, None), Fetch::Ready(b) if Arc::ptr_eq(&b, &xml)));
+        assert!(matches!(store.content(&uri, None), Fetch::Ready(b) if Arc::ptr_eq(&b, &shirt_xml)));
+
+        // Decal XML wrappers do NOT unwrap at render time (must fail to load).
+        let decal_source = AssetRef { id: 90000001025, version: None };
+        let decal_uri = texture_asset_uri(decal_source);
+        let decal_xml = texture_wrapper(&texture_asset_uri(target));
+        store.memory.insert(decal_source, decal_xml);
+        assert!(matches!(store.texture_content(&decal_uri, None), Fetch::Unavailable(_)));
     }
 
     #[test]
