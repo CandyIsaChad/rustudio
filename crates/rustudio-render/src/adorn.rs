@@ -64,6 +64,7 @@ pub const ATTACHMENT_ARROW_HEAD_RADIUS_R: f32 = 0.3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdornShape {
     Sphere,
+    OutlineSphere,
     Cylinder,
     Cone,
     Box,
@@ -1397,6 +1398,54 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     let shade = 0.55 + 0.45 * ndl;
     return vec4<f32>(in.color.rgb * shade, in.color.a);
 }
+
+struct OutlineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) rel_pos: vec3<f32>,
+    @location(1) rel_center: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) always_on_top: f32,
+};
+
+@vertex
+fn vs_outline(v: VIn) -> OutlineOut {
+    let l = v.pos * v.scale.xyz;
+    let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
+    let rel_center = origin - p.cam_pos.xyz;
+    let rel = rel_center + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
+    var out: OutlineOut;
+    out.clip = p.view_proj * vec4<f32>(rel, 1.0);
+    out.rel_pos = rel;
+    out.rel_center = vec4<f32>(rel_center, v.scale.x);
+    out.color = v.color;
+    out.always_on_top = v.scale.w;
+    return out;
+}
+
+@fragment
+fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
+    if in.always_on_top < 0.5 {
+        let px = vec2<i32>(in.clip.xy);
+        let scene_d = sample_depth(px);
+        if in.clip.z < scene_d {
+            discard;
+        }
+    }
+    let r_out = in.rel_center.w;
+    let r_in = max(0.0, r_out - 1.0);
+    let oc = in.rel_pos - in.rel_center.xyz;
+    let rd = normalize(in.rel_pos);
+    let b = 2.0 * dot(oc, rd);
+    let c = dot(oc, oc);
+    let b2 = b * b;
+    if b2 < 4.0 * (c - r_out * r_out) {
+        discard;
+    }
+    if b2 > 4.0 * (c - r_in * r_in) {
+        discard;
+    }
+    return in.color;
+}
 "#;
 
 const DEPTH_MSAA: &str = r#"
@@ -1415,6 +1464,7 @@ fn sample_depth(px: vec2<i32>) -> f32 {
 
 pub struct AdornPass {
     pipe: wgpu::RenderPipeline,
+    outline_pipe: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     insts: wgpu::Buffer,
@@ -1510,6 +1560,34 @@ impl AdornPass {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
+        let outline_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("adorn3d outline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_outline"),
+                compilation_options: Default::default(),
+                buffers: &vbuf,
+            },
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_outline"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: display,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("adorn3d params"),
             size: std::mem::size_of::<Params>() as u64,
@@ -1530,6 +1608,7 @@ impl AdornPass {
         let (pv, pi) = build_pyramid_mesh();
         Self {
             pipe,
+            outline_pipe,
             layout,
             params,
             insts,
@@ -1620,12 +1699,18 @@ impl AdornPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            let mut using_outline = false;
             pass.set_pipeline(&self.pipe);
             pass.set_bind_group(0, &bg, &[]);
             pass.set_vertex_buffer(1, self.insts.slice(..));
             for (idx, item) in list.iter().enumerate() {
+                let want_outline = item.shape == AdornShape::OutlineSphere;
+                if want_outline != using_outline {
+                    pass.set_pipeline(if want_outline { &self.outline_pipe } else { &self.pipe });
+                    using_outline = want_outline;
+                }
                 let mesh = match item.shape {
-                    AdornShape::Sphere => &self.sphere,
+                    AdornShape::Sphere | AdornShape::OutlineSphere => &self.sphere,
                     AdornShape::Cylinder => &self.cylinder,
                     AdornShape::Cone => &self.cone,
                     AdornShape::Box => &self.box_mesh,

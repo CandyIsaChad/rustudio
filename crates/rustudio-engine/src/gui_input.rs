@@ -1722,8 +1722,11 @@ impl Gui {
             self.preload_faces(ctx, inp.store, inp.doc);
         }
         self.fx_frame(inp.doc);
-        if (inp.playing && inp.roots == Roots::View) || inp.roots == Roots::CoreGui {
+        if inp.roots == Roots::View || inp.roots == Roots::CoreGui {
             let _a = rustudio_core::bench::scope("gui_adorn");
+            if inp.render_state.is_some() {
+                self.depth_tested_adorn_gpu = true;
+            }
             let view = match self.device {
                 Some(f) if inp.roots == Roots::View => f.screen,
                 _ => inp.rect,

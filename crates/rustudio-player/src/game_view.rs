@@ -3903,15 +3903,12 @@ impl Game {
                 // The post chain over the scene and its effects, on to the
                 // render thread with the rest of the frame's commands.
                 r.finish_frame(rs);
-                // 3D viewport adornments (Team Create collaborator camera gizmos + depth-tested
-                // HandleAdornments/SelectionBox, adorn.rs).
-                if self.play.is_some() {
-                    let mut adorn_list = self.extra_adorn.clone();
-                    adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc));
-                    r.draw_adorn(rs, &adorn_list);
-                } else {
-                    r.draw_adorn(rs, &self.extra_adorn);
-                }
+                // 3D viewport adornments (editor/collaborator gizmos + Workspace/PlayerGui
+                // SelectionBox/SelectionSphere/SurfaceSelection/HandleAdornments, adorn.rs).
+                self.gui.sync_roots(&mut self.doc);
+                let mut adorn_list = self.extra_adorn.clone();
+                adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc));
+                r.draw_adorn(rs, &adorn_list);
                 // Highlights last, over the finished image (highlight.rs).
                 r.draw_highlights(rs, &hl);
             }

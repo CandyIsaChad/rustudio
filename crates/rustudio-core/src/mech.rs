@@ -1654,3 +1654,10 @@ pub const UI_BLUR_AREA: f32 = 1.5;
 pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
 pub const UI_BLUR_DOWN: f32 = 0.25;
 pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
+
+/// SelectionSphere outline radial offset beyond `0.5 * min(size.x, size.y, size.z)`.
+pub const SELECTION_SPHERE_OUTLINE_OFFSET: f32 = 0.2;
+/// Analytical hollow-shell wall thickness for SelectionSphere outlines.
+pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
+/// 3D border bar thickness for SurfaceSelection face outlines.
+pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;

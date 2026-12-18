@@ -486,11 +486,8 @@ impl Gui {
             if !boolp(d, a, "Visible", true) {
                 continue;
             }
-            let alpha = (1.0 - num(d, a, "Transparency", 0.0)).clamp(0.0, 1.0);
-            if alpha <= 0.001 {
-                continue;
-            }
             let Some((cf, size)) = adornee(d, a) else { continue };
+            let alpha = (1.0 - num(d, a, "Transparency", 0.0)).clamp(0.0, 1.0);
             let rgb = adorn_rgb(d, a, "Color3", "Color", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
             let color = [rgb[0], rgb[1], rgb[2], alpha];
             match class.as_str() {
@@ -503,47 +500,96 @@ impl Gui {
                             xf: cf,
                             scale: h * 2.0,
                             shape: AdornShape::Box,
-                            color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
+                            color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
                         });
                     }
-                    let lt = num(d, a, "LineThickness", 0.15).max(0.02);
-                    // 12 edges as thin depth-tested boxes
-                    for (axis, len, u, v) in [
-                        (0, h.x * 2.0 + lt, h.y, h.z),
-                        (1, h.y * 2.0 + lt, h.x, h.z),
-                        (2, h.z * 2.0 + lt, h.x, h.y),
-                    ] {
-                        for su in [-1.0_f32, 1.0] {
-                            for sv in [-1.0_f32, 1.0] {
-                                let (off, sc) = match axis {
-                                    0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, lt, lt)),
-                                    1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(lt, len, lt)),
-                                    _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(lt, lt, len)),
-                                };
-                                out.push(AdornDraw {
-                                    xf: Xform { pos: cf.apply(off), rot: cf.rot },
-                                    scale: sc,
-                                    shape: AdornShape::Box,
-                                    color,
-                                    always_on_top: false,
-                                });
+                    if alpha > 0.001 {
+                        let lt = num(d, a, "LineThickness", 0.15).max(0.001);
+                        // 12 edges as thin depth-tested boxes
+                        for (axis, len, u, v) in [
+                            (0, h.x * 2.0 + lt, h.y, h.z),
+                            (1, h.y * 2.0 + lt, h.x, h.z),
+                            (2, h.z * 2.0 + lt, h.x, h.y),
+                        ] {
+                            for su in [-1.0_f32, 1.0] {
+                                for sv in [-1.0_f32, 1.0] {
+                                    let (off, sc) = match axis {
+                                        0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, lt, lt)),
+                                        1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(lt, len, lt)),
+                                        _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(lt, lt, len)),
+                                    };
+                                    out.push(AdornDraw {
+                                        xf: Xform { pos: cf.apply(off), rot: cf.rot },
+                                        scale: sc,
+                                        shape: AdornShape::Box,
+                                        color,
+                                        always_on_top: false,
+                                    });
+                                }
                             }
                         }
                     }
                 }
                 "SelectionSphere" => {
+                    let rad = 0.5 * size.min_element();
+                    if rad <= 1e-5 {
+                        continue;
+                    }
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
-                        let rad = (size * 0.5).length().max(0.5);
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
                         out.push(AdornDraw {
                             xf: cf,
                             scale: Vec3::splat(rad),
                             shape: AdornShape::Sphere,
-                            color: [srgb[0], srgb[1], srgb[2], (1.0 - surf_t) * alpha],
+                            color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
                         });
+                    }
+                    if alpha > 0.001 {
+                        out.push(AdornDraw {
+                            xf: cf,
+                            scale: Vec3::splat(rad + rustudio_core::mech::SELECTION_SPHERE_OUTLINE_OFFSET),
+                            shape: AdornShape::OutlineSphere,
+                            color,
+                            always_on_top: false,
+                        });
+                    }
+                }
+                "SurfaceSelection" => {
+                    // SurfaceSelection ignores Transparency; only Visible hides it.
+                    let face = rustudio_render::scene::enum_u32(d.prop(a, "TargetSurface")).unwrap_or(0);
+                    let h = size * 0.5 + Vec3::splat(0.01);
+                    let t = rustudio_core::mech::SURFACE_SELECTION_BORDER_THICKNESS;
+                    let border_color = [rgb[0], rgb[1], rgb[2], 1.0];
+                    // (normal_axis, normal_sign, u_axis, v_axis)
+                    let (n_ax, n_s, u_ax, v_ax) = match face {
+                        0 => (0usize, 1.0_f32, 1usize, 2usize),  // Right (+X)
+                        1 => (1, 1.0, 0, 2),                     // Top (+Y)
+                        2 => (2, 1.0, 0, 1),                     // Back (+Z)
+                        3 => (0, -1.0, 1, 2),                    // Left (-X)
+                        4 => (1, -1.0, 0, 2),                    // Bottom (-Y)
+                        _ => (2, -1.0, 0, 1),                    // Front (-Z)
+                    };
+                    let n_off = n_s * h[n_ax];
+                    // Two bars along u_ax at v = ±h[v_ax], two bars along v_ax at u = ±h[u_ax].
+                    for &(bar_ax, perp_ax) in &[(u_ax, v_ax), (v_ax, u_ax)] {
+                        let len = h[bar_ax] * 2.0 + t;
+                        for s in [-1.0_f32, 1.0] {
+                            let mut off = Vec3::ZERO;
+                            off[n_ax] = n_off;
+                            off[perp_ax] = s * h[perp_ax];
+                            let mut sc = Vec3::splat(t);
+                            sc[bar_ax] = len;
+                            out.push(AdornDraw {
+                                xf: Xform { pos: cf.apply(off), rot: cf.rot },
+                                scale: sc,
+                                shape: AdornShape::Box,
+                                color: border_color,
+                                always_on_top: false,
+                            });
+                        }
                     }
                 }
                 "BoxHandleAdornment"
@@ -552,7 +598,7 @@ impl Gui {
                 | "ConeHandleAdornment"
                 | "PyramidHandleAdornment"
                 | "LineHandleAdornment" => {
-                    if boolp(d, a, "AlwaysOnTop", false) {
+                    if alpha <= 0.001 || boolp(d, a, "AlwaysOnTop", false) {
                         continue;
                     }
                     let local = match d.prop(a, "CFrame") {
@@ -673,7 +719,8 @@ impl Gui {
                 continue;
             }
             let alpha = (1.0 - num(d, a, "Transparency", 0.0)).clamp(0.0, 1.0);
-            if alpha <= 0.001 {
+            let decouples_transparency = matches!(class.as_str(), "SelectionBox" | "SelectionSphere" | "SurfaceSelection");
+            if alpha <= 0.001 && !decouples_transparency {
                 continue;
             }
             let rgb = adorn_rgb(d, a, "Color3", "Color", [13.0 / 255.0, 105.0 / 255.0, 172.0 / 255.0]);
@@ -730,7 +777,7 @@ impl Gui {
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
-                        let scol = rgba(srgb, (1.0 - surf_t) * alpha);
+                        let scol = rgba(srgb, 1.0 - surf_t);
                         let faces = vec![
                             vec![pt(1., -1., -1.), pt(1., 1., -1.), pt(1., 1., 1.), pt(1., -1., 1.)],
                             vec![pt(-1., -1., -1.), pt(-1., -1., 1.), pt(-1., 1., 1.), pt(-1., 1., -1.)],
@@ -741,46 +788,59 @@ impl Gui {
                         ];
                         draw_culled_faces(vp, cam.pos, rect, faces, scol, painter, &mut None);
                     }
-                    let lt = num(d, a, "LineThickness", 0.15).max(0.02);
-                    let wpp = cam.world_per_px(rect, cf.pos).max(1e-4);
-                    let stroke = Stroke::new((lt / wpp).clamp(1.75, 8.0), col);
-                    let corners = [
-                        pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., 1., -1.), pt(-1., 1., -1.),
-                        pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.),
-                    ];
-                    const EDGES: [(usize, usize); 12] = [
-                        (0, 1), (1, 2), (2, 3), (3, 0),
-                        (4, 5), (5, 6), (6, 7), (7, 4),
-                        (0, 4), (1, 5), (2, 6), (3, 7),
-                    ];
-                    for (i, j) in EDGES {
-                        if let Some(seg) = clip_project_segment(vp, rect, corners[i], corners[j]) {
-                            painter.line_segment(seg, stroke);
+                    if alpha > 0.001 {
+                        let lt = num(d, a, "LineThickness", 0.15).max(0.001);
+                        let wpp = cam.world_per_px(rect, cf.pos).max(1e-4);
+                        let stroke = Stroke::new((lt / wpp).clamp(1.75, 8.0), col);
+                        let corners = [
+                            pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., 1., -1.), pt(-1., 1., -1.),
+                            pt(-1., -1., 1.), pt(1., -1., 1.), pt(1., 1., 1.), pt(-1., 1., 1.),
+                        ];
+                        const EDGES: [(usize, usize); 12] = [
+                            (0, 1), (1, 2), (2, 3), (3, 0),
+                            (4, 5), (5, 6), (6, 7), (7, 4),
+                            (0, 4), (1, 5), (2, 6), (3, 7),
+                        ];
+                        for (i, j) in EDGES {
+                            if let Some(seg) = clip_project_segment(vp, rect, corners[i], corners[j]) {
+                                painter.line_segment(seg, stroke);
+                            }
                         }
                     }
                 }
                 "SelectionSphere" => {
-                    let rad = (size * 0.5).length().max(0.5);
+                    if self.depth_tested_adorn_gpu {
+                        continue;
+                    }
+                    let rad = 0.5 * size.min_element();
+                    if rad <= 1e-5 {
+                        continue;
+                    }
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
                         if let Some(p) = proj(cf.pos) {
                             let px = rad / cam.world_per_px(rect, cf.pos).max(1e-4);
                             let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
-                            painter.circle_filled(p, px, rgba(srgb, (1.0 - surf_t) * alpha));
+                            painter.circle_filled(p, px, rgba(srgb, 1.0 - surf_t));
                         }
                     }
-                    let stroke = Stroke::new(2.0, col);
-                    for (u, v) in [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)] {
-                        let pts: Vec<Vec3> = (0..48)
-                            .map(|i| {
-                                let t = i as f32 / 48.0 * std::f32::consts::TAU;
-                                cf.apply((u * t.cos() + v * t.sin()) * rad)
-                            })
-                            .collect();
-                        draw_clipped_polyline(vp, rect, &pts, true, stroke, painter);
+                    if alpha > 0.001 {
+                        let stroke = Stroke::new(2.0, col);
+                        for (u, v) in [(Vec3::X, Vec3::Y), (Vec3::X, Vec3::Z), (Vec3::Y, Vec3::Z)] {
+                            let pts: Vec<Vec3> = (0..48)
+                                .map(|i| {
+                                    let t = i as f32 / 48.0 * std::f32::consts::TAU;
+                                    cf.apply((u * t.cos() + v * t.sin()) * rad)
+                                })
+                                .collect();
+                            draw_clipped_polyline(vp, rect, &pts, true, stroke, painter);
+                        }
                     }
                 }
                 "SurfaceSelection" => {
+                    if self.depth_tested_adorn_gpu {
+                        continue;
+                    }
                     let face = rustudio_render::scene::enum_u32(d.prop(a, "TargetSurface")).unwrap_or(0);
                     let h = size * 0.5 + Vec3::splat(0.02);
                     let pt = |x: f32, y: f32, z: f32| cf.apply(Vec3::new(x * h.x, y * h.y, z * h.z));
@@ -792,10 +852,7 @@ impl Gui {
                         4 => vec![pt(-1., -1., -1.), pt(1., -1., -1.), pt(1., -1., 1.), pt(-1., -1., 1.)], // Bottom
                         _ => vec![pt(-1., -1., -1.), pt(-1., 1., -1.), pt(1., 1., -1.), pt(1., -1., -1.)], // Front
                     };
-                    if let Some(screen) = clip_project_poly(vp, rect, &quad) {
-                        painter.add(Shape::convex_polygon(screen, rgba(rgb, alpha * 0.25), Stroke::NONE));
-                    }
-                    draw_clipped_polyline(vp, rect, &quad, true, Stroke::new(2.5, col), painter);
+                    draw_clipped_polyline(vp, rect, &quad, true, Stroke::new(2.5, rgba(rgb, 1.0)), painter);
                 }
                 "Handles" => {
                     let faces = match d.prop(a, "Faces") {
@@ -1449,5 +1506,81 @@ mod tests {
             !slot.hit_test_handle_adorn(ring_px, true),
             "fresh Gui reusing a dropped Gui's address must not inherit stale handle hits"
         );
+    }
+
+    #[test]
+    fn selection_adornments_decouple_surface_and_outline_transparency() {
+        use rustudio_render::adorn::AdornShape;
+
+        // SelectionSphere with Transparency=1, SurfaceTransparency=0 -> surface only, radius = 0.5 * min(size).
+        let (d, _p, a) = make_part_and_adorn(
+            "SelectionSphere",
+            Vec3::new(2.0, 4.0, 6.0),
+            vec![
+                ("Transparency", Variant::Float32(1.0)),
+                ("SurfaceTransparency", Variant::Float32(0.0)),
+            ],
+        );
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(a);
+        let draws = gui.collect_depth_tested_adornments(&d);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].shape, AdornShape::Sphere);
+        assert!((draws[0].scale.x - 1.0).abs() < 1e-5);
+        assert!((draws[0].color[3] - 1.0).abs() < 1e-5);
+
+        // SelectionSphere with Transparency=0, SurfaceTransparency=1 -> outline shell at r + 0.2.
+        let (d, _p, a) = make_part_and_adorn(
+            "SelectionSphere",
+            Vec3::splat(1.0),
+            vec![
+                ("Transparency", Variant::Float32(0.0)),
+                ("SurfaceTransparency", Variant::Float32(1.0)),
+            ],
+        );
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(a);
+        let draws = gui.collect_depth_tested_adornments(&d);
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].shape, AdornShape::OutlineSphere);
+        assert!((draws[0].scale.x - 0.7).abs() < 1e-5);
+
+        // SelectionBox preserves thin LineThickness=0.01 and renders surface even with Transparency=1.
+        let (d, _p, a) = make_part_and_adorn(
+            "SelectionBox",
+            Vec3::splat(2.0),
+            vec![
+                ("Transparency", Variant::Float32(0.0)),
+                ("SurfaceTransparency", Variant::Float32(0.5)),
+                ("LineThickness", Variant::Float32(0.01)),
+            ],
+        );
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(a);
+        let draws = gui.collect_depth_tested_adornments(&d);
+        assert_eq!(draws.len(), 13);
+        assert!((draws[0].color[3] - 0.5).abs() < 1e-5);
+        assert!((draws[1].scale.y - 0.01).abs() < 1e-5);
+
+        // SurfaceSelection ignores Transparency=1 and emits 4 opaque border bars; Visible=false hides it.
+        let (d, _p, a) = make_part_and_adorn(
+            "SurfaceSelection",
+            Vec3::splat(4.0),
+            vec![("Transparency", Variant::Float32(1.0))],
+        );
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(a);
+        let draws = gui.collect_depth_tested_adornments(&d);
+        assert_eq!(draws.len(), 4);
+        assert!(draws.iter().all(|d| d.shape == AdornShape::Box && (d.color[3] - 1.0).abs() < 1e-5));
+
+        let (d, _p, a) = make_part_and_adorn(
+            "SurfaceSelection",
+            Vec3::splat(4.0),
+            vec![("Visible", Variant::Bool(false))],
+        );
+        let mut gui = Gui::default();
+        gui.adorn_roots.insert(a);
+        assert!(gui.collect_depth_tested_adornments(&d).is_empty());
     }
 }
