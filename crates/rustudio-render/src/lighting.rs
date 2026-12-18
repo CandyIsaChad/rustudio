@@ -78,14 +78,15 @@ pub fn tone_curve_on(d: &Document) -> bool {
     !saved_technology(d).is_some_and(|t| mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
-/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
-/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+/// A Realistic light's linearised colour before Brightness: signed `|Color|^2.2`
+/// on the float channels directly so negative light colours subtract radiance.
 fn light_unit_color(v: Option<Variant>) -> Vec3 {
     let c = match v {
         Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
         v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
     };
-    c.max(Vec3::ZERO).powf(2.2)
+    let signed_gamma = |x: f32| if x == 0.0 { 0.0 } else { x.signum() * x.abs().powf(2.2) };
+    Vec3::new(signed_gamma(c.x), signed_gamma(c.y), signed_gamma(c.z))
 }
 
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
@@ -2161,7 +2162,11 @@ mod light_color_tests {
         let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
         assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
         assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
-        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert!((c.z + 0.5f32.powf(2.2)).abs() < 1e-6, "negative channels preserve sign: {c}");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3(Color3::new(-1.0, 0.0, -1.0)))),
+            Vec3::new(-1.0, 0.0, -1.0)
+        );
         assert_eq!(
             light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
             Vec3::new(1.0, 0.0, 1.0)

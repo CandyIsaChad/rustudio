@@ -1366,7 +1366,7 @@ fn local_lights(world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let i = light_index(span, j);
         let l = lights[i];
         var c = local_light(l, world, n);
-        if (!any(c > vec3<f32>(0.0))) {
+        if (all(c == vec3<f32>(0.0))) {
             continue;
         }
         if (l.extra.w >= 0.0) {
