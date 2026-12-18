@@ -2511,11 +2511,16 @@ impl Editor {
             self.game.release_game_mouse(&ctx);
         }
         let exclusive_user_plugin = !driving && self.plugins.has_exclusive_user_plugin();
+        let over_core_gui = !driving && active_ptr.is_some_and(|p| self.plugin_ui.core_gui_at(p));
+        let over_plugin_widget =
+            !driving && active_ptr.is_some_and(|p| self.plugin_ui.open_widget_contains(p));
         if driving {
             self.game.update_game_mouse(&ctx, &resp, delta, &wheel);
         } else if !context_menu_open
             && !over_selector
             && !over_ui_layer
+            && !over_core_gui
+            && !over_plugin_widget
             && resp.hovered()
             && notches != 0.0
             && !(exclusive_user_plugin && (ctrl || shift || alt))
@@ -2533,7 +2538,8 @@ impl Editor {
             }
         }
         let mut cam_rotating = false;
-        if !driving && !over_selector && !over_ui_layer {
+        let block_cam_drag = (over_core_gui || over_plugin_widget) && self.game.look_grab.is_none();
+        if !driving && !over_selector && !over_ui_layer && !block_cam_drag {
             let prefs = crate::studio_settings::camera_prefs();
             let look = self.game.update_look_grab(&ctx, &resp, delta);
             if let Some(d) = look {
@@ -2577,10 +2583,15 @@ impl Editor {
         } else if self.game.look_grab.is_some() {
             self.game.release_look_grab(&ctx);
         }
-        // WASD / Q / E fly the camera wherever the mouse is , except
-        // while a text field or the script editor has the keyboard, a game
-        // TextBox is focused, the game has the input (Play), an in-app Client
-        // window is focused, or Ctrl is held.
+        // Camera flight keys (default WASD / Q / E, individually rebindable or
+        // unbindable via File > Customize Shortcuts) fly the camera wherever
+        // the mouse is (Studio), except while a text field or the script editor
+        // has the keyboard, a game TextBox is focused, the game has the input
+        // (Play), or an in-app Client window is focused. Any specific key
+        // claimed by a plugin via ContextActionService (Sink) or PluginAction /
+        // Customize Shortcuts is yielded per-key without blocking other camera
+        // keys (e.g. a plugin binding Q/E leaves WASD working, and Q/E stay
+        // yielded even while holding Right-Click).
         let client_window_focused = self.game.is_multi_window() && self.game.focused_play_client().is_some();
         let keyboard_ok = !driving
             && !client_window_focused
@@ -2590,31 +2601,68 @@ impl Editor {
             && self.game.gui.focus.is_none()
             && !self.plugin_ui.has_text_focus()
             && self.ui.insert_popup.is_none()
-            && self.explorer.renaming.is_none()
-            && !ctrl;
+            && self.explorer.renaming.is_none();
         let dt = self.game.fixed_dt.unwrap_or(dt);
         let mut moving = false;
         let mut ramp_mag = 0.0_f32;
         if !driving && !context_menu_open {
             let mut kb_dir = Vec3::ZERO;
             if keyboard_ok {
-                use egui::Key;
-                if self.game.phys.down(Key::W) {
+                let cas_claimed = self.plugins.cas_claimed_keys();
+                let plugin_claimed = self.plugin_claimed_shortcuts();
+                let camera_bindings = self.ui.shortcuts.camera_move_bindings().to_vec();
+                let move_dir = |action_id: &str| -> bool {
+                    camera_bindings.iter().any(|&(ks, id)| {
+                        if id != action_id {
+                            return false;
+                        }
+                        // Exact match on Ctrl/Alt so e.g. Ctrl+W / Alt+Q don't
+                        // fly unless bound with those modifiers. Shift is the
+                        // Studio slow-fly modifier, so unshifted bindings still
+                        // fire while Shift is held (shifted bindings require Shift).
+                        if ks.modifiers.command != ctrl || ks.modifiers.alt != alt {
+                            return false;
+                        }
+                        if ks.modifiers.shift && !shift {
+                            return false;
+                        }
+                        if !self.game.phys.down(ks.logical_key) {
+                            return false;
+                        }
+                        if !ks.modifiers.command
+                            && !ks.modifiers.alt
+                            && crate::plugin_host::widgets_ui::key_name(ks.logical_key)
+                                .is_some_and(|name| cas_claimed.contains(name))
+                        {
+                            return false;
+                        }
+                        if plugin_claimed.iter().any(|pks| {
+                            pks.logical_key == ks.logical_key
+                                && pks.modifiers.command == ctrl
+                                && pks.modifiers.alt == alt
+                                && pks.modifiers.shift == shift
+                        }) {
+                            return false;
+                        }
+                        true
+                    })
+                };
+                if move_dir("camera.move_forward") {
                     kb_dir.z += 1.0;
                 }
-                if self.game.phys.down(Key::S) {
+                if move_dir("camera.move_backward") {
                     kb_dir.z -= 1.0;
                 }
-                if self.game.phys.down(Key::D) {
+                if move_dir("camera.move_right") {
                     kb_dir.x += 1.0;
                 }
-                if self.game.phys.down(Key::A) {
+                if move_dir("camera.move_left") {
                     kb_dir.x -= 1.0;
                 }
-                if self.game.phys.down(Key::E) {
+                if move_dir("camera.move_up") {
                     kb_dir.y += 1.0;
                 }
-                if self.game.phys.down(Key::Q) {
+                if move_dir("camera.move_down") {
                     kb_dir.y -= 1.0;
                 }
             }
@@ -2694,7 +2742,12 @@ impl Editor {
             if native_view_selector && !driving && selector.is_positive() {
                 vm_blocked.push(selector);
             }
-            let vm_vp = if ui_popup_open || over_comment || (modal_open && !immersive) {
+            let vm_vp = if ui_popup_open
+                || over_comment
+                || over_core_gui
+                || over_plugin_widget
+                || (modal_open && !immersive)
+            {
                 Rect::NOTHING
             } else {
                 rect
@@ -2993,6 +3046,22 @@ impl Editor {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.exit_lock_tool();
+        } else if !modal_pick
+            && !in_game
+            && !self.game.doc.selection.is_empty()
+            && !exclusive_user_plugin
+            && !self.anim_editor_active()
+            && !self.plugin_ui.has_focused_widget()
+            && !context_menu_open
+            && !ui_popup_open
+            && !ctx.egui_wants_keyboard_input()
+            && !self.plugin_ui.has_text_focus()
+            && self.explorer.renaming.is_none()
+            && self.ui.insert_popup.is_none()
+            && !self.props.enum_popup_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.select(Vec::new());
         }
         if modal_pick && resp.hovered() && !in_game {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
