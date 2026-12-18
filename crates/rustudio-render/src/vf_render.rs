@@ -741,8 +741,8 @@ impl Renderer {
             for r in &see_runs {
                 let cull = self.culls_back(r.0 .0);
                 pass.set_pipeline(if raw[r.1 as usize].extra[3] == super::DECAL_TEX_MODE {
-                    // (on the face's plane, by Studio's decal depth bias)
-                    viewport.linear_decal_color(device, usize::from(cull))
+                    // (one-sided on the face's plane, by Studio's decal depth bias)
+                    viewport.linear_decal_color(device)
                 } else if cull {
                     viewport.linear_transparent_culled(device)
                 } else {

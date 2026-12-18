@@ -4670,11 +4670,9 @@ struct ViewportPipelines {
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    /// Decals and Textures (Studio's decal technique: on the face's own
-    /// plane, winning its depth test by a depth bias): their opaque-texel
-    /// depth [two-sided, cull back], and their colour [two-sided, cull back].
-    decal_depth_biased: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
-    decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    /// Decals and Textures: drawn one-sided (back-face culled) on the face's
+    /// plane, winning its depth test by a depth bias without writing depth.
+    decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
     /// shade_decal_low): [no shadow map, shadow map].
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
@@ -4699,7 +4697,7 @@ struct ViewportPipelines {
     linear_terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    linear_decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
@@ -4999,8 +4997,7 @@ impl ViewportPipelines {
             transparent: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
-            decal_depth_biased: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            decal_color: std::sync::OnceLock::new(),
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
@@ -5021,7 +5018,7 @@ impl ViewportPipelines {
             linear_terrain: std::sync::OnceLock::new(),
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
-            linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            linear_decal_color: std::sync::OnceLock::new(),
             part_wireframe: std::sync::OnceLock::new(),
             terrain_wireframe: std::sync::OnceLock::new(),
         }
@@ -5463,19 +5460,10 @@ impl ViewportPipelines {
         })
     }
 
-    fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    fn decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None, &[], self.decal_bias())
-        })
-    }
-
-    fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
-            let buffers = part_vertex_buffers();
-            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         })
     }
 
@@ -5484,7 +5472,7 @@ impl ViewportPipelines {
         Some(slots[shadowed].get_or_init(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
-            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         }))
     }
 
@@ -5671,11 +5659,10 @@ impl ViewportPipelines {
         })
     }
 
-    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
+            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
         })
     }
 
@@ -5713,11 +5700,10 @@ impl ViewportPipelines {
         }
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
+        let _ = self.decal_color(device);
+        let _ = self.linear_decal_color(device);
         for c in 0..2 {
-            let _ = self.decal_depth_biased(device, c);
-            let _ = self.decal_color(device, c);
             let _ = self.decal_low(device, c);
-            let _ = self.linear_decal_color(device, c);
         }
         if crate::gpu_health::oom_seen() {
             return;
@@ -12572,7 +12558,7 @@ impl Renderer {
                     .quality
                     .filter(|profile| profile.detail() < 2.0)
                     .and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0)))
-                    .unwrap_or_else(|| viewport.decal_color(device, 0));
+                    .unwrap_or_else(|| viewport.decal_color(device));
                 unbind();
                 pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -12667,7 +12653,7 @@ impl Renderer {
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
-                        viewport.decal_color(device, usize::from(self.culls_back(r.0 .0)))
+                        viewport.decal_color(device)
                     } else if self.culls_back(r.0 .0) {
                         viewport.transparent_culled(device)
                     } else {
@@ -13098,21 +13084,6 @@ impl Renderer {
                         viewport.decal_depth(device)
                     });
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                }
-            }
-            if !surface_decal_runs.is_empty() || !blend_runs.is_empty() {
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                if !surface_decal_runs.is_empty() {
-                    pass.set_pipeline(viewport.decal_depth_biased(device, 0));
-                    for r in &surface_decal_runs {
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-                for r in &blend_runs {
-                    if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                        pass.set_pipeline(viewport.decal_depth_biased(device, usize::from(self.culls_back(r.0.0))));
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
                 }
             }
             surface_decals(&mut pass, &mut calls);

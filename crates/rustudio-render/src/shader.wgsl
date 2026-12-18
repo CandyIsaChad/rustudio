@@ -1674,6 +1674,8 @@ fn fs_decal_depth(in: PartOut) -> @location(0) vec4<f32> {
 // in Studio's square-root encoding without separate encode/decode passes.
 // Linear callers (env probes, ViewportFrames) use fs_part with ENC_OUT = false.
 var<private> ENC_OUT: bool = false;
+var<private> DITHER_OUT: bool = false;
+var<private> FRAG_XY: vec2<f32> = vec2<f32>(0.0);
 // 0 = ordinary premultiplied/encoded output, 1 = alpha-to-coverage opaque cutout
 // (MSAA: un-premultiplied RGB + raw alpha), 2 = hard alpha-test (1x MSAA / probe).
 var<private> CUTOUT_OUT: u32 = 0u;
@@ -1682,9 +1684,19 @@ fn see_k() -> f32 {
     return 0.25 * max(g.params.y, 1e-4);
 }
 
+/// ±0.5 LSB interleaved gradient noise dither for 10-bit sqrt scene quantization.
+fn ign_dither(xy: vec2<f32>) -> f32 {
+    let n = fract(52.9829189 * fract(dot(xy, vec2<f32>(0.06711056, 0.00583715))));
+    return (n - 0.5) * (1.0 / 1024.0);
+}
+
 /// Linear light -> Studio's R10G10B10A2 sqrt scene encoding.
 fn scene_enc(c: vec3<f32>) -> vec3<f32> {
-    return sqrt(clamp(max(c, vec3<f32>(0.0)) * see_k(), vec3<f32>(0.0), vec3<f32>(1.0)));
+    let e = sqrt(clamp(max(c, vec3<f32>(0.0)) * see_k(), vec3<f32>(0.0), vec3<f32>(1.0)));
+    if (DITHER_OUT) {
+        return clamp(e + vec3<f32>(ign_dither(FRAG_XY)), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return e;
 }
 
 /// Studio's R10G10B10A2 sqrt scene encoding -> linear light.
@@ -1721,6 +1733,8 @@ fn fs_part(in: PartOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_part_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return part_shade(in);
 }
 
@@ -1913,11 +1927,15 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
 
 @fragment
 fn fs_part_opaque_low(in: PartOut) -> @location(0) vec4<f32> {
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return shade_opaque_low(in, false);
 }
 
 @fragment
 fn fs_part_opaque_shadowed(in: PartOut) -> @location(0) vec4<f32> {
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return shade_opaque_low(in, true);
 }
 
@@ -1971,12 +1989,16 @@ fn fs_decal_low_shadowed(in: PartOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_decal_low_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return shade_decal_low(in, false);
 }
 
 @fragment
 fn fs_decal_low_shadowed_enc(in: PartOut) -> @location(0) vec4<f32> {
     ENC_OUT = true;
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return shade_decal_low(in, true);
 }
 
@@ -3433,6 +3455,8 @@ fn fs_terrain_enc(in: TerrainOut) -> @location(0) vec4<f32> {
     if (TERRAIN_CAPTURE_ID) {
         return vec4<f32>(1.0, 0.0, 0.0, 1.0);
     }
+    DITHER_OUT = true;
+    FRAG_XY = in.clip.xy;
     return vec4<f32>(scene_enc(terrain_shade(in).rgb), 1.0);
 }
 
