@@ -1417,7 +1417,7 @@ pub fn rig_root(doc: &Document, model: Ref) -> Option<Ref> {
 }
 
 /// Whether a `BasePart` outside `model` may be carried rigidly by `model`'s rig:
-/// unanchored, not a seat, not inside another character model, not grounded, and
+/// unanchored, not an occupied seat, not inside another character model, not grounded, and
 /// this character owns the assembly root (otherwise `weld_hold` holds the
 /// character to the external assembly, e.g. welded onto a heavier vehicle).
 fn is_external_attachable(doc: &Document, model: Ref, root: Ref, r: Ref) -> bool {
@@ -1428,7 +1428,11 @@ fn is_external_attachable(doc: &Document, model: Ref, root: Ref, r: Ref) -> bool
         return false;
     }
     if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
-        return false;
+        let occupied = matches!(doc.prop(r, "Occupant"), Some(Variant::Ref(o)) if o.is_some() && doc.exists(o))
+            || doc.find_named(r, "SeatWeld").is_some();
+        if occupied {
+            return false;
+        }
     }
     let mut cur = doc.dom.get_by_ref(r).map(|i| i.parent());
     while let Some(p) = cur.filter(|p| p.is_some()) {
@@ -2251,6 +2255,49 @@ mod tests {
         // Part1 = Part0 · CFrame0: the arm is 1.15 up and 1.3 back from the barrel.
         assert!(near(local(arm, barrel), Vec3::new(0.0, -1.15, -1.3)), "barrel in the swung hand: {:?}", local(arm, barrel));
         assert!(near(local(arm, tip), Vec3::new(0.0, -2.05, -1.3)), "needle through the barrel: {:?}", local(arm, tip));
+    }
+
+    /// Matches Studio's observed behavior: an unoccupied `Seat` welded into a
+    /// carried model (where the character owns the assembly root) stays rigidly
+    /// attached to the character instead of being orphaned in physics, while an
+    /// occupied `Seat` (`Occupant` or `SeatWeld`) is not claimed by the rig.
+    #[test]
+    fn unoccupied_external_seat_is_carried_while_occupied_seat_is_not() {
+        let (mut d, m) = inserted_r15();
+        let ws = d.workspace().unwrap();
+        let hrp = d.find_named(m, "HumanoidRootPart").unwrap();
+        let hum = d.find_named(m, "Humanoid").unwrap();
+        let at = |x: f32, y: f32, z: f32| Variant::CFrame(CFrame::new(Vector3::new(x, y, z), rbx_dom_weak::types::Matrix3::identity()));
+        let stool = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Stool"));
+        let post = d.dom.insert(stool, InstanceBuilder::new("Part").with_name("Post")
+            .with_property("Size", Vector3::new(0.25, 2.5, 0.25))
+            .with_property("CFrame", at(0.0, 4.0, -4.0)));
+        let seat = d.dom.insert(stool, InstanceBuilder::new("Seat").with_name("ExplicitSeat")
+            .with_property("Size", Vector3::new(1.0, 0.1, 1.0))
+            .with_property("Massless", true)
+            .with_property("CanCollide", false)
+            .with_property("CFrame", at(0.0, 5.6, -4.0)));
+        d.dom.insert(post, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(post))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 0.0, -4.0)));
+        d.dom.insert(seat, InstanceBuilder::new("WeldConstraint")
+            .with_property("Part0", Variant::Ref(post))
+            .with_property("Part1", Variant::Ref(seat))
+            .with_property("State", 3i32)
+            .with_property("CFrame0", at(0.0, 1.6, 0.0)));
+
+        let rig = Rig::read(&d, m);
+        let carried: std::collections::HashSet<Ref> = rig.posed_parts().collect();
+        assert!(carried.contains(&post), "carried post should be posed by the rig");
+        assert!(carried.contains(&seat), "unoccupied carried Seat should be posed by the rig");
+
+        // Once occupied (Occupant set), the seat must not be claimed as carried.
+        d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum));
+        let rig_occupied = Rig::read(&d, m);
+        let carried_occupied: std::collections::HashSet<Ref> = rig_occupied.posed_parts().collect();
+        assert!(!carried_occupied.contains(&seat), "occupied Seat must not be claimed as carried");
     }
 
     fn inserted_r15() -> (Document, Ref) {
