@@ -867,7 +867,7 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
 /// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
-/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+/// go to the alpha-tested caster. Decals never cast.
 fn blend_casters(
     blended: &[(f32, (usize, usize), InstanceRaw)],
     base: u32,
@@ -875,12 +875,10 @@ fn blend_casters(
     let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
-        let force_field = (raw.extra[0] as u32 & 7) == 6;
         // Reject before planning cascades. The vertex shader masks these
         // too, but a nonempty run alone forces the sun atlas to refresh.
         if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
             || raw.extra[3] == DECAL_TEX_MODE
-            || force_field
             || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
         {
             continue;
@@ -2803,15 +2801,50 @@ mod caster_tests {
             part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
             part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
             part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
-            part(0.9, 0.0, 6.0),             // ForceField: never casts
+            part(0.9, 0.0, 6.0),             // ForceField (alpha >= 0.252): casts
+            part(2.0, 0.0, 6.0),             // ForceField (-inf transparency sentinel): casts
+            part(0.25, 0.0, 6.0),            // ForceField below cutoff: doesn't
         ];
         let (plain, cutout) = blend_casters(&blended, 100);
-        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(plain, vec![((0, 0), 100, 102), ((0, 0), 105, 107)]);
         assert_eq!(cutout, vec![((0, 0), 103, 104)]);
         let src = shader_source_all();
         assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
         assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
         assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
+    }
+
+    #[test]
+    fn shows_keeps_near_invisible_cloak_and_reflectance_is_unclamped() {
+        let mut p = PartDraw {
+            xf: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            size: Vec3::ONE,
+            color: [1.0; 3],
+            alpha: 1.0 - 0.99999994f32,
+            mesh: MeshKind::Block,
+            material: 3.0,
+            placeholder: false,
+            reflectance: 666.0,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: TexMode::None,
+            uvt: PartDraw::NO_UVT,
+            emissive: [0.0; 3],
+            tex_albedo: 1.0,
+            surfaces: 0,
+            material_id: 1568,
+            mat_layer: -1,
+            surface_tint: None,
+            cast_shadow: true,
+        };
+        assert!(shows(&p));
+        p.alpha = 0.0;
+        assert!(!shows(&p));
+        assert_eq!(material_reflectance(256, 666.0), 666.0);
+        assert_eq!(material_reflectance(272, 5.0), 5.0);
+        assert_eq!(material_reflectance(1568, 5.0), 5.0);
+        assert_eq!(material_reflectance(1088, 5.0), 0.0);
+        assert_eq!(material_reflectance(256, f32::NAN), 0.0);
     }
 
     #[test]
@@ -2864,7 +2897,7 @@ mod transparent_order_tests {
 }
 
 fn shows(p: &PartDraw) -> bool {
-    p.alpha > 0.001
+    p.alpha > 0.0
 }
 
 fn radius_of(p: &PartDraw) -> f32 {
@@ -14666,7 +14699,7 @@ const NO_SHADOW_BIT: u32 = 1 << 19;
 // materials (including Metal) keep their texture-driven metalness/roughness.
 pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
     match material {
-        256 | 272 | 1568 => reflectance.clamp(0.0, 1.0),
+        256 | 272 | 1568 if reflectance.is_finite() => reflectance,
         _ => 0.0,
     }
 }
@@ -14713,8 +14746,12 @@ fn to_raw(p: &PartDraw) -> InstanceRaw {
         size: [p.size.x, p.size.y, p.size.z, 0.0],
         color: [
             p.color[0], p.color[1], p.color[2],
-            // scene::part_draw currently halves ForceField opacity.
-            if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
+            // scene::part_draw halves finite ForceField opacity; values > 1.5 mark shadow-only -inf ForceField.
+            if p.material_id == 1584 {
+                if p.alpha > 1.5 { p.alpha } else { (p.alpha * 2.0).min(1.0) }
+            } else {
+                p.alpha
+            },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
         // and NO_SHADOW_BIT (CastShadow false).

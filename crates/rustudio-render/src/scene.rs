@@ -2915,12 +2915,16 @@ fn part_draw_with_ctx(
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
     let raw_transparency = f32_ref(props.get(&k.transparency)).unwrap_or(0.0);
+    let neg_inf_transparency = raw_transparency.is_infinite() && raw_transparency.is_sign_negative();
+    let raw_alpha = (1.0 - raw_transparency) * (1.0 - modifier);
     let transparency = 1.0 - (1.0 - raw_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
-    let mut alpha = 1.0 - transparency;
+    let mut alpha = raw_alpha.clamp(0.0, 1.0);
     // The light grid takes Transparency itself (the physics primitive's).
-    let light_transparency = raw_transparency;
-    // Reflectance mixes in the sky's reflection (fs_part, round 26).
-    let reflectance = f32_ref(props.get(&k.reflectance)).unwrap_or(0.0).clamp(0.0, 1.0);
+    let light_transparency = if raw_transparency.is_nan() { 0.0 } else { raw_transparency.clamp(0.0, 1.0) };
+    // Reflectance mixes in the sky's reflection (fs_part, round 26); preserve unclamped finite values.
+    let reflectance = f32_ref(props.get(&k.reflectance))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     let raw_material_id = enum_u32_ref(props.get(&k.material)).unwrap_or(256);
     let class = inst.class.as_str();
     // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
@@ -3364,7 +3368,12 @@ fn part_draw_with_ctx(
             272 => 2.0,  // SmoothPlastic
             1568 => 3.0, // Glass
             1584 => {
-                alpha *= 0.5; // ForceField
+                if neg_inf_transparency {
+                    // Finite sentinel (> 1.5): casts full shadows while ForceField FS discards color.
+                    alpha = 2.0;
+                } else {
+                    alpha *= 0.5; // ForceField
+                }
                 3.0
             }
             _ => 0.0,
@@ -3720,6 +3729,42 @@ mod tint_tests {
             let p = draw(mesh(272).with_property("Transparency", t));
             assert_eq!(p.alpha == 1.0, opaque, "untextured mesh at {t}");
         }
+    }
+
+    #[test]
+    fn unclamped_reflectance_and_neg_inf_forcefield_and_near_invisible_glass() {
+        use rbx_dom_weak::types::Enum;
+        let eval = |b: InstanceBuilder| {
+            let r = b.referent();
+            let doc = Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(b)),
+                "ws3".into(),
+            );
+            part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap()
+        };
+        let p_refl = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(256))
+                .with_property("Reflectance", 666.0f32),
+        );
+        assert_eq!(p_refl.draw.reflectance, 666.0);
+
+        let p_glass = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(1568))
+                .with_property("Transparency", 0.99999994f32),
+        );
+        assert!(p_glass.draw.alpha > 0.0 && p_glass.draw.alpha < 1e-6);
+
+        let p_ff = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(1584))
+                .with_property("Transparency", f32::NEG_INFINITY)
+                .with_property("CastShadow", true),
+        );
+        assert!(p_ff.draw.alpha > 1.5);
+        assert!(p_ff.draw.cast_shadow);
+        assert!(p_ff.light.is_some());
     }
 
     #[test]

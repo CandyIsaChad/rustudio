@@ -818,7 +818,7 @@ struct PartOut {
     @location(3) p3: vec4<f32>, // xyz = objn, w = vcol_r
     @location(4) p4: vec4<f32>, // xy = vcol_gb (or oblique face_studs when oblique!=0), zw = mscale.zw
     @location(5) p5: vec4<f32>, // xyz = linear part color, w = part alpha (plain floats, never bit-packed)
-    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = flags(7b)|refl(7b) <= 16383, w = code(13b)|decal_clamp(1b) <= 32767
+    @location(6) @interpolate(flat) f0: vec4<f32>, // x = emissive_albedo, y = tint(24b), z = unclamped refl (f32), w = code(13b)|decal_clamp(1b)|flags(7b) <= 2^21
     @location(7) @interpolate(flat) f1: vec4<f32>, // x = packed(19b)|em_exp(5b), y = size.y, z = mscale.x, w = em_rgb(24b)
 };
 
@@ -851,11 +851,12 @@ fn unpack_part(in: PartOut) -> PartData {
     d.corner = in.p2.xyz;
     d.objn = in.p3.xyz;
     d.color = in.p5;
-    let f0z = u32(round(in.f0.z));
+    let refl = in.f0.z;
     let f0w = u32(round(in.f0.w));
     let f1x = u32(round(in.f1.x));
-    let refl = f32(f0z & 127u) * (1.0 / 127.0);
-    let flags = f0z >> 7u;
+    let code = f0w & 0x1FFFu;
+    d.decal_clamp = ((f0w >> 13u) & 1u) != 0u;
+    let flags = (f0w >> 14u) & 0x7Fu;
     let mode = flags & 0xFu;
     let has_vtint = (flags >> 4u) & 1u;
     let tint_on = (flags >> 5u) & 1u;
@@ -863,9 +864,7 @@ fn unpack_part(in: PartOut) -> PartData {
     let vcol_rgb = vec3<f32>(in.p3.w, in.p4.x, in.p4.y);
     d.vtint = select(vec4<f32>(1.0), vec4<f32>(vcol_rgb, in.p2.w), has_vtint != 0u);
     d.tint = vec4<f32>(unpack3u8_f(in.f0.y), f32(tint_on));
-    let code = f0w & 0x1FFFu;
     d.oblique_uv = in.p4.xy;
-    d.decal_clamp = ((f0w >> 14u) & 1u) != 0u;
     let packed = f1x & 0x7FFFFu;
     d.extra = vec4<f32>(f32(code), f32(packed), refl, f32(mode));
     d.emissive_albedo = in.f0.x;
@@ -1014,8 +1013,6 @@ fn part_out(v: PartIn) -> PartOut {
     let corner = local + half;
     let code = u32(v.extra.x + 0.5) & 0x1FFFu;
     let packed = u32(v.extra.y + 0.5) & 0x7FFFFu;
-    let refl = clamp(v.extra.z, 0.0, 1.0);
-    let refl_u7 = u32(refl * 127.0 + 0.5) & 127u;
     let mode = u32(v.extra.w + 0.5) & 0xFu;
     let oblique = select(0u, 1u, v.projection.x == -99.0);
     let tint_on = select(0u, 1u, v.tint.w > 0.5);
@@ -1042,8 +1039,8 @@ fn part_out(v: PartIn) -> PartOut {
     o.f0 = vec4<f32>(
         v.emissive.w,
         pack3u8_f(v.tint.rgb),
-        f32(refl_u7 | (flags_u7 << 7u)),
-        f32(code | (decal_clamp << 14u)),
+        v.extra.z,
+        f32(code | (decal_clamp << 13u) | (flags_u7 << 14u)),
     );
     o.f1 = vec4<f32>(
         f32(packed | (em_exp_u << 19u)),
@@ -2088,6 +2085,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         t = vec4<f32>(t_raw * t_raw, t_s.a);
     }
     if (SPEC_SPECIAL_KINDS && kind == 6.0) {
+        if (alpha > 1.5) {
+            discard;
+        }
         // DefaultUnifiedForcefieldFS: the texture encodes pulse phase in
         // red (not albedo), with a minimum 5% rim coverage. No lighting.
         let view = normalize(g.cam_pos.xyz - in_world);
@@ -2486,7 +2486,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         // Reflectance: Studio draws such parts with PlasticReflectionFS: the
         // albedo becomes the sharp sky reflection by Reflectance, no metal.
         let refl = pd.extra.z;
-        let reflective = refl > 0.0 && !is_glass;
+        let reflective = refl != 0.0 && !is_glass;
         let metal = select(mat_metal * sS, 0.0, reflective || is_glass);
         let f0 = mix(vec3<f32>(0.04), base, metal);
         let ab = brdf_ab(rough, nv);
