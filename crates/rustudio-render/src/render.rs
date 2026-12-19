@@ -44,8 +44,8 @@ const LSHADOW_LIN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const LSHADOW_FACE_STRIDE: u64 = 256;
 /// One blur pass's uniforms for a local light shadow face, at a dynamic offset.
 const LSHADOW_BLUR_STRIDE: u64 = 256;
-/// Tiles across each side of the local light shadow scratch atlas (4 × 4 = 16 faces per chunk).
-const LSHADOW_BLUR_GRID: u32 = 4;
+/// Tiles across each side of the local light shadow scratch atlas (2 × 2 = 4 faces per chunk).
+const LSHADOW_BLUR_GRID: u32 = 2;
 /// Floats per ShadowSlot (shader.wgsl): 6 view-projections, pos, fade.
 const LSHADOW_SLOT_FLOATS: usize = 6 * 16 + 4 + 4;
 
@@ -229,21 +229,34 @@ pub struct LightShadows {
     /// Where each light's faces sit, and each slot's Studio chart size.
     atlas: crate::lshadow::Atlas,
     sizes: Vec<crate::lshadow::ChartSize>,
+    /// Target atlas scale (1 or 2) used when lazily allocating the atlas.
+    desired_scale: u32,
+    /// True once the full-size atlas + scratch workspace are allocated.
+    allocated: bool,
     /// True when the atlas is a 1x1 dummy (WebGL2 / mobile budget); never render into it.
     disabled: bool,
 }
 
 impl LightShadows {
+    fn make_tex(device: &wgpu::Device, label: &str, side: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        })
+    }
+
     fn new(device: &wgpu::Device, caps: &crate::gpu_caps::GpuCaps, reduced: bool, storage_buffers: bool) -> Self {
-        // Reduced-binding, low-RAM mobile, and mobile web devices skip the
-        // local light shadow atlas to save VRAM (shadowed Realistic local
-        // lights fall back to `light_occlusion`). Capable mobile devices use
-        // the compact 1024² atlas (~11 MB total via R16Float statics + 256²
-        // scratch). Capable desktop GPUs double the atlas to 4096 (128 px small
-        // / 256 px big faces, matching Studio's 128-384 px charts) while
-        // keeping the 160-block capacity (~174 MB total vs Studio's ~220-250 MB
-        // local shadow budget).
-        let mut scale = if !reduced
+        // Reduced-binding devices skip the local light shadow atlas entirely.
+        // Capable devices start with a 1x1 dummy and allocate the full atlas
+        // lazily on the first frame with an active shadowed local light, saving
+        // ~165-175 MiB of VRAM on outdoor / daylight places.
+        let desired_scale = if !reduced
             && !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !rustudio_core::rustudio_settings::weak_gpu()
             && caps.device_type != wgpu::DeviceType::Cpu
@@ -253,39 +266,111 @@ impl LightShadows {
         } else {
             1u32
         };
-        let mut disabled = reduced;
-        let tex = |label: &str, side: u32, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
-        };
+        let disabled = reduced;
         use wgpu::TextureUsages as U;
+        let moments_tex = Self::make_tex(device, "light shadow moments", 1, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let statics_tex = Self::make_tex(device, "light shadow statics", 1, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+        let moments_view = moments_tex.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("light shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
+        let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light shadow slots"),
+            size: if storage_buffers { (n * LSHADOW_SLOT_FLOATS * 4) as u64 } else { 16 },
+            usage: if storage_buffers {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::COPY_DST
+            },
+            mapped_at_creation: false,
+        });
+        let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light shadow faces"),
+            size: n as u64 * 6 * LSHADOW_FACE_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let face_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light shadow face"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(96),
+                },
+                count: None,
+            }],
+        });
+        let face_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light shadow face"),
+            layout: &face_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &face_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(96),
+                }),
+            }],
+        });
+        Self {
+            _moments_tex: moments_tex,
+            moments_view,
+            statics_tex,
+            sampler,
+            atlas_side: 1,
+            unit: rustudio_core::mech::LSHADOW_FACE * desired_scale,
+            work: None,
+            slots_buf,
+            slot_data: vec![0.0; n * LSHADOW_SLOT_FLOATS],
+            face_buf,
+            face_layout,
+            face_bg,
+            planner: Default::default(),
+            atlas: crate::lshadow::Atlas::new(0, 0),
+            sizes: Vec::new(),
+            desired_scale,
+            allocated: false,
+            disabled,
+        }
+    }
+
+    /// Lazily allocates the full local-light shadow atlas + scratch blur
+    /// workspace on first use. Returns `true` if `moments_view` changed and
+    /// `globals_bg` must be rebound.
+    fn ensure_allocated(&mut self, device: &wgpu::Device) -> bool {
+        if self.disabled || self.allocated {
+            return false;
+        }
+        use wgpu::TextureUsages as U;
+        let mut scale = if crate::gpu_health::oom_seen() { 1 } else { self.desired_scale };
+        let mut disabled = false;
         let (side, unit, moments_tex, statics_tex, work_texs) = loop {
             let side = if disabled { 1 } else { rustudio_core::mech::LSHADOW_ATLAS * scale };
             let unit = rustudio_core::mech::LSHADOW_FACE * scale;
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let moments_tex = tex("light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
-            let statics_tex = tex("light shadow statics", side, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+            let moments_tex = Self::make_tex(device, "light shadow moments", side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+            let statics_tex = Self::make_tex(device, "light shadow statics", side, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
             let work_texs = if disabled {
                 None
             } else {
                 let work_side = (unit * 2) * LSHADOW_BLUR_GRID;
-                let lin_tex = tex(
+                let lin_tex = Self::make_tex(
+                    device,
                     "light shadow work lin",
                     work_side,
                     LSHADOW_LIN_FORMAT,
                     U::RENDER_ATTACHMENT | U::TEXTURE_BINDING | U::COPY_SRC | U::COPY_DST,
                 );
-                let depth_tex = tex("light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT);
-                let blur_tex = tex("light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+                let depth_tex = Self::make_tex(device, "light shadow work depth", work_side, DEPTH_FORMAT, U::RENDER_ATTACHMENT);
+                let blur_tex = Self::make_tex(device, "light shadow blur", work_side, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
                 Some((lin_tex, depth_tex, blur_tex))
             };
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
@@ -314,15 +399,12 @@ impl LightShadows {
             }
             break (side, unit, moments_tex, statics_tex, work_texs);
         };
-        let moments_view = moments_tex.create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("light shadow"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        if disabled {
+            self.disabled = true;
+            return false;
+        }
         let n = rustudio_core::mech::LSHADOW_MAX_LIGHTS.max(1);
-        let work = if let Some((lin_tex, depth_tex, blur_tex)) = work_texs {
+        let work = work_texs.map(|(lin_tex, depth_tex, blur_tex)| {
             let lin_view = lin_tex.create_view(&Default::default());
             let depth_view = depth_tex.create_view(&Default::default());
             let blur_view = blur_tex.create_view(&Default::default());
@@ -391,25 +473,25 @@ impl LightShadows {
                     },
                 ],
             });
-            let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("light shadow blur pass"),
-                layout: &pass_bgl,
-                entries: &[pass_binding.clone()],
-            });
             let h_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("light shadow blur h"),
                 layout: &h_bgl,
                 entries: &[
-                    pass_binding,
+                    pass_binding.clone(),
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lin_view) },
                 ],
+            });
+            let pass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("light shadow blur pass"),
+                layout: &pass_bgl,
+                entries: &[pass_binding],
             });
             let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("light shadow blur v"),
                 layout: &v_bgl,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&blur_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -456,69 +538,41 @@ impl LightShadows {
             };
             let h_pipe = make_pipe("light shadow blur h", "fs_h", &[Some(&h_bgl)]);
             let v_pipe = make_pipe("light shadow blur v", "fs_v", &[Some(&pass_bgl), Some(&v_bgl)]);
-            Some(LShadowWork { lin_tex, lin_view, depth_view, _blur_tex: blur_tex, blur_view, buf, h_bg, pass_bg, v_bg, h_pipe, v_pipe })
-        } else {
-            None
-        };
-        let slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light shadow slots"),
-            size: if storage_buffers { (n * LSHADOW_SLOT_FLOATS * 4) as u64 } else { 16 },
-            usage: if storage_buffers {
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-            } else {
-                wgpu::BufferUsages::COPY_DST
-            },
-            mapped_at_creation: false,
+            LShadowWork { lin_tex, lin_view, depth_view, _blur_tex: blur_tex, blur_view, buf, h_bg, pass_bg, v_bg, h_pipe, v_pipe }
         });
-        let face_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light shadow faces"),
-            size: n as u64 * 6 * LSHADOW_FACE_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let face_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("light shadow face"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(96),
-                },
-                count: None,
-            }],
-        });
-        let face_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("light shadow face"),
-            layout: &face_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &face_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(96),
-                }),
-            }],
-        });
-        Self {
-            _moments_tex: moments_tex,
-            moments_view,
-            statics_tex,
-            sampler,
-            atlas_side: side,
-            unit,
-            work,
-            slots_buf,
-            slot_data: vec![0.0; n * LSHADOW_SLOT_FLOATS],
-            face_buf,
-            face_layout,
-            face_bg,
-            planner: Default::default(),
-            atlas: crate::lshadow::Atlas::new((side / (unit * 3)) as usize, (side / (unit * 2)) as usize),
-            sizes: Vec::new(),
-            disabled,
+        self.moments_view = moments_tex.create_view(&Default::default());
+        self._moments_tex = moments_tex;
+        self.statics_tex = statics_tex;
+        self.atlas_side = side;
+        self.unit = unit;
+        self.work = work;
+        self.atlas = crate::lshadow::Atlas::new((side / (unit * 3)) as usize, (side / (unit * 2)) as usize);
+        self.planner = Default::default();
+        self.sizes.clear();
+        self.allocated = true;
+        true
+    }
+
+    /// Releases the large local-light shadow atlas back to 1x1 dummies when
+    /// clearing/unloading a place. Returns `true` if `globals_bg` must be rebound.
+    fn release(&mut self, device: &wgpu::Device) -> bool {
+        if !self.allocated {
+            return false;
         }
+        use wgpu::TextureUsages as U;
+        let moments_tex = Self::make_tex(device, "light shadow moments", 1, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
+        let statics_tex = Self::make_tex(device, "light shadow statics", 1, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
+        self.moments_view = moments_tex.create_view(&Default::default());
+        self._moments_tex = moments_tex;
+        self.statics_tex = statics_tex;
+        self.work = None;
+        self.atlas_side = 1;
+        self.atlas = crate::lshadow::Atlas::new(0, 0);
+        self.planner = Default::default();
+        self.sizes.clear();
+        self.slot_data.fill(0.0);
+        self.allocated = false;
+        true
     }
 
     /// The six face view-projections of a light: 93° frusta (Studio's
@@ -2899,6 +2953,15 @@ mod caster_tests {
         let (hw_default, _, _) = lshadow_blur_kernel(256, 0.2);
         assert!(hw_sharp[0] > hw_default[0]);
     }
+
+    #[test]
+    fn sun_cache_max_entries_caps_large_far_cascade() {
+        assert_eq!(sun_cache_max_entries(1, 4), 2);
+        assert_eq!(sun_cache_max_entries(2, 4), 2);
+        assert_eq!(sun_cache_max_entries(3, 4), 1);
+        assert_eq!(sun_cache_max_entries(1, 1), 1);
+        assert_eq!(sun_cache_max_entries(3, 1), 1);
+    }
 }
 
 #[cfg(test)]
@@ -4664,6 +4727,24 @@ impl DepthHistory {
     }
 }
 
+struct TargetSsao {
+    depth_view: wgpu::TextureView,
+    scene_half_view: wgpu::TextureView,
+    views: [wgpu::TextureView; 2],
+    bgs: [wgpu::BindGroup; 5],
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    owned_textures: Vec<wgpu::Texture>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for TargetSsao {
+    fn drop(&mut self) {
+        for t in &self.owned_textures {
+            t.destroy();
+        }
+    }
+}
+
 struct Target {
     depth_history: DepthHistory,
     samples: u32,
@@ -4676,26 +4757,97 @@ struct Target {
     /// The opaque scene's colour, copied for the water / glass split pass.
     scene_copy: wgpu::Texture,
     water_bg: wgpu::BindGroup,
-    water_depth: wgpu::TextureView,
+    /// Lazily allocated secondary MSAA depth buffer for water, layered glass,
+    /// and inline effects (avoids ~30 MiB at 4x MSAA on scenes without them).
+    water_depth: std::sync::OnceLock<wgpu::TextureView>,
     // OpenGL cannot sample a depth texture attached to the current pass.
     gl_layer_depth: std::sync::OnceLock<wgpu::TextureView>,
     glass_bg: wgpu::BindGroup,
     glass_depth: wgpu::TextureView,
-    /// SSAO at half resolution: the AO depth, the half-res RGBA8_UNORM encoded
-    /// scene (Studio event 358), then (occlusion, depth) ping-ponged through
-    /// the blurs; a bind group per pass (down, main, blur_x, blur_y, apply).
-    ssao_depth_view: wgpu::TextureView,
-    ssao_scene_half_view: wgpu::TextureView,
-    ssao_views: [wgpu::TextureView; 2],
-    ssao_bgs: [wgpu::BindGroup; 5],
+    /// Lazily allocated half-resolution SSAO targets and bind groups (avoids
+    /// allocating SSAO buffers when SSAO is off and no refractive glass runs).
+    ssao: std::sync::OnceLock<TargetSsao>,
     /// The tone-mapped image egui shows.
     display: wgpu::Texture,
     display_view: wgpu::TextureView,
-    /// Auxiliary target textures (`msaa` if separate, `depth`, `water_depth`,
-    /// `glass_depth`, `ssao_*`) kept so `BrowserWebGpu` can explicitly
-    /// `.destroy()` them on resize instead of waiting on JS GC.
+    /// Auxiliary target textures (`msaa` if separate, `depth`, `glass_depth`)
+    /// kept so `BrowserWebGpu` can explicitly `.destroy()` them on resize.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     owned_textures: Vec<wgpu::Texture>,
+}
+
+impl Target {
+    fn water_depth(&self, device: &wgpu::Device) -> &wgpu::TextureView {
+        self.water_depth.get_or_init(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("water surface depth"),
+                    size: wgpu::Extent3d {
+                        width: self.size[0],
+                        height: self.size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: self.samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        })
+    }
+
+    fn ssao(&self, device: &wgpu::Device, viewport: &ViewportPipelines) -> &TargetSsao {
+        self.ssao.get_or_init(|| {
+            let (depth_format, ao_format) = post_float_formats(device);
+            let half = [self.size[0].div_ceil(2).max(1), self.size[1].div_ceil(2).max(1)];
+            let mut owned_textures = Vec::with_capacity(4);
+            let mut half_float = |label: &str, format: wgpu::TextureFormat| {
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let v = t.create_view(&Default::default());
+                owned_textures.push(t);
+                v
+            };
+            let depth_view = half_float("ssao depth", depth_format);
+            let scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
+            let views = [
+                half_float("ssao a", ao_format),
+                half_float("ssao b", ao_format),
+            ];
+            let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &viewport.ssao_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
+                    ],
+                })
+            };
+            let bgs = [
+                ssao_bg("ssao down", &views[1], &self.hdr_view),
+                ssao_bg("ssao", &depth_view, &scene_half_view),
+                ssao_bg("ssao blur across", &views[0], &scene_half_view),
+                ssao_bg("ssao blur down", &views[1], &scene_half_view),
+                ssao_bg("ssao apply", &views[0], &scene_half_view),
+            ];
+            TargetSsao { depth_view, scene_half_view, views, bgs, owned_textures }
+        })
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -4704,6 +4856,12 @@ impl Drop for Target {
         self.hdr.destroy();
         self.scene_copy.destroy();
         self.display.destroy();
+        if let Some(v) = self.water_depth.get() {
+            v.texture().destroy();
+        }
+        if let Some(v) = self.gl_layer_depth.get() {
+            v.texture().destroy();
+        }
         for t in &self.owned_textures {
             t.destroy();
         }
@@ -4779,9 +4937,9 @@ struct ViewportPipelines {
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
-// Some OpenGL drivers lack the color-buffer-float extension that wgpu
-// requires for 32-bit float render targets. These passes only read the
-// channels they write, so the half-float equivalents need no shader changes.
+// SSAO stores `(occlusion, linear_depth)` in `Rg16Float` on every backend
+// (halving SSAO VRAM and bandwidth with ample precision for [0, 1] occlusion
+// and bilateral depth thresholds). Depth snapshots keep `R32Float` on desktop.
 fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::TextureFormat) {
     use wgpu::TextureFormat::*;
     if cfg!(any(target_os = "android", target_os = "ios"))
@@ -4789,7 +4947,7 @@ fn post_float_formats(device: &wgpu::Device) -> (wgpu::TextureFormat, wgpu::Text
     {
         (R16Float, Rg16Float)
     } else {
-        (R32Float, Rg32Float)
+        (R32Float, Rg16Float)
     }
 }
 
@@ -9905,13 +10063,8 @@ impl Renderer {
         );
         let depth_view = depth.create_view(&Default::default());
         owned_textures.push(depth);
-        let water_depth_tex = tex("water surface depth", DEPTH_FORMAT, samples,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC);
-        let water_depth = water_depth_tex.create_view(&Default::default());
-        owned_textures.push(water_depth_tex);
         let water_bg = viewport.water.bind(device, &scene_copy.create_view(&Default::default()), &depth_view);
-        let (depth_format, ao_format) = post_float_formats(device);
+        let (depth_format, _ao_format) = post_float_formats(device);
         let glass_depth_tex = tex("glass depth snapshot", depth_format, 1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
         let glass_depth = glass_depth_tex.create_view(&Default::default());
@@ -9929,50 +10082,6 @@ impl Renderer {
             label: Some("glass scene snapshot"), layout: &self.glass_layout,
             entries: &glass_entries,
         });
-        // SSAO half-resolution target dimensions.
-        let half = [size[0].div_ceil(2).max(1), size[1].div_ceil(2).max(1)];
-        let mut half_float = |label: &str, format: wgpu::TextureFormat| {
-            let t = device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-            let v = t.create_view(&Default::default());
-            owned_textures.push(t);
-            v
-        };
-        let ssao_depth_view = half_float("ssao depth", depth_format);
-        let ssao_scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
-        let ssao_views = [
-            half_float("ssao a", ao_format),
-            half_float("ssao b", ao_format),
-        ];
-        let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &viewport.ssao_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&depth_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
-                ],
-            })
-        };
-        // down reads hdr_view (writes depth + half-res RGBA8_UNORM scene);
-        // main/blur read half-res AO; apply reads half-res scene (1 linear tap).
-        let ssao_bgs = [
-            ssao_bg("ssao down", &ssao_views[1], &hdr_view),
-            ssao_bg("ssao", &ssao_depth_view, &ssao_scene_half_view),
-            ssao_bg("ssao blur across", &ssao_views[0], &ssao_scene_half_view),
-            ssao_bg("ssao blur down", &ssao_views[1], &ssao_scene_half_view),
-            ssao_bg("ssao apply", &ssao_views[0], &ssao_scene_half_view),
-        ];
         let display = tex(
             "viewport",
             DISPLAY_FORMAT,
@@ -10023,14 +10132,11 @@ impl Renderer {
             hdr_view,
             scene_copy,
             water_bg,
-            water_depth,
+            water_depth: std::sync::OnceLock::new(),
             gl_layer_depth: std::sync::OnceLock::new(),
             glass_bg,
             glass_depth,
-            ssao_depth_view,
-            ssao_scene_half_view,
-            ssao_views,
-            ssao_bgs,
+            ssao: std::sync::OnceLock::new(),
             display,
             display_view,
             owned_textures,
@@ -11464,6 +11570,17 @@ impl Renderer {
         if fx.is_some() {
             self.configure_world_gui(rs, samples);
         }
+        if !frame.wireframe
+            && !self.reduced
+            && !self.lshadow.disabled
+            && !self.lshadow.allocated
+            && frame.lights[..n_lights]
+                .iter()
+                .any(|l| l.extra[3] >= 0.0 && (l.extra[3] as usize) < rustudio_core::mech::LSHADOW_MAX_LIGHTS)
+            && self.lshadow.ensure_allocated(device)
+        {
+            self.rebind_globals(device);
+        }
         let scene_lod = |key: (usize, usize), instances: &[InstanceRaw]| {
             self.meshes.get(key.0).map_or(0, |mesh| mesh.scene_lod(mesh_lod_view, instances))
         };
@@ -11920,42 +12037,49 @@ impl Renderer {
                         }
                     }
                 };
-                if let (Some(idx), Some(slot)) = (entry_idx, self.sun_cache.slots[ci].as_ref()) {
-                    let entry = &slot.entries[idx];
-                    let has_moving_work = !moving_ranges.is_empty()
-                        || !moving_cutout_ranges.is_empty()
-                        || !entry.skinned_ranges.is_empty()
-                        || !entry.skinned_cutout_ranges.is_empty()
-                        || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty());
-                    if has_moving_work {
-                        // Full-texture hardware depth-to-depth copy between exact-sized
-                        // `side x side` Depth32Float textures (WebGPU forbids partial
-                        // depth copies, and avoiding `@builtin(frag_depth)` preserves
-                        // early-Z / depth compression on desktop and mobile GPUs).
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &entry.tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &slot.work_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: slot.side,
-                                height: slot.side,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        let mut pass = depth_pass(&mut encoder, &slot.work_view, "sun shadow cascade", false);
-                        draw_moving(&mut pass, Some((&entry.skinned_ranges, &entry.skinned_cutout_ranges)));
-                        blur_with_work = true;
+                if let (Some(idx), Some(slot)) = (entry_idx, self.sun_cache.slots[ci].as_mut()) {
+                    let has_moving_work = {
+                        let entry = &slot.entries[idx];
+                        !moving_ranges.is_empty()
+                            || !moving_cutout_ranges.is_empty()
+                            || !entry.skinned_ranges.is_empty()
+                            || !entry.skinned_cutout_ranges.is_empty()
+                            || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty())
+                    };
+                    if has_moving_work && slot.ensure_work(device, &self.sun) {
+                        if let Some(work) = slot.work.as_ref() {
+                            let entry = &slot.entries[idx];
+                            // Full-texture hardware depth-to-depth copy between exact-sized
+                            // `side x side` Depth32Float textures (WebGPU forbids partial
+                            // depth copies, and avoiding `@builtin(frag_depth)` preserves
+                            // early-Z / depth compression on desktop and mobile GPUs).
+                            encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &entry.tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &work.tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: slot.side,
+                                    height: slot.side,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            let mut pass = depth_pass(&mut encoder, &work.view, "sun shadow cascade", false);
+                            draw_moving(&mut pass, Some((&entry.skinned_ranges, &entry.skinned_cutout_ranges)));
+                            blur_with_work = true;
+                            used_cache_entry = Some(idx);
+                        }
+                    } else if !has_moving_work {
+                        used_cache_entry = Some(idx);
                     }
-                    used_cache_entry = Some(idx);
                 }
             }
             if used_cache_entry.is_none() {
@@ -11965,15 +12089,15 @@ impl Renderer {
             }
             crate::gpu_timing::mark(&mut encoder, if ci == 0 { "gpu: sun cascade 0 draw" } else { "gpu: sun cascade 1-3 draw" });
             let blur_bg = used_cache_entry.and_then(|idx| {
-                self.sun_cache.slots[ci].as_ref().map(|slot| {
+                self.sun_cache.slots[ci].as_ref().and_then(|slot| {
                     if blur_with_work {
-                        &slot.work_h_bg
+                        slot.work.as_ref().map(|w| &w.h_bg)
                     } else {
-                        &slot.entries[idx].static_h_bg
+                        Some(&slot.entries[idx].static_h_bg)
                     }
                 })
             });
-            self.sun.blur_from(&mut encoder, cascade, ci, blur_bg);
+            self.sun.blur_from(device, &mut encoder, cascade, ci, blur_bg);
             crate::gpu_timing::mark(&mut encoder, "gpu: sun blur");
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: sun shadows");
@@ -11989,7 +12113,6 @@ impl Renderer {
         // (the reduced binding set and mobile memory budget have no light shadow atlas to read)
         if !frame.wireframe && !self.reduced && !self.lshadow.disabled {
             let _ls = rustudio_core::bench::scope("r_lshadow");
-            let unit = self.lshadow.unit;
             struct Lit<'a> {
                 slot: usize,
                 light: &'a LightRaw,
@@ -12016,6 +12139,8 @@ impl Renderer {
                     Lit { slot: light.extra[3] as usize, light, planes: faces.map(|f| frustum(f.0)), faces, origin, inv, count, pos, reach }
                 })
                 .collect();
+            if self.lshadow.allocated {
+            let unit = self.lshadow.unit;
             // Each light's face size (Studio's chart for its size on screen,
             // halved; big faces while the atlas has room) and its place in
             // the atlas: a new place is reserved now and taken when the
@@ -12509,6 +12634,7 @@ impl Renderer {
             for (slot, faces) in incomplete {
                 self.lshadow.planner.mark_static_dirty(slot, faces);
             }
+            }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
         // Collect visible streamed terrain water chunks (frustum + draw distance + occlusion).
@@ -12554,7 +12680,7 @@ impl Renderer {
             effects.prepare_scene(
                 rs, &mut encoder,
                 if fx_depth_copy { &target.glass_depth } else { &target.depth },
-                (has_water || refract_glass).then_some(&target.water_depth),
+                (has_water || refract_glass).then(|| target.water_depth(device)),
                 f, if frame.wireframe { &[] } else { &depths }, glass_end,
                 self.gui_fog.0, self.gui_fog.1, self.gui_exposure,
             )
@@ -12565,7 +12691,7 @@ impl Renderer {
         let gl_layer_depth = (layered && fx_depth_copy && effects.is_some()).then(|| {
             target.gl_layer_depth.get_or_init(|| device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("GL layered depth attachment"),
-                size: target.water_depth.texture().size(),
+                size: target.depth.texture().size(),
                 mip_level_count: 1,
                 sample_count: samples,
                 dimension: wgpu::TextureDimension::D2,
@@ -12899,9 +13025,9 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: if layered && !first {
-                        gl_layer_depth.unwrap_or(&target.water_depth)
+                        gl_layer_depth.unwrap_or_else(|| target.water_depth(device))
                     } else if inline_fx {
-                        &target.water_depth
+                        target.water_depth(device)
                     } else {
                         &target.depth
                     },
@@ -13289,18 +13415,19 @@ impl Renderer {
         // bleeds dark AO onto foreground transparents.
         let r_ssao_scope = rustudio_core::bench::scope("r_ssao_encode");
         if run_ao {
+            let ssao = target.ssao(device, normal_viewport);
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ssao depth"),
                     color_attachments: &[
                         Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_depth_view,
+                            view: &ssao.depth_view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
                         }),
                         Some(wgpu::RenderPassColorAttachment {
-                            view: &target.ssao_scene_half_view,
+                            view: &ssao.scene_half_view,
                             depth_slice: None,
                             resolve_target: None,
                             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -13313,7 +13440,7 @@ impl Renderer {
                 });
                 pass.set_pipeline(normal_viewport.ssao_down(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
+                pass.set_bind_group(1, &ssao.bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
             let apply_pipe = if samples > 1 {
@@ -13326,9 +13453,9 @@ impl Renderer {
                 .then_some(&target.hdr_view);
 
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
-                ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], None, true),
-                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], None, true),
-                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &target.ssao_views[0], None, true),
+                ("ssao", normal_viewport.ssao_main(device), 1, &ssao.views[0], None, true),
+                ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &ssao.views[1], None, true),
+                ("ssao blur down", normal_viewport.ssao_blur_y(device), 3, &ssao.views[0], None, true),
                 ("ssao apply", apply_pipe, 4, apply_view, apply_resolve, false),
             ];
             for (label, pipeline, bg, view, resolve_target, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
@@ -13351,7 +13478,7 @@ impl Renderer {
                 });
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[bg], &[]);
+                pass.set_bind_group(1, &ssao.bgs[bg], &[]);
                 pass.draw(0..3, 0..1);
             }
             if self.pixel_probe.is_recording() {
@@ -13380,7 +13507,7 @@ impl Renderer {
                 });
                 pass.set_pipeline(normal_viewport.glass_resolve(device));
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
+                pass.set_bind_group(1, &target.ssao(device, normal_viewport).bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
             if snapshot {
@@ -13402,7 +13529,7 @@ impl Renderer {
                 // world GUI, and the next frame's static-depth reuse.
                 encoder.copy_texture_to_texture(
                     target.depth.texture().as_image_copy(),
-                    target.water_depth.texture().as_image_copy(),
+                    target.water_depth(device).texture().as_image_copy(),
                     target.depth.texture().size(),
                 );
             }
@@ -13424,7 +13551,7 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &target.water_depth,
+                        view: target.water_depth(device),
                         depth_ops: Some(wgpu::Operations {
                             load: if layered { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
                             store: wgpu::StoreOp::Store,
@@ -13485,7 +13612,7 @@ impl Renderer {
             }
             if let Some(attachment) = gl_layer_depth {
                 encoder.copy_texture_to_texture(
-                    target.water_depth.texture().as_image_copy(),
+                    target.water_depth(device).texture().as_image_copy(),
                     attachment.texture().as_image_copy(),
                     attachment.texture().size(),
                 );
@@ -13641,12 +13768,66 @@ struct SunCacheEntry {
     skinned_cutout_ranges: Vec<((usize, usize), u32, u32)>,
 }
 
+struct SunCacheWork {
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    h_bg: wgpu::BindGroup,
+}
+
 struct SunCacheSlot {
     side: u32,
     entries: Vec<SunCacheEntry>,
-    work_tex: wgpu::Texture,
-    work_view: wgpu::TextureView,
-    work_h_bg: wgpu::BindGroup,
+    /// Lazily allocated scratch depth map used only when moving casters
+    /// composite on top of a cached static cascade.
+    work: Option<SunCacheWork>,
+}
+
+impl SunCacheSlot {
+    fn ensure_work(&mut self, device: &wgpu::Device, sun: &crate::sun_shadow::SunShadows) -> bool {
+        if self.work.is_some() {
+            return true;
+        }
+        let side = self.side;
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun cascade cache work"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let h_bg = sun.bind_depth(device, &view);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("sun cascade cache", &err.to_string());
+            return false;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "sun cascade cache work allocation failed ({side}x{side}): {err}");
+            return false;
+        }
+        self.work = Some(SunCacheWork { tex, view, h_bg });
+        true
+    }
+}
+
+/// Per-cascade LRU entry cap for `SunCache`: cascade 3 (`2048²`, ~170-stud
+/// snap grid) needs only 1 cached depth map (saving ~50 MiB vs 4 entries),
+/// while cascades 1–2 keep up to 2 entries on desktop.
+fn sun_cache_max_entries(ci: usize, base_max: usize) -> usize {
+    if base_max <= 1 || ci >= 3 {
+        1
+    } else {
+        2.min(base_max)
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -13657,9 +13838,9 @@ impl Drop for SunCacheEntry {
 }
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for SunCacheSlot {
+impl Drop for SunCacheWork {
     fn drop(&mut self) {
-        self.work_tex.destroy();
+        self.tex.destroy();
     }
 }
 
@@ -13794,44 +13975,20 @@ impl SunCache {
         if !self.enabled {
             return None;
         }
+        let max_entries = if crate::gpu_health::oom_seen() {
+            1
+        } else {
+            sun_cache_max_entries(ci, self.max_entries)
+        };
         if self.slots[ci].as_ref().is_none_or(|s| s.side != side) {
-            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let work_tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("sun cascade cache work"),
-                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let work_view = work_tex.create_view(&Default::default());
-            let work_h_bg = sun.bind_depth(device, &work_view);
-            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
-            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
-            if let Some(err) = oom_err {
-                crate::gpu_health::mark_oom("sun cascade cache", &err.to_string());
-                return None;
-            }
-            if let Some(err) = val_err {
-                log::warn!(target: "rustudio::gpu", "sun cascade cache work allocation failed ({side}x{side}): {err}");
-                return None;
-            }
             self.slots[ci] = Some(SunCacheSlot {
                 side,
-                entries: Vec::with_capacity(self.max_entries),
-                work_tex,
-                work_view,
-                work_h_bg,
+                entries: Vec::with_capacity(max_entries),
+                work: None,
             });
         }
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
-        let max_entries = if crate::gpu_health::oom_seen() { 1 } else { self.max_entries };
         let slot = self.slots[ci].as_mut()?;
         // Prefer an already-invalidated entry first.
         if let Some(idx) = slot.entries.iter().position(|e| e.key.is_none()) {
@@ -14771,6 +14928,10 @@ impl Renderer {
         self.grid_uploads.clear();
         self.dynamic_caster_dirty.clear();
         self.sun_cache.clear();
+        self.sun.release_temp();
+        if self.lshadow.release(device) {
+            self.rebind_globals(device);
+        }
         for wg in self.world_gui.iter_mut().flatten() {
             wg.purge_mips();
         }

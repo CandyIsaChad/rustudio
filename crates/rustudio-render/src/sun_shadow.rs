@@ -431,10 +431,27 @@ struct Drawn {
     scene: u64,
 }
 
+struct SunBlurTemp {
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    v_bg: wgpu::BindGroup,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+impl Drop for SunBlurTemp {
+    fn drop(&mut self) {
+        self.tex.destroy();
+    }
+}
+
 /// The atlas, its passes and which tiles are current.
 pub struct SunShadows {
     pub atlas_view: wgpu::TextureView,
-    temp_view: wgpu::TextureView,
+    /// Intermediate blur target (`side x side` `Rgba16Float`), allocated lazily
+    /// on the first cascade that actually blurs (`ShadowSoftness > 0`).
+    temp: Option<SunBlurTemp>,
+    temp_side: u32,
     /// Integer downscale divisor when `max_texture_dimension_2d < 3200` (e.g.
     /// WebGL2 / RFP contexts capped at 2048): atlas `[3200, 2048]` and tiles
     /// `[384, 768, 1024, 2048]` divide cleanly by 2 or 4 while keeping
@@ -446,7 +463,8 @@ pub struct SunShadows {
     pass_bg: wgpu::BindGroup,
     h_layout: wgpu::BindGroupLayout,
     h_bg: wgpu::BindGroup,
-    v_bg: wgpu::BindGroup,
+    v_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     direct_pipe: wgpu::RenderPipeline,
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
@@ -502,7 +520,7 @@ impl SunShadows {
                 view_formats: &[],
             })
         };
-        let (atlas_view, temp_view) = loop {
+        let (atlas_view, temp_side) = loop {
             let side = (max_tile / scale).max(1);
             let atlas_size = [
                 (mech::SUN_SHADOW_ATLAS[0] / scale).max(1),
@@ -512,7 +530,6 @@ impl SunShadows {
             let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let atlas_tex = make_tex("sun shadow atlas", atlas_size);
-            let temp_tex = make_tex("sun shadow blur", [side, side]);
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
             let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
             if let Some(err) = oom_err {
@@ -529,10 +546,7 @@ impl SunShadows {
                     continue;
                 }
             }
-            break (
-                atlas_tex.create_view(&Default::default()),
-                temp_tex.create_view(&Default::default()),
-            );
+            break (atlas_tex.create_view(&Default::default()), side);
         };
         let pass_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sun shadow passes"),
@@ -615,14 +629,6 @@ impl SunShadows {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sun shadow blur down"),
-            layout: &v_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&temp_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow blur"),
             source: wgpu::ShaderSource::Wgsl(
@@ -667,14 +673,16 @@ impl SunShadows {
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
         SunShadows {
             atlas_view,
-            temp_view,
+            temp: None,
+            temp_side,
             scale,
             pass_buf,
             pass_layout,
             pass_bg,
             h_layout,
             h_bg,
-            v_bg,
+            v_layout,
+            sampler,
             direct_pipe,
             h_pipe,
             v_pipe,
@@ -684,6 +692,53 @@ impl SunShadows {
             needs_clear: true,
             frame: 0,
         }
+    }
+
+    /// Lazily allocates the intermediate blur texture only when a cascade
+    /// actually needs EVSM blurring (`ShadowSoftness > 0`).
+    fn ensure_temp(&mut self, device: &wgpu::Device) -> bool {
+        if self.temp.is_some() {
+            return true;
+        }
+        let side = self.temp_side.max(1);
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow blur"),
+            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ATLAS_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let v_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur down"),
+            layout: &self.v_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+            ],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("sun shadow blur", &err.to_string());
+            return false;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "sun shadow blur allocation failed ({side}x{side}): {err}");
+            return false;
+        }
+        self.temp = Some(SunBlurTemp { tex, view, v_bg });
+        true
+    }
+
+    /// Releases the intermediate blur target (e.g. when switching places).
+    pub fn release_temp(&mut self) {
+        self.temp = None;
     }
 
     /// Scaled square tile size in texels for cascade `tile`.
@@ -839,14 +894,15 @@ impl SunShadows {
 
     /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
     /// in its atlas tile.
-    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
-        self.blur_from(encoder, c, i, None);
+    pub fn blur(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_from(device, encoder, c, i, None);
     }
 
     /// Like [`Self::blur`], reading `depth_bg` (from [`Self::bind_depth`]) when
     /// provided instead of the shared depth map.
     pub fn blur_from(
-        &self,
+        &mut self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         c: &Cascade,
         i: usize,
@@ -873,9 +929,9 @@ impl SunShadows {
             })
         }
         let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
-        if scaled_blur <= 1e-4 {
-            // Sharp shadows (ShadowSoftness == 0): write unblurred EVSM moments
-            // directly into the atlas tile in one pass, skipping temp_view.
+        if scaled_blur <= 1e-4 || !self.ensure_temp(device) {
+            // Sharp shadows (ShadowSoftness == 0) or OOM fallback: write unblurred
+            // EVSM moments directly into the atlas tile in one pass without temp_tex.
             let mut pass = begin(encoder, &self.atlas_view);
             pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
             pass.set_scissor_rect(ox, oy, tile, tile);
@@ -884,8 +940,9 @@ impl SunShadows {
             pass.draw(0..3, 0..1);
             return;
         }
+        let Some(temp) = self.temp.as_ref() else { return };
         {
-            let mut pass = begin(encoder, &self.temp_view);
+            let mut pass = begin(encoder, &temp.view);
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, tile, tile);
             pass.set_pipeline(&self.h_pipe);
@@ -897,7 +954,7 @@ impl SunShadows {
         pass.set_scissor_rect(ox, oy, tile, tile);
         pass.set_pipeline(&self.v_pipe);
         pass.set_bind_group(0, &self.pass_bg, &offset);
-        pass.set_bind_group(1, &self.v_bg, &[]);
+        pass.set_bind_group(1, &temp.v_bg, &[]);
         pass.draw(0..3, 0..1);
     }
 }

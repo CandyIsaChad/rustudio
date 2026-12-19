@@ -1533,21 +1533,32 @@ impl Gui {
         if let Some(rs) = render_state.filter(|_| !skip_prewarm) {
             // Large first-use clears can hold wgpu's submission lock while
             // the driver allocates backing pages, even on the prewarm worker.
-            // Prepare the starting atlas and its first doubling. Larger
-            // allocations are made by the existing upload path if needed.
-            const MAX_PREWARM_TEXELS: usize = 16 * 1024 * 1024;
+            // Cap speculative prewarming at 2M texels (~8-11 MiB) so large
+            // 4096x2048/4096x4096 atlases never park ~193 MiB of unused
+            // speculative textures in VRAM; drop obsolete entries when the
+            // atlas dimensions change.
+            const MAX_PREWARM_TEXELS: usize = 2 * 1024 * 1024;
             let [width, height] = atlas;
             let texels = width * height;
+            let mut keep = Vec::with_capacity(3);
             if texels > 0 && texels <= MAX_PREWARM_TEXELS {
                 let key = rustudio_render::world_gui::mip_copy_key(width as u32, height as u32);
+                keep.push(key);
                 egui_wgpu::prewarm::prewarm_once(&rs.device, &rs.queue, key);
             }
             if height > 0 && height < width && texels <= MAX_PREWARM_TEXELS / 2 {
                 let (w, h) = (width as u32, height as u32 * 2);
-                let keys = [rustudio_render::world_gui::font_atlas_key(w, h), rustudio_render::world_gui::mip_copy_key(w, h)];
+                let keys = [
+                    rustudio_render::world_gui::font_atlas_key(w, h),
+                    rustudio_render::world_gui::mip_copy_key(w, h),
+                ];
                 for key in keys {
+                    keep.push(key);
                     egui_wgpu::prewarm::prewarm(&rs.device, &rs.queue, key);
                 }
+            }
+            if was.atlas != atlas {
+                egui_wgpu::prewarm::drop_except(&keep);
             }
         }
         // Memos of objects that are gone (now and then).
