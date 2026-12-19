@@ -903,7 +903,42 @@ impl Game {
                 self.cam.fov_deg = fov;
             }
         }
+        self.apply_camera_projection_from_doc();
         true
+    }
+
+    /// Reads `ProjectionType`, `OrthographicMode`, `OrthographicSize`, `ViewStretch`,
+    /// and `FieldOfViewMode` from `Workspace.CurrentCamera` into `self.cam`.
+    pub fn apply_camera_projection_from_doc(&mut self) {
+        let Some(ws) = self.doc.workspace() else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        let cam = match self.doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if self.doc.exists(r) => Some(r),
+            _ => self.doc.find_child(ws, "Camera"),
+        };
+        let Some(cam) = cam else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        self.cam.ortho = (rustudio_render::scene::enum_u32(self.doc.prop(cam, "ProjectionType")) == Some(1)).then(|| {
+            (
+                rustudio_core::doc::f32_of(self.doc.prop(cam, "OrthographicSize"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(35.0)
+                    .clamp(0.001, 100_000.0),
+                rustudio_render::scene::enum_u32(self.doc.prop(cam, "OrthographicMode")).unwrap_or(0),
+            )
+        });
+        self.cam.stretch = rustudio_core::doc::f32_of(self.doc.prop(cam, "ViewStretch"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        self.cam.fov_mode = rustudio_render::scene::enum_u32(self.doc.prop(cam, "FieldOfViewMode")).unwrap_or(0);
     }
 
     /// Applies a persisted camera pose (e.g. from local per-place camera state)
@@ -932,6 +967,7 @@ impl Game {
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
+        self.apply_camera_projection_from_doc();
         self.sync_camera_to_doc();
         true
     }
@@ -959,6 +995,12 @@ impl Game {
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
+            }
+            if let Some((size, _)) = c.ortho {
+                if size.is_finite() && size > 0.0 {
+                    inst.properties
+                        .insert(rbx_dom_weak::ustr("OrthographicSize"), Variant::Float32(size.clamp(0.001, 100_000.0)));
+                }
             }
         }
     }

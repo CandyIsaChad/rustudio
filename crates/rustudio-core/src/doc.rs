@@ -479,7 +479,10 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
             | "ShortsAccessoryOverride" | "SweaterAccessoryOverride" | "TShirtAccessoryOverride",
         ) => Some(Variant::Int64(-1)),
         ("Camera" | "ViewportCamera", "OrthographicSize") => Some(Variant::Float32(35.0)),
-        ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera" | "ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera", "HeadLocked") => Some(Variant::Bool(true)),
+        ("Camera", "HeadScale") => Some(Variant::Float32(1.0)),
+        ("Camera", "VRTiltAndRollEnabled") => Some(Variant::Bool(false)),
         // An asset number, not a content id.
         ("CharacterMesh", "MeshId" | "BaseTextureId" | "OverlayTextureId") => Some(Variant::Int64(0)),
         ("DataStoreGetOptions", "UseCache") => Some(Variant::Bool(true)),

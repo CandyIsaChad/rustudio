@@ -727,11 +727,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let vp = viewport_whole(lua, r)?;
             Value::Number(f64::from(max_axis_deg(rad, vp)))
         }
-        "ProjectionType" | "OrthographicMode" => {
-            let (ty, def) = if key == "ProjectionType" {
-                ("ProjectionType", "Perspective")
-            } else {
-                ("OrthographicMode", "Vertical")
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
+            let (ty, def) = match key {
+                "ProjectionType" => ("ProjectionType", "Perspective"),
+                "OrthographicMode" => ("OrthographicMode", "Vertical"),
+                _ => ("FieldOfViewMode", "Vertical"),
             };
             match rustudio_render::scene::enum_u32(world(lua)?.d().prop(r, key)).and_then(|v| LEnumItem::from_value(ty, v)) {
                 Some(e) => enum_value(lua, e)?,
@@ -740,6 +740,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         "OrthographicSize" => Value::Number(f32p(world(lua)?.d(), r, key, 35.0) as f64),
         "ViewStretch" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "HeadLocked" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => true,
+        }),
+        "HeadScale" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "VRTiltAndRollEnabled" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => false,
+        }),
         _ => return Ok(None),
     }))
 }
@@ -896,11 +905,22 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             };
             store_prop(lua, r, key, Variant::Ref(target))?;
         }
-        "ProjectionType" | "OrthographicMode" => {
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
             let v = enum_of(value, key).ok_or_else(|| {
                 rt_err(format!("Unable to assign property {key}. EnumItem expected, got {}", value.type_name()))
             })?;
             store_prop(lua, r, key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v)))?;
+        }
+        "HeadLocked" | "VRTiltAndRollEnabled" => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, key, Variant::Bool(b))?;
+        }
+        "HeadScale" => {
+            store_prop(lua, r, key, Variant::Float32(number()?.max(0.01)))?;
         }
         _ => return Ok(false),
     }
@@ -910,7 +930,21 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
+        || (class == "Camera"
+            && matches!(
+                key,
+                "CameraSubject"
+                    | "DiagonalFieldOfView"
+                    | "MaxAxisFieldOfView"
+                    | "FieldOfView"
+                    | "FieldOfViewMode"
+                    | "ProjectionType"
+                    | "OrthographicMode"
+                    | "OrthographicSize"
+                    | "ViewStretch"
+                    | "CFrame"
+                    | "CoordinateFrame"
+            ))
 }
 
 /// Drops the state of cameras `Runtime::collect` freed (a script making a

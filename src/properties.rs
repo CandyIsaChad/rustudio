@@ -2061,6 +2061,31 @@ impl Editor {
         let parent_is_root = self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         match name {
             "FieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Float32(self.game.cam.fov_deg)),
+            "OrthographicSize" if class == "Camera" && self.edit_camera() == Some(r) => {
+                self.game.cam.ortho.map(|(size, _)| Variant::Float32(size)).or_else(|| self.game.doc.prop(r, name))
+            }
+            "DiagonalFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
+                let w = self.game.viewport_rect.width().max(1.0);
+                let h = self.game.viewport_rect.height().max(1.0);
+                let a = w / h;
+                let t = (self.game.cam.fov_deg.to_radians() * 0.5).tan();
+                let deg = (t * (1.0 + a * a).sqrt()).atan() * 2.0 * (180.0 / std::f32::consts::PI);
+                Some(Variant::Float32(deg))
+            }
+            "MaxAxisFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
+                let w = self.game.viewport_rect.width().max(1.0);
+                let h = self.game.viewport_rect.height().max(1.0);
+                let t = (self.game.cam.fov_deg.to_radians() * 0.5).tan();
+                let deg = (t * (w / h).max(1.0)).atan() * 2.0 * (180.0 / std::f32::consts::PI);
+                Some(Variant::Float32(deg))
+            }
+            "NearPlaneZ" if class == "Camera" && self.edit_camera() == Some(r) => {
+                Some(Variant::Float32(-rustudio_core::mech::NEAR))
+            }
+            "ViewportSize" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Vector2(Vector2::new(
+                self.game.viewport_rect.width().max(1.0),
+                self.game.viewport_rect.height().max(1.0),
+            ))),
             "ClassName" => Some(Variant::String(class.to_string())),
             "Name" => self.game.doc.dom.get_by_ref(r).map(|i| Variant::String(i.name.clone())),
             "Parent" if parent_is_root => Some(Variant::String(self.game.doc.title.clone())),
@@ -2597,15 +2622,7 @@ impl Editor {
                     Variant::EnumItem(e) => (Some(e.ty.clone()), e.value),
                     _ => unreachable!(),
                 };
-                let items: Vec<(String, u32)> = ty
-                    .as_deref()
-                    .and_then(|t| doc::db().enums.get(t))
-                    .map(|e| {
-                        let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-                        v.sort_by_key(|(_, n)| *n);
-                        v
-                    })
-                    .unwrap_or_default();
+                let items: Vec<(String, u32)> = ty.as_deref().map(enum_items_for).unwrap_or_default();
                 let cur_name = if mixed {
                     String::new()
                 } else {
@@ -4724,6 +4741,7 @@ impl Editor {
         let doc = &self.game.doc;
         let Some(marks) = doc.marks_since(since) else { return };
         let cam = &mut self.game.cam;
+        let mut sync_projection = false;
         for mark in marks {
             let doc::Mark::Prop(r, name) = mark else { continue };
             if *r != camera { continue }
@@ -4746,8 +4764,14 @@ impl Editor {
                         cam.fov_deg = fov.clamp(1.0, 120.0);
                     }
                 }
+                "ProjectionType" | "OrthographicMode" | "OrthographicSize" | "ViewStretch" | "FieldOfViewMode" => {
+                    sync_projection = true;
+                }
                 _ => {}
             }
+        }
+        if sync_projection {
+            self.game.apply_camera_projection_from_doc();
         }
     }
 
@@ -4769,6 +4793,47 @@ impl Editor {
                         if self.game.doc.reparent(sel, target) > 0 {
                             self.explorer.expanded.insert(target);
                         }
+                    }
+                }
+                Edit::Prop(name, Variant::Float32(deg))
+                    if matches!(name.as_str(), "DiagonalFieldOfView" | "MaxAxisFieldOfView")
+                        && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
+                {
+                    let w = self.game.viewport_rect.width().max(1.0);
+                    let h = self.game.viewport_rect.height().max(1.0);
+                    let a = w / h;
+                    let t = (deg.clamp(1.0, 179.0).to_radians() * 0.5).tan();
+                    let vert_tan = if name == "DiagonalFieldOfView" {
+                        t / (1.0 + a * a).sqrt()
+                    } else if a > 1.0 {
+                        t / a
+                    } else {
+                        t
+                    };
+                    let fov = (vert_tan.atan() * 2.0 * (180.0 / std::f32::consts::PI)).clamp(1.0, 120.0);
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                        .map(|r| (r, ustr("FieldOfView"), Variant::Float32(fov)))
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    }
+                }
+                Edit::Prop(name, Variant::Float32(size))
+                    if name == "OrthographicSize"
+                        && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
+                {
+                    let clamped = size.clamp(0.001, 100_000.0);
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .copied()
+                        .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                        .map(|r| (r, ustr("OrthographicSize"), Variant::Float32(clamped)))
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props("Set OrthographicSize", changes, None);
                     }
                 }
                 Edit::Prop(name, v) if name == "Name" => {
@@ -5733,14 +5798,49 @@ fn normalize_asset_uri(t: &str) -> String {
     }
 }
 
-/// The enum type of `class.prop` from the reflection database.
+/// The enum type of `class.prop`, consulting the reflection database first and
+/// falling back to `api-dump.json` for newer Roblox enums (`ProjectionType`,
+/// `OrthographicMode`, `FieldOfViewMode`, etc.).
 fn enum_type_of(class: &str, prop: &str) -> Option<String> {
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
-        rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
-        _ => None,
-    })
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(e) = db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
+            rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
+            _ => None,
+        }) {
+            return Some(e);
+        }
+    }
+    let api = rustudio_core::api::get()?;
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        let cls = api.classes.get(c)?;
+        if let Some(m) = cls.members.get(prop) {
+            if let Some((cat, ty)) = &m.value_type {
+                if cat == "Enum" {
+                    return Some(ty.clone());
+                }
+            }
+        }
+        cur = cls.superclass.as_deref();
+    }
+    None
+}
+
+/// Enum items `(name, value)` sorted by numeric value, consulting the
+/// reflection database first and falling back to `api-dump.json`.
+fn enum_items_for(ty: &str) -> Vec<(String, u32)> {
+    if let Some(e) = doc::db().enums.get(ty) {
+        let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        v.sort_by_key(|(_, n)| *n);
+        return v;
+    }
+    if let Some(items) = rustudio_core::api::get().and_then(|api| api.enums.get(ty)) {
+        let mut v = items.clone();
+        v.sort_by_key(|(_, n)| *n);
+        return v;
+    }
+    Vec::new()
 }
 
 /// Parses typed text back into a value of the same kind.
@@ -7694,5 +7794,58 @@ mod tests {
         assert!(ed.game.doc.redo());
         let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
         assert_eq!(attrs.get("Speed"), None);
+    }
+
+    #[test]
+    fn camera_orthographic_enums_resolve_and_sync_edit_viewport() {
+        use rbx_dom_weak::types::{Enum, Variant};
+
+        assert_eq!(super::enum_type_of("Camera", "ProjectionType").as_deref(), Some("ProjectionType"));
+        assert_eq!(super::enum_type_of("Camera", "OrthographicMode").as_deref(), Some("OrthographicMode"));
+        assert_eq!(super::enum_type_of("Camera", "FieldOfViewMode").as_deref(), Some("FieldOfViewMode"));
+
+        let proj_items = super::enum_items_for("ProjectionType");
+        assert!(proj_items.iter().any(|(n, v)| n == "Perspective" && *v == 0), "{proj_items:?}");
+        assert!(proj_items.iter().any(|(n, v)| n == "Orthographic" && *v == 1), "{proj_items:?}");
+
+        let ortho_items = super::enum_items_for("OrthographicMode");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Vertical" && *v == 0), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Horizontal" && *v == 1), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Diagonal" && *v == 2), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "MaxAxis" && *v == 3), "{ortho_items:?}");
+
+        let mut ed = crate::app::Editor::new_blank();
+        let cam = ed.game.doc.ensure_current_camera().expect("CurrentCamera");
+        assert_eq!(ed.game.cam.ortho, None);
+
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![
+                super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(1))),
+                super::Edit::Prop("OrthographicMode".into(), Variant::Enum(Enum::from_u32(2))),
+                super::Edit::Prop("OrthographicSize".into(), Variant::Float32(48.0)),
+                super::Edit::Prop("ViewStretch".into(), Variant::Float32(1.25)),
+                super::Edit::Prop("FieldOfViewMode".into(), Variant::Enum(Enum::from_u32(2))),
+            ],
+        );
+        assert_eq!(ed.game.cam.ortho, Some((48.0, 2)));
+        assert!((ed.game.cam.stretch - 1.25).abs() < 1e-5);
+        assert_eq!(ed.game.cam.fov_mode, 2);
+
+        // Orthographic wheel zoom scales OrthographicSize instead of moving along the view ray.
+        let before_pos = ed.game.cam.pos;
+        ed.game.cam.zoom_toward(ed.game.cam.forward(), 2.0, false, &Default::default());
+        assert_eq!(ed.game.cam.pos, before_pos);
+        let zoomed_size = ed.game.cam.ortho.unwrap().0;
+        assert!(zoomed_size < 48.0, "zooming in should reduce OrthographicSize, got {zoomed_size}");
+
+        // Switching back to Perspective clears cam.ortho.
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(0)))],
+        );
+        assert_eq!(ed.game.cam.ortho, None);
     }
 }

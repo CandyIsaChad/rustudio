@@ -3500,7 +3500,7 @@ impl Game {
                         postfx,
                         quality,
                         cull_view_proj: self.cam.view_proj(rrect),
-                        fov_y: self.cam.fov_deg.to_radians(),
+                        fov_y: self.cam.vertical_fov_rad(rrect.width() / rrect.height().max(1.0)),
                         lights: if self.show_wireframe { &[] } else { &lights },
                         shadows: shadows && !self.show_wireframe,
                         immediate_shadows: self.play.is_none(),

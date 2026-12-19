@@ -2218,9 +2218,11 @@ impl Game {
             )
         });
         let stretch = f32_of(cd.prop(cam, "ViewStretch")).unwrap_or(1.0);
+        let fov_mode = rustudio_render::scene::enum_u32(cd.prop(cam, "FieldOfViewMode")).unwrap_or(0);
         let mut out = Camera::default();
         out.ortho = ortho;
         out.stretch = stretch;
+        out.fov_mode = fov_mode;
         let look = -xf.rot.z_axis;
         out.pos = xf.pos;
         out.set_rotation(xf.rot);
@@ -4271,9 +4273,8 @@ impl Game {
         // A TextBox focused in Play (the chat bar) doesn't keep the
         // editor's keyboard after the session ends.
         self.gui.drop_focus();
-        // A game's orthographic camera ends with the session.
-        self.cam.ortho = None;
-        self.cam.stretch = 1.0;
+        // Restore the editor camera's projection from the edit document.
+        self.apply_camera_projection_from_doc();
         if self.play.is_some() {
             self.wait_for_play_physics();
             if let Some(s) = self.play.as_mut() {
@@ -9524,11 +9525,13 @@ impl Game {
                 )
             });
             let stretch = f32_of(cd.prop(cam, "ViewStretch")).unwrap_or(1.0);
-            Some((xf, fov, ortho, stretch))
+            let fov_mode = rustudio_render::scene::enum_u32(cd.prop(cam, "FieldOfViewMode")).unwrap_or(0);
+            Some((xf, fov, ortho, stretch, fov_mode))
         });
-        if let Some((xf, fov, ortho, stretch)) = client_cam {
+        if let Some((xf, fov, ortho, stretch, fov_mode)) = client_cam {
             self.cam.ortho = ortho;
             self.cam.stretch = stretch;
+            self.cam.fov_mode = fov_mode;
             let look = -xf.rot.z_axis;
             self.cam.pos = xf.pos;
             self.cam.set_rotation(xf.rot);
@@ -9538,6 +9541,7 @@ impl Game {
         } else {
             self.cam.ortho = None;
             self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
         }
         // RUSTUDIO_FEEL_TRACE: what this frame draws (the view's camera and
         // the character's root as they are when the tick ends), for

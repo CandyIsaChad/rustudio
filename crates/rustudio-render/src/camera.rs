@@ -53,6 +53,8 @@ pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub fov_deg: f32,
+    /// `Enum.FieldOfViewMode` (0 = Vertical, 1 = Diagonal, 2 = MaxAxis).
+    pub fov_mode: u32,
     /// The point orbit mode circles and zoom aims at.
     pub focus: Vec3,
     pub mode: CameraMode,
@@ -92,6 +94,7 @@ impl Default for Camera {
             yaw: 0.0,
             pitch,
             fov_deg: mech::FOV_DEG,
+            fov_mode: 0,
             focus: Vec3::ZERO,
             mode: CameraMode::Fly,
             basis: None,
@@ -273,14 +276,33 @@ impl Camera {
         }
     }
 
+    /// Effective vertical field of view in radians for `aspect` (`width / height`),
+    /// respecting `fov_mode` (`0 = Vertical`, `1 = Diagonal`, `2 = MaxAxis`).
+    pub fn vertical_fov_rad(&self, aspect: f32) -> f32 {
+        let a = aspect.max(0.01);
+        let rad = self.fov_deg.clamp(1.0, 120.0).to_radians();
+        match self.fov_mode {
+            1 => {
+                let t = (rad * 0.5).tan();
+                2.0 * (t / (1.0 + a * a).sqrt()).atan()
+            }
+            2 if a > 1.0 => {
+                let t = (rad * 0.5).tan();
+                2.0 * (t / a).atan()
+            }
+            _ => rad,
+        }
+    }
+
     pub fn proj(&self, aspect: f32) -> Mat4 {
+        let aspect = aspect.max(0.01);
         let base = if let Some((w, h)) = self.ortho_half(aspect) {
             // The near plane is the camera's own (nothing behind it draws).
             Mat4::orthographic_rh(-w, w, -h, h, 0.0, mech::FAR)
         } else {
             Mat4::perspective_rh(
-                self.fov_deg.to_radians(),
-                aspect.max(0.01),
+                self.vertical_fov_rad(aspect),
+                aspect,
                 mech::NEAR,
                 mech::FAR,
             )
@@ -294,7 +316,7 @@ impl Camera {
             // Reverse-Z: the camera plane at 1, FAR at 0.
             Mat4::orthographic_rh(-w, w, -h, h, mech::FAR, 0.0)
         } else {
-            Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, mech::NEAR)
+            Mat4::perspective_infinite_reverse_rh(self.vertical_fov_rad(aspect), aspect, mech::NEAR)
         };
         self.apply_ndc_offset(base)
     }
@@ -360,6 +382,10 @@ impl Camera {
         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
             return;
         }
+        if let Some((size, _)) = &mut self.ortho {
+            *size = (*size / zoom_factor.clamp(0.25, 4.0)).clamp(0.05, 100_000.0);
+            return;
+        }
         self.sync_d();
         let dist = (self.focus_d - self.pos_d).length().max(1.0);
         let next = (dist / (zoom_factor.clamp(0.25, 4.0) as f64)).clamp(0.6, 300.0);
@@ -369,8 +395,12 @@ impl Camera {
     pub fn pan(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
         self.sync_d();
         // Studio Settings > Camera > Pan Speed scales it (default 1).
-        let dist = (self.focus_d - self.pos_d).length().max(1.0);
-        let k = dist * mech::PAN_FRACTION_PER_PX as f64 * prefs.pan_speed as f64;
+        let scale = if let Some((size, _)) = self.ortho {
+            (size as f64).max(0.5)
+        } else {
+            (self.focus_d - self.pos_d).length().max(1.0)
+        };
+        let k = scale * mech::PAN_FRACTION_PER_PX as f64 * prefs.pan_speed as f64;
         let delta = -self.right().as_dvec3() * (dx as f64 * k) + self.up().as_dvec3() * (dy as f64 * k);
         self.set_pos_d(self.pos_d + delta);
         self.set_focus_d(self.focus_d + delta);
@@ -380,6 +410,11 @@ impl Camera {
     /// without moving `self.focus` off the framed target.
     pub fn orbit_wheel(&mut self, notches: f32, shift: bool, prefs: &CameraPrefs) {
         if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        if let Some((size, _)) = &mut self.ortho {
+            let step = if shift { 0.25 } else { 1.0 };
+            *size = (*size * 0.88_f32.powf(notches * step)).clamp(0.05, 100_000.0);
             return;
         }
         self.sync_d();
@@ -401,7 +436,16 @@ impl Camera {
     /// with Shift held, along the cursor ray when "Zoom to Mouse Position"
     /// is on, else straight ahead. No slow-down near what's under the cursor:
     /// the camera can pass through it. The view direction stays.
+    /// In orthographic projection, wheel zoom scales `OrthographicSize` instead.
     pub fn zoom_toward(&mut self, dir: Vec3, notches: f32, shift: bool, prefs: &CameraPrefs) {
+        if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        if let Some((size, _)) = &mut self.ortho {
+            let step = if shift { 0.25 } else { 1.0 };
+            *size = (*size * 0.88_f32.powf(notches * step)).clamp(0.05, 100_000.0);
+            return;
+        }
         self.sync_d();
         // Studio Settings > Camera: Scroll Speed, Shift Speed, Scroll
         // Towards Cursor Position (src/studio_settings.rs, passed in).
@@ -441,7 +485,16 @@ impl Camera {
 
     /// Frames a bounding sphere.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
-        let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR) as f64
+        let r = radius.max(1.0);
+        if let Some((size, _)) = &mut self.ortho {
+            *size = (r * 2.4).clamp(0.5, 100_000.0);
+            let dist = (r * 4.0) as f64;
+            let c = center.as_dvec3();
+            self.set_focus_d(c);
+            self.set_pos_d(c - self.forward().as_dvec3() * dist);
+            return;
+        }
+        let dist = (r * mech::FOCUS_DISTANCE_FACTOR) as f64
             / ((self.fov_deg as f64).to_radians() * 0.5).tan();
         let c = center.as_dvec3();
         self.set_focus_d(c);
@@ -467,7 +520,7 @@ impl Camera {
                 dir: self.forward(),
             };
         }
-        let tan_half = ((self.fov_deg as f64).to_radians() * 0.5).tan();
+        let tan_half = ((self.vertical_fov_rad(aspect as f32) as f64) * 0.5).tan();
         let dir = (fwd + right * (nx * tan_half * aspect) + up * (ny * tan_half))
             .normalize_or(fwd)
             .as_vec3();
@@ -502,7 +555,8 @@ impl Camera {
             return 2.0 * h / rect.height().max(1.0);
         }
         let dist = ((at.as_dvec3() - self.pos_d()).dot(self.forward().as_dvec3())).max(0.1) as f32;
-        2.0 * dist * (self.fov_deg.to_radians() * 0.5).tan() / rect.height().max(1.0)
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        2.0 * dist * (self.vertical_fov_rad(aspect) * 0.5).tan() / rect.height().max(1.0)
     }
 }
 
