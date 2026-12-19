@@ -1428,9 +1428,13 @@ fn is_external_attachable(doc: &Document, model: Ref, root: Ref, r: Ref) -> bool
         return false;
     }
     if doc.class_of(r).is_some_and(|k| doc::is_a(&k, "Seat") || doc::is_a(&k, "VehicleSeat")) {
-        let occupied = matches!(doc.prop(r, "Occupant"), Some(Variant::Ref(o)) if o.is_some() && doc.exists(o))
-            || doc.find_named(r, "SeatWeld").is_some();
-        if occupied {
+        let has_occupant = matches!(doc.prop(r, "Occupant"), Some(Variant::Ref(o)) if o.is_some() && doc.exists(o));
+        let has_seat_weld = doc.dom.get_by_ref(r).is_some_and(|i| {
+            i.children().iter().any(|&c| {
+                doc.dom.get_by_ref(c).is_some_and(|ch| ch.name == "SeatWeld" && doc::is_a(&ch.class, "Weld"))
+            })
+        });
+        if has_occupant || has_seat_weld {
             return false;
         }
     }
@@ -2282,7 +2286,10 @@ mod tests {
             .with_property("Part1", Variant::Ref(post))
             .with_property("State", 3i32)
             .with_property("CFrame0", at(0.0, 0.0, -4.0)));
+        // Name the frame WeldConstraint "SeatWeld" to verify non-Weld children
+        // with that name do not falsely mark an unoccupied Seat as occupied.
         d.dom.insert(seat, InstanceBuilder::new("WeldConstraint")
+            .with_name("SeatWeld")
             .with_property("Part0", Variant::Ref(post))
             .with_property("Part1", Variant::Ref(seat))
             .with_property("State", 3i32)
@@ -2292,6 +2299,13 @@ mod tests {
         let carried: std::collections::HashSet<Ref> = rig.posed_parts().collect();
         assert!(carried.contains(&post), "carried post should be posed by the rig");
         assert!(carried.contains(&seat), "unoccupied carried Seat should be posed by the rig");
+
+        // A real Weld named "SeatWeld" (even without Occupant) marks the seat occupied.
+        let sw = d.dom.insert(seat, InstanceBuilder::new("Weld").with_name("SeatWeld"));
+        let rig_welded = Rig::read(&d, m);
+        let carried_welded: std::collections::HashSet<Ref> = rig_welded.posed_parts().collect();
+        assert!(!carried_welded.contains(&seat), "Seat with SeatWeld Weld must not be claimed as carried");
+        d.dom.destroy(sw);
 
         // Once occupied (Occupant set), the seat must not be claimed as carried.
         d.dom.get_by_ref_mut(seat).unwrap().properties.insert(ustr("Occupant"), Variant::Ref(hum));
