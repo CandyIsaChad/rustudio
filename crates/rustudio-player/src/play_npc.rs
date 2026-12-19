@@ -12,8 +12,9 @@
 //! Humanoid:Move did nothing to it, and two characters walking into each
 //! other passed at full speed (probe T11).
 //!
-//! Not here yet: seats, ladders and water for these Humanoids (they stand,
-//! walk, jump, fall, tip over and get up).
+//! Not here yet: seat touch-to-sit, ladders and water for these Humanoids
+//! (they stand, walk, jump, fall, tip over, get up, and sit via Seat:Sit /
+//! SeatWeld).
 
 use super::*;
 use rustudio_physics::humanoid::{FrameIn, Humanoid, StepIn};
@@ -39,6 +40,10 @@ pub(crate) struct Npc {
     floor_material: u32,
     /// Humanoid.Jump / :ChangeState(Jumping) asked for a jump.
     jump: bool,
+    /// Current Seat / VehicleSeat holding this NPC (via Seat:Sit or SeatWeld).
+    seat: Option<Ref>,
+    /// Seated by an explicit SeatWeld or Seat:Sit on an already-Disabled seat.
+    seat_by_weld: bool,
     /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
     /// while `RequiresNeck` was true (for neck-removal death parity).
     had_neck: bool,
@@ -110,12 +115,14 @@ pub(crate) struct Npcs {
     /// NPC Humanoids whose Health reached 0 (so `GetState()` reports `Dead`
     /// and death processing runs once per death).
     pub(super) dead: rustc_hash::FxHashSet<Ref>,
-    scan_in: u32,
+    pub(super) scan_in: u32,
     pub(super) events: Vec<NpcEvent>,
     /// Events already dispatched on the server in PreAnimation, queued for client replication.
     pub(super) client_events: Vec<NpcEvent>,
     /// Pending `Humanoid:ChangeState(s)` requests for server NPCs.
     pub(super) forced: rustc_hash::FxHashMap<Ref, String>,
+    /// Pending `Seat:Sit(humanoid)` requests for server NPCs (humanoid -> seat).
+    pub(super) sit_on: rustc_hash::FxHashMap<Ref, Ref>,
     /// Dead ones asked another state, by the state, until the scan takes
     /// them up again in it.
     pub(super) revived: rustc_hash::FxHashMap<Ref, State>,
@@ -332,6 +339,8 @@ impl Game {
                 last_root: None,
                 floor_material: mech::MATERIAL_AIR,
                 jump: false,
+                seat: None,
+                seat_by_weld: false,
                 had_neck: false,
                 neck_joint: None,
                 lived: false,
@@ -384,6 +393,110 @@ impl Game {
                 s.physics.set_velocity(*r, v);
             }
         }
+        if let Some(seat) = n.seat.filter(|&r| self.doc.exists(r)) {
+            let hum = n.humanoid;
+            let root = n.root;
+            let occ_ours = match self.doc.prop(seat, "Occupant") {
+                Some(Variant::Ref(o)) if o.is_some() && self.doc.exists(o) => o == hum,
+                _ => true,
+            };
+            let weld_ours = self.doc.find_named(seat, "SeatWeld").is_none_or(|w| match self.doc.prop(w, "Part1") {
+                Some(Variant::Ref(p)) if p.is_some() && self.doc.exists(p) => p == root,
+                _ => true,
+            });
+            if occ_ours && weld_ours {
+                self.with_side(Side::Server, |rt, _, _| {
+                    rt.spawn_global("__rs_unseat", vec![rt.inst(hum), rt.inst(seat)]);
+                    rt.dispatch();
+                });
+            }
+        }
+    }
+
+    /// Server-side seating for NPC Humanoids (`Seat:Sit` and script-added
+    /// `SeatWeld`, plus unseating on jump / `Sit = false` / removed weld or
+    /// seat). Matches Studio's observed behavior and `update_seat` in play.rs.
+    fn update_npc_seat(
+        &mut self,
+        model: Ref,
+        humanoid: Ref,
+        root: Ref,
+        jump: bool,
+        seat_off: bool,
+    ) -> (Option<Ref>, bool) {
+        let (seat, by_weld, asked) = {
+            let Some(s) = self.play.as_mut() else { return (None, false) };
+            let asked = s.npcs.sit_on.remove(&humanoid);
+            let Some(n) = s.npcs.by_model.get(&model) else { return (None, false) };
+            (n.seat, n.seat_by_weld, asked)
+        };
+        let ws = self.doc.workspace();
+        let seat_part = |doc: &Document, r: Ref| {
+            doc.class_of(r)
+                .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+                && ws.is_some_and(|w| doc.is_ancestor(w, r))
+        };
+        let usable = |doc: &Document, r: Ref| {
+            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
+        };
+        if let Some(seat) = seat {
+            let held = if by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
+            let gone = !held
+                || self.doc.find_named(seat, "SeatWeld").is_none()
+                || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
+            if !(jump || gone) {
+                return (Some(seat), false);
+            }
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
+                rt.dispatch();
+            });
+            if let Some(s) = self.play.as_mut() {
+                if let Some(n) = s.npcs.by_model.get_mut(&model) {
+                    n.seat = None;
+                    n.seat_by_weld = false;
+                }
+                s.physics.seat_humanoid(model, None);
+            }
+            return (None, false);
+        }
+        if seat_off {
+            return (None, false);
+        }
+        if let Some(seat) = self.seat_weld_holding(root) {
+            self.with_side(Side::Server, |rt, _, _| {
+                rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
+                rt.dispatch();
+            });
+            if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+                n.seat = Some(seat);
+                n.seat_by_weld = true;
+            }
+            return (Some(seat), true);
+        }
+        let empty = |doc: &Document, r: Ref| {
+            let occ_empty = match doc.prop(r, "Occupant") {
+                Some(Variant::Ref(o)) => o.is_none() || o == humanoid || !doc.exists(o),
+                _ => true,
+            };
+            occ_empty && doc.find_named(r, "SeatWeld").is_none()
+        };
+        let Some(pick) = asked.filter(|&r| seat_part(&self.doc, r) && empty(&self.doc, r)) else {
+            return (None, false);
+        };
+        let by_sit = !usable(&self.doc, pick);
+        self.with_side(Side::Server, |rt, _, _| {
+            rt.spawn_global(
+                "__rs_seat",
+                vec![rt.inst(humanoid), rt.inst(pick), rt.inst(root)],
+            );
+            rt.dispatch();
+        });
+        if let Some(n) = self.play.as_mut().and_then(|s| s.npcs.by_model.get_mut(&model)) {
+            n.seat = Some(pick);
+            n.seat_by_weld = by_sit;
+        }
+        (Some(pick), true)
     }
 
     /// stepHumanoid for every other Humanoid (the player's: `hum_pre`).
@@ -395,6 +508,7 @@ impl Game {
             // one healed stays Dead until it is asked another state (REE
             // server/humanoid_states "Dead, healed, to Running").
             s.npcs.dead.retain(|&h| self.doc.exists(h));
+            s.npcs.sit_on.retain(|&h, seat| self.doc.exists(h) && self.doc.exists(*seat));
             // (one that left the Workspace is taken up anew as it comes back,
             // a new rig: REE server/humanoid_states "out and in again")
             let left = s.server.as_mut().and_then(|x| x.world.as_mut()).map(|w| std::mem::take(&mut w.hums_left)).unwrap_or_default();
@@ -797,7 +911,6 @@ impl Game {
             let max_slope = f(rustudio_core::ukey!("MaxSlopeAngle"), mech::MAX_SLOPE_DEG);
             let hip_height = f(rustudio_core::ukey!("HipHeight"), 0.0);
             let auto_rotate = b(rustudio_core::ukey!("AutoRotate"), true);
-            let sit = b(rustudio_core::ukey!("Sit"), false);
             let platform = b(rustudio_core::ukey!("PlatformStand"), false);
             let jump_prop = b(rustudio_core::ukey!("Jump"), false);
             if !b(rustudio_core::ukey!("EvaluateStateMachine"), true) {
@@ -811,8 +924,25 @@ impl Game {
                 _ => Vec3::ZERO,
             };
             let move_dir = if move_dir.is_finite() { move_dir.clamp_length_max(1.0) } else { Vec3::ZERO };
+            let (is_off_seated, seat_jump) = {
+                let s = self.play.as_ref().expect("playing");
+                let off = s.npcs.states_off.get(&humanoid);
+                let is_off_seated = off.is_some_and(|set| set.contains("Seated"));
+                let jump_ok = jump_velocity > 0.0 && !off.is_some_and(|set| set.contains("Jumping"));
+                let seated = s.npcs.by_model.get(&model).is_some_and(|n| n.hum.state == State::Seated);
+                let want_jump = s.npcs.by_model.get(&model).is_some_and(|n| n.jump) || jump_prop;
+                (is_off_seated, want_jump && jump_ok && seated)
+            };
+            let (active_seat, just_seated) = self.update_npc_seat(model, humanoid, root, seat_jump, is_off_seated);
+            let seat_root = active_seat.and_then(|seat| self.seat_root_xform_for(seat));
+            let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
             let s = self.play.as_mut().expect("playing");
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
+            if just_seated {
+                if let Some(xf) = seat_root {
+                    n.last_root = Some(xf);
+                }
+            }
             n.cached_floor = match floor {
                 Some(_) if floor_reused => n.cached_floor.map(|(p, f, age)| (p, f, age.saturating_add(1))),
                 Some(fl) => Some((root_xf.pos, fl, 0)),
@@ -882,7 +1012,7 @@ impl Game {
                 jump,
                 jump_velocity,
                 sit: sit_eff,
-                has_seat: false,
+                has_seat: active_seat.is_some(),
                 platform_stand: platform_eff,
                 dead: false,
                 anchored: false,
@@ -999,6 +1129,7 @@ impl Game {
                 });
             let step = StepIn { floor: floor.map(|f| f.0), full_hip, cos_max_slope: inp.cos_max_slope, ladder, jump_velocity, accel_scale: 1.0, ceiling };
             let state_after = n.hum.state;
+            s.physics.seat_humanoid(model, active_seat.zip(seat_root));
             let ctl = HumCtl { hum: n.hum.clone(), step, floor_part: n.floor_part, hrp: root, last: Default::default(), level };
             let freefall = state_after == State::Freefall;
             s.npcs.events.extend(ev);
@@ -1060,6 +1191,11 @@ impl Game {
             }
             self.doc.mark_prop(humanoid, ustr("PlatformStand"));
             self.record(RepOp::Prop(humanoid, "PlatformStand".into()));
+        }
+        // Any remaining sit_on requests (e.g. for dead, anchored, or non-Workspace
+        // NPCs skipped above) are one-frame requests and must not linger.
+        if let Some(s) = self.play.as_mut() {
+            s.npcs.sit_on.clear();
         }
     }
 
@@ -2255,6 +2391,226 @@ mod tests {
                     end
                     assert(anim_count > 0, "expected upgraded AnimationConstraints on R15 character")
                     assert(bs_count > 0, "expected BallSocketConstraints on R15 character")
+                "#
+            ),
+            None
+        );
+    }
+
+    /// Matches Studio's observed behavior: `Seat:Sit(npcHumanoid)` seats a
+    /// server NPC humanoid (including on a `Disabled` seat), rejects a second
+    /// occupant while occupied, unseats on `Humanoid.Sit = false`, and clears
+    /// `Seat.Occupant` and `SeatWeld` if the seated NPC is destroyed.
+    #[test]
+    fn npc_seat_sit_and_unseat_lifecycle() {
+        let mut game = Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        for _ in 0..90 {
+            if game.play_has_character() {
+                break;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert!(game.play_has_character());
+
+        // Clone two NPC rigs and call Seat:Sit on the first in the same frame it enters Workspace.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local ch = p.Character
+                    local seat = Instance.new("Seat")
+                    seat.Name = "NpcTestSeat"
+                    seat.Anchored = true
+                    seat.Size = Vector3.new(2, 1, 2)
+                    seat.CFrame = CFrame.new(12, 2, 0)
+                    seat.Parent = workspace
+
+                    local function cloneNpc(name, pos)
+                        local was = ch.Archivable
+                        ch.Archivable = true
+                        local m = ch:Clone()
+                        ch.Archivable = was
+                        m.Name = name
+                        for _, d in ipairs(m:GetDescendants()) do
+                            if d:IsA("LuaSourceContainer") then d:Destroy() end
+                        end
+                        m:PivotTo(CFrame.new(pos))
+                        m.Parent = workspace
+                        return m
+                    end
+
+                    local npc1 = cloneNpc("Npc1", Vector3.new(20, 5, 0))
+                    local npc2 = cloneNpc("Npc2", Vector3.new(25, 5, 0))
+                    seat:Sit(npc1:FindFirstChildOfClass("Humanoid"))
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Verify npc1 is seated and a second Seat:Sit is ignored while occupied.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == h1, "expected Occupant == h1, got " .. tostring(seat.Occupant))
+                    assert(h1.SeatPart == seat, "expected h1.SeatPart == seat, got " .. tostring(h1.SeatPart))
+                    assert(h1.Sit == true, "expected h1.Sit == true")
+                    assert(seat:FindFirstChild("SeatWeld") ~= nil, "expected SeatWeld under seat")
+                    seat:Sit(h2)
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Still h1; now unseat via Sit = false.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == h1, "occupied seat must reject second Seat:Sit")
+                    h1.Sit = false
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        // Unseated; now seat npc2 while Disabled = true, then destroy npc2.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == nil, "expected Occupant == nil after Sit = false")
+                    assert(h1.SeatPart == nil, "expected h1.SeatPart == nil after Sit = false")
+                    assert(seat:FindFirstChild("SeatWeld") == nil, "expected SeatWeld removed")
+                    seat.Disabled = true
+                    seat:Sit(h2)
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == h2, "Seat:Sit must work on Disabled seat for NPC")
+                    workspace.Npc2:Destroy()
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    assert(seat.Occupant == nil, "destroying seated NPC must clear Seat.Occupant")
+                    assert(seat:FindFirstChild("SeatWeld") == nil, "destroying seated NPC must remove SeatWeld")
+
+                    -- Jump = true must unseat an NPC.
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    seat.Disabled = false
+                    seat:Sit(h1)
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == h1, "expected h1 seated before jump")
+                    h1.Jump = true
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    assert(seat.Occupant == nil, "Jump = true must unseat NPC")
+                    assert(h1.SeatPart == nil, "Jump = true must clear SeatPart")
+
+                    -- Seat:Sit on an anchored NPC must not linger and fire after unanchoring.
+                    local root1 = workspace.Npc1:FindFirstChild("HumanoidRootPart")
+                    root1.Anchored = true
+                "#
+            ),
+            None
+        );
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+                    seat:Sit(h1)
+                "#
+            ),
+            None
+        );
+        for _ in 0..3 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local root1 = workspace.Npc1:FindFirstChild("HumanoidRootPart")
+                    root1.Anchored = false
+                "#
+            ),
+            None
+        );
+        for _ in 0..5 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local seat = workspace:FindFirstChild("NpcTestSeat")
+                    assert(seat.Occupant == nil, "stale Seat:Sit on anchored NPC must not seat it after unanchoring")
                 "#
             ),
             None
