@@ -10697,6 +10697,10 @@ impl Renderer {
         }
         self.last_postfx = frame.postfx;
         self.last_postfx.terrain_capture_id = std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some();
+        self.last_postfx.fxaa_allowed = frame.postfx.fxaa_allowed
+            && !frame.wireframe
+            && !low_detail
+            && frame.quality.is_none_or(|p| p.level() >= 4 || !rustudio_core::rustudio_settings::weak_gpu());
         globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
         if let Ok(t) = std::env::var("RUSTUDIO_MATERIAL_TIME") {
@@ -16192,7 +16196,7 @@ mod gles_shader_tests {
         let postfx_src = crate::gpu_caps::gl_shader(include_str!("postfx.wgsl"));
         for gles_ver in [300u16, 320u16] {
             check(&format!("postfx:vs_post (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(&postfx_src, naga::ShaderStage::Vertex, "vs_post", gles_ver));
-            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process"] {
+            for entry in ["fs_bloom_extract", "fs_bloom_down", "fs_bloom_up", "fs_sunrays_march", "fs_sunrays_radial", "fs_blur_down", "fs_fx_composite", "fs_blur_1d", "fs_dof_cheap", "fs_dof_down_v", "fs_dof_coc_filter", "fs_dof_edge_fatten", "fs_dof_fixup_coc", "fs_dof_bokeh_far", "fs_dof_bokeh_near", "fs_dof_tent", "fs_image_process", "fs_fxaa"] {
                 check(&format!("postfx:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &compile_gles(&postfx_src, naga::ShaderStage::Fragment, entry, gles_ver));
             }
             let combined = format!("{}\n{}", include_str!("postfx.wgsl"), include_str!("postfx_depth.wgsl"))
@@ -16263,6 +16267,7 @@ mod gles_shader_tests {
                 "fs_dof_bokeh_near",
                 "fs_dof_tent",
                 "fs_image_process",
+                "fs_fxaa",
             ] {
                 let glsl = compile_gles(&src, naga::ShaderStage::Fragment, entry, gles_ver);
                 assert!(!glsl.is_empty());

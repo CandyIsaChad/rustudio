@@ -827,6 +827,7 @@ pub fn globals(
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
         moon_texture_token,
+        fxaa_allowed: true,
     };
     FrameLighting {
         globals,
