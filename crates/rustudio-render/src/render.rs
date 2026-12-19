@@ -2845,6 +2845,14 @@ mod caster_tests {
         assert_eq!(material_reflectance(1568, 5.0), 5.0);
         assert_eq!(material_reflectance(1088, 5.0), 0.0);
         assert_eq!(material_reflectance(256, f32::NAN), 0.0);
+
+        // Glass with Transparency >= 1 (alpha <= 0) stays hidden unless highlighted.
+        p.alpha = -9.0;
+        assert!(!shows_for(&p, false));
+        assert!(shows_for(&p, true));
+        p.material_id = 256;
+        p.material = 0.0;
+        assert!(!shows_for(&p, true));
     }
 
     #[test]
@@ -2898,6 +2906,10 @@ mod transparent_order_tests {
 
 fn shows(p: &PartDraw) -> bool {
     p.alpha > 0.0
+}
+
+fn shows_for(p: &PartDraw, highlighted_glass: bool) -> bool {
+    p.alpha > 0.0 || (highlighted_glass && p.material_id == 1568 && p.material == 3.0)
 }
 
 fn radius_of(p: &PartDraw) -> f32 {
@@ -6228,6 +6240,8 @@ pub struct Renderer {
     per_frame: RefSet,
     /// Subset of `per_frame` items containing an opaque solid occluder candidate.
     dyn_occluders: RefSet,
+    /// Invisible Glass parts (`Transparency >= 1`) kept alive by an enabled `Highlight`.
+    highlighted_glass: RefSet,
     /// ViewportFrames' parts (vf_render.rs): never in the world's lists;
     /// each frame's items, and a generation bumped whenever one changes.
     vf: vf::Layers,
@@ -6275,6 +6289,7 @@ struct ExtraViewportScene {
     items_generation: u64,
     per_frame: RefSet,
     dyn_occluders: RefSet,
+    highlighted_glass: RefSet,
     st: StaticLayout,
     last_quiet_scan: Instant,
 }
@@ -6289,6 +6304,7 @@ impl ExtraViewportScene {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             st: StaticLayout::default(),
             last_quiet_scan: Instant::now(),
         }
@@ -7312,6 +7328,7 @@ impl Renderer {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
@@ -10196,6 +10213,7 @@ impl Renderer {
         std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+        std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10218,6 +10236,7 @@ impl Renderer {
                 std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+                std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10321,8 +10340,10 @@ impl Renderer {
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
                     // invisible parts are skipped for Roblox Highlight instances
-                    // but included for editor selection/hover outlines)
-                    if (!h.include_invisible && d.alpha <= 0.0) || d.tex_mode == TexMode::Decal {
+                    // (except Glass parts kept alive by an enabled Highlight)
+                    // and included for editor selection/hover outlines.
+                    let hl_glass = d.material_id == 1568 && d.material == 3.0 && self.highlighted_glass.contains(r);
+                    if (!h.include_invisible && d.alpha <= 0.0 && !hl_glass) || d.tex_mode == TexMode::Decal {
                         continue;
                     }
                     let ms = mesh_slot(d);
@@ -10980,13 +11001,14 @@ impl Renderer {
             let Some(item) = self.items.get(&r) else {
                 continue;
             };
+            let hl_glass = self.highlighted_glass.contains(&r);
             let solid_host = item.draws.first().is_none_or(|h| {
                 h.tex_mode != TexMode::Decal
-                    && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+                    && (!shows_for(h, hl_glass) || (h.alpha >= 0.999 && h.material_id != 1584))
             });
             for d in &item.draws {
                 let rad = radius_of(d);
-                if !shows(d) {
+                if !shows_for(d, hl_glass) {
                     continue;
                 }
                 let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
@@ -14163,9 +14185,11 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
+            highlighted_glass,
             dynamic_caster_dirty,
             ..
         } = self;
+        let hl_glass = highlighted_glass.contains(&r);
         let push_caster_spheres = |dst: &mut Vec<(Vec3, f32)>, list: &[PartDraw]| {
             for d in list {
                 if d.cast_shadow && shows(d) && pass_of(d).is_some() {
@@ -14180,7 +14204,7 @@ impl Renderer {
                 && d.size.max_element() >= 5.0
                 && d.size.min_element() >= 0.4
         });
-        let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
+        let static_ok = draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
             let item = items.entry(r).or_insert(Item {
@@ -14202,7 +14226,9 @@ impl Renderer {
             && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
         let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
+                pass_of(a) == pass_of(b)
+                    && draw_key(a) == draw_key(b)
+                    && shows_for(a, hl_glass) == shows_for(b, hl_glass)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
@@ -14297,13 +14323,34 @@ impl Renderer {
         }
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(r);
             if item.state == ItemState::Dynamic
                 && item.moved.elapsed().as_secs_f32() >= rustudio_core::mech::DYNAMIC_SETTLE_S
-                && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
+                && item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
                 self.st.join(*r, item);
             }
+        }
+    }
+
+    /// Updates the set of invisible (`Transparency >= 1`) Glass parts kept alive
+    /// in the refractive Glass pass because an enabled `Highlight` targets them.
+    pub fn set_highlighted_glass(&mut self, next: rustc_hash::FxHashSet<Ref>) {
+        if next == self.highlighted_glass {
+            return;
+        }
+        let changed: Vec<Ref> = self
+            .highlighted_glass
+            .symmetric_difference(&next)
+            .copied()
+            .collect();
+        self.highlighted_glass = next;
+        for r in changed {
+            let Some(item) = self.items.get_mut(&r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(&r);
+            let static_ok = item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
+            update_item_slots(r, item, &mut self.st, &mut self.per_frame, false, true, static_ok);
         }
     }
 
@@ -14337,6 +14384,7 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+        self.highlighted_glass.remove(&r);
     }
 
     /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
@@ -14358,6 +14406,9 @@ impl Renderer {
         }
         if self.dyn_occluders.remove(&old) {
             self.dyn_occluders.insert(new);
+        }
+        if self.highlighted_glass.remove(&old) {
+            self.highlighted_glass.insert(new);
         }
         self.items_generation = self.items_generation.wrapping_add(1);
         true
@@ -14410,6 +14461,13 @@ impl Renderer {
                 self.dyn_occluders.insert(nr);
             }
         }
+        let old_hl = std::mem::take(&mut self.highlighted_glass);
+        self.highlighted_glass.reserve(old_hl.len());
+        for r in old_hl {
+            if let Some(&nr) = surviving.get(&r) {
+                self.highlighted_glass.insert(nr);
+            }
+        }
         self.st.rekey_members(surviving);
     }
 
@@ -14431,6 +14489,7 @@ impl Renderer {
         }
         self.per_frame.clear();
         self.dyn_occluders.clear();
+        self.highlighted_glass.clear();
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;

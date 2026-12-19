@@ -378,7 +378,8 @@ impl Renderer {
         let members: Vec<Ref> = self.st.cells.list[c as usize].members.iter().copied().collect();
         for r in &members {
             let Some(item) = self.items.get_mut(r) else { continue };
-            if item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
+            let hl_glass = self.highlighted_glass.contains(r);
+            if item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some()) {
                 continue;
             }
             self.st.hide(item);

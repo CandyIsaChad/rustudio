@@ -3366,7 +3366,12 @@ fn part_draw_with_ctx(
         match material_id {
             288 => 1.0,  // Neon
             272 => 2.0,  // SmoothPlastic
-            1568 => 3.0, // Glass
+            1568 => {
+                // Preserve unclamped finite alpha (<= 0 when Transparency >= 1) so
+                // highlighted Glass lenses evaluate eta = mix(0.66, 1.0, (1 - alpha)^2).
+                alpha = if raw_alpha.is_finite() { raw_alpha.min(1.0) } else { 0.0 };
+                3.0 // Glass
+            }
             1584 => {
                 if neg_inf_transparency {
                     // Finite sentinel (> 1.5): casts full shadows while ForceField FS discards color.
@@ -3765,6 +3770,27 @@ mod tint_tests {
         assert!(p_ff.draw.alpha > 1.5);
         assert!(p_ff.draw.cast_shadow);
         assert!(p_ff.light.is_some());
+
+        // Glass preserves unclamped Transparency >= 1 (alpha = 0, -1, -9 -> eta = 1.0, 2.02, 34.66)
+        // and MagnifyingLense Transparency = 0.45 (alpha = 0.55 -> eta = 0.72885).
+        let eta = |alpha: f32| {
+            let t = 1.0 - alpha;
+            0.66 + (1.0 - 0.66) * t * t
+        };
+        for (trans, want_alpha, want_eta) in [
+            (0.45f32, 0.55f32, 0.72885f32),
+            (1.0, 0.0, 1.0),
+            (2.0, -1.0, 2.02),
+            (10.0, -9.0, 34.66),
+        ] {
+            let g = eval(
+                InstanceBuilder::new("Part")
+                    .with_property("Material", Enum::from_u32(1568))
+                    .with_property("Transparency", trans),
+            );
+            assert!((g.draw.alpha - want_alpha).abs() < 1e-5, "T={trans} alpha={}", g.draw.alpha);
+            assert!((eta(g.draw.alpha) - want_eta).abs() < 1e-4, "T={trans} eta={}", eta(g.draw.alpha));
+        }
     }
 
     #[test]

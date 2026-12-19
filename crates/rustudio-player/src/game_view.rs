@@ -72,6 +72,9 @@ impl Game {
             let outline = color(h, "OutlineColor", [1.0, 1.0, 1.0]);
             let fa = (1.0 - num(h, "FillTransparency", 0.5)).clamp(0.0, 1.0);
             let oa = (1.0 - num(h, "OutlineTransparency", 0.0)).clamp(0.0, 1.0);
+            if fa <= 0.0 && oa <= 0.0 {
+                continue;
+            }
             let on_top = !matches!(d.prop(h, "DepthMode"), Some(V::Enum(e)) if e.to_u32() == 1);
             out.push(rustudio_render::highlight::HighlightDraw {
                 items,
@@ -83,6 +86,49 @@ impl Game {
             });
             if out.len() >= rustudio_render::highlight::MAX {
                 break;
+            }
+        }
+        out
+    }
+
+    /// Collects invisible (`Transparency >= 1`) Glass parts targeted by any
+    /// enabled `Highlight` under Workspace so they stay in the Glass refraction
+    /// pass even when the Highlight composite itself has zero fill/outline alpha.
+    fn highlighted_glass_refs(&mut self) -> rustc_hash::FxHashSet<Ref> {
+        use rbx_dom_weak::types::Variant as V;
+        let refs = {
+            let index = self
+                .highlight_index
+                .get_or_insert_with(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Highlights));
+            index.update(&mut self.doc, |c| c == "Highlight");
+            if index.list().is_empty() {
+                return rustc_hash::FxHashSet::default();
+            }
+            index.list().to_vec()
+        };
+        let d = &self.doc;
+        let Some(ws) = d.workspace() else { return rustc_hash::FxHashSet::default() };
+        let mut out = rustc_hash::FxHashSet::default();
+        for h in refs {
+            if !d.exists(h) || matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
+                continue;
+            }
+            let adornee = match d.prop(h, "Adornee") {
+                Some(V::Ref(a)) if d.exists(a) => a,
+                _ => match d.dom.get_by_ref(h) {
+                    Some(i) => i.parent(),
+                    None => continue,
+                },
+            };
+            if adornee.is_none() || !d.is_ancestor(ws, adornee) {
+                continue;
+            }
+            for r in std::iter::once(adornee).chain(d.dom.descendants_of(adornee).map(|i| i.referent())) {
+                if self.scene.get(r).is_some_and(|sp| {
+                    sp.draw.material_id == 1568 && sp.draw.material == 3.0 && sp.draw.alpha <= 0.0
+                }) {
+                    out.insert(r);
+                }
             }
         }
         out
@@ -3431,9 +3477,11 @@ impl Game {
                 ctx.request_repaint();
             }
         }
+        let hl_glass = self.highlighted_glass_refs();
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
+                r.set_highlighted_glass(hl_glass);
                 if bg_server {
                     r.set_preserve_shadow_cache(true);
                 }
