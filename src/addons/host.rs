@@ -171,6 +171,14 @@ pub enum EditorCursorStyle {
 }
 
 impl EditorCursorStyle {
+    fn configured(key: &str) -> Self {
+        match rustudio_core::rustudio_settings::performance_value(key) {
+            "block" => Self::Block,
+            "underline" => Self::Underline,
+            _ => Self::Line,
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "line" | "bar" | "beam" => Some(Self::Line),
@@ -1369,10 +1377,9 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_key.is_some())
     }
 
-    /// The browser textarea reports edits after insertion. Key handlers like Vim
-    /// need the egui editor so they can consume input before it changes the text.
+    /// The browser textarea can't consume modal keys before insertion or draw custom cursors.
     pub(crate) fn allows_dom_editor(&self) -> bool {
-        !self.has_script_key_handlers()
+        !self.has_script_key_handlers() && self.editor_cursor_style() == EditorCursorStyle::Line
     }
 
     /// Returns `true` if any active addon has registered an `on_change` analyzer/decorator.
@@ -1403,16 +1410,23 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_format.is_some())
     }
 
-    /// Highest-precedence cursor shape requested by active script editor addons.
+    /// Honor explicit addon cursors; Vim uses block for navigation and line for typing.
     pub fn editor_cursor_style(&self) -> EditorCursorStyle {
         for id in self.ordered_instance_ids() {
             if let Some(inst) = self.instances.get(&id) {
                 if let Some(style) = inst.bridge.borrow().editor_cursor_style {
+                    if id == rustudio_addons::VIM_MODE_ADDON_ID {
+                        return EditorCursorStyle::configured(if style == EditorCursorStyle::Block {
+                            "vim_cursor"
+                        } else {
+                            "vim_insert_cursor"
+                        });
+                    }
                     return style;
                 }
             }
         }
-        EditorCursorStyle::Line
+        EditorCursorStyle::configured("script_cursor")
     }
 
     /// Highest-precedence footer status badge requested by active script editor addons.
@@ -7189,8 +7203,7 @@ mod tests {
             .expect("built-in Vim Mode addon must activate cleanly");
 
         assert!(!host.allows_dom_editor());
-        // Starts in Normal mode with Block cursor & NORMAL badge.
-        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
+        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::configured("vim_cursor"));
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),
             Some("NORMAL".into())
@@ -7260,12 +7273,18 @@ mod tests {
         apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "p");
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
 
-        // `i` switches to Insert mode (line cursor + INSERT badge), where typing passes through!
+        for key in ["a", "A", "I"] {
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", key);
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::configured("vim_insert_cursor"));
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::configured("vim_cursor"));
+        }
+
         let insert = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "i");
         assert!(insert.consumed);
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
         assert!(!host.allows_dom_editor(), "Escape must still reach Vim");
-        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Line);
+        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::configured("vim_insert_cursor"));
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),
             Some("INSERT".into())
@@ -7273,10 +7292,10 @@ mod tests {
         let passthrough = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "z");
         assert!(!passthrough.consumed, "Insert mode must pass normal typing through");
 
-        // `Escape` returns to Normal mode with Block cursor!
+        // Escape restores the navigation cursor.
         let esc = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
         assert!(esc.consumed);
-        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
+        assert_eq!(host.editor_cursor_style(), EditorCursorStyle::configured("vim_cursor"));
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),
             Some("NORMAL".into())
