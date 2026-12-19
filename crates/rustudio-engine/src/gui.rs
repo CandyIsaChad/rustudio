@@ -3343,17 +3343,20 @@ fn face_file(
             rustudio_core::assets::asset_ref(id).is_some()
         }
     };
-    let mut best: Option<(u32, &String)> = None;
+    let mut best: Option<(u32, bool, &String)> = None;
     for (w, it, id) in map.get(family)? {
         if !available(id) {
             continue;
         }
         let cost = w.abs_diff(weight) + if *it != italic { 1000 } else { 0 };
-        if best.is_none_or(|(c, _)| cost < c) {
-            best = Some((cost, id));
+        if best.is_none_or(|(c, _, _)| cost < c) {
+            best = Some((cost, *it, id));
         }
     }
-    best.map(|(_, id)| id.clone())
+    best.map(|(_, is_it, id)| {
+        note_face_italic(&format!("rbx:{id}"), is_it);
+        id.clone()
+    })
 }
 
 /// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
@@ -5925,10 +5928,61 @@ fn register_font_ligatures(family_name: &str, bytes: &[u8]) {
 /// Font bytes of the faces `Gui::family` added, by family name, for their
 /// ellipsis' hinted advance (`hinted_ellipsis_px`).
 static FACE_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = std::sync::Mutex::new(None);
+/// Whether each registered font family is already a real italic/oblique face
+/// (detected from the family JSON `style == "italic"` and the font's OS/2,
+/// head, and post tables) so numeric cloud asset IDs like
+/// `rbx:rbxassetid://11598119154` are never double-italicized with synthetic
+/// oblique shear.
+static FACE_IS_ITALIC: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
 /// `hinted_ellipsis_px` by family name and whole device px text size.
 static HINTED_ELLIPSIS: std::sync::Mutex<Option<HashMap<(String, i64), Option<f32>>>> = std::sync::Mutex::new(None);
 
+pub(crate) fn note_face_italic(family_name: &str, is_italic: bool) {
+    let mut guard = FACE_IS_ITALIC.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(family_name.to_string())
+        .or_insert(false);
+    *entry |= is_italic;
+}
+
+fn ttf_is_italic(bytes: &[u8]) -> bool {
+    use skrifa::raw::TableProvider;
+    let Ok(font) = skrifa::FontRef::new(bytes) else {
+        return false;
+    };
+    let os2_italic = font
+        .os2()
+        .ok()
+        .is_some_and(|o| (o.fs_selection().bits() & (0x0001 | 0x0200)) != 0);
+    let head_italic = font
+        .head()
+        .ok()
+        .is_some_and(|h| (h.mac_style().bits() & 0x0002) != 0);
+    let post_italic = font
+        .post()
+        .ok()
+        .is_some_and(|p| p.italic_angle().to_f32().abs() > 0.5);
+    os2_italic || head_italic || post_italic
+}
+
+pub(crate) fn face_is_italic(family: &FontFamily) -> bool {
+    let FontFamily::Name(name) = family else {
+        return false;
+    };
+    if let Some(&known) = FACE_IS_ITALIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(name.as_ref()))
+    {
+        return known;
+    }
+    name.contains("Italic") || name.contains("Oblique")
+}
+
 fn register_face_bytes(family_name: &str, bytes: &Arc<Vec<u8>>) {
+    note_face_italic(family_name, ttf_is_italic(bytes));
     let mut guard = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), bytes.clone());
 }

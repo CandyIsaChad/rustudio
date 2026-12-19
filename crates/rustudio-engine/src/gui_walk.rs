@@ -5229,7 +5229,7 @@ impl Walk<'_, '_> {
             }]
         };
         // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
-        let base_is_italic_file = matches!(&family, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"));
+        let base_is_italic_file = crate::gui::face_is_italic(&family);
         let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
         for run in &mut runs {
             if rich {
@@ -5244,8 +5244,7 @@ impl Walk<'_, '_> {
                     } else {
                         note_text_face(self.ctx, &rf, &fam, em);
                     }
-                    let r_it = matches!(&fam, FontFamily::Name(n) if n.contains("Italic") || n.contains("Oblique"))
-                        || (rf.2 && fam != family);
+                    let r_it = crate::gui::face_is_italic(&fam);
                     let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
                     (fam, em, r_it, h_b)
                 };
@@ -5546,7 +5545,11 @@ impl Walk<'_, '_> {
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
             let th = num(d, s, "Thickness", 1.0)
-                * if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
+                * if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                    size.min(100.0 * me.scale)
+                } else {
+                    me.scale
+                };
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
         let has_rich_stroke = rich
@@ -9042,6 +9045,108 @@ mod layout_tests {
             let expected = *first_h2.get_or_insert(h2);
             assert_eq!(h2.to_bits(), expected.to_bits(), "direct sibling frame {frame}: drifted ({h2} != {expected})");
         }
+    }
+
+    #[test]
+    fn cloud_italic_face_is_not_double_italicized_and_synthetic_italic_aligns_stroke() {
+        // 1. Numeric cloud asset IDs marked italic via family metadata must report
+        //    face_is_italic() == true so they do not receive synthetic oblique shear.
+        let cloud_italic = FontFamily::Name("rbx:rbxassetid://11598119154".into());
+        let cloud_upright = FontFamily::Name("rbx:rbxassetid://11598118540".into());
+        crate::gui::note_face_italic("rbx:rbxassetid://11598119154", true);
+        crate::gui::note_face_italic("rbx:rbxassetid://11598118540", false);
+        assert!(crate::gui::face_is_italic(&cloud_italic));
+        assert!(!crate::gui::face_is_italic(&cloud_upright));
+
+        // 2. When synthetic oblique IS used (upright face + italics = true),
+        //    fill and taller UIStroke outline quads must shear around the exact
+        //    same baseline so their horizontal centers stay aligned.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let make_job = |outline: Option<GlyphOutline>| {
+                let mut job = LayoutJob::default();
+                let mut f = TextFormat::simple(FontId::proportional(48.0), Color32::WHITE);
+                f.italics = true;
+                f.outline = outline;
+                job.append("H", 0.0, f);
+                job.round_output_to_gui = false;
+                job
+            };
+            let fill = ui.ctx().fonts_mut(|f| f.layout_job(make_job(None)));
+            let stroke = ui.ctx().fonts_mut(|f| {
+                f.layout_job(make_job(Some(GlyphOutline { radius: 6.0, join: OutlineJoin::Round })))
+            });
+            let fverts = &fill.rows[0].row.visuals.mesh.vertices;
+            let sverts = &stroke.rows[0].row.visuals.mesh.vertices;
+            assert!(fverts.len() >= 4 && sverts.len() >= 4);
+            // Vertex 0/1 = top-left/top-right, Vertex 2/3 = bottom-left/bottom-right.
+            let fill_top_cx = 0.5 * (fverts[0].pos.x + fverts[1].pos.x);
+            let stroke_top_cx = 0.5 * (sverts[0].pos.x + sverts[1].pos.x);
+            let fill_bot_cx = 0.5 * (fverts[2].pos.x + fverts[3].pos.x);
+            let stroke_bot_cx = 0.5 * (sverts[2].pos.x + sverts[3].pos.x);
+            // Baseline-centered shear moves top & bottom symmetrically around the
+            // glyph midpoint, keeping the stroke quad centered over the fill quad.
+            let fill_mid_cx = 0.5 * (fill_top_cx + fill_bot_cx);
+            let stroke_mid_cx = 0.5 * (stroke_top_cx + stroke_bot_cx);
+            assert!(
+                (fill_mid_cx - stroke_mid_cx).abs() < 1.0,
+                "stroke mid_cx={stroke_mid_cx} drifted from fill mid_cx={fill_mid_cx}"
+            );
+            // And the top-vs-bottom slant slope matches ~tan(12 deg) ≈ 0.2126 on both.
+            let fill_slope = (fill_top_cx - fill_bot_cx) / (fverts[2].pos.y - fverts[0].pos.y).max(1.0);
+            let stroke_slope = (stroke_top_cx - stroke_bot_cx) / (sverts[2].pos.y - sverts[0].pos.y).max(1.0);
+            assert!((fill_slope - 0.21255656).abs() < 0.01, "fill_slope={fill_slope}");
+            assert!((stroke_slope - 0.21255656).abs() < 0.01, "stroke_slope={stroke_slope}");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn scaled_size_text_stroke_respects_ui_scale_above_100px() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page = doc.dom.insert(root, InstanceBuilder::new("Frame"));
+        let scaled_holder = doc.dom.insert(
+            page,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 100))),
+        );
+        doc.dom.insert(
+            scaled_holder,
+            InstanceBuilder::new("UIScale").with_property("Scale", 2.5f32),
+        );
+        let label = doc.dom.insert(
+            scaled_holder,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Text", "FIGHTERS")
+                .with_property("Font", Enum::from_u32(3))
+                .with_property("TextSize", 50.0f32)
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        doc.dom.insert(
+            label,
+            InstanceBuilder::new("UIStroke")
+                .with_property("StrokeSizingMode", Enum::from_u32(1))
+                .with_property("Thickness", 0.082f32),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let texts: Vec<&Item> = walk.items.iter().filter(|it| matches!(it.shape, Shape::Text(_))).collect();
+            assert_eq!(texts.len(), 2, "expected stroke and fill galleys");
+            let Shape::Text(outline) = &texts[0].shape else { unreachable!() };
+            let radius = outline.galley.job.sections[0].format.outline.expect("outline").radius;
+            // TextSize=50 * UIScale=2.5 = 125 px -> 0.082 * 125 = 10.25 px (not capped at 0.082 * 100 = 8.2).
+            assert!((radius - 10.25).abs() < 0.05, "expected ~10.25 px stroke radius, got {radius}");
+        });
+        out.textures_delta.clear();
     }
 
 }

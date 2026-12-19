@@ -1662,7 +1662,14 @@ fn tessellate_glyphs(
                 mesh.add_triangle(idx, idx + 1, idx + 2);
                 mesh.add_triangle(idx + 2, idx + 1, idx + 3);
 
-                let top_offset = rect.height() * 0.25 * Vec2::X;
+                // rustudio: Shear around the glyph baseline (`glyph.pos.y`) at
+                // standard oblique slope (~12 deg, tan(12 deg) = 0.2126) so
+                // stroked outlines (taller quads) remain aligned with their fills
+                // and descenders slant cleanly below the baseline.
+                const OBLIQUE_SLOPE: f32 = 0.21255656;
+                let baseline_y = glyph.pos.y;
+                let top_offset = (baseline_y - rect.top()) * OBLIQUE_SLOPE * Vec2::X;
+                let bottom_offset = (baseline_y - rect.bottom()) * OBLIQUE_SLOPE * Vec2::X;
 
                 mesh.vertices.push(Vertex {
                     pos: rect.left_top() + top_offset,
@@ -1675,12 +1682,12 @@ fn tessellate_glyphs(
                     color,
                 });
                 mesh.vertices.push(Vertex {
-                    pos: rect.left_bottom(),
+                    pos: rect.left_bottom() + bottom_offset,
                     uv: uv.left_bottom(),
                     color,
                 });
                 mesh.vertices.push(Vertex {
-                    pos: rect.right_bottom(),
+                    pos: rect.right_bottom() + bottom_offset,
                     uv: uv.right_bottom(),
                     color,
                 });
