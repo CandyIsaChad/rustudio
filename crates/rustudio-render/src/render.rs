@@ -10309,6 +10309,81 @@ impl Renderer {
         crate::render_thread::perform(&rs.queue, vec![encoder], None);
     }
 
+    /// Combines `finish_frame` (PostFx -> display), always-on-top adornments,
+    /// and highlights into a single `CommandEncoder` and one render-thread
+    /// submission, eliminating 1-2 extra submits/barriers per frame.
+    pub fn finish_frame_with_overlays(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        adorn_list: &[crate::adorn::AdornDraw],
+        highlights: &[crate::highlight::HighlightDraw],
+    ) {
+        if !std::mem::take(&mut self.post_due) {
+            self.draw_adorn(rs, adorn_list);
+            self.draw_highlights(rs, highlights);
+            return;
+        }
+        let mut encoder = self
+            .post_encoder
+            .take()
+            .unwrap_or_else(|| begin_post_encoder(rs));
+        if let Some(target) = self.target.as_ref() {
+            let probe = self.pixel_probe.is_recording().then_some(&self.pixel_probe);
+            self.postfx.encode(
+                &rs.device,
+                &rs.queue,
+                &mut encoder,
+                &target.display,
+                &target.display_view,
+                &self.last_postfx,
+                true,
+                probe,
+            );
+        }
+        if !adorn_list.is_empty() {
+            let lighting = self.adorn_lighting();
+            if let Some(t) = self.target.as_ref() {
+                if adorn_list.iter().any(|d| d.always_on_top) {
+                    let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                        crate::with_shader_stack(|| {
+                            crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                        })
+                    });
+                    pass.encode_overlay(
+                        &rs.device,
+                        &rs.queue,
+                        &mut encoder,
+                        &t.display_view,
+                        &self.sky_view,
+                        &self.sky_sampler,
+                        self.last_view_proj,
+                        self.last_cam_pos,
+                        lighting,
+                        adorn_list,
+                    );
+                }
+                if self.pixel_probe.is_recording() {
+                    self.pixel_probe.tap_tex(
+                        &mut encoder,
+                        crate::pixel_probe::TAP_ADORN,
+                        &t.display,
+                        t.size,
+                        crate::pixel_probe::TapFormat::DisplayRgba8,
+                        format!("{} adornment(s)", adorn_list.len()),
+                    );
+                }
+            }
+        }
+        if !highlights.is_empty() {
+            let borrowed: Vec<crate::highlight::HighlightDrawRef<'_>> =
+                highlights.iter().take(crate::highlight::MAX).map(|h| h.as_ref()).collect();
+            if self.encode_highlights_borrowed(rs, &borrowed, Some(&mut encoder)) {
+                crate::gpu_timing::mark(&mut encoder, "gpu: highlight");
+            }
+        }
+        crate::render_thread::perform(&rs.queue, vec![encoder], None);
+    }
+
     /// The pixel dimensions of the current viewport display target, if rendered.
     pub fn display_size(&self) -> Option<[u32; 2]> {
         self.target.as_ref().map(|t| t.size)
@@ -10449,11 +10524,20 @@ impl Renderer {
     /// Borrowed variant of [`draw_highlights`] that avoids cloning large
     /// selection/hover `Vec<Ref>` slices every frame.
     pub fn draw_highlights_borrowed(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::highlight::HighlightDrawRef<'_>]) {
+        let _ = self.encode_highlights_borrowed(rs, list, None);
+    }
+
+    fn encode_highlights_borrowed(
+        &mut self,
+        rs: &egui_wgpu::RenderState,
+        list: &[crate::highlight::HighlightDrawRef<'_>],
+        encoder: Option<&mut wgpu::CommandEncoder>,
+    ) -> bool {
         if list.is_empty() {
-            return;
+            return false;
         }
         self.pool.flush();
-        let Some(t) = self.target.as_ref() else { return };
+        let Some(t) = self.target.as_ref() else { return false };
         let slot = sample_slot(t.samples);
         if self.extra_viewports.is_empty() {
             for (i, other) in self.highlight.iter_mut().enumerate() {
@@ -10569,31 +10653,59 @@ impl Renderer {
                 world_bounds: all_have_bounds.then_some((wlo, whi)),
             });
         }
-        pass.draw(
-            &rs.device,
-            &rs.queue,
-            t.size,
-            t.samples,
-            &t.depth,
-            &t.display_view,
-            self.last_view_proj,
-            self.last_cam_pos,
-            &self.meshes,
-            &work,
-        );
-        if self.pixel_probe.is_recording() && !work.is_empty() {
-            let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pixel probe tap highlights"),
-            });
-            self.pixel_probe.tap_tex(
-                &mut enc,
-                crate::pixel_probe::TAP_HIGHLIGHTS,
-                &t.display,
+        if let Some(enc) = encoder {
+            let ok = pass.encode(
+                &rs.device,
+                &rs.queue,
+                enc,
                 t.size,
-                crate::pixel_probe::TapFormat::DisplayRgba8,
-                format!("{} highlight group(s)", work.len()),
+                t.samples,
+                &t.depth,
+                &t.display_view,
+                self.last_view_proj,
+                self.last_cam_pos,
+                &self.meshes,
+                &work,
             );
-            crate::render_thread::perform(&rs.queue, vec![enc], None);
+            if ok && self.pixel_probe.is_recording() && !work.is_empty() {
+                self.pixel_probe.tap_tex(
+                    enc,
+                    crate::pixel_probe::TAP_HIGHLIGHTS,
+                    &t.display,
+                    t.size,
+                    crate::pixel_probe::TapFormat::DisplayRgba8,
+                    format!("{} highlight group(s)", work.len()),
+                );
+            }
+            ok
+        } else {
+            pass.draw(
+                &rs.device,
+                &rs.queue,
+                t.size,
+                t.samples,
+                &t.depth,
+                &t.display_view,
+                self.last_view_proj,
+                self.last_cam_pos,
+                &self.meshes,
+                &work,
+            );
+            if self.pixel_probe.is_recording() && !work.is_empty() {
+                let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pixel probe tap highlights"),
+                });
+                self.pixel_probe.tap_tex(
+                    &mut enc,
+                    crate::pixel_probe::TAP_HIGHLIGHTS,
+                    &t.display,
+                    t.size,
+                    crate::pixel_probe::TapFormat::DisplayRgba8,
+                    format!("{} highlight group(s)", work.len()),
+                );
+                crate::render_thread::perform(&rs.queue, vec![enc], None);
+            }
+            !work.is_empty()
         }
     }
 

@@ -2063,12 +2063,14 @@ impl AdornPass {
         }
     }
 
-    /// Draws always-on-top (`always_on_top == true`) 3D adornments over the finished display image.
+    /// Encodes always-on-top (`always_on_top == true`) 3D adornments into `enc`
+    /// over the finished display image. Returns `true` if any overlay was drawn.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_overlay(
+    pub fn encode_overlay(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        enc: &mut wgpu::CommandEncoder,
         display_view: &wgpu::TextureView,
         sky_view: &wgpu::TextureView,
         sky_sampler: &wgpu::Sampler,
@@ -2076,14 +2078,14 @@ impl AdornPass {
         cam_pos: Vec3,
         lighting: AdornLighting,
         list: &[AdornDraw],
-    ) {
+    ) -> bool {
         let overlay_idx: Vec<usize> = list
             .iter()
             .enumerate()
             .filter_map(|(i, d)| d.always_on_top.then_some(i))
             .collect();
         if overlay_idx.is_empty() {
-            return;
+            return false;
         }
         Self::ensure_inst_buf(
             device,
@@ -2108,46 +2110,66 @@ impl AdornPass {
             ],
         });
 
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adorn3d overlay") });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("adorn3d overlay"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: display_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut cur_kind: Option<u8> = None;
-            pass.set_bind_group(0, &bg, &[]);
-            pass.set_vertex_buffer(1, self.overlay_insts.slice(..));
-            for (slot, &i) in overlay_idx.iter().enumerate() {
-                let kind = match list[i].shape {
-                    AdornShape::OutlineSphere => 2u8,
-                    AdornShape::WireBox => 1u8,
-                    _ => 0u8,
-                };
-                if cur_kind != Some(kind) {
-                    pass.set_pipeline(match kind {
-                        2 => &self.overlay_outline_pipe,
-                        1 => &self.overlay_line_pipe,
-                        _ => &self.overlay_pipe,
-                    });
-                    cur_kind = Some(kind);
-                }
-                let mesh = self.mesh_for(list[i].shape);
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.indices, 0, slot as u32..(slot as u32 + 1));
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("adorn3d overlay"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: display_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut cur_kind: Option<u8> = None;
+        pass.set_bind_group(0, &bg, &[]);
+        pass.set_vertex_buffer(1, self.overlay_insts.slice(..));
+        for (slot, &i) in overlay_idx.iter().enumerate() {
+            let kind = match list[i].shape {
+                AdornShape::OutlineSphere => 2u8,
+                AdornShape::WireBox => 1u8,
+                _ => 0u8,
+            };
+            if cur_kind != Some(kind) {
+                pass.set_pipeline(match kind {
+                    2 => &self.overlay_outline_pipe,
+                    1 => &self.overlay_line_pipe,
+                    _ => &self.overlay_pipe,
+                });
+                cur_kind = Some(kind);
             }
+            let mesh = self.mesh_for(list[i].shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot as u32..(slot as u32 + 1));
         }
-        // (after the frame's own commands, in order: render_thread.rs)
-        crate::render_thread::perform(queue, vec![enc], None);
+        true
+    }
+
+    /// Draws always-on-top (`always_on_top == true`) 3D adornments over the finished display image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        display_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
+        sky_sampler: &wgpu::Sampler,
+        view_proj: Mat4,
+        cam_pos: Vec3,
+        lighting: AdornLighting,
+        list: &[AdornDraw],
+    ) {
+        if !list.iter().any(|d| d.always_on_top) {
+            return;
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adorn3d overlay") });
+        if self.encode_overlay(device, queue, &mut enc, display_view, sky_view, sky_sampler, view_proj, cam_pos, lighting, list) {
+            // (after the frame's own commands, in order: render_thread.rs)
+            crate::render_thread::perform(queue, vec![enc], None);
+        }
     }
 }
 

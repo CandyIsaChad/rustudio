@@ -496,6 +496,31 @@ impl HighlightPass {
         if list.is_empty() {
             return;
         }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("highlights") });
+        if self.encode(device, queue, &mut encoder, size, samples, depth, display, view_proj, cam_pos, meshes, list) {
+            crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder]);
+        }
+    }
+
+    /// Encodes the highlight passes into `encoder`. Returns `true` if any highlight drew.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        size: [u32; 2],
+        samples: u32,
+        depth: &wgpu::TextureView,
+        display: &wgpu::TextureView,
+        view_proj: Mat4,
+        cam_pos: glam::Vec3,
+        meshes: &[crate::render::Mesh],
+        list: &[PreparedHighlight<'_>],
+    ) -> bool {
+        if list.is_empty() {
+            return false;
+        }
         let n_draws = list.len().min(MAX);
         // If multiple draw_highlights calls happen in one frame (e.g. game Highlights
         // followed by editor outlines), keep writing to non-overlapping uniform/instance
@@ -556,11 +581,11 @@ impl HighlightPass {
             let oom_err = crate::gpu_caps::pop_error_scope(oom);
             if let Some(err) = oom_err {
                 crate::gpu_health::mark_oom("highlight mask", &err.to_string());
-                return;
+                return false;
             }
             if let Some(err) = val_err {
                 log::warn!(target: "rustudio::gpu", "highlight mask creation failed: {err}");
-                return;
+                return false;
             }
             self.target = Some(HighlightTarget { size, ms, one, mask_h, dist_h_bg, comp_bg });
         }
@@ -590,7 +615,7 @@ impl HighlightPass {
             queue.write_buffer(&self.params, (param_base + i) as u64 * PARAMS_STRIDE, bytemuck::bytes_of(&p));
         }
         self.param_cursor += n_draws;
-        let Some(tgt) = self.target.as_ref() else { return };
+        let Some(tgt) = self.target.as_ref() else { return false };
         // Project the precomputed world AABB (8 corners, O(1)) to a tight
         // screen-space scissor rect; fall back to full screen if a box crosses
         // behind the camera or any mesh is skinned (`world_bounds` is `None`).
@@ -627,7 +652,6 @@ impl HighlightPass {
             let y1 = (hi.y.ceil() + margin).clamp(0.0, size[1] as f32) as u32;
             [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
         };
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("highlights") });
         let inst_stride = std::mem::size_of::<Inst>() as u64;
         let base = inst_base as u32;
         for (i, item) in list.iter().take(n_draws).enumerate() {
@@ -767,7 +791,7 @@ impl HighlightPass {
                 pass.draw(0..3, 0..1);
             }
         }
-        crate::gpu_timing::submit(device, queue, "gpu: highlight", [encoder]);
+        true
     }
 }
 

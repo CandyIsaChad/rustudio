@@ -3992,13 +3992,9 @@ impl Game {
                         mech::NEAR,
                         self.forcefield_clock,
                     );
-                    // The post chain over the scene and its effects, on to the
-                    // render thread with the rest of the frame's commands.
-                    r.finish_frame(rs);
-                    // Always-on-top adornments draw over the finished tone-mapped image.
-                    r.draw_adorn(rs, &adorn_list);
-                    // Highlights last, over the finished image (highlight.rs).
-                    r.draw_highlights(rs, &hl);
+                    // Post chain, always-on-top adornments, and highlights combined
+                    // into a single post encoder and render-thread submission.
+                    r.finish_frame_with_overlays(rs, &adorn_list, &hl);
                 }
             }
         }
