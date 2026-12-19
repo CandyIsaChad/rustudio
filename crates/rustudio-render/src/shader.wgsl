@@ -1622,13 +1622,9 @@ fn surface_sample(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, dd
     return SurfaceSample(sq(vec3<f32>(t.r * 2.0)), sq(vec3<f32>(t.a * 2.0)), nxy, gx, gy, true);
 }
 
-fn surface_shade(packed: u32, objn: vec3<f32>, c: vec3<f32>, ddx: vec3<f32>, ddy: vec3<f32>) -> vec3<f32> {
-    return surface_sample(packed, objn, c, ddx, ddy).legacy_albedo;
-}
-
 /// A box face's material coordinate in studs from the face's corner
 /// (Studio's TEXCOORD0 × 8; v runs down the side faces so maps stand
-/// upright), the same faces as `surface_shade`.
+/// upright), the same faces as `surface_sample`.
 fn face_studs(objn: vec3<f32>, c: vec3<f32>, size_y: f32, oblique: u32, oblique_uv: vec2<f32>) -> vec2<f32> {
     // Oblique primitive faces carry their pre-projected stud coordinates in oblique_uv.
     if (oblique != 0u) {
@@ -1879,6 +1875,7 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     let local_dy = dpdy(in_corner);
     let vertex_tint = sq(pd.vtint.rgb);
     var base = pd.color.rgb * vertex_tint;
+    var is_plastic = mode == 0u && (kind == 2.0 || (kind == 0.0 && layer < 0));
     if (mode != 0u) {
         let sample = textureSampleGrad(tex, tex_sampler, in_uv, uv_dx, uv_dy);
         let raw = select(1.055 * pow(sample.rgb, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055),
@@ -1899,7 +1896,9 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     } else if (layer >= 0 && u32(layer) < MAT_PARAM_LAYERS) {
         let kind_params = mat_params[5u * u32(layer) + 1u];
         let shader_type = u32(kind_params.z + 0.5);
-        if (shader_type != 0u) {
+        if (shader_type == 0u) {
+            is_plastic = kind == 0.0;
+        } else {
             let tiling = mat_params[5u * u32(layer)].w;
             let a = textureSampleGrad(mat_albedo, low_material_sampler,
                 mat_uv * tiling, layer, mat_dx * tiling, mat_dy * tiling);
@@ -1909,8 +1908,19 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     }
     let packed = u32(pd.extra.y + 0.5);
     let faces = (packed >> 1u) & 0x3FFFFu;
+    var surface_applied = false;
     if (faces != 0u) {
-        base *= surface_shade(faces, pd.objn, in_corner, local_dx, local_dy);
+        let ss = surface_sample(faces, pd.objn, in_corner, local_dx, local_dy);
+        if (ss.has_surface) {
+            surface_applied = true;
+            base *= ss.legacy_albedo;
+        }
+    }
+    // Plastic/SmoothPlastic always modulate albedo by the surface diffuse atlas
+    // (sampled at the smooth-face wrap coordinate (0, 0.75) when no stud band is active).
+    if (is_plastic && !surface_applied) {
+        let t = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
+        base *= sq(vec3<f32>(t.a * 2.0));
     }
     if ((packed & 1u) != 0u) {
         base = placeholder_checker(base, pd.objn, in_corner, pd.size_y, pd.oblique, pd.oblique_uv);
@@ -2173,6 +2183,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         }
     }
     var material_emission = vec3<f32>(0.0);
+    var is_plastic = mode == 0u && (kind == 2.0 || (kind == 0.0 && layer < 0));
     // Treat a pending glass map as an unmarked texel. The stock glass
     // textures carry near-zero alpha except at surface imperfections.
     var glass_alpha = clamp(2.0 * alpha - 1.0, 0.0, 1.0);
@@ -2190,6 +2201,9 @@ fn part_shade(in: PartOut) -> vec4<f32> {
             mf = mat_params[5u * u32(layer) + 2u];
             mc = mat_params[5u * u32(layer) + 3u];
             ms = mat_params[5u * u32(layer) + 4u];
+            if (kind == 0.0 && u32(mp1.z + 0.5) == 0u) {
+                is_plastic = true;
+            }
         }
         if (cheap_material) {
             let st = u32(mp1.z + 0.5);
@@ -2339,9 +2353,11 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     let packed = u32(pd.extra.y + 0.5);
     // The six faces' surfaces (18 bits; bit 19 is CastShadow, vs_shadow's).
     let faces = (packed >> 1u) & 0x3FFFFu;
+    var surface_applied = false;
     if (faces != 0u) {
         let ss = surface_sample(faces, pd.objn, in_corner, ddx, ddy);
         if (ss.has_surface) {
+            surface_applied = true;
             if (low_part || cheap_material) {
                 base *= ss.legacy_albedo;
             } else {
@@ -2360,6 +2376,13 @@ fn part_shade(in: PartOut) -> vec4<f32> {
                 }
             }
         }
+    }
+    // Plastic/SmoothPlastic always modulate albedo by the surface diffuse atlas
+    // (sampled at the smooth-face wrap coordinate (0, 0.75) when no stud band is active).
+    if (is_plastic && !surface_applied) {
+        let t = textureSampleLevel(studs_tex, studs_sampler, vec2<f32>(0.0, 0.75), 0.0);
+        let neutral = select(t.r, t.a, low_part || cheap_material);
+        base *= sq(vec3<f32>(neutral * 2.0));
     }
     // Mesh placeholder: Studio's 4×4-stud checkerboard box.
     if ((packed & 1u) == 1u) {

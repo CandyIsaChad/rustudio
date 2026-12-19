@@ -2242,4 +2242,62 @@ mod light_color_tests {
         assert_eq!(dimmed[0].color, [-10.0, -10.0, -10.0, 1.0]);
         assert!(dimmed[0].extra[3] >= 0.0);
     }
+
+    #[test]
+    fn realistic_hdr_fog_quantizes_sunlit_vs_shadowed_plastic_distinctly() {
+        use rbx_dom_weak::types::{Color3, Enum};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0))
+                .with_property("GlobalShadows", true)
+                .with_property("ClockTime", 12.0f32)
+                .with_property("GeographicLatitude", 0.0f32)
+                .with_property("Brightness", 0.49f32)
+                .with_property("Ambient", Color3::new(165.0 / 255.0, 136.0 / 255.0, 189.0 / 255.0))
+                .with_property("OutdoorAmbient", Color3::new(113.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0))
+                .with_property("EnvironmentDiffuseScale", 0.0f32)
+                .with_property("EnvironmentSpecularScale", 0.0f32)
+                .with_property("FogStart", 1e9f32)
+                .with_property("FogEnd", 1e9f32)
+                .with_property("FogColor", Color3::new(500_000.0 / 255.0, 400_000.0 / 255.0, 100_000.0 / 255.0)),
+        );
+
+        let cam = Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1860.0, 953.0));
+        let fl = globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]);
+
+        let sun_dir = Vec3::from_slice(&fl.globals.sun_dir[..3]);
+        let lamp0 = Vec3::from_slice(&fl.globals.sun_color[..3]) * fl.globals.sun_dir[3];
+        let amb = Vec3::from_slice(&fl.globals.ambient[..3]);
+        let fog_c = Vec3::from_slice(&fl.globals.fog_color[..3]);
+        // Smooth Plastic surface diffuse atlas neutral texel (129/255 * 2)^2.
+        let plastic_neutral = (2.0 * (129.0f32 / 255.0)).powi(2);
+        let wall_albedo = sq([215, 197, 154]) * plastic_neutral;
+
+        let apply_fog = |c: Vec3| -> Vec3 {
+            // Identical to shader.wgsl apply_fog at visibility = 1.0.
+            let diff = c - fog_c;
+            fog_c + diff
+        };
+
+        let ndl_front = Vec3::NEG_Z.dot(sun_dir).max(0.0);
+        let lit_front = apply_fog(wall_albedo * (amb + lamp0 * ndl_front));
+        let shadowed_front = apply_fog(wall_albedo * amb);
+        let side_wall = apply_fog(wall_albedo * (amb + lamp0 * Vec3::X.dot(sun_dir).max(0.0)));
+
+        // Unshadowed front wall crosses the 0.375 red midpoint into the 0.50 bucket (diffuse-only blue is 0.234375 before specular).
+        assert_eq!(lit_front, Vec3::new(0.50, 0.25, 0.234375));
+        // Without the smooth Plastic neutral diffuse modulation, red stays below 0.375 and loses the sun-vs-shadow step.
+        let unmodulated_front = apply_fog(sq([215, 197, 154]) * (amb + lamp0 * ndl_front));
+        assert_eq!(unmodulated_front.x, 0.25);
+        // Shadowed front wall and unlit side wall drop one red bucket to 0.25 and blue to 0.203125.
+        assert_eq!(shadowed_front, Vec3::new(0.25, 0.25, 0.203125));
+        assert_eq!(side_wall, Vec3::new(0.25, 0.25, 0.203125));
+    }
 }
