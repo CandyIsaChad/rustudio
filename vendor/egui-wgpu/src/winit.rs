@@ -575,16 +575,28 @@ impl Painter {
                 self.add_surface(surface, viewport_id, size).await?;
             }
         } else {
-            log::warn!("No window - clearing all surfaces");
+            // rustudio: Drain any background render thread and in-flight GPU work
+            // before dropping surfaces (required on Windows DX12 before releasing
+            // IDXGISwapChain3 / destroying an HWND). Only clear all surfaces when
+            // the root viewport itself loses its window; detaching a secondary
+            // viewport must never wipe the root surface.
+            crate::prewarm::before_paint();
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(render_state) = self.render_state.as_ref() {
                 let _ = render_state
                     .device
                     .poll(wgpu::PollType::wait_indefinitely());
             }
-            self.depth_texture_view.clear();
-            self.msaa_texture_view.clear();
-            self.surfaces.clear();
+            if viewport_id == ViewportId::ROOT {
+                log::warn!("No root window - clearing all surfaces");
+                self.depth_texture_view.clear();
+                self.msaa_texture_view.clear();
+                self.surfaces.clear();
+            } else {
+                self.depth_texture_view.remove(&viewport_id);
+                self.msaa_texture_view.remove(&viewport_id);
+                self.surfaces.remove(&viewport_id);
+            }
         }
         Ok(())
     }
@@ -1411,6 +1423,23 @@ impl Painter {
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        let dropping_surface = self
+            .surfaces
+            .keys()
+            .any(|id| !active_viewports.contains(id));
+        if dropping_surface {
+            // rustudio: eframe calls gc_viewports before paint_and_update_textures.
+            // Wait for the background render thread and drain the GPU queue before
+            // unconfiguring/releasing a secondary DX12 swapchain and destroying its
+            // HWND, avoiding DXGI device removal that exits the whole process.
+            crate::prewarm::before_paint();
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(render_state) = self.render_state.as_ref() {
+                let _ = render_state
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
         self.surfaces.retain(|id, _| active_viewports.contains(id));
         self.depth_texture_view
             .retain(|id, _| active_viewports.contains(id));

@@ -5115,6 +5115,14 @@ impl RustudioApp {
         let mut closed = Vec::new();
         for (i, w) in self.panels.popped.iter_mut().enumerate() {
             let id = w.viewport_id();
+            // If the OS already requested closing this popped-out panel window,
+            // dock its tabs back immediately and omit `show_viewport_immediate`
+            // so eframe tears down the secondary window cleanly without painting
+            // an extra frame into a closing HWND.
+            if ctx.input(|inp| inp.raw.viewports.get(&id).is_some_and(|v| v.close_requested())) {
+                closed.push(i);
+                continue;
+            }
             if !w.preplaced {
                 w.preplaced = true;
                 crate::hypr::preplace(&w.app_id(), w.wm_restore.as_ref(), w.open_size(), w.open_pos());
@@ -5184,8 +5192,12 @@ impl RustudioApp {
                 closed.push(i);
             }
         }
+        let docked_back = !closed.is_empty();
         for i in closed.into_iter().rev() {
             self.panels.dock_back_window(&mut self.dock, i);
+        }
+        if docked_back {
+            ctx.request_repaint();
         }
         // Tabs dragged out of a panel window's dock: windows of their own.
         let zoom = ctx.zoom_factor();
