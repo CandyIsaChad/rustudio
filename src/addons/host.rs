@@ -1435,6 +1435,12 @@ impl AddonHost {
         EditorCursorStyle::configured("script_cursor")
     }
 
+    pub(crate) fn vim_inserting(&self) -> bool {
+        // Read the mode signal before user cursor preferences remap it.
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.builtin_vim && vim.bridge.borrow().editor_cursor_style == Some(EditorCursorStyle::Line))
+    }
+
     pub(crate) fn vim_selecting(&self) -> bool {
         self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
             .is_some_and(|vim| vim.bridge.borrow().editor_selecting)

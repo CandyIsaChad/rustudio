@@ -2609,7 +2609,13 @@ impl Editor {
         // The indent/pairs handler consumes Home, End and arrows and stores
         // the new selection before TextEdit runs. Snapshot it before dispatch.
         let before_cursor = egui::TextEdit::load_state(ui.ctx(), editor_id)
-            .and_then(|state| state.cursor.char_range()).map(|c| c.primary.index);
+            .and_then(|state| {
+                // A mouse selection or disabling Vim can end Insert without a key event.
+                if !self.ui.addon_host.vim_inserting() {
+                    state.set_undo_grouped(false);
+                }
+                state.cursor.char_range()
+            }).map(|c| c.primary.index);
         let keyboard_navigation = focused && ui.input(|i| i.events.iter().any(|ev| {
             matches!(ev, egui::Event::Key { pressed: true, .. })
         }));
@@ -2801,6 +2807,7 @@ impl Editor {
             let popup_active = ac_open || snippet_active;
             let modal_shortcut = |ev: &egui::Event| match ev {
                 egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => true,
+                egui::Event::Key { key: egui::Key::OpenBracket, pressed: true, modifiers: m, .. } => m.ctrl,
                 egui::Event::Key { key: egui::Key::A, pressed: true, modifiers: m, .. } =>
                     (m.ctrl || m.command) && !m.shift && !m.alt,
                 _ => false,
@@ -2945,8 +2952,12 @@ impl Editor {
                         if let Some(b) = self.scripts.bufs.get_mut(&r) {
                             let mut st =
                                 egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
-                            if !outcome.edits.is_empty() {
+                            let inserting = self.ui.addon_host.vim_inserting();
+                            if !outcome.edits.is_empty() || inserting {
                                 edit_ops::push_undo(&mut st, &b.text, anchor_byte, cursor_byte);
+                            }
+                            st.set_undo_grouped(inserting);
+                            if !outcome.edits.is_empty() {
                                 apply_addon_text_edits(&mut b.text, &outcome.edits);
                                 addon_key_changed = true;
                                 b.edited = Instant::now();
@@ -6576,6 +6587,7 @@ mod tests {
         );
         let frame = |app: &mut crate::app::RustudioApp, events| {
             let input = egui::RawInput {
+                time: Some(ctx.cumulative_frame_nr() as f64),
                 events,
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 420.0))),
                 ..Default::default()
@@ -6609,7 +6621,7 @@ mod tests {
         if let egui::Event::Key { modifiers, .. } = &mut redo {
             *modifiers = egui::Modifiers::CTRL;
         }
-        frame(&mut app, vec![redo]);
+        frame(&mut app, vec![redo.clone()]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "");
         frame(&mut app, vec![text("U")]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "1");
@@ -6722,6 +6734,37 @@ mod tests {
         assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "INSERT");
         frame(&mut app, vec![text("new")]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "new");
+
+        frame(&mut app, vec![egui::Event::Paste(" longer last".into())]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        for key in ["0", "c", "i", "w", "n", "a", "m", "e"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("w")]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name name last");
+        assert_eq!(selection(&app), (8, 8));
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "new longer last");
+        frame(&mut app, vec![redo]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+
+        for key in ["0", "3", "i", "X"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname longer last");
+        assert_eq!(selection(&app), (2, 2));
+        frame(&mut app, vec![text("w")]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname XXXlonger last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname longer last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
     }
 
     #[test]
