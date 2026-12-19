@@ -77,6 +77,42 @@ fn advance_next_step_at(next_step_at: Instant, step_start: Instant, interval: Du
     }
 }
 
+/// Computes the next step deadline for `run_client_thread`.
+///
+/// While `Main` is actively presenting display frames (`active_presenting`),
+/// wait for the next display frame (up to `last_display_at + ACTIVE_PRESENT_WINDOW`)
+/// instead of waking early on `ACTIVE_CLIENT_STEP` (16.667 ms) between 60 Hz
+/// VSync frames (~16.76 ms), which would otherwise insert spurious extra steps.
+/// Once `Main` stops presenting past `ACTIVE_PRESENT_WINDOW`, `active_presenting`
+/// turns false and the worker falls back to `next_step_at` background stepping.
+#[allow(clippy::too_many_arguments)]
+fn compute_step_deadline(
+    joined: bool,
+    join_deadline: Instant,
+    active: bool,
+    active_presenting: bool,
+    last_display_at: Option<Instant>,
+    urgent: bool,
+    has_new_display_frame: bool,
+    dirty_live: bool,
+    last_step: Instant,
+    next_step_at: Instant,
+) -> Instant {
+    if !joined {
+        join_deadline
+    } else if active && (urgent || has_new_display_frame) {
+        last_step + MIN_DISPLAY_STEP
+    } else if active_presenting {
+        last_display_at
+            .map(|t| t + ACTIVE_PRESENT_WINDOW)
+            .unwrap_or(next_step_at)
+    } else if active && dirty_live {
+        next_step_at.min(last_step + ACTIVE_CLIENT_STEP)
+    } else {
+        next_step_at
+    }
+}
+
 pub(super) struct ClientInitCfg {
     pub viewport_rect: Rect,
     pub native_safe_insets: [f32; 4],
@@ -703,15 +739,18 @@ fn run_client_thread(
             let active_presenting = joined
                 && pending.active()
                 && last_display_at.is_some_and(|t| now.saturating_duration_since(t) < ACTIVE_PRESENT_WINDOW);
-            let deadline = if !joined {
-                join_deadline
-            } else if pending.active() && (urgent || game.frame_no != last_display) {
-                last_step + MIN_DISPLAY_STEP
-            } else if pending.active() && dirty_live {
-                next_step_at.min(last_step + ACTIVE_CLIENT_STEP)
-            } else {
-                next_step_at
-            };
+            let deadline = compute_step_deadline(
+                joined,
+                join_deadline,
+                pending.active(),
+                active_presenting,
+                last_display_at,
+                urgent,
+                game.frame_no != last_display,
+                dirty_live,
+                last_step,
+                next_step_at,
+            );
             if now >= deadline {
                 break;
             }
@@ -1306,5 +1345,68 @@ mod tests {
         let (frames, ..) = tracker.drain(&mailbox, &ready, Duration::from_millis(4)).unwrap();
         assert_eq!(frames.len(), 1);
         assert!(!tracker.overrunning, "tracker must resume bounded join after recovery");
+    }
+
+    #[test]
+    fn active_presenting_waits_for_next_display_frame_instead_of_extra_timer_step() {
+        let t0 = Instant::now();
+        let join_deadline = t0 + JOIN_POLL;
+        let last_step = t0;
+        let next_step_at = t0 + ACTIVE_CLIENT_STEP;
+        let last_display_at = Some(t0);
+
+        // 1) While Main is actively presenting at ~59.5 Hz (16.8 ms), 16.7 ms
+        //    after last_step there is no new display frame yet; the worker must
+        //    keep waiting until ACTIVE_PRESENT_WINDOW instead of taking a
+        //    spurious extra ACTIVE_CLIENT_STEP timer step.
+        let at_16_7ms = t0 + Duration::from_micros(16_700);
+        let active_presenting = at_16_7ms.saturating_duration_since(t0) < ACTIVE_PRESENT_WINDOW;
+        assert!(active_presenting);
+        let deadline = compute_step_deadline(
+            true,
+            join_deadline,
+            true,
+            active_presenting,
+            last_display_at,
+            false,
+            false,
+            false,
+            last_step,
+            next_step_at,
+        );
+        assert_eq!(deadline, t0 + ACTIVE_PRESENT_WINDOW);
+        assert!(at_16_7ms < deadline, "must not wake early at 16.7 ms during active presentation");
+
+        // 2) As soon as Main's next display frame arrives, deadline snaps to
+        //    last_step + MIN_DISPLAY_STEP for 1:1 lockstep.
+        let deadline_new_frame = compute_step_deadline(
+            true,
+            join_deadline,
+            true,
+            true,
+            last_display_at,
+            false,
+            true,
+            false,
+            last_step,
+            next_step_at,
+        );
+        assert_eq!(deadline_new_frame, last_step + MIN_DISPLAY_STEP);
+
+        // 3) Once Main stops presenting past ACTIVE_PRESENT_WINDOW, the worker
+        //    falls back to next_step_at background stepping.
+        let deadline_bg = compute_step_deadline(
+            true,
+            join_deadline,
+            true,
+            false,
+            last_display_at,
+            false,
+            false,
+            false,
+            last_step,
+            next_step_at,
+        );
+        assert_eq!(deadline_bg, next_step_at);
     }
 }
