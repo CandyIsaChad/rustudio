@@ -112,8 +112,13 @@ pub struct Cascade {
     pub radius: f32,
     /// The radius the shaders test against (radius − the blur's reach).
     pub test_radius: f32,
-    /// Blur level (1..24): the kernel's reach in texels.
+    /// Blur level (0..=24): 0 = unblurred sharp depth-to-EVSM, 1..=24 = kernel table.
     pub level: u32,
+    /// Continuous blur radius in tile texels (`0.0` skips the blur pass;
+    /// `0.0..1.0` smoothly blends between identity and level 1).
+    pub blur_texels: f32,
+    /// Effective `Lighting.ShadowSoftness` used to build this cascade.
+    pub softness: f32,
     /// Texels across its square tile, and the tile's corner in the atlas.
     pub tile: u32,
     pub origin: [u32; 2],
@@ -121,6 +126,44 @@ pub struct Cascade {
     pub right: Vec3,
     pub up: Vec3,
     pub travel: Vec3,
+}
+
+/// World-space blur reach in studs for `Lighting.ShadowSoftness` (`0..=1`).
+/// Produces zero blur at `softness == 0.0`, ramps smoothly across `0.0..0.05`
+/// so sharp values like `0.02` don't snap to a wide floor, and matches the
+/// linear formula (`softness * 1.71 + 0.05`) identically for `softness >= 0.05`.
+pub fn softness_blur_studs(softness: f32) -> f32 {
+    let s = softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX);
+    if s <= 0.0 {
+        return 0.0;
+    }
+    let base = mech::SHADOW_SOFTNESS_BLUR[1] * (s / 0.05).min(1.0);
+    s * mech::SHADOW_SOFTNESS_BLUR[0] + base
+}
+
+/// Separable EVSM kernel weights `(hw, vw, vo)` for a continuous texel radius:
+/// `<= 0.0` is identity (no blur), `(0.0, 1.0)` blends smoothly between identity
+/// and level 1, and `>= 1.0` selects the rounded table entry (`1..=24`).
+pub fn evsm_kernel_weights(blur_texels: f32) -> ([f32; 9], [f32; 5], [f32; 4]) {
+    if !blur_texels.is_finite() || blur_texels <= 0.0 {
+        let mut hw = [0.0; 9];
+        let mut vw = [0.0; 5];
+        hw[0] = 1.0;
+        vw[0] = 1.0;
+        return (hw, vw, [0.0; 4]);
+    }
+    if blur_texels < 1.0 {
+        let t = blur_texels;
+        let mut hw = [0.0; 9];
+        let mut vw = [0.0; 5];
+        hw[0] = 1.0 - t * (1.0 - EVSM_H_WEIGHTS[0][0]);
+        hw[1] = t * EVSM_H_WEIGHTS[0][1];
+        vw[0] = 1.0 - t * (1.0 - EVSM_V_WEIGHTS[0][0]);
+        vw[1] = t * EVSM_V_WEIGHTS[0][1];
+        return (hw, vw, EVSM_V_OFFSETS[0]);
+    }
+    let k = ((blur_texels + 0.5) as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+    (EVSM_H_WEIGHTS[k], EVSM_V_WEIGHTS[k], EVSM_V_OFFSETS[k])
 }
 
 /// Light space as Studio's look-at builds it: up is +Y, or +Z
@@ -143,7 +186,8 @@ fn light_basis(travel: Vec3) -> (Vec3, Vec3) {
 pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softness: f32) -> [Cascade; CASCADES] {
     let travel = -sun.normalize_or(Vec3::Y);
     let (right, up) = light_basis(travel);
-    let blur = softness * mech::SHADOW_SOFTNESS_BLUR[0] + mech::SHADOW_SOFTNESS_BLUR[1];
+    let softness = softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX);
+    let blur = softness_blur_studs(softness);
     let hyp = (tan_half[0] * tan_half[0] + tan_half[1] * tan_half[1]).sqrt();
     let origins = mech::SUN_CASCADE_ORIGINS;
     std::array::from_fn(|i| {
@@ -164,14 +208,51 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
             s.as_vec3()
         };
         let tile = mech::SUN_CASCADE_TILES[i];
-        // The blur's reach in texels, the blur width through
-        // the cascade's projection (1 / radius) times its tile, rounded.
-        let level = ((tile as f32 * blur / radius + 0.5) as u32).clamp(1, EVSM_H_WEIGHTS.len() as u32);
-        Cascade { centre, radius, test_radius: radius - blur, level, tile, origin: origins[i], right, up, travel }
+        // The blur's reach in texels: 0 at softness == 0 (no blur pass),
+        // continuous fractional radius in (0, 1), and discrete table levels 1..=24 above.
+        let blur_texels = if blur <= 0.0 {
+            0.0
+        } else {
+            (tile as f32 * blur / radius).min(EVSM_H_WEIGHTS.len() as f32)
+        };
+        let level = if blur_texels <= 0.0 {
+            0
+        } else {
+            ((blur_texels + 0.5) as u32).min(EVSM_H_WEIGHTS.len() as u32)
+        };
+        Cascade {
+            centre,
+            radius,
+            test_radius: radius - blur,
+            level,
+            blur_texels,
+            softness,
+            tile,
+            origin: origins[i],
+            right,
+            up,
+            travel,
+        }
     })
 }
 
 impl Cascade {
+    /// Scales the tile resolution down by `divisor` while keeping the blur
+    /// radius consistent in world studs.
+    pub fn scale_tile(&mut self, divisor: u32) {
+        let d = divisor.max(1);
+        if d <= 1 {
+            return;
+        }
+        self.tile = (self.tile / d).max(1);
+        self.blur_texels /= d as f32;
+        self.level = if self.blur_texels <= 0.0 {
+            0
+        } else {
+            ((self.blur_texels + 0.5) as u32).min(EVSM_H_WEIGHTS.len() as u32)
+        };
+    }
+
     /// Keep stationary receivers on the same shadow texels as the camera
     /// moves. Only the near cascade follows the camera continuously.
     pub fn stabilize_xy(&mut self, atlas_scale: u32) {
@@ -288,6 +369,13 @@ fn moments(px: vec2<i32>) -> vec4<f32> {
     return vec4<f32>(ep, ep * ep, en, en * en);
 }
 
+// Direct depth-to-EVSM conversion straight into the atlas tile (no blur when ShadowSoftness == 0).
+@fragment
+fn fs_direct(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let px = vec2<i32>(floor(p.xy - u.rect.zw));
+    return moments(px);
+}
+
 // ShadowEvsmHBlurDFS_N: depth to moments, blurred across.
 @fragment
 fn fs_h(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
@@ -359,6 +447,7 @@ pub struct SunShadows {
     h_layout: wgpu::BindGroupLayout,
     h_bg: wgpu::BindGroup,
     v_bg: wgpu::BindGroup,
+    direct_pipe: wgpu::RenderPipeline,
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
@@ -573,6 +662,7 @@ impl SunShadows {
                 cache: crate::pipeline_cache::current(),
             })
         };
+        let direct_pipe = pipe("sun shadow direct evsm", "fs_direct", &[Some(&h_layout)]);
         let h_pipe = pipe("sun shadow blur across", "fs_h", &[Some(&h_layout)]);
         let v_pipe = pipe("sun shadow blur down", "fs_v", &[Some(&pass_layout), Some(&v_layout)]);
         SunShadows {
@@ -585,6 +675,7 @@ impl SunShadows {
             h_layout,
             h_bg,
             v_bg,
+            direct_pipe,
             h_pipe,
             v_pipe,
             drawn: [None; CASCADES],
@@ -697,8 +788,8 @@ impl SunShadows {
     pub fn upload(&self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
         let mut data = vec![0u8; (CASCADES as u64 * PASS_STRIDE) as usize];
         for (i, c) in cascades.iter().enumerate() {
-            let scaled_level = ((c.level + self.scale / 2) / self.scale).max(1);
-            let k = (scaled_level as usize).clamp(1, EVSM_H_WEIGHTS.len()) - 1;
+            let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
+            let (hw, vw, vo) = evsm_kernel_weights(scaled_blur);
             let tile = self.tile_side(c.tile);
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
@@ -707,11 +798,11 @@ impl SunShadows {
                 rect: [tile as f32, 0.0, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
-                vo: EVSM_V_OFFSETS[k],
+                vo,
                 centre: c.centre.extend(0.0).to_array(),
             };
-            raw.hw[..9].copy_from_slice(&EVSM_H_WEIGHTS[k]);
-            raw.vw[..5].copy_from_slice(&EVSM_V_WEIGHTS[k]);
+            raw.hw[..9].copy_from_slice(&hw);
+            raw.vw[..5].copy_from_slice(&vw);
             let o = i * PASS_STRIDE as usize;
             data[o..o + std::mem::size_of::<PassRaw>()].copy_from_slice(bytemuck::bytes_of(&raw));
         }
@@ -780,6 +871,18 @@ impl SunShadows {
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
+        }
+        let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
+        if scaled_blur <= 1e-4 {
+            // Sharp shadows (ShadowSoftness == 0): write unblurred EVSM moments
+            // directly into the atlas tile in one pass, skipping temp_view.
+            let mut pass = begin(encoder, &self.atlas_view);
+            pass.set_viewport(ox as f32, oy as f32, t, t, 0.0, 1.0);
+            pass.set_scissor_rect(ox, oy, tile, tile);
+            pass.set_pipeline(&self.direct_pipe);
+            pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
+            pass.draw(0..3, 0..1);
+            return;
         }
         {
             let mut pass = begin(encoder, &self.temp_view);
@@ -878,5 +981,54 @@ mod tests {
         let uv = rel_m.project_point3(p_rel);
         let want_u = 0.5 + 5.0 * 0.5 / c[0].radius;
         assert!((uv.x - want_u).abs() < 1e-6, "UV error at 1M studs: got {}, want {want_u}", uv.x);
+    }
+
+    #[test]
+    fn sharp_shadow_softness_skips_blur_and_scales_smoothly() {
+        let ty = 35f32.to_radians().tan();
+        let tx = (1.13571f32 * 1.13571 - ty * ty).sqrt();
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882);
+        let cam = Vec3::new(40.0, 150.0, 300.0);
+        let fwd = Vec3::new(0.9, -0.3, 0.1).normalize();
+
+        // ShadowSoftness == 0.0 must produce zero blur across every cascade.
+        let c0 = cascades(cam, fwd, [tx, ty], sun, 0.0);
+        for (i, c) in c0.iter().enumerate() {
+            assert_eq!(c.level, 0, "cascade {i} level at softness 0");
+            assert_eq!(c.blur_texels, 0.0, "cascade {i} blur_texels at softness 0");
+            assert_eq!(c.test_radius, c.radius, "cascade {i} test_radius at softness 0");
+        }
+
+        // ShadowSoftness == 0.02 must scale smoothly below level 1 instead of
+        // clamping every cascade to a 3x3 blur.
+        let c02 = cascades(cam, fwd, [tx, ty], sun, 0.02);
+        assert!(c02[0].blur_texels > 0.0 && c02[0].blur_texels < 1.0, "c0={}", c02[0].blur_texels);
+        assert!(c02[0].blur_texels > c02[2].blur_texels && c02[2].blur_texels > c02[3].blur_texels);
+
+        // Scaling tiles down must scale blur_texels proportionally so world blur stays consistent.
+        let mut half = cascades(cam, fwd, [tx, ty], sun, 0.2)[0];
+        let full_blur = half.blur_texels;
+        let full_tile = half.tile;
+        half.scale_tile(2);
+        assert_eq!(half.tile, full_tile / 2);
+        assert!((half.blur_texels - full_blur * 0.5).abs() < 1e-5);
+        assert!(half.level < 7);
+    }
+
+    #[test]
+    fn evsm_kernel_weights_sum_to_one_across_radii() {
+        for r in [0.0f32, 0.01, 0.25, 0.5, 0.9, 1.0, 3.0, 7.0, 24.0] {
+            let (hw, vw, _) = evsm_kernel_weights(r);
+            let h_sum = hw[0] + 2.0 * hw[1..].iter().sum::<f32>();
+            let v_sum = vw[0] + 2.0 * vw[1..].iter().sum::<f32>();
+            assert!((h_sum - 1.0).abs() < 1e-5, "r={r}: h_sum={h_sum}");
+            assert!((v_sum - 1.0).abs() < 1e-5, "r={r}: v_sum={v_sum}");
+            if r == 0.0 {
+                assert_eq!(hw[0], 1.0);
+                assert_eq!(hw[1], 0.0);
+                assert_eq!(vw[0], 1.0);
+                assert_eq!(vw[1], 0.0);
+            }
+        }
     }
 }

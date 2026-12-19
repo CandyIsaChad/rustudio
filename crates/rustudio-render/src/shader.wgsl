@@ -1124,7 +1124,9 @@ fn sun_shadow_map(world: vec3<f32>) -> f32 {
         return -1.0;
     }
     let r = g.sun_rect[i];
-    let m = textureSampleLevel(sun_evsm_tex, lshadow_sampler, r.xy + p.xy * r.zw, 0.0);
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(sun_evsm_tex));
+    let uv = clamp(r.xy + p.xy * r.zw, r.xy + half_texel, r.xy + r.zw - half_texel);
+    let m = textureSampleLevel(sun_evsm_tex, lshadow_sampler, uv, 0.0);
     return evsm_visibility(m, 2.0 * p.z - 1.0);
 }
 

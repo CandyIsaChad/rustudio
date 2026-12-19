@@ -64,26 +64,47 @@ struct LBlurRaw {
     vo: [f32; 4],
 }
 
-/// Studio's separable EVSM Gaussian weights & offsets (matching `sun_shadow.rs`):
-/// `hw` runs across integer linear-depth taps (converting depth → EVSM moments
-/// before blending, identical to `ShadowEvsmHBlurDFS`), and `vw`/`vo` runs down
-/// with bilinear tap pairs (`ShadowEvsmVBlurLFS`).
-fn lshadow_blur_kernel(face_px: u32) -> ([f32; 4], [f32; 4], [f32; 4]) {
-    if face_px >= 256 {
-        // Studio EVSM level 3 (7-tap Gaussian): H integer taps + V bilinear pairs.
+/// Separable EVSM Gaussian weights & offsets for local light shadow faces,
+/// scaled by `Lighting.ShadowSoftness`: `0.0` produces an identity (unblurred)
+/// kernel, `0.0..0.2` smoothly interpolates from identity to the default kernel,
+/// and `>= 0.2` uses the full level-3 (`>= 256 px`) or level-2 (`< 256 px`) filter.
+fn lshadow_blur_kernel(face_px: u32, softness: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let s = softness.clamp(0.0, rustudio_core::mech::SHADOW_SOFTNESS_MAX);
+    if s <= 0.0 {
+        return ([1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0; 4]);
+    }
+    let (target_hw, target_vw, vo) = if face_px >= 256 {
+        // EVSM level 3 (7-tap Gaussian): H integer taps + V bilinear pairs.
         (
             [0.312_805_47, 0.234_604_1, 0.093_841_64, 0.015_151_52],
             [0.322_580_64, 0.338_709_68, 0.0, 0.0],
             [1.285_714_3, 0.0, 0.0, 0.0],
         )
     } else {
-        // Studio EVSM level 2 (5-tap binomial [1,4,6,4,1]/16).
+        // EVSM level 2 (5-tap binomial [1,4,6,4,1]/16).
         (
             [0.375, 0.25, 0.0625, 0.0],
             [0.375, 0.3125, 0.0, 0.0],
             [1.2, 0.0, 0.0, 0.0],
         )
+    };
+    let t = (s / rustudio_core::mech::SHADOW_SOFTNESS).clamp(0.0, 1.0);
+    if t >= 1.0 {
+        return (target_hw, target_vw, vo);
     }
+    let hw = [
+        1.0 + t * (target_hw[0] - 1.0),
+        t * target_hw[1],
+        t * target_hw[2],
+        t * target_hw[3],
+    ];
+    let vw = [
+        1.0 + t * (target_vw[0] - 1.0),
+        t * target_vw[1],
+        t * target_vw[2],
+        t * target_vw[3],
+    ];
+    (hw, vw, vo)
 }
 
 const LSHADOW_BLUR_WGSL: &str = r#"
@@ -2857,15 +2878,26 @@ mod caster_tests {
 
     #[test]
     fn lshadow_blur_kernels_sum_to_one() {
-        for face_px in [32u32, 64, 128, 256, 384] {
-            let (hw, vw, vo) = lshadow_blur_kernel(face_px);
-            let h_sum = hw[0] + 2.0 * (hw[1] + hw[2] + hw[3]);
-            let v_sum = vw[0] + 2.0 * (vw[1] + vw[2] + vw[3]);
-            assert!((h_sum - 1.0).abs() < 1e-5, "face_px={face_px}: h_sum={h_sum}");
-            assert!((v_sum - 1.0).abs() < 1e-5, "face_px={face_px}: v_sum={v_sum}");
-            assert!(hw[0] > 0.0 && hw[1] > 0.0 && vw[0] > 0.0 && vw[1] > 0.0);
-            assert!(vo[0] > 0.0 && vo[0].is_finite(), "face_px={face_px}: invalid offset {vo:?}");
+        for softness in [0.0f32, 0.02, 0.1, 0.2, 1.0] {
+            for face_px in [32u32, 64, 128, 256, 384] {
+                let (hw, vw, vo) = lshadow_blur_kernel(face_px, softness);
+                let h_sum = hw[0] + 2.0 * (hw[1] + hw[2] + hw[3]);
+                let v_sum = vw[0] + 2.0 * (vw[1] + vw[2] + vw[3]);
+                assert!((h_sum - 1.0).abs() < 1e-5, "face_px={face_px} softness={softness}: h_sum={h_sum}");
+                assert!((v_sum - 1.0).abs() < 1e-5, "face_px={face_px} softness={softness}: v_sum={v_sum}");
+                if softness == 0.0 {
+                    assert_eq!(hw, [1.0, 0.0, 0.0, 0.0]);
+                    assert_eq!(vw, [1.0, 0.0, 0.0, 0.0]);
+                } else {
+                    assert!(hw[0] > 0.0 && hw[1] > 0.0 && vw[0] > 0.0 && vw[1] > 0.0);
+                    assert!(vo[0] > 0.0 && vo[0].is_finite(), "face_px={face_px}: invalid offset {vo:?}");
+                }
+            }
         }
+        // Softness 0.02 produces a tighter (more centered) kernel than default 0.2.
+        let (hw_sharp, _, _) = lshadow_blur_kernel(256, 0.02);
+        let (hw_default, _, _) = lshadow_blur_kernel(256, 0.2);
+        assert!(hw_sharp[0] > hw_default[0]);
     }
 }
 
@@ -12068,12 +12100,12 @@ impl Renderer {
                         }
                     }
                 }
+                let lshadow_softness = frame.sun_cascades[0].softness;
+                let softness_bits = lshadow_softness.to_bits();
                 let mut hashes = [0u64; 6];
-                for (f, list) in fm.iter().enumerate() {
-                    if list.is_empty() {
-                        continue;
-                    }
+                for (f, list) in fm.iter().enumerate().take(l.count) {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
+                    softness_bits.hash(&mut h);
                     for &mi in list {
                         let m = &movers[mi as usize];
                         let r = &raw[m.0 as usize];
@@ -12360,7 +12392,7 @@ impl Renderer {
                         let slot_in_chunk = (idx % chunk_cap) as u32;
                         let tx = (slot_in_chunk % LSHADOW_BLUR_GRID) * max_face;
                         let ty = (slot_in_chunk / LSHADOW_BLUR_GRID) * max_face;
-                        let (hw, vw, vo) = lshadow_blur_kernel(side);
+                        let (hw, vw, vo) = lshadow_blur_kernel(side, frame.sun_cascades[0].softness);
                         let raw_u = LBlurRaw {
                             tile_rect: [tx as f32, ty as f32, side as f32, 0.0],
                             atlas_rect: [o.x as f32, o.y as f32, 0.0, 0.0],

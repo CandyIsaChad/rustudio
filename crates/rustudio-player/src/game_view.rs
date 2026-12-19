@@ -5303,7 +5303,7 @@ impl Game {
             fl.shadow_softness,
         );
         if shadow_divisor > 1 {
-            for cascade in &mut cascades { cascade.tile /= shadow_divisor; }
+            for cascade in &mut cascades { cascade.scale_tile(shadow_divisor); }
         }
         // Native mobile uses half-resolution sun tiles (SunShadows::new).
         // Apply snapping before deriving both caster and receiver matrices.
