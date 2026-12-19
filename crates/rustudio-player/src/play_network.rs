@@ -741,18 +741,13 @@ pub(crate) struct Guest {
     link_sync_accum: f32,
     /// Ensures the first post-join tick always runs `ClientLinkSync`.
     link_sync_started: bool,
-    /// Accumulated display `dt` since the previous classic guest simulation
-    /// step (`Stepped` / `PreSimulation` / `PostSimulation`).
-    sim_accum: f32,
-    /// Highest `Update.host_time` already observed by a guest simulation step.
-    sim_host_time: f64,
-    /// Set when a fresh host simulation update arrived and is ready for the
-    /// next guest `Stepped` / `PreSimulation` / `PostSimulation` step.
-    sim_host_pending: bool,
-    /// Wall-clock time when the last fresh host simulation update arrived.
-    last_host_sim_at: Option<Instant>,
-    /// Ensures the first post-join tick always runs the simulation callbacks.
-    sim_started: bool,
+    /// Highest `Update.host_time` observed from the host; advancing it clears
+    /// `char_vel_overlay` so authoritative host physics takes over immediately.
+    last_host_sim_time: f64,
+    /// Sub-host-tick linear velocity projection `(server_root_ref, vel)` for
+    /// the local character when a client `LinearVelocity` mover or velocity
+    /// write ran on a >60 Hz display tick before the next 60 Hz host step.
+    char_vel_overlay: Option<(Ref, Vec3)>,
     /// Duration (ms) spent draining incoming host messages on the last tick
     /// (populated for opt-in stall tracing).
     pub(crate) last_recv_drain_ms: f64,
@@ -803,11 +798,8 @@ impl Guest {
             pose_interp: Default::default(),
             link_sync_accum: 0.0,
             link_sync_started: false,
-            sim_accum: 0.0,
-            sim_host_time: 0.0,
-            sim_host_pending: false,
-            last_host_sim_at: None,
-            sim_started: false,
+            last_host_sim_time: 0.0,
+            char_vel_overlay: None,
             last_recv_drain_ms: 0.0,
             last_host_msgs_drained: 0,
         }
@@ -1886,10 +1878,9 @@ impl Guest {
                 rt.settle_tool_arrivals();
             }
             let recv_now = Instant::now();
-            if frame.host_time > self.sim_host_time && frame.host_time.is_finite() {
-                self.sim_host_time = frame.host_time;
-                self.sim_host_pending = true;
-                self.last_host_sim_at = Some(recv_now);
+            if frame.host_time > self.last_host_sim_time && frame.host_time.is_finite() {
+                self.last_host_sim_time = frame.host_time;
+                self.char_vel_overlay = None;
             }
             let sample_host_time = if frame.host_time > 0.0 && frame.host_time.is_finite() {
                 frame.host_time
@@ -2285,7 +2276,7 @@ impl Guest {
             }
         }
         self.ensure_physics(game);
-        self.simulation.publish_pre_sim(game);
+        self.simulation.publish_pre_sim(game, self.char_vel_overlay);
         let Some(s) = game.play.as_mut() else { return Ok(false) };
         self.simulation.publish_motion(game.doc.id);
         self.bodies.prepare(s, &mut game.doc);
@@ -2313,45 +2304,14 @@ impl Guest {
         let sim_frames = input::step_synced(game, dt, sim_rate, self.clock_synced, |frame| {
             self.link.send(ToHost::Input(frame), false)
         })?;
-        const GUEST_SIM_IDLE_STEP: f32 = 1.0 / 60.0;
-        const GUEST_SIM_ACTIVE_FALLBACK: f32 = 1.0 / 45.0;
-        const GUEST_HOST_ACTIVE_WINDOW: std::time::Duration = std::time::Duration::from_millis(50);
-        let guest_sim_dt: Option<f32> = if sim_frames.is_some() {
-            None
-        } else if game.fixed_dt.is_some() || !self.sim_started {
-            self.sim_started = true;
-            self.sim_accum = 0.0;
-            self.sim_host_pending = false;
-            Some(dt)
-        } else {
-            self.sim_accum = (self.sim_accum + dt).min(rustudio_core::mech::MAX_FRAME_DT);
-            let host_active = self
-                .last_host_sim_at
-                .is_some_and(|t| Instant::now().saturating_duration_since(t) < GUEST_HOST_ACTIVE_WINDOW);
-            let fallback = if host_active {
-                GUEST_SIM_ACTIVE_FALLBACK
-            } else {
-                GUEST_SIM_IDLE_STEP
-            };
-            if self.sim_host_pending || self.sim_accum >= fallback {
-                let sim_dt = self.sim_accum;
-                self.sim_accum = 0.0;
-                self.sim_host_pending = false;
-                Some(sim_dt)
-            } else {
-                None
-            }
-        };
         if sim_frames.is_none() {
-            // Classic guests have no host simulation phase of their own.
-            // Advance client time, PreAnimation, and Animator every display
-            // frame, but pace Stepped / PreSimulation / PostSimulation to the
-            // 60 Hz host physics cadence so >60 Hz display ticks never
-            // re-integrate stale host AssemblyLinearVelocity into movers.
-            game.lua_pre_physics_client_anim(RunMode::Play, dt);
-            if let Some(sim_dt) = guest_sim_dt {
-                game.lua_pre_physics_client_sim(RunMode::Play, sim_dt);
-            }
+            // Classic guests run PreAnimation, Animator, Stepped, and
+            // PreSimulation on every display tick 1:1 with RenderStepped and
+            // Heartbeat (matching Roblox frame order). Sub-host-tick velocity
+            // projection in `char_vel_overlay` keeps `AssemblyLinearVelocity`
+            // consistent for client `LinearVelocity` movers between 60 Hz host steps.
+            game.lua_pre_physics(RunMode::Play, dt, 0);
+            game.lua_pre_physics(RunMode::Play, dt, 1);
         }
         let is_server_auth = game.play.as_ref().is_some_and(|s| s.authority.server);
         if is_server_auth && sim_frames.is_some_and(|n| n > 0) {
@@ -2369,7 +2329,6 @@ impl Guest {
             hum_events: vec![],
             server_out: Default::default(),
             sim_frames,
-            guest_sim_dt: sim_frames.is_none().then_some(guest_sim_dt),
         };
         const LINK_SYNC_STEP: f32 = 1.0 / 60.0;
         let run_link_sync = if game.fixed_dt.is_some() || !self.link_sync_started {
@@ -2386,6 +2345,7 @@ impl Guest {
             }
         };
         self.simulation.prepare(&mut phase);
+        let saved_overlay_vel = self.char_vel_overlay.map(|(sr, v)| (sr, phase.velocities.insert(sr, v)));
         game.finish_one_client(
             host,
             &phase,
@@ -2396,6 +2356,13 @@ impl Guest {
             &phase.velocities,
             &phase.state_names,
         );
+        if let Some((sr, orig)) = saved_overlay_vel {
+            if let Some(v) = orig {
+                phase.velocities.insert(sr, v);
+            } else {
+                phase.velocities.remove(&sr);
+            }
+        }
         self.simulation.recycle(phase);
         let now = game.play.as_ref().map_or(0.0, |s| s.time);
         game.game_tick_end_client(now, false);
@@ -2689,6 +2656,11 @@ impl Guest {
                 };
                 (state, impulse)
             };
+            if sim_frames.is_none() {
+                self.update_char_vel_overlay(game, char_root, &state, &impulse, dt);
+            } else {
+                self.char_vel_overlay = None;
+            }
             if self.last_char_state.as_ref() != Some(&state) || !impulse.is_empty() {
                 self.link.send(
                     ToHost::CharacterControl(Box::new(wire::CharacterControl {
@@ -2905,6 +2877,201 @@ impl Guest {
         if turned && solve_joints {
             game.pose_client_rejoined();
         }
+    }
+
+    /// Projects the local character root's `AssemblyLinearVelocity` across
+    /// sub-host-tick display frames (`dt < 1/60`) when a client `LinearVelocity`
+    /// mover or direct velocity write acted on it. Cleared automatically on the
+    /// next host simulation frame so authoritative host physics (collisions,
+    /// slopes, gravity, knockback) always wins.
+    fn update_char_vel_overlay(
+        &mut self,
+        game: &Game,
+        char_root: Option<Ref>,
+        state: &wire::CharacterState,
+        impulse: &wire::CharacterImpulse,
+        dt: f32,
+    ) {
+        if state.root_anchored == Some(true) || !state.in_workspace {
+            self.char_vel_overlay = None;
+            return;
+        }
+        let Some(cr) = char_root else {
+            self.char_vel_overlay = None;
+            return;
+        };
+        let Some(s) = game.play.as_ref() else {
+            self.char_vel_overlay = None;
+            return;
+        };
+        let Some(doc) = s.other_doc.as_ref() else {
+            self.char_vel_overlay = None;
+            return;
+        };
+        let Some(&sr) = s.map.c2s.get(&cr) else {
+            self.char_vel_overlay = None;
+            return;
+        };
+        let base_vel = match self.char_vel_overlay {
+            Some((prev_sr, v)) if prev_sr == sr => v,
+            _ => self.simulation.velocity_of(sr),
+        };
+        let mut vel = match impulse.linear_velocity {
+            Some(v) => Vec3::from_array(v),
+            None => base_vel,
+        };
+        let mut changed = impulse.linear_velocity.is_some();
+        let root_rot = rustudio_render::scene::xform_of(doc, cr)
+            .map(|xf| xf.rot)
+            .unwrap_or(glam::Mat3::IDENTITY);
+        let mut char_mass: Option<f32> = None;
+        for mover in &state.movers {
+            if mover.class != "LinearVelocity" || mover.part != sr {
+                continue;
+            }
+            let mut enabled = true;
+            let mut mode = 2u32; // Vector
+            let mut relative_to = 0u32; // World
+            let mut force_limits = true;
+            let mut force_limit_mode = 0u32; // Magnitude
+            let mut max_force = 1000.0_f32;
+            let mut max_axes = Vec3::splat(1000.0);
+            let mut max_planar = [1000.0_f32; 2];
+            let mut vec_vel = Vec3::ZERO;
+            let mut plane_vel = [0.0_f32; 2];
+            let mut t1_local = Vec3::X;
+            let mut t2_local = Vec3::Y;
+            let mut line_dir = Vec3::X;
+            let mut line_vel = 0.0_f32;
+            for (k, v) in &mover.props {
+                use rustudio_physics::physics::ClientMoverProp as P;
+                match (k.as_str(), v) {
+                    ("Enabled", P::Bool(b)) => enabled = *b,
+                    ("VelocityConstraintMode", P::Enum(e)) => mode = *e,
+                    ("RelativeTo", P::Enum(e)) => relative_to = *e,
+                    ("ForceLimitsEnabled", P::Bool(b)) => force_limits = *b,
+                    ("ForceLimitMode", P::Enum(e)) => force_limit_mode = *e,
+                    ("MaxForce", P::Float(f)) => max_force = f.abs(),
+                    ("MaxAxesForce", P::Vec3(a)) => max_axes = Vec3::from_array(*a).abs(),
+                    ("MaxPlanarAxesForce", P::Vec2(a)) => max_planar = [a[0].abs(), a[1].abs()],
+                    ("VectorVelocity", P::Vec3(a)) => vec_vel = Vec3::from_array(*a),
+                    ("PlaneVelocity", P::Vec2(a)) => plane_vel = *a,
+                    ("PrimaryTangentAxis", P::Vec3(a)) => t1_local = Vec3::from_array(*a),
+                    ("SecondaryTangentAxis", P::Vec3(a)) => t2_local = Vec3::from_array(*a),
+                    ("LineDirection", P::Vec3(a)) => line_dir = Vec3::from_array(*a),
+                    ("LineVelocity", P::Float(f)) => line_vel = *f,
+                    _ => {}
+                }
+            }
+            if !enabled {
+                continue;
+            }
+            let rot = match relative_to {
+                1 => mover
+                    .att0
+                    .map(|(_, xf)| root_rot * xf.rot)
+                    .unwrap_or(root_rot),
+                2 => mover
+                    .att1
+                    .and_then(|(wp1, xf)| {
+                        let cp1 = *s.map.s2c.get(&wp1)?;
+                        let p1_rot = rustudio_render::scene::xform_of(doc, cp1)?.rot;
+                        Some(p1_rot * xf.rot)
+                    })
+                    .unwrap_or(glam::Mat3::IDENTITY),
+                _ => glam::Mat3::IDENTITY,
+            };
+            let inv_mass_dt = if force_limits {
+                let m = *char_mass.get_or_insert_with(|| {
+                    let parent = doc.dom.get_by_ref(cr).map(|i| i.parent()).unwrap_or(Ref::none());
+                    let sum: f32 = if parent.is_some() {
+                        doc.dom
+                            .descendants_of(parent)
+                            .filter_map(|inst| {
+                                let pr = inst.referent();
+                                if matches!(doc.prop(pr, "Massless"), Some(Variant::Bool(true))) {
+                                    return None;
+                                }
+                                let sz = rustudio_render::scene::vec3_of(doc.prop(pr, "Size"))?;
+                                let vol = (sz.x * sz.y * sz.z).abs();
+                                (vol > 1e-6).then_some(vol * 0.7)
+                            })
+                            .sum()
+                    } else {
+                        0.0
+                    };
+                    sum.max(1.0)
+                });
+                dt.max(0.0) / m
+            } else {
+                0.0
+            };
+            match mode {
+                0 => {
+                    let dir = (rot * line_dir).normalize_or_zero();
+                    if dir.length_squared() > 1e-6 {
+                        let dv = line_vel - vel.dot(dir);
+                        let step = if force_limits {
+                            let lim = max_force * inv_mass_dt;
+                            dv.clamp(-lim, lim)
+                        } else {
+                            dv
+                        };
+                        vel += dir * step;
+                        changed = true;
+                    }
+                }
+                1 => {
+                    let u1 = (rot * t1_local).normalize_or_zero();
+                    let u2_raw = rot * t2_local;
+                    let u2 = (u2_raw - u1 * u2_raw.dot(u1)).normalize_or_zero();
+                    if u1.length_squared() > 1e-6 && u2.length_squared() > 1e-6 {
+                        let dv1 = plane_vel[0] - vel.dot(u1);
+                        let dv2 = plane_vel[1] - vel.dot(u2);
+                        let (s1, s2) = if !force_limits {
+                            (dv1, dv2)
+                        } else if force_limit_mode == 1 {
+                            let l1 = max_planar[0] * inv_mass_dt;
+                            let l2 = max_planar[1] * inv_mass_dt;
+                            (dv1.clamp(-l1, l1), dv2.clamp(-l2, l2))
+                        } else {
+                            let lim = max_force * inv_mass_dt;
+                            let mag = (dv1 * dv1 + dv2 * dv2).sqrt();
+                            let k = if mag > lim && mag > 1e-6 { lim / mag } else { 1.0 };
+                            (dv1 * k, dv2 * k)
+                        };
+                        vel += u1 * s1 + u2 * s2;
+                        changed = true;
+                    }
+                }
+                _ => {
+                    let target = rot * vec_vel;
+                    let dv = target - vel;
+                    if !force_limits {
+                        vel = target;
+                    } else if force_limit_mode == 1 {
+                        let local_dv = rot.transpose() * dv;
+                        let lim = max_axes * inv_mass_dt;
+                        let clamped = Vec3::new(
+                            local_dv.x.clamp(-lim.x, lim.x),
+                            local_dv.y.clamp(-lim.y, lim.y),
+                            local_dv.z.clamp(-lim.z, lim.z),
+                        );
+                        vel += rot * clamped;
+                    } else {
+                        let lim = max_force * inv_mass_dt;
+                        let mag = dv.length();
+                        if mag > lim && mag > 1e-6 {
+                            vel += dv * (lim / mag);
+                        } else {
+                            vel = target;
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
+        self.char_vel_overlay = (changed && vel.is_finite()).then_some((sr, vel));
     }
 
     /// Incrementally collects replicated parts hidden, set `CanCollide=false`,
@@ -6125,9 +6292,9 @@ mod parallel_solo_parity_tests {
     /// Regression test for >60 Hz display-paced LocalClientWorker with a
     /// `PreSimulation(dt)` + `LinearVelocity` movement controller: when the
     /// guest ticks at 144 Hz while the host physics solver steps at 60 Hz,
-    /// `PreSimulation` must pace to the host physics step and read fresh host
-    /// `AssemblyLinearVelocity` instead of re-reading stale velocity with
-    /// 1/144 s `dt` (which diluted friction and acceleration by ~2.4x).
+    /// `PreSimulation` must still fire 1:1 with `RenderStepped` (matching Roblox
+    /// frame order) while sub-host-tick `LinearVelocity` projection prevents
+    /// reading stale host `AssemblyLinearVelocity` (which diluted friction by ~2.4x).
     #[test]
     fn parallel_solo_high_refresh_presim_linear_velocity_friction_not_diluted() {
         let mut pair = LocalSoloPair::new(|_| {});
@@ -6232,7 +6399,7 @@ mod parallel_solo_parity_tests {
                 Side::Client,
                 r#"
                 assert(_G.render_count == 58, "RenderStepped must keep running at 144 Hz, got " .. tostring(_G.render_count))
-                assert(_G.presim_count >= 20 and _G.presim_count <= 28, "PreSimulation must pace to ~60 Hz host cadence, got " .. tostring(_G.presim_count))
+                assert(_G.presim_count == 58, "PreSimulation must run 1:1 with RenderStepped at 144 Hz, got " .. tostring(_G.presim_count))
                 "#,
             ),
             None
