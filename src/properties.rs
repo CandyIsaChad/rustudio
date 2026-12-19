@@ -13,8 +13,8 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{
-    Axes, BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties, Enum,
-    Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint,
+    Attributes, Axes, BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties,
+    Enum, Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint,
     PhysicalProperties, Ray, Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2, Vector2int16, Vector3,
     Vector3int16,
 };
@@ -258,6 +258,123 @@ pub struct PropertiesState {
     copied_prop: Option<(String, f64)>,
     /// In-flight editor-time Decal-to-Image lookups queued by Properties edits.
     pending_decal_replaces: Vec<PendingDecalReplace>,
+    /// Studio's "Add Attribute" modal dialog, when open.
+    add_attribute_dialog: Option<AddAttributeDialog>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttributeType {
+    String,
+    Boolean,
+    Number,
+    BrickColor,
+    Color3,
+    Vector2,
+    Vector3,
+    UDim,
+    UDim2,
+    Rect,
+    NumberRange,
+    NumberSequence,
+    ColorSequence,
+    Font,
+    CFrame,
+}
+
+impl AttributeType {
+    const ALL: &'static [Self] = &[
+        Self::String,
+        Self::Boolean,
+        Self::Number,
+        Self::BrickColor,
+        Self::Color3,
+        Self::Vector2,
+        Self::Vector3,
+        Self::UDim,
+        Self::UDim2,
+        Self::Rect,
+        Self::NumberRange,
+        Self::NumberSequence,
+        Self::ColorSequence,
+        Self::Font,
+        Self::CFrame,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::String => "String",
+            Self::Boolean => "Boolean",
+            Self::Number => "Number",
+            Self::BrickColor => "BrickColor",
+            Self::Color3 => "Color3",
+            Self::Vector2 => "Vector2",
+            Self::Vector3 => "Vector3",
+            Self::UDim => "UDim",
+            Self::UDim2 => "UDim2",
+            Self::Rect => "Rect",
+            Self::NumberRange => "NumberRange",
+            Self::NumberSequence => "NumberSequence",
+            Self::ColorSequence => "ColorSequence",
+            Self::Font => "Font",
+            Self::CFrame => "CFrame",
+        }
+    }
+
+    fn default_value(self) -> Variant {
+        match self {
+            Self::String => Variant::String(String::new()),
+            Self::Boolean => Variant::Bool(false),
+            Self::Number => Variant::Float64(0.0),
+            Self::BrickColor => Variant::BrickColor(BrickColor::MediumStoneGrey),
+            Self::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
+            Self::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
+            Self::Vector3 => Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)),
+            Self::UDim => Variant::UDim(UDim::new(0.0, 0)),
+            Self::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+            Self::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+            Self::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+            Self::NumberSequence => Variant::NumberSequence(NumberSequence {
+                keypoints: vec![
+                    NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                    NumberSequenceKeypoint::new(1.0, 0.0, 0.0),
+                ],
+            }),
+            Self::ColorSequence => Variant::ColorSequence(ColorSequence {
+                keypoints: vec![
+                    ColorSequenceKeypoint::new(0.0, Color3::new(1.0, 1.0, 1.0)),
+                    ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
+                ],
+            }),
+            Self::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
+            Self::CFrame => Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AddAttributeDialog {
+    name: String,
+    attr_type: AttributeType,
+    just_opened: bool,
+}
+
+fn validate_attribute_name(raw: &str, existing: Option<&Attributes>) -> Result<(), &'static str> {
+    if raw.is_empty() {
+        return Err("Attribute name cannot be empty.");
+    }
+    if raw.len() > 100 {
+        return Err("Attribute name cannot exceed 100 characters.");
+    }
+    if raw.starts_with("RBX") {
+        return Err("Attribute names starting with \"RBX\" are reserved.");
+    }
+    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.')) {
+        return Err("Only letters, numbers, '_', '-', '/', and '.' are allowed.");
+    }
+    if existing.is_some_and(|a| a.get(raw).is_some()) {
+        return Err("An attribute with this name already exists.");
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1141,6 +1258,8 @@ enum Edit {
     FrameAxis(Frame, bool, usize, f32),
     AddTag(String),
     RemoveTag(String),
+    SetAttribute(String, Variant),
+    RemoveAttribute(String),
 }
 
 fn part_phys_array(doc: &doc::Document, r: Ref) -> [f32; 6] {
@@ -1545,7 +1664,7 @@ impl Editor {
                     }
                 }
                 self.tags_section(&mut p, first, &mut edits);
-                self.attributes_section(&mut p, first);
+                self.attributes_section(&mut p, &sel, first, &mut edits);
                 if self.ui.addon_host.has_properties_sections_for(&class) {
                     let primary_id = crate::addons::doc_bridge::ref_id(first);
                     let primary_name = self
@@ -1576,6 +1695,7 @@ impl Editor {
         self.hud.property_rows = self.props.drawn.len();
         let ctx = ui.ctx().clone();
         self.color_editors_ui(&ctx, &mut edits);
+        self.add_attribute_dialog_ui(&ctx, first, &mut edits);
         self.apply_prop_edits(&sel, first, edits);
         self.apply_addon_doc_commands();
     }
@@ -4094,24 +4214,43 @@ impl Editor {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
         if let Some(mut pop) = self.props.brick_popup.take() {
             let first = self.game.doc.selection.first().copied();
-            let current = first.and_then(|r| match self.game.doc.prop(r, &pop.prop) {
-                Some(Variant::BrickColor(b)) => Some(b),
-                _ => match self.game.doc.prop(r, "Color") {
-                    Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
+            let attr_name = pop.prop.strip_prefix("attr:").map(str::to_string);
+            let current = if let Some(aname) = &attr_name {
+                first.and_then(|r| match self.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => match a.get(aname) {
+                        Some(Variant::BrickColor(b)) => Some(*b),
+                        _ => None,
+                    },
                     _ => None,
-                },
-            });
+                })
+            } else {
+                first.and_then(|r| match self.game.doc.prop(r, &pop.prop) {
+                    Some(Variant::BrickColor(b)) => Some(b),
+                    _ => match self.game.doc.prop(r, "Color") {
+                        Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
+                        _ => None,
+                    },
+                })
+            };
             self.ui_rects.insert("brick.popup", Rect::from_min_size(crate::color_editors::popup_origin(ctx, &pop), crate::color_editors::POPUP_SIZE));
             match brick_popup_ui(ctx, &mut pop, current, self.game.frame_no) {
                 BrickPick::None => self.props.brick_popup = Some(pop),
                 BrickPick::Close => {}
-                BrickPick::Picked(b) => edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b))),
+                BrickPick::Picked(b) => {
+                    if let Some(aname) = attr_name {
+                        edits.push(Edit::SetAttribute(aname, Variant::BrickColor(b)));
+                    } else {
+                        edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b)));
+                    }
+                }
                 BrickPick::MoreColors => {
-                    // Studio's More Colors opens the colour dialog on Color.
-                    let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
-                    let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
-                    let prop = prop.to_string();
-                    self.open_color_dialog(&prop, rgb);
+                    if attr_name.is_none() {
+                        // Studio's More Colors opens the colour dialog on Color.
+                        let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
+                        let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
+                        let prop = prop.to_string();
+                        self.open_color_dialog(&prop, rgb);
+                    }
                 }
             }
         }
@@ -4300,17 +4439,122 @@ impl Editor {
         }
     }
 
-    fn attributes_section(&mut self, p: &mut Painter, first: Ref) {
+    fn open_add_attribute_dialog(&mut self) {
+        self.props.add_attribute_dialog = Some(AddAttributeDialog {
+            name: String::new(),
+            attr_type: AttributeType::String,
+            just_opened: true,
+        });
+    }
+
+    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, first: Ref, edits: &mut Vec<Edit>) {
+        let Some(mut dlg) = self.props.add_attribute_dialog.take() else {
+            return;
+        };
+        let existing_attrs = match self.game.doc.prop(first, "Attributes") {
+            Some(Variant::Attributes(a)) => Some(a),
+            _ => None,
+        };
+        let trimmed = dlg.name.trim();
+        let validation = validate_attribute_name(trimmed, existing_attrs.as_ref());
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new("Add Attribute")
+            .id(egui::Id::new("props_add_attribute_dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(320.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                egui::Grid::new("add_attr_grid")
+                    .num_columns(2)
+                    .spacing(Vec2::new(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        let name_id = egui::Id::new("props_add_attribute_name");
+                        let resp = ui.add_sized(
+                            Vec2::new(220.0, 22.0),
+                            egui::TextEdit::singleline(&mut dlg.name)
+                                .id(name_id)
+                                .hint_text("Attribute name"),
+                        );
+                        if dlg.just_opened {
+                            resp.request_focus();
+                            dlg.just_opened = false;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && validation.is_ok() {
+                            submit = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Type");
+                        egui::ComboBox::from_id_salt("props_add_attribute_type")
+                            .width(220.0)
+                            .selected_text(dlg.attr_type.label())
+                            .show_ui(ui, |ui| {
+                                for &ty in AttributeType::ALL {
+                                    ui.selectable_value(&mut dlg.attr_type, ty, ty.label());
+                                }
+                            });
+                        ui.end_row();
+                    });
+
+                if !dlg.name.is_empty() {
+                    if let Err(msg) = validation {
+                        ui.add_space(4.0);
+                        ui.colored_label(Color32::from_rgb(235, 95, 95), msg);
+                    }
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save_resp = ui.add_enabled(validation.is_ok(), egui::Button::new("Save"));
+                    if save_resp.clicked() {
+                        submit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if submit && validation.is_ok() {
+            edits.push(Edit::SetAttribute(trimmed.to_string(), dlg.attr_type.default_value()));
+        } else if open && !cancel {
+            self.props.add_attribute_dialog = Some(dlg);
+        }
+    }
+
+    fn attributes_section(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, edits: &mut Vec<Edit>) {
+        let folded = self.props.folded.contains("Attributes");
         let mut plus = false;
-        self.band(p, "Attributes", false, Some(&mut plus));
-        let attrs: Vec<(String, String)> = match self.game.doc.prop(first, "Attributes") {
+        if self.band(p, "Attributes", folded, Some(&mut plus)) {
+            if !self.props.folded.remove("Attributes") {
+                self.props.folded.insert("Attributes".into());
+            }
+        }
+        if plus {
+            self.props.folded.remove("Attributes");
+            self.open_add_attribute_dialog();
+        }
+        if folded {
+            return;
+        }
+        let attrs: Vec<(String, Variant)> = match self.game.doc.prop(first, "Attributes") {
             Some(Variant::Attributes(a)) => {
-                let mut v: Vec<(String, String)> = a
+                let mut v: Vec<(String, Variant)> = a
                     .iter()
                     .filter(|(k, _)| !k.starts_with("RBX_"))
-                    .map(|(k, v)| (k.clone(), value_text(&self.game.doc, v)))
+                    .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                v.sort();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
                 v
             }
             _ => Vec::new(),
@@ -4320,11 +4564,98 @@ impl Editor {
             let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
             Self::name_text(p, r, -0.5, "No Attribute has been added yet", empty_col, None);
         }
-        for (k, v) in attrs {
-            let (r, vr, _) = Self::cells(p, &format!("attr:{k}"));
+        for (k, val) in attrs {
+            let key = format!("attr:{k}");
+            let (r, vr, resp) = Self::cells(p, &key);
             Self::name_text(p, r, 0.0, &k, text(), None);
-            Self::value_label(p, vr, &v, text());
+            let mixed = sel.len() > 1
+                && sel[1..].iter().any(|&other| match self.game.doc.prop(other, "Attributes") {
+                    Some(Variant::Attributes(oa)) => oa.get(&k).is_none_or(|ov| !variant_eq(&val, ov)),
+                    _ => true,
+                });
+            let x_rect = Rect::from_center_size(Pos2::new(vr.max.x - 8.0, vr.center().y), Vec2::splat(12.0));
+            let val_rect = Rect::from_min_max(vr.min, Pos2::new((x_rect.min.x - 4.0).max(vr.min.x), vr.max.y));
+            let hit_x = resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| x_rect.expand(3.0).contains(q));
+            let clicked_val = resp.clicked()
+                && !hit_x
+                && resp.interact_pointer_pos().is_some_and(|q| q.x >= vr.min.x && q.x < x_rect.min.x - 2.0);
+
+            match &val {
+                Variant::Bool(b) => {
+                    paint_checkbox(p.ui.painter(), val_rect, *b, mixed, false);
+                    if clicked_val {
+                        edits.push(Edit::SetAttribute(k.clone(), Variant::Bool(if mixed { true } else { !*b })));
+                    }
+                }
+                Variant::Color3(c) => {
+                    let rgb = [
+                        (c.r * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c.g * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (c.b * 255.0).round().clamp(0.0, 255.0) as u8,
+                    ];
+                    let sw = Rect::from_min_size(Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0), Vec2::splat(12.0));
+                    p.ui.painter().rect_filled(sw, 1.0, if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
+                    p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
+                    let shown = if mixed { String::new() } else { format!("[{}, {}, {}]", rgb[0], rgb[1], rgb[2]) };
+                    let plain = if mixed { String::new() } else { format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]) };
+                    let editing = self.props.editing.as_ref().is_some_and(|(ek, _)| ek == &key);
+                    if !editing {
+                        Self::value_label(p, tv, &shown, text());
+                    }
+                    if let Some(t) = self.text_cell(p, &key, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_val) {
+                        if let Some(nv) = parse_like(&val, &t) {
+                            edits.push(Edit::SetAttribute(k.clone(), nv));
+                        }
+                    }
+                }
+                Variant::BrickColor(b) => {
+                    let rgb = rustudio_render::scene::brick_rgb(*b);
+                    let sw = Rect::from_min_size(Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0), Vec2::splat(12.0));
+                    p.ui.painter().rect_filled(sw, 1.0, if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
+                    p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
+                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
+                    let shown = if mixed { String::new() } else { b.to_string() };
+                    Self::value_label(p, tv, &shown, text());
+                    if clicked_val {
+                        self.props.brick_popup = Some(crate::color_editors::BrickPopup {
+                            prop: key.clone(),
+                            origin: vr.left_bottom() + Vec2::new(0.0, 1.0),
+                            opened_frame: self.game.frame_no,
+                            hovered: None,
+                        });
+                    }
+                }
+                _ => {
+                    let shown = if mixed { String::new() } else { value_text(&self.game.doc, &val) };
+                    if let Some(t) = self.text_cell(p, &key, val_rect, &shown, false, clicked_val) {
+                        if let Some(nv) = parse_like(&val, &t) {
+                            edits.push(Edit::SetAttribute(k.clone(), nv));
+                        }
+                    }
+                }
+            }
+            rustudio_engine::ti::paint(p.ui.painter(), x_rect, "x", text());
+            if hit_x {
+                edits.push(Edit::RemoveAttribute(k.clone()));
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Delete Attribute").clicked() {
+                    edits.push(Edit::RemoveAttribute(k.clone()));
+                    ui.close();
+                }
+            });
         }
+        p.ui.add_space(4.0);
+        let btn_row = p.ui.horizontal(|ui| {
+            let w = (ui.available_width() - 16.0).max(80.0);
+            ui.add_space(8.0);
+            ui.add_sized(Vec2::new(w, 22.0), egui::Button::new("Add Attribute")).clicked()
+        });
+        if btn_row.inner {
+            self.open_add_attribute_dialog();
+        }
+        p.ui.add_space(4.0);
     }
 
     /// Whether `candidate` can be assigned to `prop` on `targets` expecting `expected_class`.
@@ -4709,6 +5040,16 @@ impl Editor {
                     }
                 }),
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
+                Edit::SetAttribute(name, val) => {
+                    self.edit_attributes(sel, &format!("Set Attribute {name}"), |attrs| {
+                        attrs.insert(name.clone(), val.clone());
+                    });
+                }
+                Edit::RemoveAttribute(name) => {
+                    self.edit_attributes(sel, &format!("Remove Attribute {name}"), |attrs| {
+                        attrs.remove(&name);
+                    });
+                }
             }
             self.follow_camera_edits(since);
         }
@@ -4810,6 +5151,21 @@ impl Editor {
             })
             .collect();
         self.game.doc.set_props("Set Tags", changes, None);
+    }
+
+    fn edit_attributes(&mut self, sel: &[Ref], label: &str, mut f: impl FnMut(&mut Attributes)) {
+        let changes = sel
+            .iter()
+            .map(|r| {
+                let mut attrs = match self.game.doc.prop(*r, "Attributes") {
+                    Some(Variant::Attributes(a)) => a,
+                    _ => Attributes::new(),
+                };
+                f(&mut attrs);
+                (*r, ustr("Attributes"), Variant::Attributes(attrs))
+            })
+            .collect();
+        self.game.doc.set_props(label, changes, None);
     }
 
     /// Collects DOM changes for one Transform / Pivot edit on `r`.
@@ -5402,6 +5758,31 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
         Variant::Vector2(_) => {
             let p = parse_nums(t, 2)?;
             Variant::Vector2(Vector2::new(p[0], p[1]))
+        }
+        Variant::Vector3(_) => {
+            let v = parse_v3(t)?;
+            Variant::Vector3(Vector3::new(v.x, v.y, v.z))
+        }
+        Variant::Color3(_) | Variant::Color3uint8(_) => {
+            let n = parse_nums(t, 3)?;
+            let c = [
+                n[0].clamp(0.0, 255.0) as u8,
+                n[1].clamp(0.0, 255.0) as u8,
+                n[2].clamp(0.0, 255.0) as u8,
+            ];
+            color_variant(old, c)
+        }
+        Variant::BrickColor(_) => {
+            let bc = t
+                .parse::<u16>()
+                .ok()
+                .and_then(BrickColor::from_number)
+                .or_else(|| {
+                    (1u16..=1032)
+                        .filter_map(BrickColor::from_number)
+                        .find(|b| b.to_string().eq_ignore_ascii_case(t))
+                })?;
+            Variant::BrickColor(bc)
         }
         Variant::Vector2int16(_) => {
             let p = parse_nums(t, 2)?;
@@ -7229,5 +7610,89 @@ mod tests {
             ed.game.doc.dom.get_by_ref(keep_b).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
             Some(&Variant::ContentId(ContentId::from("rbxassetid://555555")))
         );
+    }
+
+    #[test]
+    fn attributes_validate_add_edit_remove_undo() {
+        use rbx_dom_weak::types::{Attributes, BrickColor, Color3, Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+
+        assert!(super::validate_attribute_name("Health", None).is_ok());
+        assert!(super::validate_attribute_name("Path/Sub.Name-1_2", None).is_ok());
+        assert!(super::validate_attribute_name("", None).is_err());
+        assert!(super::validate_attribute_name("RBX_Internal", None).is_err());
+        assert!(super::validate_attribute_name("RBXFoo", None).is_err());
+        assert!(super::validate_attribute_name("Bad Name", None).is_err());
+        assert!(super::validate_attribute_name(&"a".repeat(101), None).is_err());
+
+        let mut existing = Attributes::new();
+        existing.insert("Taken".into(), Variant::Bool(true));
+        assert!(super::validate_attribute_name("Taken", Some(&existing)).is_err());
+        assert!(super::validate_attribute_name("Fresh", Some(&existing)).is_ok());
+
+        for &ty in super::AttributeType::ALL {
+            let def = ty.default_value();
+            assert!(!ty.label().is_empty());
+            assert!(matches!(
+                def,
+                Variant::String(_)
+                    | Variant::Bool(_)
+                    | Variant::Float64(_)
+                    | Variant::BrickColor(_)
+                    | Variant::Color3(_)
+                    | Variant::Vector2(_)
+                    | Variant::Vector3(_)
+                    | Variant::UDim(_)
+                    | Variant::UDim2(_)
+                    | Variant::Rect(_)
+                    | Variant::NumberRange(_)
+                    | Variant::NumberSequence(_)
+                    | Variant::ColorSequence(_)
+                    | Variant::Font(_)
+                    | Variant::CFrame(_)
+            ));
+        }
+
+        assert_eq!(
+            super::parse_like(&Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)), "1, 2.5, -3"),
+            Some(Variant::Vector3(Vector3::new(1.0, 2.5, -3.0)))
+        );
+        assert_eq!(
+            super::parse_like(&Variant::Color3(Color3::new(0.0, 0.0, 0.0)), "255, 0, 128"),
+            Some(Variant::Color3(Color3::new(1.0, 0.0, 128.0 / 255.0)))
+        );
+        assert_eq!(
+            super::parse_like(&Variant::BrickColor(BrickColor::MediumStoneGrey), "Bright red"),
+            Some(Variant::BrickColor(BrickColor::BrightRed))
+        );
+
+        let mut ed = crate::app::Editor::new_blank();
+        let ws = ed.game.doc.workspace().unwrap();
+        let a = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+        let b = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+
+        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::SetAttribute("Speed".into(), Variant::Float64(16.0))]);
+        for r in [a, b] {
+            let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(r, "Attributes") else {
+                panic!("expected Attributes on instance");
+            };
+            assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(16.0)));
+        }
+
+        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::SetAttribute("Speed".into(), Variant::Float64(32.0))]);
+        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
+        assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(32.0)));
+
+        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::RemoveAttribute("Speed".into())]);
+        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
+        assert_eq!(attrs.get("Speed"), None);
+
+        assert!(ed.game.doc.undo());
+        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
+        assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(32.0)));
+
+        assert!(ed.game.doc.redo());
+        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
+        assert_eq!(attrs.get("Speed"), None);
     }
 }
