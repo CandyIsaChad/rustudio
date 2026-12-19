@@ -10957,11 +10957,12 @@ impl Renderer {
             scratch.per_frame_bounds.reserve(self.per_frame.len());
             for &r in &self.per_frame {
                 let Some(item) = self.items.get(&r) else { continue };
+                let hl_glass = self.highlighted_glass.contains(&r);
                 let mut center = Vec3::ZERO;
                 let mut radius = -1.0f32;
                 let mut flags = 0u8;
                 for d in &item.draws {
-                    if !shows(d) {
+                    if !shows_for(d, hl_glass) {
                         continue;
                     }
                     let dr = radius_of(d);
@@ -14347,6 +14348,7 @@ impl Renderer {
             .copied()
             .collect();
         self.highlighted_glass = next;
+        self.items_generation = self.items_generation.wrapping_add(1);
         for r in changed {
             let Some(item) = self.items.get_mut(&r) else { continue };
             let hl_glass = self.highlighted_glass.contains(&r);
