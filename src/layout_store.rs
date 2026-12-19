@@ -176,6 +176,9 @@ pub struct Layout {
     /// The dragger settings menu (Geometric ▾) and Align Dragged Objects.
     #[serde(default)]
     pub dragger: Option<DraggerSettings>,
+    /// Imported Roblox Studio custom ribbon tool tabs.
+    #[serde(default)]
+    pub custom_ribbon_tabs: Vec<crate::studio_import::CustomRibbonTab>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -361,6 +364,9 @@ impl Layout {
             ed.part_snap = d.part_snap;
             ed.align_dragged = d.align_dragged;
         }
+        if !self.custom_ribbon_tabs.is_empty() {
+            ed.ui.custom_tabs = self.custom_ribbon_tabs.clone();
+        }
     }
 
     /// Size, position and maximized state for the window about to open.
@@ -540,6 +546,7 @@ impl Saver {
                 part_snap: ed.part_snap,
                 align_dragged: ed.align_dragged,
             }),
+            custom_ribbon_tabs: ed.ui.custom_tabs.clone(),
         };
         serde_json::to_string_pretty(&layout).unwrap_or_default()
     }

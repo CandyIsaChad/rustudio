@@ -890,6 +890,8 @@ pub struct Dialog {
     pub open_manage_addons_requested: bool,
     /// Set by the Addons section's "Customize Theme…" button.
     pub open_theme_customizer_requested: bool,
+    /// Set by the bottom bar's "Import from Studio…" button.
+    pub open_import_studio_requested: bool,
     #[cfg(target_arch = "wasm32")]
     web_debug_tag: Option<String>,
     #[cfg(target_arch = "wasm32")]
@@ -1081,8 +1083,14 @@ impl Dialog {
         };
         let by = full.max.y - 22.0;
         let rw = ui.fonts_mut(|f| f.layout_no_wrap("Reset all settings".into(), font.clone(), c::text()).size().x) + 10.0;
-        if button(ui, Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0)), "studio_settings_reset", "Reset all settings") {
+        let reset_r = Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0));
+        if button(ui, reset_r, "studio_settings_reset", "Reset all settings") {
             self.confirm_reset = true;
+        }
+        let iw = ui.fonts_mut(|f| f.layout_no_wrap("Import from Studio…".into(), font.clone(), c::text()).size().x) + 12.0;
+        let import_r = Rect::from_center_size(Pos2::new(reset_r.max.x + 8.0 + iw / 2.0, by), Vec2::new(iw, 24.0));
+        if button(ui, import_r, "studio_settings_import", "Import from Studio…") {
+            self.open_import_studio_requested = true;
         }
         let close_r = Rect::from_center_size(Pos2::new(full.max.x - 4.0 - 37.0, by), Vec2::new(74.0, 24.0));
         self.hits.push((Hit::Close, close_r));

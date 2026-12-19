@@ -218,7 +218,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "beta_features" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
+            "about" | "exit" | "beta_features" | "studio_settings" | "import_studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
@@ -686,6 +686,7 @@ impl Editor {
             "auto_saves" => self.autosave.open_browser(),
             "beta_features" => self.ui.beta_features = Some(crate::beta_features::Dialog::open()),
             "studio_settings" => self.ui.studio_settings.open = true,
+            "import_studio_settings" => self.ui.studio_import.open_dialog(),
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "customize_theme" => self.ui.theme_customizer.open_for_active(),
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
@@ -717,6 +718,7 @@ impl Editor {
                     .into_iter()
                     .find(|t| t.label().eq_ignore_ascii_case(want))
                 {
+                    self.ui.active_custom_tab = None;
                     self.ui.tab = tab;
                 }
             }
@@ -1741,6 +1743,10 @@ impl Editor {
         if std::mem::take(&mut self.ui.studio_settings.open_theme_customizer_requested) {
             self.ui.theme_customizer.open_for_active();
         }
+        if std::mem::take(&mut self.ui.studio_settings.open_import_studio_requested) {
+            self.ui.studio_import.open_dialog();
+        }
+        self.studio_import_ui(ctx);
         crate::studio_settings::tick();
         rustudio_core::rustudio_settings::tick();
     }
