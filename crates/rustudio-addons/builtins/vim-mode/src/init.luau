@@ -8,9 +8,13 @@
 local M = {}
 
 local mode = "normal" -- "normal" | "insert" | "visual" | "visual_line"
-local pending_op: string? = nil -- "d" | "c" | "y" | "g" | "r" | "f" | "F" | ">" | "<"
+local pending_op: string? = nil
 local count_str = ""
+local operator_count = 1
+local visual_head = 0
 local visual_anchor = 0
+local native_selection = false
+local selected_all = false
 local register_text = ""
 local register_linewise = false
 
@@ -48,6 +52,7 @@ local function cursor_style_for_mode(): string
 end
 
 local function clear_pending()
+	operator_count = 1
 	pending_op = nil
 	count_str = ""
 end
@@ -72,6 +77,19 @@ local function clamp(n: number, lo: number, hi: number): number
 end
 
 -- 0-based byte helpers --------------------------------------------------
+
+-- Editor positions are byte offsets; motions and counts are characters.
+local function step(src: string, p: number, n: number): number
+	local dir = if n < 0 then -1 else 1
+	for _ = 1, math.abs(n) do
+		if (dir < 0 and p == 0) or (dir > 0 and p == #src) then break end
+		repeat
+			p += dir
+			local b = string.byte(src, p + 1)
+		until not b or b < 128 or b >= 192
+	end
+	return p
+end
 
 local function line_start(src: string, pos: number): number
 	local p = clamp(pos, 0, #src)
@@ -119,7 +137,7 @@ local function is_word_byte(b: number?): boolean
 	if not b then
 		return false
 	end
-	return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+	return b >= 128 or (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 end
 
 local function is_space_byte(b: number?): boolean
@@ -160,18 +178,18 @@ local function next_word_end(src: string, pos: number): number
 	if p >= len then
 		return len
 	end
-	p = math.min(p + 1, len)
+	p = step(src, p, 1)
 	while p < len and is_space_byte(string.byte(src, p + 1)) do
 		p += 1
 	end
 	if p >= len then
-		return math.max(0, len - 1)
+		return step(src, len, -1)
 	end
 	local c0 = char_class(string.byte(src, p + 1))
 	while p + 1 < len and char_class(string.byte(src, p + 2)) == c0 do
 		p += 1
 	end
-	return p
+	return step(src, p + 1, -1)
 end
 
 local function prev_word_start(src: string, pos: number): number
@@ -192,7 +210,7 @@ end
 
 local function move_vertical(src: string, pos: number, delta: number): number
 	local ls = line_start(src, pos)
-	local col = pos - ls
+	local col = utf8.len(src, ls + 1, pos) or 0
 	local cur = ls
 	if delta > 0 then
 		for _ = 1, delta do
@@ -211,16 +229,13 @@ local function move_vertical(src: string, pos: number, delta: number): number
 		end
 	end
 	local target_le = line_end(src, cur)
-	local max_col = math.max(0, target_le - cur)
-	if mode == "normal" and max_col > 0 then
-		max_col -= 1
-	end
-	return cur + math.min(col, max_col)
+	if target_le == cur then return cur end
+	return math.min(step(src, cur, col), step(src, target_le, -1))
 end
 
 local function goto_line_num(src: string, target_line: number): number
 	if target_line <= 1 then
-		return 0
+		return first_non_blank(src, 0, line_end(src, 0))
 	end
 	local ln = 1
 	local p = 0
@@ -275,6 +290,7 @@ local function matching_bracket(src: string, pos: number): number?
 end
 
 local function make_visual_cursor(src: string, cur: number)
+	visual_head = cur
 	if mode == "visual_line" then
 		local lo = math.min(visual_anchor, cur)
 		local hi = math.max(visual_anchor, cur)
@@ -289,7 +305,10 @@ local function make_visual_cursor(src: string, cur: number)
 			return { primary = s, secondary = e }
 		end
 	else
-		return { primary = cur, secondary = visual_anchor }
+		local lo, hi = math.min(cur, visual_anchor), math.max(cur, visual_anchor)
+		local after = step(src, hi, 1)
+		if cur < visual_anchor then return { primary = lo, secondary = after } end
+		return { primary = after, secondary = lo }
 	end
 end
 
@@ -306,7 +325,7 @@ local function line_span_count(src: string, pos: number, count: number): (number
 		end
 	end
 	-- If deleting the last line and there's a preceding newline, include it so no blank trailing line remains.
-	if cur == #src and s > 0 then
+	if cur == #src and s > 0 and string.sub(src, -1) ~= "\n" then
 		return s - 1, cur
 	end
 	return s, cur
@@ -315,6 +334,7 @@ end
 local function finish(extra: { [string]: any }?)
 	local out: { [string]: any } = {
 		consumed = true,
+		selecting = mode == "visual" or mode == "visual_line",
 		cursor_style = cursor_style_for_mode(),
 		status = status_table(),
 	}
@@ -326,12 +346,63 @@ local function finish(extra: { [string]: any }?)
 	return out
 end
 
+local function comment_lines(src: string, lo: number, hi: number)
+	mode = "normal"
+	clear_pending()
+	local s = line_start(src, lo)
+	return finish({
+		edits = { { start = s, ["end"] = line_end(src, hi), toggle_comment = true } },
+		cursor = first_non_blank(src, s, line_end(src, s)),
+	})
+end
+
 -- Key event handler -----------------------------------------------------
+
+local function paste_register(ev)
+	local text = ev.read_clipboard and ev.read_clipboard()
+	if text and text ~= register_text then
+		return text, string.sub(text, -1) == "\n"
+	end
+	return register_text, register_linewise
+end
 
 local function handle_key(ev)
 	local src: string = ev.source or ""
 	local cur: number = ev.cursor or 0
 	local len = #src
+	if ev.kind == "key" and ev.key == "A" and (ev.ctrl or ev.command) and not ev.shift and not ev.alt then
+		clear_pending()
+		native_selection = false
+		if len == 0 then return finish() end
+		selected_all = true
+		mode = "visual_line"
+		visual_anchor = 0
+		return finish({ cursor = make_visual_cursor(src, step(src, len, -1)) })
+	end
+
+	local sync_selection = ev.key == "MouseSelection" or ev.key == "HistorySelection"
+	if sync_selection then
+		clear_pending()
+		selected_all = ev.key == "HistorySelection" and math.abs(cur - ev.anchor) == len
+		mode = if selected_all then "visual_line" else "visual"
+		native_selection = true
+	end
+
+	if mode == "visual" or mode == "visual_line" then
+		-- Native selections have an exclusive end; Vim's head is inclusive.
+		if native_selection then
+			native_selection = false
+			if cur == ev.anchor then
+				mode = "normal"
+				visual_head = cur
+			else
+				visual_anchor = if cur < ev.anchor then step(src, ev.anchor, -1) else ev.anchor
+				visual_head = if cur > ev.anchor then step(src, cur, -1) else cur
+			end
+		end
+		cur = math.min(visual_head, len)
+	end
+	if sync_selection then return finish() end
 
 	-- Always allow Esc or Ctrl+[ to exit Insert/Visual back to Normal.
 	if ev.kind == "key" and (ev.key == "Escape" or (ev.ctrl and ev.key == "OpenBracket")) then
@@ -339,7 +410,7 @@ local function handle_key(ev)
 			mode = "normal"
 			clear_pending()
 			local ls = line_start(src, cur)
-			local next_cur = if cur > ls then cur - 1 else cur
+			local next_cur = if cur > ls then step(src, cur, -1) else cur
 			return finish({ cursor = next_cur })
 		elseif mode == "visual" or mode == "visual_line" then
 			mode = "normal"
@@ -357,48 +428,33 @@ local function handle_key(ev)
 		return nil
 	end
 
+	if mode == "normal" and ev.kind == "key" and ev.ctrl and ev.key == "R" then
+		local n = take_count()
+		clear_pending()
+		return finish({ history = n })
+	end
+
+	if ev.shift and (ev.key == "ArrowLeft" or ev.key == "ArrowRight" or ev.key == "ArrowUp" or ev.key == "ArrowDown") then
+		clear_pending()
+		native_selection = mode == "visual" or mode == "visual_line"
+		return nil
+	end
+
 	-- Let Ctrl/Cmd shortcuts (Ctrl+C, Ctrl+V, Ctrl+Z, Ctrl+F, Ctrl+Shift+P, etc.) pass through!
 	if ev.ctrl or ev.alt or ev.command then
 		return nil
 	end
 
-	-- Arrow keys & navigation keys in Normal/Visual mode.
+	local ch = ev.text or ""
 	if ev.kind == "key" then
-		local k = ev.key
-		local next_pos: number? = nil
-		if k == "ArrowLeft" or k == "Backspace" then
-			local n = take_count()
-			next_pos = math.max(0, cur - n)
-		elseif k == "ArrowRight" then
-			local n = take_count()
-			next_pos = math.min(len, cur + n)
-		elseif k == "ArrowDown" or k == "Enter" then
-			local n = take_count()
-			next_pos = move_vertical(src, cur, n)
-		elseif k == "ArrowUp" then
-			local n = take_count()
-			next_pos = move_vertical(src, cur, -n)
-		elseif k == "Home" then
-			clear_pending()
-			next_pos = line_start(src, cur)
-		elseif k == "End" then
-			clear_pending()
-			next_pos = line_end(src, cur)
-		end
-		if next_pos ~= nil then
-			if mode == "visual" or mode == "visual_line" then
-				return finish({ cursor = make_visual_cursor(src, next_pos) })
-			end
-			return finish({ cursor = next_pos })
-		end
-		return nil
+		local keys = {
+			ArrowLeft = "h", Backspace = "h", ArrowRight = "l", ArrowUp = "k",
+			ArrowDown = "j", Enter = "j", Home = "0", End = "$", Delete = "x",
+		}
+		ch = keys[ev.key]
+		if not ch then return nil end
 	end
-
-	if ev.kind ~= "text" then
-		return nil
-	end
-	local ch: string = ev.text or ""
-	if #ch ~= 1 then
+	if utf8.len(ch) ~= 1 then
 		return finish()
 	end
 
@@ -407,9 +463,9 @@ local function handle_key(ev)
 		pending_op = nil
 		local n = take_count()
 		local le = line_end(src, cur)
-		if cur < le then
-			local end_p = math.min(cur + n, le)
-			local rep = string.rep(ch, end_p - cur)
+		local end_p = step(src, cur, n)
+		if end_p <= le and utf8.len(src, cur + 1, end_p) == n then
+			local rep = string.rep(ch, n)
 			return finish({
 				edits = { { start = cur, ["end"] = end_p, text = rep } },
 				cursor = cur,
@@ -428,14 +484,14 @@ local function handle_key(ev)
 			local step_found: number? = nil
 			local i = p + dir
 			while i >= ls and i < le do
-				if string.sub(src, i + 1, i + 1) == ch then
+				if string.sub(src, i + 1, i + #ch) == ch then
 					step_found = i
 					break
 				end
 				i += dir
 			end
 			if not step_found then
-				break
+				return finish()
 			end
 			found = step_found
 			p = step_found
@@ -456,6 +512,13 @@ local function handle_key(ev)
 				return finish({ cursor = make_visual_cursor(src, target) })
 			end
 			return finish({ cursor = target })
+		elseif ch == "c" then
+			if mode == "visual" or mode == "visual_line" then
+				return comment_lines(src, math.min(cur, visual_anchor), math.max(cur, visual_anchor))
+			end
+			operator_count = take_count()
+			pending_op = "gc"
+			return finish()
 		end
 		clear_pending()
 		return finish()
@@ -503,16 +566,36 @@ local function handle_key(ev)
 
 	-- Visual / Visual Line mode operators
 	if mode == "visual" or mode == "visual_line" then
-		local a = ev.anchor or visual_anchor
-		local lo = math.min(a, cur)
-		local hi = math.max(a, cur)
+		local selection = make_visual_cursor(src, cur)
+		local lo = math.min(selection.primary, selection.secondary)
+		local hi = math.max(selection.primary, selection.secondary)
+		if ch == "p" or ch == "P" then
+			local text = paste_register(ev)
+			if text == "" then return finish() end
+			local ins = string.rep(text, take_count())
+			mode = "normal"
+			clear_pending()
+			return finish({
+				edits = { { start = lo, ["end"] = hi, text = ins } },
+				cursor = lo + step(ins, #ins, -1),
+			})
+		end
+		if ch == "u" or ch == "U" then
+			local selected = string.sub(src, lo + 1, hi)
+			local text = if ch == "u" then string.lower(selected) else string.upper(selected)
+			mode = "normal"
+			clear_pending()
+			return finish({ edits = { { start = lo, ["end"] = hi, text = text } }, cursor = lo })
+		end
 		if ch == "d" or ch == "x" or ch == "c" then
 			local cut = string.sub(src, lo + 1, hi)
 			register_text = cut
 			register_linewise = (mode == "visual_line")
-			mode = if ch == "c" then "insert" else "normal"
+			local delete_all = ch == "d" and selected_all and lo == 0 and hi == len
+			mode = if ch == "c" or delete_all then "insert" else "normal"
 			clear_pending()
 			return finish({
+				copy_text = if ch == "d" and lo < hi then register_text else nil,
 				edits = { { start = lo, ["end"] = hi, text = "" } },
 				cursor = lo,
 			})
@@ -521,7 +604,7 @@ local function handle_key(ev)
 			register_linewise = (mode == "visual_line")
 			mode = "normal"
 			clear_pending()
-			return finish({ cursor = lo })
+			return finish({ cursor = lo, copy_text = register_text })
 		elseif ch == "v" and mode == "visual" then
 			mode = "normal"
 			clear_pending()
@@ -533,38 +616,83 @@ local function handle_key(ev)
 		end
 	end
 
-	-- Linewise doubled operators: dd, yy, cc
-	if pending_op == "d" or pending_op == "y" or pending_op == "c" then
-		local op = pending_op
-		pending_op = nil
-		if ch == op then
-			local n = take_count()
-			local s, e = line_span_count(src, cur, n)
-			local ls = line_start(src, cur)
-			local le = line_end(src, cur)
-			register_text = string.sub(src, s + 1, e)
-			register_linewise = true
-			if op == "y" then
-				return finish({ cursor = cur })
-			elseif op == "d" then
-				return finish({
-					edits = { { start = s, ["end"] = e, text = "" } },
-					cursor = math.min(s, math.max(0, len - (e - s))),
-				})
-			elseif op == "c" then
-				local ind = line_indent(src, cur)
-				mode = "insert"
-				return finish({
-					edits = { { start = ls, ["end"] = le, text = ind } },
-					cursor = ls + #ind,
-				})
-			end
+	-- Operators share counts, motions and text objects.
+	if pending_op and string.match(pending_op, "^g?[dyc][iag]?$") then
+		local op = if string.sub(pending_op, 1, 2) == "gc" then "gc" else string.sub(pending_op, 1, 1)
+		local object = string.sub(pending_op, #op + 1)
+		local doubled = ch == op or (op == "gc" and ch == "c")
+		if object == "" and (ch == "i" or ch == "a" or ch == "g") then
+			pending_op = op .. ch
+			return finish()
 		end
-
-		-- Operator + motion (dw, db, de, d$, d0, dj, dk, cw, c$, yw, y$, etc.)
-		local n = take_count()
+		local counted = count_str ~= "" or operator_count > 1
+		local n = math.min(500, operator_count * take_count())
+		clear_pending()
+		if object == "g" and ch ~= "g" then return finish() end
 		local target: number? = nil
-		if ch == "w" then
+		local start = cur
+		if object == "i" or object == "a" then
+			if ch ~= "w" or cur >= len then return finish() end
+			local class = char_class(string.byte(src, cur + 1))
+			while start > 0 and char_class(string.byte(src, start)) == class do start -= 1 end
+			local stop = cur
+			while stop < len and char_class(string.byte(src, stop + 1)) == class do stop += 1 end
+			for _ = 2, n do stop = step(src, next_word_end(src, step(src, stop, -1)), 1) end
+			if object == "a" then
+				local before = stop
+				while stop < len and string.match(string.sub(src, stop + 1, stop + 1), "[ \t]") do stop += 1 end
+				if before == stop then
+					while start > 0 and string.match(string.sub(src, start, start), "[ \t]") do start -= 1 end
+				end
+			end
+			target = stop
+		elseif doubled or ch == "j" or ch == "k" or ch == "G" or (object == "g" and ch == "g") then
+			local other
+			if ch == "G" then
+				other = if counted then goto_line_num(src, n) else len
+			elseif ch == "g" then
+				other = goto_line_num(src, n)
+			else
+				other = move_vertical(src, cur, if doubled then n - 1 elseif ch == "j" then n else -n)
+				if not doubled and line_start(src, other) == line_start(src, cur) then return finish() end
+			end
+			if op == "gc" then return comment_lines(src, math.min(cur, other), math.max(cur, other)) end
+			local s = line_start(src, math.min(cur, other))
+			local e = line_end(src, math.max(cur, other))
+			register_text = string.sub(src, s + 1, e) .. "\n"
+			register_linewise = true
+			if op == "y" then return finish({ cursor = cur, copy_text = register_text }) end
+			local replacement = ""
+			local pos = s
+			if op == "c" then
+				mode = "insert"
+				replacement = line_indent(src, s)
+				pos += #replacement
+			elseif e < len then
+				e += 1
+				pos += #line_indent(src, e)
+			elseif s > 0 then
+				s -= 1
+				pos = first_non_blank(src, line_start(src, s), s)
+			end
+			return finish({
+				edits = { { start = s, ["end"] = e, text = replacement } },
+				cursor = pos,
+				copy_text = if op == "d" and s < e then register_text else nil,
+			})
+		elseif ch == "h" then
+			target = math.max(line_start(src, cur), step(src, cur, -n))
+		elseif ch == "l" then
+			target = math.min(line_end(src, cur), step(src, cur, n))
+		elseif ch == "w" and op == "c" and cur < len and not is_space_byte(string.byte(src, cur + 1)) then
+			local p = cur
+			for i = 1, n do
+				if i > 1 then p = next_word_start(src, p) end
+				local class = char_class(string.byte(src, p + 1))
+				while p < len and char_class(string.byte(src, p + 1)) == class do p += 1 end
+			end
+			target = p
+		elseif ch == "w" then
 			local p = cur
 			for _ = 1, n do
 				p = next_word_start(src, p)
@@ -575,7 +703,7 @@ local function handle_key(ev)
 			for _ = 1, n do
 				p = next_word_end(src, p)
 			end
-			target = math.min(len, p + 1)
+			target = step(src, p, 1)
 		elseif ch == "b" then
 			local p = cur
 			for _ = 1, n do
@@ -589,40 +717,22 @@ local function handle_key(ev)
 		elseif ch == "^" then
 			local ls = line_start(src, cur)
 			target = first_non_blank(src, ls, line_end(src, cur))
-		elseif ch == "j" or ch == "k" then
-			local dir = if ch == "j" then n else -n
-			local other = move_vertical(src, cur, dir)
-			local s = line_start(src, math.min(cur, other))
-			local e = line_end(src, math.max(cur, other))
-			if e < len then
-				e += 1
-			end
-			register_text = string.sub(src, s + 1, e)
-			register_linewise = true
-			if op == "y" then
-				return finish({ cursor = cur })
-			end
-			if op == "c" then
-				mode = "insert"
-			end
-			return finish({
-				edits = { { start = s, ["end"] = e, text = "" } },
-				cursor = s,
-			})
 		end
 
 		if target ~= nil then
-			local lo = math.min(cur, target)
-			local hi = math.max(cur, target)
+			local lo = math.min(start, target)
+			local hi = math.max(start, target)
+			if op == "gc" then return comment_lines(src, lo, if hi > lo then step(src, hi, -1) else lo) end
 			register_text = string.sub(src, lo + 1, hi)
 			register_linewise = false
 			if op == "y" then
-				return finish({ cursor = cur })
+				return finish({ cursor = cur, copy_text = register_text })
 			end
 			if op == "c" then
 				mode = "insert"
 			end
 			return finish({
+				copy_text = if op == "d" and lo < hi then register_text else nil,
 				edits = { { start = lo, ["end"] = hi, text = "" } },
 				cursor = lo,
 			})
@@ -635,12 +745,12 @@ local function handle_key(ev)
 	if ch == "h" then
 		local n = take_count()
 		local ls = line_start(src, cur)
-		motion_target = math.max(ls, cur - n)
+		motion_target = math.max(ls, step(src, cur, -n))
 	elseif ch == "l" then
 		local n = take_count()
 		local le = line_end(src, cur)
-		local max_p = if mode == "normal" and le > line_start(src, cur) then le - 1 else le
-		motion_target = math.min(max_p, cur + n)
+		local max_p = if le > line_start(src, cur) then step(src, le, -1) else le
+		motion_target = math.min(max_p, step(src, cur, n))
 	elseif ch == "j" then
 		motion_target = move_vertical(src, cur, take_count())
 	elseif ch == "k" then
@@ -674,7 +784,7 @@ local function handle_key(ev)
 		clear_pending()
 		local le = line_end(src, cur)
 		local ls = line_start(src, cur)
-		motion_target = if mode == "normal" and le > ls then le - 1 else le
+		motion_target = if le > ls then step(src, le, -1) else le
 	elseif ch == "G" then
 		if count_str ~= "" then
 			motion_target = goto_line_num(src, take_count())
@@ -699,7 +809,17 @@ local function handle_key(ev)
 
 	-- Normal-mode commands & mode transitions
 	if mode == "normal" then
-		if ch == "i" then
+		if ch == "u" or ch == "U" then
+			return finish({ history = -take_count() })
+		elseif ch == "~" then
+			local le = line_end(src, cur)
+			local stop = math.min(le, step(src, cur, take_count()))
+			if stop == cur then return finish() end
+			local text = string.gsub(string.sub(src, cur + 1, stop), "%a", function(c)
+				return if c == string.lower(c) then string.upper(c) else string.lower(c)
+			end)
+			return finish({ edits = { { start = cur, ["end"] = stop, text = text } }, cursor = math.min(stop, step(src, le, -1)) })
+		elseif ch == "i" then
 			clear_pending()
 			mode = "insert"
 			return finish({ cursor = cur })
@@ -712,7 +832,7 @@ local function handle_key(ev)
 			clear_pending()
 			mode = "insert"
 			local le = line_end(src, cur)
-			return finish({ cursor = math.min(le, cur + 1) })
+			return finish({ cursor = math.min(le, step(src, cur, 1)) })
 		elseif ch == "A" then
 			clear_pending()
 			mode = "insert"
@@ -737,26 +857,22 @@ local function handle_key(ev)
 				edits = { { start = ls, ["end"] = ls, text = ins } },
 				cursor = ls + #ind,
 			})
-		elseif ch == "v" then
+		elseif ch == "v" or ch == "V" then
 			clear_pending()
-			mode = "visual"
-			visual_anchor = cur
-			return finish({ cursor = { primary = cur, secondary = cur } })
-		elseif ch == "V" then
-			clear_pending()
-			mode = "visual_line"
+			selected_all = false
+			mode = if ch == "V" then "visual_line" else "visual"
 			visual_anchor = cur
 			return finish({ cursor = make_visual_cursor(src, cur) })
 		elseif ch == "x" then
 			local n = take_count()
 			local le = line_end(src, cur)
 			if cur < le then
-				local end_p = math.min(cur + n, le)
+				local end_p = math.min(step(src, cur, n), le)
 				register_text = string.sub(src, cur + 1, end_p)
 				register_linewise = false
 				return finish({
 					edits = { { start = cur, ["end"] = end_p, text = "" } },
-					cursor = cur,
+					cursor = if end_p == le and cur > line_start(src, cur) then step(src, cur, -1) else cur,
 				})
 			end
 			return finish()
@@ -764,7 +880,7 @@ local function handle_key(ev)
 			local n = take_count()
 			local ls = line_start(src, cur)
 			if cur > ls then
-				local start_p = math.max(ls, cur - n)
+				local start_p = math.max(ls, step(src, cur, -n))
 				register_text = string.sub(src, start_p + 1, cur)
 				register_linewise = false
 				return finish({
@@ -776,7 +892,9 @@ local function handle_key(ev)
 		elseif ch == "s" then
 			local n = take_count()
 			local le = line_end(src, cur)
-			local end_p = math.min(cur + n, le)
+			local end_p = math.min(step(src, cur, n), le)
+			register_text = string.sub(src, cur + 1, end_p)
+			register_linewise = false
 			mode = "insert"
 			return finish({
 				edits = { { start = cur, ["end"] = end_p, text = "" } },
@@ -798,8 +916,9 @@ local function handle_key(ev)
 			register_text = string.sub(src, cur + 1, le)
 			register_linewise = false
 			return finish({
+				copy_text = if cur < le then register_text else nil,
 				edits = { { start = cur, ["end"] = le, text = "" } },
-				cursor = math.max(line_start(src, cur), cur - 1),
+				cursor = math.max(line_start(src, cur), step(src, cur, -1)),
 			})
 		elseif ch == "C" then
 			clear_pending()
@@ -812,34 +931,32 @@ local function handle_key(ev)
 				cursor = cur,
 			})
 		elseif ch == "Y" then
-			local n = take_count()
-			local s, e = line_span_count(src, cur, n)
-			register_text = string.sub(src, s + 1, e)
+			local s = line_start(src, cur)
+			local e = line_end(src, move_vertical(src, cur, take_count() - 1))
+			register_text = string.sub(src, s + 1, e) .. "\n"
 			register_linewise = true
-			return finish({ cursor = cur })
+			return finish({ cursor = cur, copy_text = register_text })
 		elseif ch == "p" or ch == "P" then
-			clear_pending()
-			if register_text == "" then
+			local n = take_count()
+			local text, linewise = paste_register(ev)
+			if text == "" then
 				return finish()
 			end
-			if register_linewise then
-				local payload = register_text
-				if string.sub(payload, 1, 1) == "\n" then
-					payload = string.sub(payload, 2)
-				end
+			if linewise then
+				local payload = text
 				if string.sub(payload, -1) == "\n" then
 					payload = string.sub(payload, 1, -2)
 				end
 				if ch == "p" then
 					local le = line_end(src, cur)
-					local ins = "\n" .. payload
+					local ins = string.rep("\n" .. payload, n)
 					return finish({
 						edits = { { start = le, ["end"] = le, text = ins } },
 						cursor = le + 1,
 					})
 				else
 					local ls = line_start(src, cur)
-					local ins = payload .. "\n"
+					local ins = string.rep(payload .. "\n", n)
 					return finish({
 						edits = { { start = ls, ["end"] = ls, text = ins } },
 						cursor = ls,
@@ -847,10 +964,11 @@ local function handle_key(ev)
 				end
 			else
 				local le = line_end(src, cur)
-				local at = if ch == "p" then math.min(le, cur + 1) else cur
+				local at = if ch == "p" then math.min(le, step(src, cur, 1)) else cur
+				local ins = string.rep(text, n)
 				return finish({
-					edits = { { start = at, ["end"] = at, text = register_text } },
-					cursor = at + math.max(0, #register_text - 1),
+					edits = { { start = at, ["end"] = at, text = ins } },
+					cursor = at + step(ins, #ins, -1),
 				})
 			end
 		elseif ch == "J" then
@@ -866,6 +984,7 @@ local function handle_key(ev)
 			end
 			return finish()
 		elseif ch == "d" or ch == "c" or ch == "y" or ch == "r" or ch == ">" or ch == "<" then
+			if ch == "d" or ch == "c" or ch == "y" then operator_count = take_count() end
 			pending_op = ch
 			return finish()
 		elseif ch == "/" then

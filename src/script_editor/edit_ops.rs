@@ -284,9 +284,21 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
         b
     };
     let le = line_end(text, eff_b);
-    let block = text[ls..le].to_string();
+    let (out, first_delta, total_delta) = comment_replacement(&text[ls..le]);
+    text.replace_range(ls..le, &out);
+    if sec == pri {
+        let np = ((pri as isize + first_delta).max(ls as isize) as usize).min(text.len());
+        (np, np)
+    } else {
+        let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
+        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
+        if sec <= pri { (na, nb) } else { (nb, na) }
+    }
+}
+
+pub(crate) fn comment_replacement(block: &str) -> (String, isize, isize) {
     let lines: Vec<&str> = block.split('\n').collect();
-    let all_commented = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
+    let all_commented = !block.trim().is_empty() && lines.iter().filter(|l| !l.trim().is_empty()).all(|l| {
         let t = l.trim_start_matches([' ', '\t']);
         t.starts_with("--")
     });
@@ -299,7 +311,7 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
         }
         let trimmed = l.trim_start_matches([' ', '\t']);
         let lead = l.len() - trimmed.len();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && lines.len() > 1 {
             out.push_str(l);
             continue;
         }
@@ -324,15 +336,7 @@ pub fn toggle_comment(text: &mut String, sec: usize, pri: usize) -> (usize, usiz
             total_delta += 3;
         }
     }
-    text.replace_range(ls..le, &out);
-    if sec == pri {
-        let np = ((pri as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        (np, np)
-    } else {
-        let na = ((a as isize + first_delta).max(ls as isize) as usize).min(text.len());
-        let nb = ((b as isize + total_delta).max(na as isize) as usize).min(text.len());
-        if sec <= pri { (na, nb) } else { (nb, na) }
-    }
+    (out, first_delta, total_delta)
 }
 
 /// Move selected lines up (`up = true`) or down (`up = false`).

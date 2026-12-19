@@ -4581,6 +4581,7 @@ name = "rustudio"
 version = "0.11.3"
 dependencies = [
  "android-activity",
+ "arboard",
  "blake3",
  "chrono",
  "dirs",

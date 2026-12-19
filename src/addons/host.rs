@@ -205,7 +205,7 @@ pub struct ScriptTextEdit {
 }
 
 /// Key or text event dispatched to `rustudio.editor.on_key` handlers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ScriptKeyEvent<'a> {
     pub script_id: &'a str,
     pub is_text: bool,
@@ -220,6 +220,7 @@ pub struct ScriptKeyEvent<'a> {
     pub anchor_byte: usize,
     pub line: usize,
     pub col: usize,
+    pub read_clipboard: Option<fn() -> Option<String>>,
 }
 
 /// Outcome returned by dispatching a key/text event to script editor addons.
@@ -231,6 +232,9 @@ pub struct ScriptKeyOutcome {
     pub cursor: Option<(usize, usize)>,
     pub scroll_to_cursor: bool,
     pub open_find: bool,
+    pub copy_text: Option<String>,
+    /// Negative steps undo, positive steps redo in this script only.
+    pub history: i32,
 }
 
 /// Diagnostic contributed by `rustudio.editor.on_change`.
@@ -789,6 +793,7 @@ struct AddonBridge {
     on_script_format: Option<RegistryKey>,
     editor_cursor_style: Option<EditorCursorStyle>,
     editor_status: Option<EditorStatusBadge>,
+    editor_selecting: bool,
     on_selection_changed: Option<RegistryKey>,
     on_place_opened: Option<RegistryKey>,
     on_explorer_badges: Option<RegistryKey>,
@@ -818,6 +823,7 @@ impl AddonBridge {
 /// One live sandboxed Luau addon VM.
 struct AddonInstance {
     lua: Lua,
+    builtin_vim: bool,
     bridge: Rc<RefCell<AddonBridge>>,
     deactivate_fn: Option<RegistryKey>,
     source_fingerprint: u64,
@@ -1429,6 +1435,11 @@ impl AddonHost {
         EditorCursorStyle::configured("script_cursor")
     }
 
+    pub(crate) fn vim_selecting(&self) -> bool {
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.bridge.borrow().editor_selecting)
+    }
+
     /// Highest-precedence footer status badge requested by active script editor addons.
     pub fn editor_status_badge(&self) -> Option<EditorStatusBadge> {
         for id in self.ordered_instance_ids() {
@@ -1482,7 +1493,11 @@ impl AddonHost {
     /// Dispatches a script editor key or text event across active addons in load order.
     /// Stops at the first addon returning `consumed = true`.
     pub fn dispatch_script_key(&mut self, ev: &ScriptKeyEvent<'_>) -> ScriptKeyOutcome {
-        let ids = self.ordered_instance_ids();
+        let ids = if matches!(ev.key, "MouseSelection" | "HistorySelection") {
+            vec![rustudio_addons::VIM_MODE_ADDON_ID.to_owned()]
+        } else {
+            self.ordered_instance_ids()
+        };
         for addon_id in ids {
             let (call_res, timed_out) = {
                 let Some(inst) = self.instances.get(&addon_id) else {
@@ -1513,6 +1528,11 @@ impl AddonHost {
                     tbl.set("anchor", ev.anchor_byte)?;
                     tbl.set("line", ev.line)?;
                     tbl.set("col", ev.col)?;
+                    if inst.builtin_vim && matches!(ev.text, "p" | "P") {
+                        if let Some(read) = ev.read_clipboard {
+                            tbl.set("read_clipboard", inst.lua.create_function(move |_, ()| Ok(read()))?)?;
+                        }
+                    }
                     let ret: Value = func.call(tbl)?;
                     match ret {
                         Value::Nil | Value::Boolean(false) => Ok(None),
@@ -1528,7 +1548,14 @@ impl AddonHost {
                                     let et = pair?;
                                     let start = et.get::<usize>("start")?;
                                     let end = et.get::<usize>("end")?;
-                                    let text = et.get::<String>("text")?;
+                                    let text = if et.get::<Option<bool>>("toggle_comment")?.unwrap_or(false) {
+                                        let block = ev.source.get(start..end).ok_or_else(|| {
+                                            mlua::Error::runtime("invalid comment range")
+                                        })?;
+                                        crate::script_editor::edit_ops::comment_replacement(block).0
+                                    } else {
+                                        et.get::<String>("text")?
+                                    };
                                     edits.push(ScriptTextEdit { start, end, text });
                                 }
                             }
@@ -1555,6 +1582,9 @@ impl AddonHost {
                                 if let Some(style) = EditorCursorStyle::parse(&style_str) {
                                     inst.bridge.borrow_mut().editor_cursor_style = Some(style);
                                 }
+                            }
+                            if let Some(selecting) = res_tbl.get::<Option<bool>>("selecting")? {
+                                inst.bridge.borrow_mut().editor_selecting = selecting;
                             }
                             match res_tbl.get::<Value>("status")? {
                                 Value::Boolean(false) => {
@@ -1599,6 +1629,8 @@ impl AddonHost {
                                 cursor,
                                 scroll_to_cursor,
                                 open_find,
+                                copy_text: if inst.builtin_vim { res_tbl.get("copy_text")? } else { None },
+                                history: res_tbl.get::<Option<i32>>("history")?.unwrap_or(0).clamp(-500, 500),
                             }))
                         }
                         _ => Ok(None),
@@ -1614,6 +1646,7 @@ impl AddonHost {
                         || !outcome.edits.is_empty()
                         || outcome.cursor.is_some()
                         || outcome.open_find
+                        || outcome.history != 0
                     {
                         return outcome;
                     }
@@ -3055,6 +3088,7 @@ impl AddonHost {
             on_script_format: None,
             editor_cursor_style: None,
             editor_status: None,
+            editor_selecting: false,
             on_selection_changed: None,
             on_place_opened: None,
             on_explorer_badges: None,
@@ -3116,6 +3150,8 @@ impl AddonHost {
         };
 
         Ok(AddonInstance {
+            builtin_vim: matches!(addon.source, AddonSource::BuiltIn)
+                && addon.manifest.id == rustudio_addons::VIM_MODE_ADDON_ID,
             lua,
             bridge,
             deactivate_fn,
@@ -3895,6 +3931,7 @@ fn install_sandboxed_globals(
                 {
                     return require_cap(&b, Capability::ScriptEditorRead);
                 }
+                b.editor_selecting = false;
                 b.editor_status = text.filter(|t| !t.is_empty()).map(|t| EditorStatusBadge {
                     text: t,
                     color: color.as_deref().and_then(parse_hex_color32),
@@ -7235,6 +7272,7 @@ mod tests {
                 anchor_byte: *anchor,
                 line: 1,
                 col: 1,
+                read_clipboard: None,
             };
             let out = host.dispatch_script_key(&ev);
             if !out.edits.is_empty() {
@@ -7304,6 +7342,83 @@ mod tests {
         // `/` requests opening RusTudio's Find bar!
         let find = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "/");
         assert!(find.consumed && find.open_find);
+
+        for (before, keys, expected) in [
+            ("one two three", "dw", "two three"),
+            ("one two three", "ldiw", " two three"),
+            ("one two", "cw", " two"),
+            ("one two", "vld", "e two"),
+            ("abc", "vd", "bc"),
+            ("a\nb\nc", "Vjd", "c"),
+            ("a\nb\nc", "Gdd", "a\nb"),
+            ("a\nb\nc\nd\ne", "2d2d", "e"),
+            ("a\nb\nc", "jdG", "a"),
+            ("abc", "dl", "bc"),
+            ("é日x", "lx", "éx"),
+            ("é日x", "2rZ", "ZZx"),
+            ("aBc", "2~", "Abc"),
+            ("one two", "yiwP", "oneone two"),
+            ("a\nb\nc", "Gdgg", ""),
+            ("abc", "x2p", "baac"),
+            ("aé日 b", "de", " b"),
+            ("  local a = 1", "gcc", "  -- local a = 1"),
+            ("\t-- print('é')", "gcc", "\tprint('é')"),
+            ("", "gcc", "-- "),
+            ("a\nb\nc", "2gcc", "-- a\n-- b\nc"),
+            ("a\nb\nc", "gcj", "-- a\n-- b\nc"),
+            ("a\nb\nc", "Ggck", "a\n-- b\n-- c"),
+            ("a\nb\nc", "gcG", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "Ggcgg", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "gcw", "-- a\nb\nc"),
+            ("a\nb\nc", "vjgc", "-- a\n-- b\nc"),
+            ("-- a\n-- b\nc", "jVkgc", "a\nb\nc"),
+            ("one two", "yiwgccP", "one-- one two"),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+            }
+            assert_eq!(text, expected, "{keys} on {before:?}");
+            apply_key(&mut host, &mut text, &mut pos, &mut mark, false, "Escape", "");
+        }
+
+        let key = |text| ScriptKeyEvent {
+            is_text: true, text, source: "abc", cursor_byte: 1, anchor_byte: 1,
+            read_clipboard: Some(|| Some("外".into())), ..Default::default()
+        };
+        host.dispatch_script_key(&key("y"));
+        assert_eq!(host.dispatch_script_key(&key("y")).copy_text.as_deref(), Some("abc\n"));
+        let paste = host.dispatch_script_key(&key("p"));
+        assert_eq!((paste.edits[0].start, paste.edits[0].text.as_str()), (2, "外"));
+        host.dispatch_script_key(&key("v"));
+        let replace = host.dispatch_script_key(&key("P"));
+        let edit = &replace.edits[0];
+        assert_eq!((edit.start, edit.end, edit.text.as_str()), (1, 2, "外"));
+
+        assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        assert_eq!(host.dispatch_script_key(&key("d")).copy_text.as_deref(), Some("abc\n"));
+        host.dispatch_script_key(&key("d"));
+        assert_eq!(host.dispatch_script_key(&key("l")).copy_text.as_deref(), Some("b"));
+        assert_eq!(host.dispatch_script_key(&key("D")).copy_text.as_deref(), Some("bc"));
+        assert!(host.dispatch_script_key(&key("x")).copy_text.is_none());
+        host.dispatch_script_key(&key("V"));
+        let deleted = host.dispatch_script_key(&key("d"));
+        assert_eq!(deleted.copy_text.as_deref(), Some("abc"));
+        assert_eq!((deleted.edits[0].start, deleted.edits[0].end), (0, 3));
+        assert_eq!(host.editor_status_badge().unwrap().text, "NORMAL");
+
+        for (start, end) in [(1, 6), (6, 1)] {
+            let mut text = "aé日b".to_owned();
+            let (mut head, mut anchor) = (start, start);
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "i");
+            anchor = end;
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, false, "MouseSelection", "");
+            assert_eq!(host.editor_status_badge().unwrap().text, "VISUAL");
+            let deleted = apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "d");
+            assert_eq!(deleted.copy_text.as_deref(), Some("é日"));
+            assert_eq!(text, "ab");
+        }
     }
 
     #[test]
