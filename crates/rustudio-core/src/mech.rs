@@ -1655,6 +1655,8 @@ pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
 pub const UI_BLUR_DOWN: f32 = 0.25;
 pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
 
+/// Outward circumradius scale (> 1 / cos^2(10 deg)) so the 18x9 adornment sphere clears smooth Ball adornees at every radius.
+pub const SELECTION_SPHERE_SURFACE_SCALE: f32 = 1.035;
 /// Small outward radial pad on SelectionSphere surface fills to avoid Z-fighting with the adornee sphere.
 pub const SELECTION_SPHERE_SURFACE_PAD: f32 = 0.005;
 /// SelectionSphere outline radial offset beyond `0.5 * min(size.x, size.y, size.z)`.
