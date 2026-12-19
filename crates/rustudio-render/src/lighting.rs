@@ -2177,4 +2177,69 @@ mod light_color_tests {
         );
         assert_eq!(light_unit_color(None), Vec3::ONE);
     }
+
+    #[test]
+    fn negative_spotlight_gets_shadow_slot_and_negative_radiance_in_realistic() {
+        use rbx_dom_weak::types::{CFrame, Color3, Enum, Matrix3, Vector3};
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0)),
+        );
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 14.0, 0.0), Matrix3::identity())),
+        );
+        let spot = d.insert(
+            part,
+            InstanceBuilder::new("SpotLight")
+                .with_property("Angle", 45.0f32)
+                .with_property("Brightness", 40.0f32)
+                .with_property("Color", Color3::new(-1.0, -1.0, -1.0))
+                .with_property("Enabled", true)
+                .with_property("Face", Enum::from_u32(4))
+                .with_property("Range", 18.0f32)
+                .with_property("Shadows", true),
+        );
+
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 12.0, -11.5);
+        let all = |_: Vec3, _: f32| true;
+        let mut cache = LightCache::default();
+
+        // Low-detail / voxel mode quantizes light color to unsigned bytes and
+        // omits cube shadow slots.
+        let soft = cache.gather(&mut d, &cam, &all, true);
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].color, [0.0, 0.0, 0.0, 1.0]);
+        assert!(soft[0].extra[3] < 0.0, "soft mode has no cube shadow slot");
+
+        // Switching to Realistic invalidates cached soft records, restores
+        // negative float radiance, and assigns a cube shadow slot so casters
+        // block the negative cone.
+        let realistic = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(realistic.len(), 1);
+        assert_eq!(realistic[0].color, [-40.0, -40.0, -40.0, 1.0]);
+        assert_eq!(realistic[0].extra[2], 1.0, "Shadows flag must stay set");
+        assert!(
+            realistic[0].extra[3] >= 0.0,
+            "negative SpotLight must receive a cube shadow slot, got {}",
+            realistic[0].extra[3]
+        );
+
+        // Live Brightness updates keep the negative unit color sign.
+        d.set_prop_live(spot, ustr("Brightness"), Variant::Float32(10.0));
+        let dimmed = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(dimmed.len(), 1);
+        assert_eq!(dimmed[0].color, [-10.0, -10.0, -10.0, 1.0]);
+        assert!(dimmed[0].extra[3] >= 0.0);
+    }
 }
