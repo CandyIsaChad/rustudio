@@ -3918,6 +3918,17 @@ impl Game {
         }
     }
 
+    /// Collects all 3D viewport adornments for the current frame: editor/collaborator
+    /// gizmos in `extra_adorn` plus depth-tested Workspace, CoreGui, and PlayerGui
+    /// adornments (`SelectionBox`, `SelectionSphere`, `SurfaceSelection`,
+    /// `HandleAdornment`) synced from `self.doc`.
+    pub fn collect_viewport_adornments(&mut self) -> Vec<rustudio_render::adorn::AdornDraw> {
+        self.gui.sync_roots(&mut self.doc);
+        let mut adorn_list = self.extra_adorn.clone();
+        adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
+        adorn_list
+    }
+
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
@@ -3933,37 +3944,34 @@ impl Game {
                 let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
                 hl.extend(self.extra_highlights.iter().take(room).cloned());
             }
-            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            if self.renderer.is_some() && self.render_state.is_some() {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
-                // Collect 3D viewport adornments (editor/collaborator gizmos + Workspace/PlayerGui
-                // SelectionBox/SelectionSphere/SurfaceSelection/HandleAdornments, adorn.rs).
-                self.gui.sync_roots(&mut self.doc);
-                let mut adorn_list = self.extra_adorn.clone();
-                adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
-
-                // Depth-tested adornments render in MSAA HDR scene space before world GUIs,
-                // ForceField, and post-processing.
-                r.draw_adorn_scene(rs, &adorn_list);
-                // The same tone curve rule as the 3D view (lighting::tone_curve_on).
-                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
-                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
-                // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
-                r.draw_forcefields(
-                    rs,
-                    &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
-                    mech::NEAR,
-                    self.forcefield_clock,
-                );
-                // The post chain over the scene and its effects, on to the
-                // render thread with the rest of the frame's commands.
-                r.finish_frame(rs);
-                // Always-on-top adornments draw over the finished tone-mapped image.
-                r.draw_adorn(rs, &adorn_list);
-                // Highlights last, over the finished image (highlight.rs).
-                r.draw_highlights(rs, &hl);
+                let adorn_list = self.collect_viewport_adornments();
+                if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                    // Depth-tested adornments render in MSAA HDR scene space before world GUIs,
+                    // ForceField, and post-processing.
+                    r.draw_adorn_scene(rs, &adorn_list);
+                    // The same tone curve rule as the 3D view (lighting::tone_curve_on).
+                    let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
+                    r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
+                    // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
+                    r.draw_forcefields(
+                        rs,
+                        &ff,
+                        self.cam.pos,
+                        self.cam.right(),
+                        self.cam.up(),
+                        mech::NEAR,
+                        self.forcefield_clock,
+                    );
+                    // The post chain over the scene and its effects, on to the
+                    // render thread with the rest of the frame's commands.
+                    r.finish_frame(rs);
+                    // Always-on-top adornments draw over the finished tone-mapped image.
+                    r.draw_adorn(rs, &adorn_list);
+                    // Highlights last, over the finished image (highlight.rs).
+                    r.draw_highlights(rs, &hl);
+                }
             }
         }
         if let Some(s) = self

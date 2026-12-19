@@ -1642,6 +1642,58 @@ mod tests {
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
         assert!(gui.collect_depth_tested_adornments(&d, Vec3::ZERO).is_empty());
+    }
 
+    #[test]
+    fn sync_roots_tracks_workspace_and_core_gui_adornments_once() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let root = d.dom.root_ref();
+        let cg = d.find_child(root, "CoreGui").unwrap_or_else(|| {
+            d.insert(root, InstanceBuilder::new("CoreGui"))
+        });
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Variant::Vector3(RVec3::new(2.0, 2.0, 2.0))),
+        );
+        d.insert(
+            ws,
+            InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        d.insert(
+            cg,
+            InstanceBuilder::new("SelectionSphere")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5)),
+        );
+
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut d);
+        assert_eq!(gui.collect_depth_tested_adornments(&d, Vec3::new(0.0, 0.0, 10.0)).len(), 15);
+
+        // Incremental additions into both Workspace and CoreGui appear once on the next sync_roots.
+        d.insert(
+            ws,
+            InstanceBuilder::new("SurfaceSelection")
+                .with_property("Adornee", Variant::Ref(part)),
+        );
+        d.insert(
+            cg,
+            InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("AlwaysOnTop", Variant::Bool(false)),
+        );
+        gui.sync_roots(&mut d);
+        assert_eq!(gui.collect_depth_tested_adornments(&d, Vec3::new(0.0, 0.0, 10.0)).len(), 20);
+
+        let mut plugin_gui = Gui::default();
+        plugin_gui.sync_plugin(&d, &doc::Marks::All);
+        assert_eq!(gui.adorn_roots, plugin_gui.adorn_roots);
     }
 }

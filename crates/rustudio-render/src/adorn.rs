@@ -93,7 +93,7 @@ pub struct AdornLighting {
     pub lamp1: Vec3,
     pub exposure: f32,
     pub no_tone: bool,
-    /// Fog parameters `[x, y, mode, atmos_offset]` (`mode > 2.5` = Atmosphere, `> 1.5` = underwater, else linear range).
+    /// Fog parameters `[x, y, mode, atmos_offset]` (`mode <= 0.5` = disabled, `> 2.5` = Atmosphere, `> 1.5` = underwater, else linear range).
     pub fog: [f32; 4],
     /// Linear fallback fog color in `.rgb`; `.w > 0.5` enables sampling the prefiltered sky environment cube.
     pub fog_color: [f32; 4],
@@ -1458,6 +1458,9 @@ fn adorn_tonemap(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn adorn_fog(c_lin: vec3<f32>, rel_pos: vec3<f32>) -> vec3<f32> {
+    if p.fog.z <= 0.5 {
+        return c_lin;
+    }
     let d = length(rel_pos);
     var vis: f32;
     if p.fog.z > 2.5 {
@@ -2423,6 +2426,106 @@ mod tests {
         });
         assert_eq!(fogged[0], 7);
         assert_eq!(fogged[2], 175);
+    }
+
+    #[test]
+    fn adorn_shader_validates_for_wgsl_spirv_hlsl_and_gles() {
+        let variants = [
+            ("wgsl", SHADER_BODY.to_string(), false),
+            ("gl", crate::gpu_caps::gl_shader(SHADER_BODY), true),
+        ];
+        for (label, src, is_gl) in variants {
+            let module = wgpu::naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed for {label}: {}", e.emit_to_string(&src)));
+            let info = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("WGSL validation failed for {label}: {e:?}"));
+
+            let has_adorn_fog = module
+                .functions
+                .iter()
+                .any(|(_, f)| f.name.as_deref() == Some("adorn_fog"));
+            assert!(has_adorn_fog, "missing adorn_fog function in {label}");
+
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                if !is_gl {
+                    wgpu::naga::back::spv::write_vec(
+                        &module,
+                        &info,
+                        &wgpu::naga::back::spv::Options::default(),
+                        None,
+                    )
+                    .unwrap_or_else(|e| panic!("SPIR-V codegen failed for {label}: {e:?}"));
+
+                    let mut hlsl = String::new();
+                    wgpu::naga::back::hlsl::Writer::new(
+                        &mut hlsl,
+                        &wgpu::naga::back::hlsl::Options::default(),
+                        &wgpu::naga::back::hlsl::PipelineOptions::default(),
+                    )
+                    .write(&module, &info, None)
+                    .unwrap_or_else(|e| panic!("HLSL codegen failed for {label}: {e:?}"));
+                    assert!(!hlsl.is_empty());
+                } else {
+                    for gles_ver in [300u16, 320u16] {
+                        for (stage, ep) in [
+                            (wgpu::naga::ShaderStage::Vertex, "vs_main"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_scene"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_overlay"),
+                            (wgpu::naga::ShaderStage::Vertex, "vs_outline"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_outline_scene"),
+                            (wgpu::naga::ShaderStage::Fragment, "fs_outline_overlay"),
+                        ] {
+                            let mut glsl = String::new();
+                            let opts = wgpu::naga::back::glsl::Options {
+                                version: wgpu::naga::back::glsl::Version::new_gles(gles_ver),
+                                ..Default::default()
+                            };
+                            let pipe = wgpu::naga::back::glsl::PipelineOptions {
+                                shader_stage: stage,
+                                entry_point: ep.to_string(),
+                                multiview: None,
+                            };
+                            let mut writer = wgpu::naga::back::glsl::Writer::new(
+                                &mut glsl,
+                                &module,
+                                &info,
+                                &opts,
+                                &pipe,
+                                wgpu::naga::proc::BoundsCheckPolicies::default(),
+                            )
+                            .unwrap_or_else(|e| {
+                                panic!("GLSL ES {gles_ver} writer init failed for {label}/{ep}: {e:?}")
+                            });
+                            writer.write().unwrap_or_else(|e| {
+                                panic!("GLSL ES {gles_ver} codegen failed for {label}/{ep}: {e:?}")
+                            });
+                            assert!(!glsl.is_empty());
+                            if stage == wgpu::naga::ShaderStage::Fragment {
+                                for line in glsl.lines() {
+                                    assert!(
+                                        !line.trim().starts_with("invariant "),
+                                        "fragment shader {ep} emitted illegal GLES {gles_ver} invariant: {line}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = &info;
+        }
+    }
+
+    #[test]
+    fn adorn_lighting_default_disables_fog_mode() {
+        let params = AdornPass::build_params(Mat4::IDENTITY, Vec3::ZERO, AdornLighting::default());
+        assert!(params.fog[2] <= 0.5, "default AdornLighting must disable fog (got fog.z={})", params.fog[2]);
+        assert!(params.fog_color[3] <= 0.5, "default AdornLighting must disable sky env fog");
     }
 }
 

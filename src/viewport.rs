@@ -2888,12 +2888,6 @@ impl Editor {
             self.game.game_viewport(ui, rect, &resp, gui_took);
             return;
         }
-        if self.game.play.is_none() {
-            self.game
-                .extra_adorn
-                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc, self.game.cam.pos));
-
-        }
         self.game.finish_view_gui(&ctx, rect, dt);
         // The frame's rounded screen corners and cut-out, over the picture.
         if let (Some(v), Some(art)) = (&self.game.device, &frame_art) {
@@ -8212,6 +8206,89 @@ pub(crate) mod gizmo_tests {
         ed.collect_attachment_gizmos();
         assert_eq!(ed.game.extra_adorn.len(), 5, "selected attachment emits sphere + 2 arrows");
         assert_eq!(ed.adorn_picks.len(), 1, "selected attachment emits 1 pickable sphere");
+    }
+
+    #[test]
+    fn edit_viewport_collects_workspace_and_core_gui_adornments_once() {
+        use rustudio_render::adorn::AdornShape;
+
+        let (mut app, part, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 2.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let root = ed.game.doc.dom.root_ref();
+        let cg = ed.game.doc.find_child(root, "CoreGui").unwrap_or_else(|| {
+            ed.game.doc.insert(root, rbx_dom_weak::InstanceBuilder::new("CoreGui"))
+        });
+
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SurfaceSelection")
+                .with_property("Adornee", Variant::Ref(part)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("SelectionSphere")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("AlwaysOnTop", Variant::Bool(false)),
+        );
+
+        // Populate `plugin_ui.core` just like `plugin_ui_after_tick` does in interactive Edit mode.
+        ed.plugin_ui.core.sync_plugin(&ed.game.doc, &rustudio_core::doc::Marks::All);
+        ed.game.extra_adorn.clear();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| ed.viewport_ui(ui));
+            },
+        );
+        out.textures_delta.clear();
+
+        // Interactive Edit viewport must not inject `plugin_ui.core` adornments into `extra_adorn`,
+        // because `finish_view_gui` already collects Workspace + CoreGui adornments via `self.game.gui`.
+        assert!(
+            ed.game.extra_adorn.is_empty(),
+            "viewport_ui must not duplicate doc adornments into extra_adorn (got {})",
+            ed.game.extra_adorn.len()
+        );
+
+        let draws = ed.game.collect_viewport_adornments();
+        // SelectionBox (1 surface + 12 edge bars) + SurfaceSelection (4 bars)
+        // + SelectionSphere (1 surface + 1 outline) + BoxHandleAdornment (1 box) = 20 draws total.
+        assert_eq!(draws.len(), 20, "expected each Workspace/CoreGui adornment exactly once");
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Box).count(), 18);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Sphere).count(), 1);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::OutlineSphere).count(), 1);
+
+        // Editor gizmos in `extra_adorn` still combine cleanly alongside the single doc collection.
+        let att = ed.game.doc.insert(
+            part,
+            rbx_dom_weak::InstanceBuilder::new("Attachment")
+                .with_name("Att0")
+                .with_property("Visible", Variant::Bool(true)),
+        );
+        ed.game.doc.selection = vec![att];
+        ed.collect_attachment_gizmos();
+        assert_eq!(ed.game.extra_adorn.len(), 5);
+        assert_eq!(ed.game.collect_viewport_adornments().len(), 25);
     }
 
     #[test]
