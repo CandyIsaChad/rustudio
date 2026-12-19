@@ -225,6 +225,10 @@ pub struct Game {
     /// (camera aspect from it; drawn scaled into the panel): self-test
     /// steps that compare with a Studio capture 's view size.
     pub view_render_size: Option<[u32; 2]>,
+    /// Debounce state for live viewport resizing `(desired_size, changed_at)` so
+    /// dragging a window border or dock splitter does not reallocate all 3D
+    /// render targets on every single pixel step.
+    pub(crate) viewport_resize_pending: Option<([u32; 2], rustudio_core::time::Instant)>,
     /// Extra 3D adornments for this frame (Team Create collaborator camera gizmos).
     pub extra_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
@@ -572,6 +576,7 @@ impl Game {
             terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
+            viewport_resize_pending: None,
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,

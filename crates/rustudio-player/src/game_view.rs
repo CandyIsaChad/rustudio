@@ -3432,6 +3432,27 @@ impl Game {
             / 100.0;
         let res_scale = if bg_server { (scale * 0.75).clamp(0.5, 0.75) } else { scale };
         size = size.map(|n| (n as f32 * res_scale).round().max(1.0) as u32);
+        if self.view_render_size.is_none() && self.fixed_dt.is_none() && !bg_server && self.viewport_drawn {
+            let cur_size = self.renderer.as_ref().and_then(|r| r.target_size());
+            let settle = if cfg!(target_os = "windows") {
+                std::time::Duration::from_millis(100)
+            } else {
+                std::time::Duration::from_millis(75)
+            };
+            let (render_size, repaint_after) = debounce_viewport_resize(
+                cur_size,
+                size,
+                &mut self.viewport_resize_pending,
+                rustudio_core::time::Instant::now(),
+                settle,
+            );
+            size = render_size;
+            if let Some(delay) = repaint_after {
+                ctx.request_repaint_after(delay);
+            }
+        } else {
+            self.viewport_resize_pending = None;
+        }
         let (globals, postfx, lights, shadows, sun_cascades) = {
             let _l = rustudio_core::bench::scope("lighting");
             self.frame_lighting_opts(rrect, !bg_server, quality)
@@ -7881,6 +7902,47 @@ fn coalesce_touch_moves(
     out
 }
 
+/// Coalesces rapid viewport pixel size changes during interactive window/dock
+/// resizing so the 3D renderer keeps using its existing GPU render targets
+/// while dragging, then reallocates once when the size settles for `settle`.
+fn debounce_viewport_resize(
+    cur: Option<[u32; 2]>,
+    desired: [u32; 2],
+    pending: &mut Option<([u32; 2], rustudio_core::time::Instant)>,
+    now: rustudio_core::time::Instant,
+    settle: std::time::Duration,
+) -> ([u32; 2], Option<std::time::Duration>) {
+    let Some(cur) = cur else {
+        *pending = None;
+        return (desired, None);
+    };
+    if cur == desired {
+        *pending = None;
+        return (desired, None);
+    }
+    // Snap immediately on large discrete jumps (e.g. maximize/restore).
+    let large_jump = desired[0] > cur[0].saturating_mul(2)
+        || cur[0] > desired[0].saturating_mul(2)
+        || desired[1] > cur[1].saturating_mul(2)
+        || cur[1] > desired[1].saturating_mul(2);
+    if large_jump {
+        *pending = None;
+        return (desired, None);
+    }
+    if let Some((prev_desired, since)) = *pending {
+        if prev_desired == desired {
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= settle {
+                *pending = None;
+                return (desired, None);
+            }
+            return (cur, Some(settle - elapsed));
+        }
+    }
+    *pending = Some((desired, now));
+    (cur, Some(settle))
+}
+
 fn resolve_editor_quality_profile(
     auto_profile: rustudio_render::quality::Profile,
     auto_frm_cap: u8,
@@ -8244,5 +8306,64 @@ mod decal_tests {
             super::resolve_editor_quality_profile(auto, 21, 2, Some(0), true, None).map(Profile::level),
             None
         );
+    }
+
+    #[test]
+    fn debounce_viewport_resize_reuses_target_while_dragging_and_settles_once() {
+        let t0 = rustudio_core::time::Instant::now();
+        let settle = std::time::Duration::from_millis(100);
+        let mut pending = None;
+
+        // First allocation when no target exists happens immediately.
+        assert_eq!(
+            super::debounce_viewport_resize(None, [1280, 720], &mut pending, t0, settle),
+            ([1280, 720], None)
+        );
+        // Active drag changes size slightly: reuse existing target and schedule settle repaint.
+        let (sz, delay) = super::debounce_viewport_resize(
+            Some([1280, 720]),
+            [1292, 720],
+            &mut pending,
+            t0,
+            settle,
+        );
+        assert_eq!(sz, [1280, 720]);
+        assert_eq!(delay, Some(settle));
+
+        // Another drag tick resets the settle window and still avoids reallocating.
+        let t1 = t0 + std::time::Duration::from_millis(40);
+        let (sz, delay) = super::debounce_viewport_resize(
+            Some([1280, 720]),
+            [1310, 730],
+            &mut pending,
+            t1,
+            settle,
+        );
+        assert_eq!(sz, [1280, 720]);
+        assert_eq!(delay, Some(settle));
+
+        // After the settle interval with the same desired size, snap to the exact target.
+        let t2 = t1 + std::time::Duration::from_millis(100);
+        let (sz, delay) = super::debounce_viewport_resize(
+            Some([1280, 720]),
+            [1310, 730],
+            &mut pending,
+            t2,
+            settle,
+        );
+        assert_eq!(sz, [1310, 730]);
+        assert_eq!(delay, None);
+        assert!(pending.is_none());
+
+        // Large discrete jump (>2x) snaps immediately without waiting.
+        let (sz, delay) = super::debounce_viewport_resize(
+            Some([500, 400]),
+            [1600, 900],
+            &mut pending,
+            t2,
+            settle,
+        );
+        assert_eq!(sz, [1600, 900]);
+        assert_eq!(delay, None);
     }
 }

@@ -79,6 +79,7 @@ struct SurfaceState {
     width: u32,
     height: u32,
     resizing: bool,
+    last_resize_at: Option<web_time::Instant>,
     needs_reconfigure: bool,
     needs_recreate: bool,
     painted_frames: u32,
@@ -167,6 +168,11 @@ impl Painter {
             desired_maximum_frame_latency,
         } = *config;
 
+        let actively_resizing = surface_state.resizing
+            || surface_state
+                .last_resize_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(200));
+
         // Transaction presentation can hold a drawable during AppKit live resize. Keep the
         // configured low-latency path normally, but use three Metal drawables while resizing.
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
@@ -176,13 +182,29 @@ impl Painter {
             desired_maximum_frame_latency
         };
 
+        // rustudio: On Windows DX12, a latency of 1 serializes CPU/GPU behind the
+        // waitable swapchain object during modal WM_SIZE drag-resizing. Bump to 2
+        // while actively resizing so swapchain ResizeBuffers doesn't stall every pixel.
+        #[cfg(target_os = "windows")]
+        let desired_maximum_frame_latency = if actively_resizing {
+            Some(desired_maximum_frame_latency.unwrap_or(2).max(2))
+        } else {
+            desired_maximum_frame_latency
+        };
+        #[cfg(not(target_os = "windows"))]
+        let _ = actively_resizing;
+
         let width = surface_state.width;
         let height = surface_state.height;
         // rustudio: Mailbox where the surface offers it, otherwise Fifo.
         // Secondary OS viewports (multi-window Server & Clients) prefer
         // non-blocking Mailbox/Immediate so they never serialize VSync waits
         // against the root window on the event-loop thread.
-        let present_mode = if !surface_state.is_root {
+        #[cfg(target_os = "windows")]
+        let prefer_nonblocking_resize = actively_resizing;
+        #[cfg(not(target_os = "windows"))]
+        let prefer_nonblocking_resize = false;
+        let present_mode = if !surface_state.is_root || prefer_nonblocking_resize {
             if surface_state.present_modes.contains(&wgpu::PresentMode::Mailbox) {
                 wgpu::PresentMode::Mailbox
             } else if surface_state.present_modes.contains(&wgpu::PresentMode::Immediate) {
@@ -712,6 +734,7 @@ impl Painter {
                 height,
                 alpha_mode,
                 resizing,
+                last_resize_at: None,
                 needs_reconfigure: width == 0 || height == 0,
                 needs_recreate: false,
                 painted_frames: 0,
@@ -870,12 +893,20 @@ impl Painter {
     ) {
         profiling::function_scope!();
 
-        if self.surfaces.contains_key(&viewport_id) {
-            self.resize_and_generate_depth_texture_view_and_msaa_view(
-                viewport_id,
-                width_in_pixels,
-                height_in_pixels,
-            );
+        if let Some(surface_state) = self.surfaces.get_mut(&viewport_id) {
+            let width = width_in_pixels.get();
+            let height = height_in_pixels.get();
+            if surface_state.width == width && surface_state.height == height {
+                return;
+            }
+            // rustudio: Defer Surface::configure and depth/MSAA view recreation
+            // until paint_and_update_textures so bursts of resize events
+            // (e.g. Win32 WM_SIZE during modal drag-resize) coalesce into one
+            // swapchain resize per actually-painted frame.
+            surface_state.width = width;
+            surface_state.height = height;
+            surface_state.needs_reconfigure = true;
+            surface_state.last_resize_at = Some(web_time::Instant::now());
         } else if self.render_state.is_some() {
             // Surface recreate is pending (e.g. Android rotation/resume); wake paint
             // so `paint_and_update_textures` creates the surface at the new size.
@@ -1096,6 +1127,54 @@ impl Painter {
                 self.context
                     .request_repaint_after_for(std::time::Duration::from_millis(50), viewport_id);
                 return vsync_sec;
+            }
+            let width = surface_state.width;
+            let height = surface_state.height;
+            if let Some(depth_format) = self.options.depth_stencil_format {
+                self.depth_texture_view.insert(
+                    viewport_id,
+                    render_state
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("egui_depth_texture"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: self.options.msaa_samples.max(1),
+                            dimension: wgpu::TextureDimension::D2,
+                            format: depth_format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[depth_format],
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                );
+            }
+            if self.options.msaa_samples > 1 {
+                let texture_format = render_state.target_format;
+                self.msaa_texture_view.insert(
+                    viewport_id,
+                    render_state
+                        .device
+                        .create_texture(&wgpu::TextureDescriptor {
+                            label: Some("egui_msaa_texture"),
+                            size: wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: self.options.msaa_samples.max(1),
+                            dimension: wgpu::TextureDimension::D2,
+                            format: texture_format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            view_formats: &[texture_format],
+                        })
+                        .create_view(&wgpu::TextureViewDescriptor::default()),
+                );
             }
             surface_state.needs_reconfigure = false;
         }

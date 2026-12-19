@@ -9770,6 +9770,11 @@ impl Renderer {
         }
     }
 
+    /// Current offscreen viewport render target pixel dimensions, if allocated.
+    pub fn target_size(&self) -> Option<[u32; 2]> {
+        self.target.as_ref().map(|t| t.size)
+    }
+
     fn ensure_target(&mut self, rs: &egui_wgpu::RenderState, size: [u32; 2], samples: u32) {
         if self.target.as_ref().is_some_and(|t| t.size == size && t.samples == samples) {
             return;
