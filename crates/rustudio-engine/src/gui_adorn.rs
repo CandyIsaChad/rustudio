@@ -541,7 +541,7 @@ impl Gui {
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
                         out.push(AdornDraw {
                             xf: cf,
-                            scale: Vec3::splat(rad),
+                            scale: Vec3::splat(rad + rustudio_core::mech::SELECTION_SPHERE_SURFACE_PAD),
                             shape: AdornShape::Sphere,
                             color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
@@ -1526,7 +1526,7 @@ mod tests {
         let draws = gui.collect_depth_tested_adornments(&d);
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].shape, AdornShape::Sphere);
-        assert!((draws[0].scale.x - 1.0).abs() < 1e-5);
+        assert!((draws[0].scale.x - (1.0 + rustudio_core::mech::SELECTION_SPHERE_SURFACE_PAD)).abs() < 1e-5);
         assert!((draws[0].color[3] - 1.0).abs() < 1e-5);
 
         // SelectionSphere with Transparency=0, SurfaceTransparency=1 -> outline shell at r + 0.2.
