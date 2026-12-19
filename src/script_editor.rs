@@ -3014,7 +3014,8 @@ impl Editor {
                     if let egui::Event::Key { key, modifiers, .. } = ev {
                         if *modifiers != egui::Modifiers::SHIFT { continue; }
                         match key {
-                            egui::Key::ArrowLeft | egui::Key::ArrowRight => modifiers.ctrl = true,
+                            // egui accepts Alt for word movement everywhere; macOS reserves Ctrl.
+                            egui::Key::ArrowLeft | egui::Key::ArrowRight => modifiers.alt = true,
                             egui::Key::ArrowUp => *key = egui::Key::PageUp,
                             egui::Key::ArrowDown => *key = egui::Key::PageDown,
                             _ => continue,
@@ -6652,10 +6653,13 @@ mod tests {
             load_cursor_bytes(&ctx, egui::Id::new(("script_text", script)), &app.ed.scripts.bufs[&script].text)
         };
         frame(&mut app, vec![text("0")]);
-        frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
-        assert_eq!(selection(&app), (2, 2));
-        frame(&mut app, vec![shift(egui::Key::ArrowLeft)]);
-        assert_eq!(selection(&app), (0, 0));
+        for os in [egui::os::OperatingSystem::Mac, ctx.os()] {
+            ctx.set_os(os);
+            frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
+            assert_eq!(selection(&app), (2, 2));
+            frame(&mut app, vec![shift(egui::Key::ArrowLeft)]);
+            assert_eq!(selection(&app), (0, 0));
+        }
         frame(&mut app, vec![text("i")]);
         frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
         assert_eq!(selection(&app), (2, 2));
