@@ -1306,10 +1306,12 @@
     // Replace only the changed range so browser undo, IME and scrolling stay native.
     const smartKey = (e, key) => {
       const edit = window.__rswScriptDom?.smartEdit;
-      if (!edit || applyingEdit || e.isComposing || !e.cancelable || ta.readOnly) return;
+      const word = key === "ShiftArrowLeft" || key === "ShiftArrowRight";
+      if (!edit || applyingEdit || e.isComposing || !e.cancelable || (ta.readOnly && !word)) return;
       const prev = ta.value;
       const start = ta.selectionStart, end = ta.selectionEnd;
-      const result = edit(prev, utf16ToChar(prev, start), utf16ToChar(prev, end), key);
+      const backwards = word && ta.selectionDirection === "backward";
+      const result = edit(prev, utf16ToChar(prev, backwards ? end : start), utf16ToChar(prev, backwards ? start : end), key);
       if (!result) return;
       e.preventDefault();
       const [next, left, right] = result;
@@ -1385,6 +1387,38 @@
       if (e.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
       const hasCtrl = !!(e.ctrlKey || e.metaKey);
       const k = (e.key || "").toLowerCase();
+
+      if (e.shiftKey && !hasCtrl && !e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        smartKey(e, "Shift" + e.key);
+        return;
+      }
+
+      const pageArrow = e.shiftKey && !hasCtrl && !e.altKey && (e.key === "ArrowUp" || e.key === "ArrowDown");
+      if (pageArrow && !acOpen) {
+        e.preventDefault();
+        const down = e.key === "ArrowDown";
+        const rows = Math.max(1, Math.floor(ta.clientHeight / lineHeightPx) - 1);
+        const text = ta.value;
+        const head = ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd;
+        let start = head ? text.lastIndexOf("\n", head - 1) + 1 : 0;
+        const column = utf16ToChar(text.slice(start, head), head - start);
+        for (let i = 0; i < rows; i++) {
+          if (down) {
+            const end = text.indexOf("\n", start);
+            if (end < 0) break;
+            start = end + 1;
+          } else {
+            if (!start) break;
+            start = start === 1 ? 0 : text.lastIndexOf("\n", start - 2) + 1;
+          }
+        }
+        const end = text.indexOf("\n", start);
+        const pos = start + charToUtf16(text.slice(start, end < 0 ? text.length : end), column);
+        ta.setSelectionRange(pos, pos);
+        ta.scrollTop += (down ? rows : -rows) * lineHeightPx;
+        emitCursor();
+        return;
+      }
 
       // Forward F5 (Play) and Ctrl+S (Save) and Ctrl+Shift+F (Global Find) to Rustudio.
       if (e.key === "F5") {
@@ -1470,6 +1504,14 @@
 
       // Autocomplete keyboard navigation
       if (acOpen && acItems.length > 0) {
+        if (pageArrow || e.key === "PageUp" || e.key === "PageDown") {
+          e.preventDefault();
+          explicitSelection = true;
+          acSelected = Math.max(0, Math.min(acItems.length - 1, acSelected + (e.key.endsWith("Down") ? 8 : -8)));
+          renderAutocomplete();
+          pushEvent({ kind: "select_ac", scriptId, index: acSelected });
+          return;
+        }
         if (e.key === "ArrowDown") {
           e.preventDefault();
           explicitSelection = true;

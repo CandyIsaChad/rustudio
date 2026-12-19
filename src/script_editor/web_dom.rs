@@ -96,6 +96,13 @@ pub struct WebDomFrame {
 #[cfg(any(target_arch = "wasm32", test))]
 fn smart_edit(text: &mut String, a: usize, b: usize, key: &str) -> Option<(usize, usize)> {
     use super::{edit_ops, indent, pairs};
+    if matches!(key, "ShiftArrowLeft" | "ShiftArrowRight") {
+        use egui::text_selection::text_cursor_state::{ccursor_next_word, ccursor_previous_word};
+        let move_word = if key == "ShiftArrowLeft" { ccursor_previous_word } else { ccursor_next_word };
+        let head = egui::text::CCursor::new(text[..b].chars().count());
+        let pos = super::byte_of_char(text, move_word(text, head).index.0);
+        return Some((pos, pos));
+    }
     let (a, b) = (a.min(b), a.max(b));
     let mut cfg = indent::Cfg::from_settings();
     let file = edit_ops::detect_file_indent(text, &cfg);
@@ -820,6 +827,14 @@ mod web_edit_tests {
         assert_eq!(left, right);
         text.insert(left, '|');
         text
+    }
+
+    #[test]
+    fn word_jumps_leave_no_selection() {
+        let mut text = "one two".to_string();
+        assert_eq!(smart_edit(&mut text, 0, 0, "ShiftArrowRight"), Some((3, 3)));
+        assert_eq!(smart_edit(&mut text, 7, 7, "ShiftArrowLeft"), Some((4, 4)));
+        assert_eq!(smart_edit(&mut text, 7, 4, "ShiftArrowRight"), Some((7, 7)));
     }
 
     #[test]
