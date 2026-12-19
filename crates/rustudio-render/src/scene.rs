@@ -2967,6 +2967,7 @@ fn part_draw_with_ctx(
             .children()
             .iter()
             .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls"));
+    let mut in_r6_humanoid = false;
     let in_humanoid = if (has_clothing_role || is_head_name || has_face_controls)
         && parent_has_humanoid != Some(false)
     {
@@ -2976,6 +2977,9 @@ fn part_draw_with_ctx(
                 if doc.dom.get_by_ref(c).is_some_and(|ch| ch.class == "Humanoid") {
                     deps.push(c);
                     found = true;
+                    if enum_u32(doc.prop(c, "RigType")).unwrap_or(0) == 0 {
+                        in_r6_humanoid = true;
+                    }
                 }
             }
         }
@@ -3347,6 +3351,12 @@ fn part_draw_with_ctx(
                 _ => mesh = MeshKind::Block,
             }
         }
+    }
+    // On an R6 Humanoid Head with a custom textured mesh (SpecialMesh/FileMesh
+    // supplying its own TextureId), child decals such as the default face are
+    // suppressed; standard untextured R6 Head meshes keep their face decal.
+    if is_head_name && in_r6_humanoid && class != "MeshPart" && texture_id.is_some() {
+        decals.clear();
     }
     // A nonempty MeshPart or
     // file mesh texture selects FlatOpaque/FlatTransparent before the base
@@ -3811,6 +3821,52 @@ mod tint_tests {
             assert_eq!(p.texture_id.as_deref(), Some("rbxassetid://2"));
             assert_eq!(p.draw.material, 0.0);
         }
+    }
+
+    #[test]
+    fn r6_custom_textured_head_suppresses_face_decal_while_standard_head_keeps_it() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        let build_rig = |rig_type: u32, mesh_type: u32, mesh_id: &str, tex_id: &str| {
+            let mut mesh = InstanceBuilder::new("SpecialMesh")
+                .with_property("MeshType", Enum::from_u32(mesh_type));
+            if !mesh_id.is_empty() {
+                mesh = mesh.with_property("MeshId", ContentId::from(mesh_id));
+            }
+            if !tex_id.is_empty() {
+                mesh = mesh.with_property("TextureId", ContentId::from(tex_id));
+            }
+            let face = InstanceBuilder::new("Decal")
+                .with_name("face")
+                .with_property("Face", Enum::from_u32(5))
+                .with_property("Texture", ContentId::from("rbxasset://textures/face.png"));
+            let head = InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_child(mesh)
+                .with_child(face);
+            let head_ref = head.referent();
+            let hum = InstanceBuilder::new("Humanoid")
+                .with_property("RigType", Enum::from_u32(rig_type));
+            let rig = InstanceBuilder::new("Model").with_child(hum).with_child(head);
+            let doc = Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(rig)),
+                "r6-head".into(),
+            );
+            part_draw(&doc, doc.dom.get_by_ref(head_ref).unwrap()).unwrap()
+        };
+
+        // Standard R6 Head (MeshType=Head, no TextureId) keeps its face decal.
+        let std_head = build_rig(0, 0, "", "");
+        assert_eq!(std_head.decals.len(), 1);
+        assert_eq!(std_head.decals[0].id, "rbxasset://textures/face.png");
+
+        // Untextured FileMesh R6 Head (classic head shapes) keeps its face decal.
+        let untex_head = build_rig(0, 5, "rbxassetid://101399032196301", "");
+        assert_eq!(untex_head.decals.len(), 1);
+
+        // Custom textured FileMesh R6 Head suppresses its face decal.
+        let custom_head = build_rig(0, 5, "rbxassetid://101399032196301", "rbxassetid://80326249811329");
+        assert!(custom_head.decals.is_empty());
+        assert_eq!(custom_head.texture_id.as_deref(), Some("rbxassetid://80326249811329"));
     }
 
     #[test]
