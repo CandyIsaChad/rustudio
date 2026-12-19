@@ -824,6 +824,7 @@ impl Walk<'_, '_> {
         pos: Pos2,
         galley: &Arc<egui::Galley>,
         me: &Down,
+        text_alpha: f32,
     ) {
         let d = self.input.doc;
         let mut shadows: Vec<Ref> = children(d, host)
@@ -857,11 +858,11 @@ impl Walk<'_, '_> {
                 let sc = rgba(ct, a);
                 let g = match &grad {
                     Some(gl) => recolor_galley(galley, base_pos, None, |p, orig| {
-                        let oa = orig.a() as f32 / 255.0;
+                        let oa = (orig.a() as f32 / 255.0) * text_alpha;
                         gl.tint(p, rgba(ct, a * oa))
                     }),
                     None => recolor_galley(galley, base_pos, None, |_, orig| {
-                        rgba(ct, a * (orig.a() as f32 / 255.0))
+                        rgba(ct, a * (orig.a() as f32 / 255.0) * text_alpha)
                     }),
                 };
                 self.push_item(Shape::Text(egui::epaint::TextShape::new(base_pos, g, sc)), me);
@@ -878,11 +879,11 @@ impl Walk<'_, '_> {
                     let sc = rgba(ct, tap_a);
                     let g = match &grad {
                         Some(gl) => recolor_galley(galley, at, None, |p, orig| {
-                            let oa = orig.a() as f32 / 255.0;
+                            let oa = (orig.a() as f32 / 255.0) * text_alpha;
                             gl.tint(p, rgba(ct, tap_a * oa))
                         }),
                         None => recolor_galley(galley, at, None, |_, orig| {
-                            rgba(ct, tap_a * (orig.a() as f32 / 255.0))
+                            rgba(ct, tap_a * (orig.a() as f32 / 255.0) * text_alpha)
                         }),
                     };
                     self.push_item(Shape::Text(egui::epaint::TextShape::new(at, g, sc)), me);

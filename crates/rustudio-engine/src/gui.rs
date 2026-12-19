@@ -1584,7 +1584,12 @@ fn recolor_galley(
 /// along every interior gradient stop in `grad.cuts` so sharp `NumberSequence`
 /// / `ColorSequence` transitions (e.g. liquid-fill text masks) stay razor-sharp
 /// instead of blurring across glyph quad corners.
-fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Arc<egui::Galley> {
+fn recolor_galley_grad(
+    galley: &Arc<egui::Galley>,
+    pos: Pos2,
+    grad: &Grad,
+    base_tint: Option<Color32>,
+) -> Arc<egui::Galley> {
     let mut g = (**galley).clone();
     for pr in &mut g.rows {
         let off = pos.to_vec2() + pr.pos.to_vec2();
@@ -1617,7 +1622,7 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
         if !needs_slice {
             for (vi, v) in mesh.vertices.iter_mut().enumerate() {
                 if !is_color_vert(vi) {
-                    v.color = grad.tint(v.pos + off, v.color);
+                    v.color = grad.tint(v.pos + off, base_tint.unwrap_or(v.color));
                 }
             }
             continue;
@@ -1661,7 +1666,7 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
                     let idx = i as usize;
                     let o = *shared[idx].get_or_insert_with(|| {
                         let mut v = mesh.vertices[idx];
-                        v.color = grad.tint(v.pos + off, v.color);
+                        v.color = grad.tint(v.pos + off, base_tint.unwrap_or(v.color));
                         out.vertices.push(v);
                         out.vertices.len() as u32 - 1
                     });
@@ -1711,7 +1716,7 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
                 let base = out.vertices.len() as u32;
                 for v in poly {
                     let mut tv = *v;
-                    tv.color = grad.tint(tv.pos + off, tv.color);
+                    tv.color = grad.tint(tv.pos + off, base_tint.unwrap_or(tv.color));
                     out.vertices.push(tv);
                 }
                 for k in 1..poly.len() as u32 - 1 {
@@ -6776,7 +6781,7 @@ mod ui_fix_tests {
         );
         let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
         let grad = Grad::new(&doc, g, rect);
-        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad, None);
         let new_verts: usize = colored.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
         assert!(
             new_verts > orig_verts,

@@ -5279,6 +5279,19 @@ impl Walk<'_, '_> {
             | ((xa & 0x3) << 7)
             | ((ya & 0x3) << 9);
         let ctx = self.ctx;
+        // Plain-text (`!rich`) shaping and glyph layout do not depend on
+        // colour, transparency, tint, or alpha: cache them with canonical
+        // `Color32::WHITE` and apply the live fill colour at draw time so
+        // colour/fade animations never miss the node or galley caches.
+        let (key_col, key_tt, key_tint, key_alpha) = if rich {
+            (col.map(f32::to_bits), tt.to_bits(), tint.map(f32::to_bits), alpha.to_bits())
+        } else {
+            ([0; 3], 0, [0; 3], 0)
+        };
+        let fill_color = rgba(
+            [col[0] * tint[0], col[1] * tint[1], col[2] * tint[2]],
+            (1.0 - tt) * alpha,
+        );
         let can_node_cache = !focused && !has_preedit && !pending;
         let node_hit = if can_node_cache {
             self.gui.text_fit.nodes.get(&r).filter(|c| {
@@ -5287,10 +5300,10 @@ impl Walk<'_, '_> {
                     && c.key.font_weight == font.1
                     && c.key.font_italic == font.2
                     && c.key.legacy_scale == legacy_scale.to_bits()
-                    && c.key.col == col.map(f32::to_bits)
-                    && c.key.tt == tt.to_bits()
-                    && c.key.tint == tint.map(f32::to_bits)
-                    && c.key.alpha == alpha.to_bits()
+                    && c.key.col == key_col
+                    && c.key.tt == key_tt
+                    && c.key.tint == key_tint
+                    && c.key.alpha == key_alpha
                     && c.key.ui_scale == ui_scale.to_bits()
                     && c.key.rect_w == rect.width().to_bits()
                     && c.key.rect_h == rect.height().to_bits()
@@ -5362,11 +5375,15 @@ impl Walk<'_, '_> {
                         rs *= 0.78;
                     }
                     let rs = safe_font_size(rs);
-                    let c = run.color.unwrap_or(col);
-                    let color = rgba(
-                        [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
-                        (1.0 - run.transparency.unwrap_or(tt)) * alpha,
-                    );
+                    let color = if rich {
+                        let c = run.color.unwrap_or(col);
+                        rgba(
+                            [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
+                            (1.0 - run.transparency.unwrap_or(tt)) * alpha,
+                        )
+                    } else {
+                        Color32::WHITE
+                    };
                     let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
                     f.studio_text_size = Some(rs);
                     f.studio_advance = Some(text_advance());
@@ -5436,9 +5453,10 @@ impl Walk<'_, '_> {
             let simple = !rich && !truncate && single_line_ascii(&text);
             let mut fitted = Some(size);
             if scaled {
+                // Roblox TextScaled picks whole-number logical font sizes.
                 let max = match tsc_bounds {
                     Some((_, hi)) => hi.min(100.0),
-                    None => 100.0 * me.scale.max(1.0),
+                    None => (100.0 * me.scale.max(1.0)).floor(),
                 }
                 .max(1.0);
                 #[cfg(target_arch = "wasm32")]
@@ -5449,7 +5467,7 @@ impl Walk<'_, '_> {
                 };
                 fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
                 if let Some(fitted) = fitted {
-                    let least = tsc_bounds.map_or(fitted, |(lo, _)| fitted.max(lo));
+                    let least = tsc_bounds.map_or(fitted, |(lo, _)| fitted.max(lo)).floor().max(1.0);
                     size = device_text_size(least, 1.0, ppp);
                     #[cfg(target_arch = "wasm32")]
                     if rustudio_core::rustudio_settings::mobile_ui() {
@@ -5512,10 +5530,10 @@ impl Walk<'_, '_> {
                             font_weight: font.1,
                             font_italic: font.2,
                             legacy_scale: legacy_scale.to_bits(),
-                            col: col.map(f32::to_bits),
-                            tt: tt.to_bits(),
-                            tint: tint.map(f32::to_bits),
-                            alpha: alpha.to_bits(),
+                            col: key_col,
+                            tt: key_tt,
+                            tint: key_tint,
+                            alpha: key_alpha,
                             ui_scale: ui_scale.to_bits(),
                             rect_w: rect.width().to_bits(),
                             rect_h: rect.height().to_bits(),
@@ -5673,7 +5691,8 @@ impl Walk<'_, '_> {
             }
         }
         // UIShadow with Mode = Text (1): drawn behind text strokes and fill.
-        self.text_shadows(r, box_rect, pos, &galley, &text_down);
+        let shadow_text_alpha = if rich { 1.0 } else { (1.0 - tt).clamp(0.0, 1.0) * alpha.clamp(0.0, 1.0) };
+        self.text_shadows(r, box_rect, pos, &galley, &text_down, shadow_text_alpha);
         // Contextual UIStroke, RichText <stroke>, or legacy TextStrokeTransparency.
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
@@ -5703,6 +5722,11 @@ impl Walk<'_, '_> {
             } else {
                 ([0.0, 0.0, 0.0], 0.0, 1.0, OutlineJoin::Round, None)
             };
+            let uniform_plain_stroke = !rich && !has_rich_stroke;
+            let plain_stroke_color = rgba(
+                [base_sc[0] * tint[0], base_sc[1] * tint[1], base_sc[2] * tint[2]],
+                (1.0 - base_st).clamp(0.0, 1.0) * alpha,
+            );
             let mut job = LayoutJob::default();
             job.wrap = galley.job.wrap.clone();
             job.halign = galley.job.halign;
@@ -5738,7 +5762,8 @@ impl Walk<'_, '_> {
                     (1.0 - st).clamp(0.0, 1.0)
                 };
                 let (color, outline) = if r_th > 0.0 && a > 0.0 {
-                    (rgba(r_sc, a * alpha), Some(GlyphOutline { radius: r_th, join: r_join }))
+                    let c = if uniform_plain_stroke { Color32::WHITE } else { rgba(r_sc, a * alpha) };
+                    (c, Some(GlyphOutline { radius: r_th, join: r_join }))
                 } else {
                     (Color32::TRANSPARENT, None)
                 };
@@ -5755,14 +5780,22 @@ impl Walk<'_, '_> {
             }
             match self.gui.text_fit.layout(ctx, job) {
                 Some(ring) => {
-                    let ring = match stroke_grad {
-                        Some(g) => {
-                            let gl = Grad::new(d, g, box_rect);
-                            recolor_galley_grad(&ring, pos, &gl)
-                        }
-                        None => ring,
-                    };
-                    self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
+                    if let Some(g) = stroke_grad {
+                        let gl = Grad::new(d, g, box_rect);
+                        let ring = recolor_galley_grad(
+                            &ring,
+                            pos,
+                            &gl,
+                            uniform_plain_stroke.then_some(plain_stroke_color),
+                        );
+                        self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
+                    } else if uniform_plain_stroke {
+                        let mut ts = TextShape::new(pos, ring, Color32::TRANSPARENT);
+                        ts.override_text_color = Some(plain_stroke_color);
+                        self.push(Shape::Text(ts), &text_down);
+                    } else {
+                        self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
+                    }
                 }
                 None => self.gui.no_cache = Some("text deferred"),
             }
@@ -5804,11 +5837,25 @@ impl Walk<'_, '_> {
                 self.push(Shape::Text(ts), &text_down);
             }
         }
-        let fill = match &fill_grad {
-            Some(gl) => recolor_galley_grad(&galley, pos, gl),
-            None => galley.clone(),
-        };
-        self.push(Shape::Text(TextShape::new(pos, fill, rgba(col, (1.0 - tt) * me.alpha))), &text_down);
+        if let Some(gl) = &fill_grad {
+            let fill = recolor_galley_grad(&galley, pos, gl, (!rich).then_some(fill_color));
+            self.push(Shape::Text(TextShape::new(pos, fill, fill_color)), &text_down);
+        } else if !rich {
+            let has_color_glyphs = galley
+                .rows
+                .iter()
+                .any(|pr| !pr.row.visuals.color_glyph_vertex_starts.is_empty());
+            if has_color_glyphs {
+                let fill = recolor_galley(&galley, pos, None, |_, _| fill_color);
+                self.push(Shape::Text(TextShape::new(pos, fill, fill_color)), &text_down);
+            } else {
+                let mut ts = TextShape::new(pos, galley.clone(), fill_color);
+                ts.override_text_color = Some(fill_color);
+                self.push(Shape::Text(ts), &text_down);
+            }
+        } else {
+            self.push(Shape::Text(TextShape::new(pos, galley.clone(), fill_color)), &text_down);
+        }
         // One physical pixel wide, in the TextBox's text colour.
         if blink_on {
             let ppp = self.ctx.pixels_per_point().max(1.0);
@@ -6920,7 +6967,11 @@ mod layout_tests {
             let Shape::Text(outline) = &texts[0].shape else { unreachable!() };
             let f = &outline.galley.job.sections[0].format;
             assert_eq!(f.outline.map(|o| o.radius), Some(2.0));
-            assert_eq!(f.color, Color32::from_rgb(0, 255, 0), "opaque under transparent text");
+            assert_eq!(
+                outline.override_text_color.unwrap_or(f.color),
+                Color32::from_rgb(0, 255, 0),
+                "opaque under transparent text"
+            );
             assert!(texts[0].seq < texts[1].seq && texts[1].seq < blue.seq, "outline, text, then the border strokes");
         });
         out.textures_delta.clear();
@@ -9277,6 +9328,127 @@ mod layout_tests {
             let radius = outline.galley.job.sections[0].format.outline.expect("outline").radius;
             // TextSize=50 * UIScale=2.5 = 125 px -> 0.082 * 125 = 10.25 px (not capped at 0.082 * 100 = 8.2).
             assert!((radius - 10.25).abs() < 0.05, "expected ~10.25 px stroke radius, got {radius}");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn plain_text_color_and_alpha_changes_reuse_cached_galley() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let label = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 60)))
+                .with_property("TextSize", 24.0f32)
+                .with_property("Text", "100%")
+                .with_property("TextColor3", rbx_dom_weak::types::Color3::new(1.0, 1.0, 1.0))
+                .with_property("TextTransparency", 0.0f32),
+        );
+        let stroke = doc.dom.insert(
+            label,
+            InstanceBuilder::new("UIStroke")
+                .with_property("Thickness", 2.0f32)
+                .with_property("Color", rbx_dom_weak::types::Color3::new(0.0, 0.0, 0.0))
+                .with_property("Transparency", 0.0f32),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+
+        let mut run_pass = |doc: &Document, alpha: f32, tint: [f32; 3]| -> (Arc<egui::Galley>, Option<Color32>, Arc<egui::Galley>, Option<Color32>) {
+            let mut input = DrawIn { render_state: None, doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut res = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha, tint, turn: 0.0 });
+                let texts: Vec<&TextShape> = walk
+                    .items
+                    .iter()
+                    .filter_map(|it| match &it.shape {
+                        Shape::Text(ts) => Some(ts),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(texts.len(), 2, "expected stroke and fill text shapes");
+                res = Some((
+                    texts[0].galley.clone(),
+                    texts[0].override_text_color,
+                    texts[1].galley.clone(),
+                    texts[1].override_text_color,
+                ));
+            });
+            out.textures_delta.clear();
+            res.unwrap()
+        };
+
+        // Warm up bundled font face registration on the fresh egui::Context.
+        let _ = run_pass(&doc, 1.0, [1.0; 3]);
+        let (stroke1, stroke_col1, fill1, fill_col1) = run_pass(&doc, 1.0, [1.0; 3]);
+        // Animate TextColor3, TextTransparency, UIStroke Transparency, and parent GroupTransparency/tint.
+        doc.dom.get_by_ref_mut(label).unwrap().properties.insert(
+            rustudio_core::ukey!("TextColor3"),
+            Variant::Color3(rbx_dom_weak::types::Color3::new(0.2, 0.8, 0.4)),
+        );
+        doc.dom.get_by_ref_mut(label).unwrap().properties.insert(
+            rustudio_core::ukey!("TextTransparency"),
+            Variant::Float32(0.5),
+        );
+        doc.dom.get_by_ref_mut(stroke).unwrap().properties.insert(
+            rustudio_core::ukey!("Transparency"),
+            Variant::Float32(0.25),
+        );
+        let (stroke2, stroke_col2, fill2, fill_col2) = run_pass(&doc, 0.5, [0.5, 1.0, 1.0]);
+
+        assert!(Arc::ptr_eq(&fill1, &fill2), "plain-text fill galley must be reused across colour/alpha changes");
+        assert!(Arc::ptr_eq(&stroke1, &stroke2), "plain-text UIStroke galley must be reused across colour/alpha changes");
+        assert_ne!(fill_col1, fill_col2, "override_text_color must reflect updated fill colour/alpha");
+        assert_ne!(stroke_col1, stroke_col2, "override_text_color must reflect updated stroke alpha");
+    }
+
+    #[test]
+    fn text_scaled_picks_whole_number_size_under_fractional_ui_scale() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let holder = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 200))),
+        );
+        doc.dom.insert(holder, InstanceBuilder::new("UIScale").with_property("Scale", 1.37f32));
+        doc.dom.insert(
+            holder,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("TextScaled", true)
+                .with_property("Text", "KO!"),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            let ts = walk
+                .items
+                .iter()
+                .find_map(|it| match &it.shape {
+                    Shape::Text(ts) => Some(ts),
+                    _ => None,
+                })
+                .expect("expected TextLabel galley");
+            let sz = ts.galley.job.sections[0].format.studio_text_size.expect("studio_text_size");
+            assert!(
+                (sz - sz.round()).abs() < 1e-4,
+                "TextScaled must pick a whole-number logical font size, got {sz}"
+            );
         });
         out.textures_delta.clear();
     }
