@@ -3088,7 +3088,15 @@ impl<M: AutoText> Sizer<'_, M> {
             let s = self.own_size_in_auto(c, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, basis).max(egui::Vec2::ZERO);
             let p = udim2(d, c, "Position");
             let anchor = anchor_point(d, c);
-            let corner = near + egui::vec2(p[0] * content.x + p[1] * scale - anchor[0] * s.x, p[2] * content.y + p[3] * scale - anchor[1] * s.y);
+            // Match direct-child AutomaticSize measurement: Position.Scale counts
+            // as 0 along the ancestor's growing axes (`axes`), preventing centered
+            // oversized descendants (e.g. drop-shadow images with Scale=1, +Offset
+            // at Position=(0.5, +elev), Anchor=(0.5, 0.5)) from inflating the
+            // AutomaticSize container every frame when a FrameFill mirrors it.
+            let corner = near + egui::vec2(
+                if axes & 1 != 0 { 0.0 } else { p[0] * content.x } + p[1] * scale - anchor[0] * s.x,
+                if axes & 2 != 0 { 0.0 } else { p[2] * content.y } + p[3] * scale - anchor[1] * s.y,
+            );
             let s = self.constraint_held(c, s, scale, 3, depth);
             let mut reach = corner + s;
             if holds && depth < 24 {
@@ -8911,6 +8919,129 @@ mod layout_tests {
             assert!((b(g5).pos[0] - col2_x).abs() < 1.0 && (b(g5).pos[1] - 280.0).abs() < 0.5, "g5={:?}", b(g5).pos);
         });
         out.textures_delta.clear();
+    }
+
+    /// Context-menu dropdown shadow regression: an AutomaticSize.Y overlay holding
+    /// a content `Holder` alongside a `ShadowHolder` (both the FrameFill ->
+    /// DropShadow -> centered ShadowImage pattern and a direct Scale=1,+24
+    /// sibling) must stabilize on frame 1 and stay bit-exact across 20 frames
+    /// without expanding downward every frame.
+    #[test]
+    fn dropdown_shadow_overlay_stabilizes_across_20_frames() {
+        use rbx_dom_weak::types::{Vector2, Variant};
+
+        // 1. FrameFill + DropShadow + centered ShadowImage hierarchy (UI Labs Dropdown).
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let screen = doc.dom.insert(
+            root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 1280), UDim::new(0.0, 720))),
+        );
+        let overlay = doc.dom.insert(
+            screen,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 220), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        let holder = doc.dom.insert(
+            overlay,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            holder,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(1))
+                .with_property("Padding", UDim::new(0.0, 1)),
+        );
+        for _ in 0..4 {
+            doc.dom.insert(
+                holder,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 24))),
+            );
+        }
+        // 4 * 24 + 3 * 1 = 99 px
+        let shadow_holder = doc.dom.insert(
+            overlay,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0))),
+        );
+        let drop_shadow = doc.dom.insert(
+            shadow_holder,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        doc.dom.insert(
+            drop_shadow,
+            InstanceBuilder::new("ImageLabel")
+                .with_property("AnchorPoint", Vector2::new(0.5, 0.5))
+                .with_property("Position", UDim2::new(UDim::new(0.5, 3), UDim::new(0.5, 3)))
+                .with_property("Size", UDim2::new(UDim::new(1.0, 6), UDim::new(1.0, 6))),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut first_h = None;
+        for frame in 0..20 {
+            let mut overlay_h = 0.0f32;
+            {
+                let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                    walk.children(screen, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                    overlay_h = walk.boxes.iter().find(|(k, _)| *k == overlay).unwrap().1.size[1];
+                });
+                out.textures_delta.clear();
+            }
+            let expected = *first_h.get_or_insert(overlay_h);
+            assert_eq!(overlay_h, 99.0, "frame {frame}: expected 99.0, got {overlay_h}");
+            assert_eq!(overlay_h.to_bits(), expected.to_bits(), "frame {frame}: drifted from frame 0");
+            // Simulate FrameFill's RenderStepped callback copying Overlay.AbsoluteSize.Y into ShadowHolder.Size.Y.Offset.
+            doc.set_prop_live(
+                shadow_holder,
+                rbx_dom_weak::ustr("Size"),
+                Variant::UDim2(UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, overlay_h.round() as i32))),
+            );
+        }
+
+        // 2. Direct Scale=1, Offset=+24 ShadowHolder sibling under AutomaticSize.Y Overlay.
+        let overlay2 = doc.dom.insert(
+            screen,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 220), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            overlay2,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 100))),
+        );
+        doc.dom.insert(
+            overlay2,
+            InstanceBuilder::new("Frame")
+                .with_property("AnchorPoint", Vector2::new(0.5, 0.5))
+                .with_property("Position", UDim2::new(UDim::new(0.5, 0), UDim::new(0.5, 0)))
+                .with_property("Size", UDim2::new(UDim::new(1.0, 24), UDim::new(1.0, 24))),
+        );
+        let mut first_h2 = None;
+        for frame in 0..20 {
+            let mut h2 = 0.0f32;
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(screen, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                h2 = walk.boxes.iter().find(|(k, _)| *k == overlay2).unwrap().1.size[1];
+            });
+            out.textures_delta.clear();
+            let expected = *first_h2.get_or_insert(h2);
+            assert_eq!(h2.to_bits(), expected.to_bits(), "direct sibling frame {frame}: drifted ({h2} != {expected})");
+        }
     }
 
 }
