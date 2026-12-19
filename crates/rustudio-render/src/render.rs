@@ -10464,7 +10464,21 @@ impl Renderer {
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
             crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
         });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
+        let lighting = if let Some(g) = self.vf.base {
+            let sun_dir = Vec3::new(g.sun_dir[0], g.sun_dir[1], g.sun_dir[2]).normalize_or(Vec3::Y);
+            let lamp0 = Vec3::new(g.sun_color[0], g.sun_color[1], g.sun_color[2]) * g.sun_dir[3];
+            crate::adorn::AdornLighting {
+                sun_dir,
+                ambient: Vec3::new(g.low_ambient[0], g.low_ambient[1], g.low_ambient[2]),
+                lamp0,
+                lamp1: Vec3::new(g.lamp1[0], g.lamp1[1], g.lamp1[2]),
+                exposure: g.params[1].max(1e-4),
+                no_tone: g.params[2] >= 0.5,
+            }
+        } else {
+            crate::adorn::AdornLighting::default()
+        };
+        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, lighting, list);
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),

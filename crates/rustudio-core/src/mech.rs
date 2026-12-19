@@ -1663,5 +1663,5 @@ pub const SELECTION_SPHERE_SURFACE_PAD: f32 = 0.005;
 pub const SELECTION_SPHERE_OUTLINE_OFFSET: f32 = 0.2;
 /// Analytical hollow-shell wall thickness for SelectionSphere outlines.
 pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
-/// 3D border bar thickness for SurfaceSelection face outlines.
+/// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
 pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;

@@ -465,7 +465,7 @@ impl Gui {
     /// Collects depth-tested (`AlwaysOnTop == false`) 3D adornments for GPU `AdornPass`,
     /// so walls and parts occlude them against the scene depth buffer.
     pub fn collect_depth_tested_adornments(&mut self, d: &Document) -> Vec<rustudio_render::adorn::AdornDraw> {
-        use rustudio_render::adorn::{AdornDraw, AdornShape};
+        use rustudio_render::adorn::{AdornDraw, AdornShading, AdornShape};
         self.depth_tested_adorn_gpu = true;
         let mut out = Vec::new();
         let mut list: Vec<Ref> = self.adorn_roots.iter().copied().filter(|r| d.exists(*r)).collect();
@@ -492,32 +492,38 @@ impl Gui {
             let color = [rgb[0], rgb[1], rgb[2], alpha];
             match class.as_str() {
                 "SelectionBox" => {
-                    let h = size * 0.5 + Vec3::splat(0.02);
+                    let h = size * 0.5;
                     let surf_t = num(d, a, "SurfaceTransparency", 1.0).clamp(0.0, 1.0);
                     if surf_t < 0.999 {
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
                         out.push(AdornDraw {
                             xf: cf,
-                            scale: h * 2.0,
+                            scale: size + Vec3::splat(0.01),
                             shape: AdornShape::Box,
                             color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
+                            shading: AdornShading::Unlit,
                         });
                     }
                     if alpha > 0.001 {
+                        // LineThickness is the half-width of each edge bar (full cross-section = 2 * lt).
+                        // X bars cover the corners; Y and Z bars butt cleanly against them without overlap.
                         let lt = num(d, a, "LineThickness", 0.15).max(0.001);
-                        // 12 edges as thin depth-tested boxes
+                        let w = lt * 2.0;
                         for (axis, len, u, v) in [
-                            (0, h.x * 2.0 + lt, h.y, h.z),
-                            (1, h.y * 2.0 + lt, h.x, h.z),
-                            (2, h.z * 2.0 + lt, h.x, h.y),
+                            (0, size.x + w, h.y, h.z),
+                            (1, size.y - w, h.x, h.z),
+                            (2, size.z - w, h.x, h.y),
                         ] {
+                            if len <= 1e-5 {
+                                continue;
+                            }
                             for su in [-1.0_f32, 1.0] {
                                 for sv in [-1.0_f32, 1.0] {
                                     let (off, sc) = match axis {
-                                        0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, lt, lt)),
-                                        1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(lt, len, lt)),
-                                        _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(lt, lt, len)),
+                                        0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, w, w)),
+                                        1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(w, len, w)),
+                                        _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(w, w, len)),
                                     };
                                     out.push(AdornDraw {
                                         xf: Xform { pos: cf.apply(off), rot: cf.rot },
@@ -525,6 +531,7 @@ impl Gui {
                                         shape: AdornShape::Box,
                                         color,
                                         always_on_top: false,
+                                        shading: AdornShading::Unlit,
                                     });
                                 }
                             }
@@ -548,6 +555,7 @@ impl Gui {
                             shape: AdornShape::Sphere,
                             color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
+                            shading: AdornShading::Unlit,
                         });
                     }
                     if alpha > 0.001 {
@@ -557,14 +565,15 @@ impl Gui {
                             shape: AdornShape::OutlineSphere,
                             color,
                             always_on_top: false,
+                            shading: AdornShading::Unlit,
                         });
                     }
                 }
                 "SurfaceSelection" => {
                     // SurfaceSelection ignores Transparency; only Visible hides it.
                     let face = rustudio_render::scene::enum_u32(d.prop(a, "TargetSurface")).unwrap_or(0);
-                    let h = size * 0.5 + Vec3::splat(0.01);
-                    let t = rustudio_core::mech::SURFACE_SELECTION_BORDER_THICKNESS;
+                    let h = size * 0.5;
+                    let w = rustudio_core::mech::SURFACE_SELECTION_BORDER_THICKNESS * 2.0;
                     let border_color = [rgb[0], rgb[1], rgb[2], 1.0];
                     // (normal_axis, normal_sign, u_axis, v_axis)
                     let (n_ax, n_s, u_ax, v_ax) = match face {
@@ -576,14 +585,17 @@ impl Gui {
                         _ => (2, -1.0, 0, 1),                    // Front (-Z)
                     };
                     let n_off = n_s * h[n_ax];
-                    // Two bars along u_ax at v = ±h[v_ax], two bars along v_ax at u = ±h[u_ax].
-                    for &(bar_ax, perp_ax) in &[(u_ax, v_ax), (v_ax, u_ax)] {
-                        let len = h[bar_ax] * 2.0 + t;
+                    // Two bars along u_ax cover the corners; two bars along v_ax butt cleanly against them.
+                    for &(bar_ax, perp_ax, corner_pad) in &[(u_ax, v_ax, w), (v_ax, u_ax, -w)] {
+                        let len = size[bar_ax] + corner_pad;
+                        if len <= 1e-5 {
+                            continue;
+                        }
                         for s in [-1.0_f32, 1.0] {
                             let mut off = Vec3::ZERO;
                             off[n_ax] = n_off;
                             off[perp_ax] = s * h[perp_ax];
-                            let mut sc = Vec3::splat(t);
+                            let mut sc = Vec3::splat(w);
                             sc[bar_ax] = len;
                             out.push(AdornDraw {
                                 xf: Xform { pos: cf.apply(off), rot: cf.rot },
@@ -591,6 +603,7 @@ impl Gui {
                                 shape: AdornShape::Box,
                                 color: border_color,
                                 always_on_top: false,
+                                shading: AdornShading::SceneLit,
                             });
                         }
                     }
@@ -614,13 +627,27 @@ impl Gui {
                         "BoxHandleAdornment" => {
                             let s = vec3_of(d.prop(a, "Size")).unwrap_or(Vec3::ONE);
                             if s.x > 1e-5 && s.y > 1e-5 && s.z > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: s, shape: AdornShape::Box, color, always_on_top: false });
+                                out.push(AdornDraw {
+                                    xf: base,
+                                    scale: s,
+                                    shape: AdornShape::Box,
+                                    color,
+                                    always_on_top: false,
+                                    shading: AdornShading::Gizmo,
+                                });
                             }
                         }
                         "SphereHandleAdornment" => {
                             let r = num(d, a, "Radius", 1.0).max(0.0);
                             if r > 1e-5 {
-                                out.push(AdornDraw { xf: base, scale: Vec3::splat(r), shape: AdornShape::Sphere, color, always_on_top: false });
+                                out.push(AdornDraw {
+                                    xf: base,
+                                    scale: Vec3::splat(r),
+                                    shape: AdornShape::Sphere,
+                                    color,
+                                    always_on_top: false,
+                                    shading: AdornShading::Gizmo,
+                                });
                             }
                         }
                         "CylinderHandleAdornment" => {
@@ -635,6 +662,7 @@ impl Gui {
                                     shape: AdornShape::Cylinder,
                                     color,
                                     always_on_top: false,
+                                    shading: AdornShading::Gizmo,
                                 });
                             }
                         }
@@ -648,6 +676,7 @@ impl Gui {
                                     shape: AdornShape::Cone,
                                     color,
                                     always_on_top: false,
+                                    shading: AdornShading::Gizmo,
                                 });
                             }
                         }
@@ -662,6 +691,7 @@ impl Gui {
                                     shape: AdornShape::Pyramid,
                                     color,
                                     always_on_top: false,
+                                    shading: AdornShading::Gizmo,
                                 });
                             }
                         }
@@ -678,6 +708,7 @@ impl Gui {
                                     shape: AdornShape::Cylinder,
                                     color,
                                     always_on_top: false,
+                                    shading: AdornShading::Gizmo,
                                 });
                             }
                         }
@@ -1550,7 +1581,7 @@ mod tests {
         assert_eq!(draws[0].shape, AdornShape::OutlineSphere);
         assert!((draws[0].scale.x - 0.7).abs() < 1e-5);
 
-        // SelectionBox preserves thin LineThickness=0.01 and renders surface even with Transparency=1.
+        // SelectionBox uses LineThickness as half-width (full bar cross-section = 2 * lt) and renders unlit.
         let (d, _p, a) = make_part_and_adorn(
             "SelectionBox",
             Vec3::splat(2.0),
@@ -1565,9 +1596,12 @@ mod tests {
         let draws = gui.collect_depth_tested_adornments(&d);
         assert_eq!(draws.len(), 13);
         assert!((draws[0].color[3] - 0.5).abs() < 1e-5);
-        assert!((draws[1].scale.y - 0.01).abs() < 1e-5);
+        assert_eq!(draws[0].shading, rustudio_render::adorn::AdornShading::Unlit);
+        assert!((draws[1].scale.y - 0.02).abs() < 1e-5);
+        assert!((draws[1].scale.x - 2.02).abs() < 1e-5);
+        assert!((draws[5].scale.y - 1.98).abs() < 1e-5);
 
-        // SurfaceSelection ignores Transparency=1 and emits 4 opaque border bars; Visible=false hides it.
+        // SurfaceSelection ignores Transparency=1, emits 4 opaque scene-lit border bars of width 2 * 0.2 = 0.4.
         let (d, _p, a) = make_part_and_adorn(
             "SurfaceSelection",
             Vec3::splat(4.0),
@@ -1577,7 +1611,14 @@ mod tests {
         gui.adorn_roots.insert(a);
         let draws = gui.collect_depth_tested_adornments(&d);
         assert_eq!(draws.len(), 4);
-        assert!(draws.iter().all(|d| d.shape == AdornShape::Box && (d.color[3] - 1.0).abs() < 1e-5));
+        assert!(draws.iter().all(|d| {
+            d.shape == AdornShape::Box
+                && d.shading == rustudio_render::adorn::AdornShading::SceneLit
+                && (d.color[3] - 1.0).abs() < 1e-5
+                && (d.scale.min_element() - 0.4).abs() < 1e-5
+        }));
+        assert!((draws[0].scale.max_element() - 4.4).abs() < 1e-5);
+        assert!((draws[2].scale.max_element() - 3.6).abs() < 1e-5);
 
         let (d, _p, a) = make_part_and_adorn(
             "SurfaceSelection",

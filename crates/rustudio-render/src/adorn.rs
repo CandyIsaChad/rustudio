@@ -71,6 +71,42 @@ pub enum AdornShape {
     Pyramid,
 }
 
+/// Shading mode for 3D viewport adornments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AdornShading {
+    /// Viewport gizmo shading (collaborator, attachment, constraint, handle gizmos).
+    #[default]
+    Gizmo,
+    /// Scene-lit adornment (ambient + directional sun/back-light, squared and tone-mapped).
+    SceneLit,
+    /// Unlit flat adornment (squared and tone-mapped, matching SelectionBox / SelectionSphere surface).
+    Unlit,
+}
+
+/// Scene lighting and tone-mapping state forwarded to `AdornPass`.
+#[derive(Clone, Copy, Debug)]
+pub struct AdornLighting {
+    pub sun_dir: Vec3,
+    pub ambient: Vec3,
+    pub lamp0: Vec3,
+    pub lamp1: Vec3,
+    pub exposure: f32,
+    pub no_tone: bool,
+}
+
+impl Default for AdornLighting {
+    fn default() -> Self {
+        Self {
+            sun_dir: Vec3::new(0.4, 0.8, 0.5).normalize(),
+            ambient: Vec3::splat(0.1),
+            lamp0: Vec3::splat(0.9),
+            lamp1: Vec3::splat(0.36),
+            exposure: 1.0,
+            no_tone: false,
+        }
+    }
+}
+
 /// One 3D adornment mesh instance to draw in world space, depth-tested against
 /// the scene depth buffer (`zIndex = -1`) unless `always_on_top` is set
 /// (`alwaysOnTop = true`), as the attachment widget is.
@@ -83,6 +119,8 @@ pub struct AdornDraw {
     pub color: [f32; 4],
     /// Skip the scene-depth test: the object draws over the scene.
     pub always_on_top: bool,
+    /// Surface shading mode (default: `AdornShading::Gizmo`).
+    pub shading: AdornShading,
 }
 
 /// Build an orthonormal basis whose `+X` axis points along unit vector `dir`,
@@ -118,6 +156,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cylinder,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     let cone_base = xf.apply(origin_local + dir_local * inv_div);
@@ -127,6 +166,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Cone,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     let sphere = AdornDraw {
@@ -135,6 +175,7 @@ pub fn collaborator_camera_draws(xf: Xform, color: [f32; 3]) -> [AdornDraw; 3] {
         shape: AdornShape::Sphere,
         color: col,
         always_on_top: false,
+        shading: AdornShading::Gizmo,
     };
 
     [cyl, cone, sphere]
@@ -163,6 +204,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cylinder,
             color: col,
             always_on_top: on_top,
+            shading: AdornShading::Gizmo,
         },
         AdornDraw {
             xf: Xform { pos: pos + dir * head_base, rot: basis },
@@ -170,6 +212,7 @@ fn attachment_arrow_draws(pos: Vec3, dir: Vec3, color: [f32; 3], on_top: bool) -
             shape: AdornShape::Cone,
             color: col,
             always_on_top: on_top,
+            shading: AdornShading::Gizmo,
         },
     ]
 }
@@ -188,6 +231,7 @@ pub fn attachment_sphere_draw(xf: Xform) -> AdornDraw {
             ATTACHMENT_GIZMO_ALPHA,
         ],
         always_on_top: true,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -328,6 +372,7 @@ fn sphere_draw(pos: Vec3, radius: f32, color: [f32; 4], on_top: bool) -> AdornDr
         shape: AdornShape::Sphere,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -344,6 +389,7 @@ fn segment_draw(a: Vec3, b: Vec3, radius: f32, color: [f32; 4], on_top: bool) ->
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     })
 }
 
@@ -356,6 +402,7 @@ fn cylinder_axis_draw(center: Vec3, axis: Vec3, half_len: f32, radius: f32, colo
         shape: AdornShape::Cylinder,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -368,6 +415,7 @@ fn cone_draw(base: Vec3, dir: Vec3, height: f32, radius: f32, color: [f32; 4], o
         shape: AdornShape::Cone,
         color,
         always_on_top: on_top,
+        shading: AdornShading::Gizmo,
     }
 }
 
@@ -1170,6 +1218,10 @@ struct Params {
     view_proj: [[f32; 4]; 4],
     light_dir: [f32; 4],
     cam_pos: [f32; 4],
+    sun_dir: [f32; 4],
+    ambient: [f32; 4],
+    lamp0: [f32; 4],
+    lamp1: [f32; 4],
 }
 
 struct GpuMesh {
@@ -1347,8 +1399,21 @@ struct Params {
     view_proj: mat4x4<f32>,
     light_dir: vec4<f32>,
     cam_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    ambient: vec4<f32>,
+    lamp0: vec4<f32>,
+    lamp1: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> p: Params;
+
+fn adorn_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let y = max(x, vec3<f32>(0.0));
+    if p.sun_dir.w >= 0.5 {
+        return sqrt(clamp(y, vec3<f32>(0.0), vec3<f32>(1.0)));
+    }
+    let mapped = y * (0.3 * y + vec3<f32>(0.4)) / (y * (0.3 * y + vec3<f32>(0.38)) + vec3<f32>(0.12));
+    return clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 struct VIn {
     @location(0) pos: vec3<f32>,
@@ -1364,7 +1429,7 @@ struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) always_on_top: f32,
+    @location(2) flags: vec2<f32>,
 };
 
 @vertex
@@ -1379,21 +1444,34 @@ fn vs_main(v: VIn) -> VOut {
     out.clip = p.view_proj * vec4<f32>(rel, 1.0);
     out.normal = wn;
     out.color = v.color;
-    // scale.w: 1 = alwaysOnTop, 0 = depth-tested against the scene.
-    out.always_on_top = v.scale.w;
+    // scale.w packs bit 0 = alwaysOnTop, upper bits = shading mode (0 gizmo, 1 scene-lit, 2 unlit).
+    let packed = u32(v.scale.w + 0.5);
+    out.flags = vec2<f32>(f32(packed & 1u), f32(packed >> 1u));
     return out;
 }
 
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
-    if in.always_on_top < 0.5 {
+    if in.flags.x < 0.5 {
         let px = vec2<i32>(in.clip.xy);
         let scene_d = sample_depth(px);
         if in.clip.z < scene_d {
             discard;
         }
     }
+    if in.flags.y >= 1.5 {
+        return vec4<f32>(adorn_tonemap(in.color.rgb * in.color.rgb * p.cam_pos.w), in.color.a);
+    }
     let n = normalize(in.normal);
+    if in.flags.y >= 0.5 {
+        let ndl = dot(n, p.sun_dir.xyz);
+        let lit = in.color.rgb * (
+            p.ambient.xyz
+            + p.lamp0.xyz * max(ndl, 0.0)
+            + p.lamp1.xyz * max(-ndl, 0.0)
+        );
+        return vec4<f32>(adorn_tonemap(lit * lit * p.cam_pos.w), in.color.a);
+    }
     let ndl = max(dot(n, p.light_dir.xyz), 0.0);
     let shade = 0.55 + 0.45 * ndl;
     return vec4<f32>(in.color.rgb * shade, in.color.a);
@@ -1409,7 +1487,8 @@ struct OutlineOut {
 
 @vertex
 fn vs_outline(v: VIn) -> OutlineOut {
-    let l = v.pos * v.scale.xyz;
+    // Circumscribe the analytic outer sphere so proxy facets never clip the circular silhouette.
+    let l = v.pos * (v.scale.xyz * 1.035);
     let origin = vec3<f32>(v.r0.w, v.r1.w, v.r2.w);
     let rel_center = origin - p.cam_pos.xyz;
     let rel = rel_center + (v.r0.xyz * l.x + v.r1.xyz * l.y + v.r2.xyz * l.z);
@@ -1418,7 +1497,8 @@ fn vs_outline(v: VIn) -> OutlineOut {
     out.rel_pos = rel;
     out.rel_center = vec4<f32>(rel_center, v.scale.x);
     out.color = v.color;
-    out.always_on_top = v.scale.w;
+    let packed = u32(v.scale.w + 0.5);
+    out.always_on_top = f32(packed & 1u);
     return out;
 }
 
@@ -1444,7 +1524,10 @@ fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
     if b2 > 4.0 * (c - r_in * r_in) {
         discard;
     }
-    return in.color;
+    // Outline spheres write unencoded color into the sqrt(0.25 * L * exposure) scene buffer,
+    // which resolves to L = 4 * color^2 / exposure before tone mapping.
+    let inv_exp = 1.0 / max(p.cam_pos.w, 1e-4);
+    return vec4<f32>(adorn_tonemap(4.0 * in.color.rgb * in.color.rgb * inv_exp), in.color.a);
 }
 "#;
 
@@ -1570,7 +1653,7 @@ impl AdornPass {
                 buffers: &vbuf,
             },
             primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Front),
+                cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
             },
             depth_stencil: None,
@@ -1629,6 +1712,7 @@ impl AdornPass {
         display_view: &wgpu::TextureView,
         view_proj: Mat4,
         cam_pos: Vec3,
+        lighting: AdornLighting,
         list: &[AdornDraw],
     ) {
         if list.is_empty() {
@@ -1654,7 +1738,16 @@ impl AdornPass {
         let params = Params {
             view_proj: view_proj.to_cols_array_2d(),
             light_dir: [light.x, light.y, light.z, 0.0],
-            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, 0.0],
+            cam_pos: [cam_pos.x, cam_pos.y, cam_pos.z, lighting.exposure.max(1e-4)],
+            sun_dir: [
+                lighting.sun_dir.x,
+                lighting.sun_dir.y,
+                lighting.sun_dir.z,
+                if lighting.no_tone { 1.0 } else { 0.0 },
+            ],
+            ambient: [lighting.ambient.x, lighting.ambient.y, lighting.ambient.z, 0.0],
+            lamp0: [lighting.lamp0.x, lighting.lamp0.y, lighting.lamp0.z, 0.0],
+            lamp1: [lighting.lamp1.x, lighting.lamp1.y, lighting.lamp1.z, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
@@ -1664,11 +1757,17 @@ impl AdornPass {
                 let c0 = d.xf.rot.x_axis;
                 let c1 = d.xf.rot.y_axis;
                 let c2 = d.xf.rot.z_axis;
+                let shading_bits = match d.shading {
+                    AdornShading::Gizmo => 0u32,
+                    AdornShading::SceneLit => 1u32,
+                    AdornShading::Unlit => 2u32,
+                };
+                let packed_flags = (shading_bits << 1) | u32::from(d.always_on_top);
                 AdornInst {
                     r0: [c0.x, c0.y, c0.z, d.xf.pos.x],
                     r1: [c1.x, c1.y, c1.z, d.xf.pos.y],
                     r2: [c2.x, c2.y, c2.z, d.xf.pos.z],
-                    scale: [d.scale.x, d.scale.y, d.scale.z, if d.always_on_top { 1.0 } else { 0.0 }],
+                    scale: [d.scale.x, d.scale.y, d.scale.z, packed_flags as f32],
                     color: d.color,
                 }
             })
@@ -1917,5 +2016,47 @@ mod tests {
                 assert!(d.scale.max_element() <= 55.0, "{class} blew up scale {:?}", d.scale);
             }
         }
+    }
+
+    #[test]
+    fn outline_sphere_shell_solid_below_unit_radius_and_hollow_above() {
+        let keep_outline_pixel = |r_out: f32, impact_param: f32| -> bool {
+            let center = Vec3::new(0.0, 0.0, -10.0);
+            let rd = Vec3::new(impact_param, 0.0, -10.0).normalize();
+            let dist = center.length();
+            let rel_pos = rd * (dist - (r_out * r_out - impact_param * impact_param).max(0.0).sqrt());
+            let oc = rel_pos - center;
+            let r_in = (r_out - rustudio_core::mech::SELECTION_SPHERE_OUTLINE_SHELL).max(0.0);
+            let b = 2.0 * oc.dot(rd);
+            let c = oc.dot(oc);
+            let b2 = b * b;
+            b2 >= 4.0 * (c - r_out * r_out) && b2 <= 4.0 * (c - r_in * r_in)
+        };
+
+        // r = 0.5 -> r_out = 0.7 <= 1.0 -> r_in = 0.0 -> solid across the entire front disc.
+        assert!(keep_outline_pixel(0.7, 0.0));
+        assert!(keep_outline_pixel(0.7, 0.5));
+        assert!(keep_outline_pixel(0.7, 0.65));
+
+        // r = 2.0 -> r_out = 2.2 > 1.0 -> r_in = 1.2 -> hollow center, solid outer rim.
+        assert!(!keep_outline_pixel(2.2, 0.0));
+        assert!(!keep_outline_pixel(2.2, 1.0));
+        assert!(keep_outline_pixel(2.2, 1.8));
+    }
+
+    #[test]
+    fn adorn_tonemap_matches_selection_and_outline_colors() {
+        let tm = |x: f32| -> u8 {
+            let y = x.max(0.0);
+            let mapped = (y * (0.3 * y + 0.4) / (y * (0.3 * y + 0.38) + 0.12)).clamp(0.0, 1.0);
+            (mapped * 255.0).round() as u8
+        };
+        let bright_blue = [13.0f32 / 255.0, 105.0 / 255.0, 172.0 / 255.0];
+        let unlit = bright_blue.map(|c| tm(c * c));
+        let outline = bright_blue.map(|c| tm(4.0 * c * c));
+        // Unlit SelectionBox / SelectionSphere surface stays saturated blue instead of 55% dimmed navy.
+        assert_eq!(unlit, [2, 101, 175]);
+        // SelectionSphere outline resolves 4 * c^2 before tone mapping into bright cyan.
+        assert_eq!(outline, [9, 202, 243]);
     }
 }
