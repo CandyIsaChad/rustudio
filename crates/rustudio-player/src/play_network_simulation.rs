@@ -138,7 +138,7 @@ impl Guest {
         self.contacts.extend(frame.contacts);
         self.npc_events
             .extend(frame.npc_events.into_iter().map(|event| match event {
-                PlayNpcEvent::State(id, old, new) => npc::NpcEvent::State(id, old, new),
+                PlayNpcEvent::State(id, old, new, seat) => npc::NpcEvent::State(id, old, new, seat),
                 PlayNpcEvent::Move(id, State::Running, speed) => npc::NpcEvent::Running(id, speed),
                 PlayNpcEvent::Move(id, state, speed) => {
                     npc::NpcEvent::Move(id, state.enum_name(), speed)

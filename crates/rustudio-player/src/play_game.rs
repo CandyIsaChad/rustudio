@@ -2323,7 +2323,7 @@ impl Game {
                 }
             } else if side == Side::Server {
                 if let Some(s) = self.play.as_mut() {
-                    s.npcs.sit_on.insert(h, seat);
+                    s.npcs.sit_on.push((seat, h));
                     s.npcs.scan_in = 0;
                 }
             }
