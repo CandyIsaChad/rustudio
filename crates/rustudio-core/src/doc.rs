@@ -6856,6 +6856,20 @@ impl ClassIndex {
     /// Brings the index up to date with `d`; `want` picks classes. Returns
     /// whether the membership changed.
     pub fn update(&mut self, d: &mut Document, want: impl Fn(&str) -> bool) -> bool {
+        self.update_watching_prop(d, want, None).0
+    }
+
+    /// Like [`Self::update`], additionally returning `(membership_changed, destroyed, prop_dirty)`:
+    /// - `destroyed`: whether any DOM destroy occurred since the last update (or a full scan ran).
+    /// - `prop_dirty`: `None` on a full rescan (caller should inspect all indexed items), or
+    ///   `Some(refs)` listing only items whose `watch_prop` changed or that were touched by a
+    ///   `Mark::Tree` since the last update.
+    pub fn update_watching_prop(
+        &mut self,
+        d: &mut Document,
+        want: impl Fn(&str) -> bool,
+        watch_prop: Option<Ustr>,
+    ) -> (bool, bool, Option<Vec<Ref>>) {
         let cur_destroy = d.destroy_revision();
         let marks = d.marks_for(self.reader);
         let marks = match marks {
@@ -6872,44 +6886,59 @@ impl ClassIndex {
                 self.destroy_rev = cur_destroy;
                 self.set = list.iter().copied().collect();
                 self.list = list;
-                return changed;
+                return (changed, true, None);
             }
         };
         let mut changed = false;
         let mut removed = false;
+        let mut dirty: Vec<Ref> = Vec::new();
         for m in marks {
-            let Mark::Tree(t) = m else { continue };
-            let Some(inst) = d.dom.get_by_ref(t) else {
-                // Limbo and freed instances are pruned from the live list below.
-                continue;
-            };
-            if inst.children().is_empty() {
-                let r = inst.referent();
-                if want(inst.class.as_str()) {
-                    if self.set.insert(r) {
-                        self.list.push(r);
-                        changed = true;
+            match m {
+                Mark::Tree(t) => {
+                    let Some(inst) = d.dom.get_by_ref(t) else {
+                        // Limbo and freed instances are pruned from the live list below.
+                        continue;
+                    };
+                    if inst.children().is_empty() {
+                        let r = inst.referent();
+                        if want(inst.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if watch_prop.is_some() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
+                        continue;
                     }
-                } else if self.set.remove(&r) {
-                    removed = true;
-                }
-                continue;
-            }
-            for instance in d.dom.descendants_of(t) {
-                let r = instance.referent();
-                if want(instance.class.as_str()) {
-                    if self.set.insert(r) {
-                        self.list.push(r);
-                        changed = true;
+                    for instance in d.dom.descendants_of(t) {
+                        let r = instance.referent();
+                        if want(instance.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if watch_prop.is_some() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
                     }
-                } else if self.set.remove(&r) {
-                    removed = true;
                 }
+                Mark::Prop(r, key) if watch_prop == Some(key) => {
+                    dirty.push(r);
+                }
+                _ => {}
             }
         }
         // Only scan the live list when something was actually removed from the DOM
         // (ordinary reparents keep every referent in `d.dom`).
-        if removed || self.destroy_rev != cur_destroy {
+        let destroyed = removed || self.destroy_rev != cur_destroy;
+        if destroyed {
             self.destroy_rev = cur_destroy;
             let before = self.list.len();
             self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
@@ -6918,7 +6947,7 @@ impl ClassIndex {
                 changed = true;
             }
         }
-        changed
+        (changed, destroyed, Some(dirty))
     }
 }
 

@@ -1034,6 +1034,13 @@ enum PrefetchState {
 /// [`forget_refusal_ids`] can clear stale failure entries on sign-in, account
 /// switch, place context change, or explicit permission grants.
 static PREFETCH_STATES: Mutex<Option<HashMap<u64, PrefetchState>>> = Mutex::new(None);
+/// Monotonic counter bumped whenever any background prefetch completes (Ready or Failed).
+/// Lets callers polling pending asset loads skip re-polling in O(1) until a download finishes.
+static PREFETCH_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn prefetch_rev() -> u64 {
+    PREFETCH_REV.load(std::sync::atomic::Ordering::Acquire)
+}
 
 static LAST_PLACE_CONTEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3139,6 +3146,24 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
 /// animations the same way: a track's Length is 0 until its asset arrives).
 pub fn public_prefetch(id: u64) -> Fetch {
+    // Fast path: already Pending or permanently/recently Failed in PREFETCH_STATES.
+    // Avoids formatting "rbxassetid://…", stat'ing disk, and ping-ponging CONTENT_STATUS
+    // from Failed(3) -> Loading(1) -> Failed(3) on every frame while downloads drain.
+    if !offline() {
+        if let Ok(g) = PREFETCH_STATES.lock() {
+            if let Some(map) = g.as_ref() {
+                match map.get(&id) {
+                    Some(PrefetchState::Pending) => return Fetch::Pending,
+                    Some(PrefetchState::Failed { err, attempts, at, permanent })
+                        if *permanent || *attempts >= 3 || at.elapsed() < std::time::Duration::from_secs(2) =>
+                    {
+                        return Fetch::Unavailable(err.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let key=format!("rbxassetid://{id}");
     content_track(&key,1);
     let result=public_prefetch_inner(id);
@@ -3159,14 +3184,6 @@ fn public_prefetch_inner(id: u64) -> Fetch {
     if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
         return Fetch::Ready(b);
     }
-    let a = AssetRef { id, version: None };
-    // (a local store file isn't "on disk" here: Roblox's copy comes first)
-    if cache_path(a).exists() || ledger_path(id).is_some() {
-        return match public_cached(id) {
-            Ok(b) => Fetch::Ready(b),
-            Err(e) => Fetch::Unavailable(e),
-        };
-    }
     let is_permanent = |e: &str| {
         e.contains("HTTP 403")
             || e.contains("HTTP 404")
@@ -3176,6 +3193,8 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             || e.contains("code 401")
             || e.contains("not found")
             || e.contains("private")
+            || e.contains("not authorized")
+            || e.contains("Authentication required")
     };
     let mut g = PREFETCH_STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(HashMap::new);
@@ -3188,6 +3207,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
             prev_attempts = *attempts;
         }
         Some(PrefetchState::Ready) => {
+            drop(g);
             #[cfg(target_arch = "wasm32")]
             if let Some(b) = crate::studio_vfs::read_rbx_asset(id) {
                 return Fetch::Ready(b);
@@ -3199,6 +3219,29 @@ fn public_prefetch_inner(id: u64) -> Fetch {
         }
         Some(PrefetchState::Pending) => return Fetch::Pending,
         None => {}
+    }
+    let a = AssetRef { id, version: None };
+    // (a local store file isn't "on disk" here: Roblox's copy comes first)
+    if cache_path(a).exists() || ledger_path(id).is_some() {
+        drop(g);
+        let res = public_cached(id);
+        if let Ok(mut g) = PREFETCH_STATES.lock() {
+            let st = match &res {
+                Ok(_) => PrefetchState::Ready,
+                Err(e) => PrefetchState::Failed {
+                    permanent: is_permanent(e),
+                    err: e.clone(),
+                    attempts: prev_attempts.saturating_add(1),
+                    at: crate::time::Instant::now(),
+                },
+            };
+            g.get_or_insert_with(HashMap::new).insert(id, st);
+        }
+        PREFETCH_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
+        return match res {
+            Ok(b) => Fetch::Ready(b),
+            Err(e) => Fetch::Unavailable(e),
+        };
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -3221,6 +3264,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                         },
                     };
                     g.get_or_insert_with(HashMap::new).insert(id, st);
+                    PREFETCH_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }),
         );
@@ -3268,6 +3312,7 @@ fn public_prefetch_inner(id: u64) -> Fetch {
                 },
             };
             g.get_or_insert_with(HashMap::new).insert(id, st);
+            PREFETCH_REV.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     });
     Fetch::Pending
