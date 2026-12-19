@@ -6275,14 +6275,18 @@ mod tests {
             items: vec![Item::new("NumberSequenceKeypoint", ItemKind::Class, "Datatype")],
             ..Default::default()
         };
-        let paint = |ac: &mut State| ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default());
-        });
-        let _ = paint(&mut ac);
-        let _ = paint(&mut ac);
+        let paint = |ac: &mut State| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default());
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        paint(&mut ac);
+        paint(&mut ac);
         ac.items.push(Item::new("WaitForChild", ItemKind::Method, signature));
-        let output = paint(&mut ac);
-        let text = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+        let shapes = paint(&mut ac);
+        let text = |name: &str| shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == name => Some(t),
             _ => None,
         }).unwrap();
