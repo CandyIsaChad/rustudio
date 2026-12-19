@@ -548,6 +548,15 @@ fn fog_rgb_at(world: vec3<f32>) -> vec3<f32> {
     return fog_rgb();
 }
 
+/// Blends `c` toward `fog_c` by fog amount `f` using `fog_c + (c - fog_c) * (1 - f)`,
+/// identical to `mix(c, fog_c, f)` for standard FogColor in [0, 1] while preserving
+/// float32 lerp quantization when HDR FogColor values are used for stylized lighting.
+fn apply_fog(c: vec3<f32>, fog_c: vec3<f32>, f: f32) -> vec3<f32> {
+    let vis = 1.0 - f;
+    let diff = c - fog_c;
+    return fog_c + diff * vis;
+}
+
 fn hash3(p: vec3<f32>) -> f32 {
     return fract(sin(dot(p, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
 }
@@ -1791,7 +1800,7 @@ fn part_shade_low(in: PartOut, base: vec3<f32>, alpha: f32, kind: f32) -> vec4<f
     if (g.fog.z > 0.5) {
         let f = fog_amount(length(in_world - g.cam_pos.xyz));
         visibility = 1.0 - f;
-        c = mix(c, fog_rgb_at(in_world), f);
+        c = apply_fog(c, fog_rgb_at(in_world), f);
     }
     if (see_through_neon) {
         // neon shader transparent variant (#460): _1033 = vis * alpha.
@@ -1913,7 +1922,7 @@ fn shade_opaque_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
         pp_fog = fog_amount(length(in_world - g.cam_pos.xyz));
-        color = mix(color, fog_rgb_at(in_world), pp_fog);
+        color = apply_fog(color, fog_rgb_at(in_world), pp_fog);
     }
 //#if PIXEL_PROBE
     let pp_flags = 2u | select(0u, 32u, kind > 0.5 && kind < 1.5) | select(0u, 64u, mode != 0u) | select(0u, 128u, pp_fog > 0.001) | select(0u, 256u, use_shadow_map);
@@ -1964,7 +1973,7 @@ fn shade_decal_low(in: PartOut, use_shadow_map: bool) -> vec4<f32> {
     var pp_fog = 0.0;
     if (g.fog.z > 0.5) {
         pp_fog = fog_amount(length(pd.world - g.cam_pos.xyz));
-        color = mix(color, fog_rgb_at(pd.world), pp_fog);
+        color = apply_fog(color, fog_rgb_at(pd.world), pp_fog);
     }
 //#if PIXEL_PROBE
     let pp_flags = 2u | 64u | select(0u, 128u, pp_fog > 0.001) | select(0u, 256u, use_shadow_map) | select(0u, 512u, alpha < 0.999);
@@ -2099,7 +2108,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let edge = max(rim, pulse);
         let cover = alpha * max(mix(pulse, 1.0, edge) * edge, 0.05);
         let fog = fog_amount(length(in_world - g.cam_pos.xyz));
-        return see_out(mix(base, fog_rgb_at(in_world), fog), cover, cover * (1.0 - fog));
+        return see_out(apply_fog(base, fog_rgb_at(in_world), fog), cover, cover * (1.0 - fog));
     }
     // A SurfaceAppearance (Studio's SurfaceAppearanceFS): its Color
     // multiplies the raw texel (VARYING7, a per-instance constant), the
@@ -2416,7 +2425,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         if (g.fog.z > 0.5) {
             let d = length(in_world - g.cam_pos.xyz);
             let f = fog_amount(d);
-            c = mix(c, fog_rgb_at(in_world), f);
+            c = apply_fog(c, fog_rgb_at(in_world), f);
         }
         return see_out(c, alpha, alpha);
     } else if (kind > 0.5 && kind < 1.5) {
@@ -2636,7 +2645,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
         let d = length(in_world - g.cam_pos.xyz);
         let f = fog_amount(d);
         visibility = 1.0 - f;
-        c = mix(c, fog_rgb_at(in_world), f);
+        c = apply_fog(c, fog_rgb_at(in_world), f);
 //#if PIXEL_PROBE
         pp_fog = f;
         if (f > 0.001) { pp_flags |= 128u; }
@@ -2850,7 +2859,7 @@ fn fs_water(in: PartOut) -> @location(0) vec4<f32> {
     var pp_w_fog = 0.0;
     if (g.fog.z > 0.5) {
         pp_w_fog = fog_amount(water_d);
-        c = mix(c, fog_rgb_at(in_world), pp_w_fog);
+        c = apply_fog(c, fog_rgb_at(in_world), pp_w_fog);
     }
 //#if PIXEL_PROBE
     let pp_w_flags = 1u | 8u | select(0u, 128u, pp_w_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5);
@@ -3150,7 +3159,7 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
         var pp_g_fog = 0.0;
         if (g.fog.z > 0.5) {
             pp_g_fog = fog_amount(length(in.world - g.cam_pos.xyz));
-            c = mix(c, fog_rgb_at(in.world), pp_g_fog);
+            c = apply_fog(c, fog_rgb_at(in.world), pp_g_fog);
         }
 //#if PIXEL_PROBE
         pixel_probe_push(in.clip, 7.0, 2u | select(0u, 128u, pp_g_fog > 0.001), 1.0, albedo * albedo, 0.8, grid_n, 0.04, g.low_ambient.rgb, grid.x, g.low_outdoor.rgb * grid.x * sky_gain(), grid.y, vec3<f32>(0.0), shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * shadow * sun_cover(), vec3<f32>(0.0), local_grid_light(in.world, grid_n), vec3<f32>(0.0), c);
@@ -3183,7 +3192,7 @@ fn fs_grass(in: GrassOut) -> @location(0) vec4<f32> {
     var pp_g_fog = 0.0;
     if (g.fog.z > 0.5) {
         pp_g_fog = fog_amount(length(in.world - g.cam_pos.xyz));
-        grass_c = mix(grass_c, fog_rgb_at(in.world), pp_g_fog);
+        grass_c = apply_fog(grass_c, fog_rgb_at(in.world), pp_g_fog);
     }
 //#if PIXEL_PROBE
     pixel_probe_push(in.clip, 7.0, 1u | select(0u, 128u, pp_g_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5), 1.0, blade_base, 0.8, in.normal_ao.xyz, 0.04, grass_ambient, sv, grass_outdoor * sv, lg.y, vec3<f32>(0.0), grass_shadow, vec3<f32>(0.0), pp_g_fog, in.grass_direct * grass_shadow, vec3<f32>(0.0), grass_local.diffuse, grass_local.specular, grass_c);
@@ -3320,7 +3329,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
             + local_grid_light(in_world, n0) + sun * sun_cover();
         var c = albedo * albedo * light;
         if (g.fog.z > 0.5) {
-            c = mix(c, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
+            c = apply_fog(c, fog_rgb_at(in_world), fog_amount(length(in_world - g.cam_pos.xyz)));
         }
         return vec4<f32>(c, 1.0);
     }
@@ -3432,7 +3441,7 @@ fn terrain_shade(in: TerrainOut) -> vec4<f32> {
     if (g.fog.z > 0.5) {
         let d = length(in_world - g.cam_pos.xyz);
         pp_t_fog = fog_amount(d);
-        c = mix(c, fog_rgb_at(in_world), pp_t_fog);
+        c = apply_fog(c, fog_rgb_at(in_world), pp_t_fog);
     }
 //#if PIXEL_PROBE
     let pp_t_flags = 1u | 64u | select(0u, 128u, pp_t_fog > 0.001) | select(0u, 256u, g.bloom.z > 0.5);
