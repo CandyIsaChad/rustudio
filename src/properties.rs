@@ -256,6 +256,18 @@ pub struct PropertiesState {
     >,
     /// Property row whose asset URI was just copied via the mobile copy button `(prop, until_time)`.
     copied_prop: Option<(String, f64)>,
+    /// In-flight editor-time Decal-to-Image lookups queued by Properties edits.
+    pending_decal_replaces: Vec<PendingDecalReplace>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDecalReplace {
+    doc_id: u64,
+    prop: rbx_dom_weak::Ustr,
+    asset: rustudio_core::assets::AssetRef,
+    expected: Variant,
+    targets: Vec<Ref>,
+    merge_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1192,6 +1204,24 @@ impl Painter<'_> {
     }
 }
 
+fn content_uri_of(v: &Variant) -> Option<&str> {
+    match v {
+        Variant::Content(c) => c.as_uri(),
+        Variant::ContentId(c) => Some(c.as_str()),
+        Variant::String(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn replace_variant_uri(like: &Variant, uri: String) -> Option<Variant> {
+    match like {
+        Variant::Content(_) => Some(Variant::Content(rbx_dom_weak::types::Content::from(uri))),
+        Variant::ContentId(_) => Some(Variant::ContentId(uri.into())),
+        Variant::String(_) => Some(Variant::String(uri)),
+        _ => None,
+    }
+}
+
 impl PropertiesState {
     pub fn editing_active(&self) -> bool {
         self.editing.is_some()
@@ -1199,6 +1229,120 @@ impl PropertiesState {
 
     pub fn editing_just_opened(&self, frame_no: u64) -> bool {
         self.editing.is_some() && frame_no <= self.edit_open_frame.saturating_add(2)
+    }
+
+    pub(crate) fn clear_pending_decal_replaces(&mut self) {
+        self.pending_decal_replaces.clear();
+    }
+
+    pub(crate) fn has_pending_decal_replaces(&self) -> bool {
+        !self.pending_decal_replaces.is_empty()
+    }
+
+    /// Cancels earlier queued lookups on `(r, prop)` and, when `prop` is an
+    /// image/texture field set to a cloud asset URI, enqueues a non-blocking
+    /// Decal-to-Image resolution for `targets`.
+    fn queue_decal_replace(
+        &mut self,
+        doc_id: u64,
+        targets: &[Ref],
+        prop: rbx_dom_weak::Ustr,
+        expected: &Variant,
+        merge_key: Option<String>,
+    ) {
+        if targets.is_empty() || !doc::is_image_content_property(prop.as_str()) {
+            return;
+        }
+        for pending in &mut self.pending_decal_replaces {
+            if pending.doc_id == doc_id && pending.prop == prop {
+                pending.targets.retain(|r| !targets.contains(r));
+            }
+        }
+        self.pending_decal_replaces.retain(|p| !p.targets.is_empty());
+
+        let Some(uri) = content_uri_of(expected) else {
+            return;
+        };
+        let Some(asset) = rustudio_core::assets::cloud_asset_ref(uri) else {
+            return;
+        };
+        self.pending_decal_replaces.push(PendingDecalReplace {
+            doc_id,
+            prop,
+            asset,
+            expected: expected.clone(),
+            targets: targets.to_vec(),
+            merge_key,
+        });
+    }
+
+    /// Polls queued Decal-to-Image lookups using `fetch`, applying resolved
+    /// image URIs back to `doc` only for instances that still exist and still
+    /// hold the exact value the user entered.
+    fn poll_decal_replaces(
+        &mut self,
+        doc: &mut doc::Document,
+        keep_other_docs: bool,
+        mut fetch: impl FnMut(rustudio_core::assets::AssetRef) -> rustudio_core::assets::Fetch,
+    ) -> Vec<String> {
+        if self.pending_decal_replaces.is_empty() {
+            return Vec::new();
+        }
+        let mut logs = Vec::new();
+        let pending = std::mem::take(&mut self.pending_decal_replaces);
+        let mut still_pending = Vec::new();
+        for mut item in pending {
+            if item.doc_id != doc.id {
+                if keep_other_docs {
+                    still_pending.push(item);
+                }
+                continue;
+            }
+            item.targets.retain(|&r| {
+                doc.exists(r)
+                    && doc
+                        .dom
+                        .get_by_ref(r)
+                        .and_then(|inst| inst.properties.get(&item.prop))
+                        .is_some_and(|cur| variant_eq(cur, &item.expected))
+            });
+            if item.targets.is_empty() {
+                continue;
+            }
+            match fetch(item.asset) {
+                rustudio_core::assets::Fetch::Pending => {
+                    still_pending.push(item);
+                }
+                rustudio_core::assets::Fetch::Unavailable(_) => {}
+                rustudio_core::assets::Fetch::Ready(bytes) => {
+                    let Some(target) = rustudio_core::assets::extract_wrapper_image_ref(&bytes) else {
+                        continue;
+                    };
+                    if target.id == item.asset.id {
+                        continue;
+                    }
+                    let new_uri = rustudio_core::assets::texture_asset_uri(target);
+                    let Some(new_val) = replace_variant_uri(&item.expected, new_uri.clone()) else {
+                        continue;
+                    };
+                    if variant_eq(&item.expected, &new_val) {
+                        continue;
+                    }
+                    let changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = item
+                        .targets
+                        .iter()
+                        .map(|&r| (r, item.prop, new_val.clone()))
+                        .collect();
+                    doc.set_props(&format!("Set {}", item.prop), changes, item.merge_key);
+                    logs.push(format!(
+                        "Replaced asset {} with image {new_uri} on {}",
+                        item.asset.id, item.prop
+                    ));
+                }
+            }
+        }
+        self.pending_decal_replaces = still_pending;
+        logs
     }
 }
 
@@ -4440,14 +4584,23 @@ impl Editor {
                         Variant::ContentId(c) => c.as_str().to_string(),
                         _ => String::new(),
                     };
+                    let mut targets = Vec::new();
                     let mut changes = Vec::new();
                     for &r in sel {
                         if self.game.doc.class_of(r).is_some_and(|cl| matches!(cl.as_str(), "ImageLabel" | "ImageButton")) {
+                            targets.push(r);
                             changes.push((r, ustr("Image"), Variant::ContentId(uri.clone().into())));
                             changes.push((r, ustr("ImageContent"), Variant::Content(rbx_dom_weak::types::Content::from(uri.clone()))));
                         }
                     }
-                    self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    let merge_key = Some(format!("prop:{name}:{targets:?}"));
+                    self.game.doc.set_props(&format!("Set {name}"), changes, merge_key.clone());
+                    let expected = if name == "ImageContent" {
+                        Variant::Content(rbx_dom_weak::types::Content::from(uri))
+                    } else {
+                        Variant::ContentId(uri.into())
+                    };
+                    self.props.queue_decal_replace(self.game.doc.id, &targets, ustr(&name), &expected, merge_key);
                 }
                 // An Attachment's axes are not stored: setting one turns the
                 // attachment's CFrame (attachment_axis_change).
@@ -4504,7 +4657,9 @@ impl Editor {
                             (*r, ustr(&name), val)
                         })
                         .collect();
-                    self.set_props_with_joint_pose(&format!("Set {name}"), changes, Some(format!("prop:{name}:{targets:?}")));
+                    let merge_key = Some(format!("prop:{name}:{targets:?}"));
+                    self.set_props_with_joint_pose(&format!("Set {name}"), changes, merge_key.clone());
+                    self.props.queue_decal_replace(self.game.doc.id, &targets, ustr(&name), &v, merge_key);
                 }
                 Edit::SubProp(name, sub) => {
                     // A per-component edit (X / Y / Z under the row) of an
@@ -4556,6 +4711,22 @@ impl Editor {
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
             }
             self.follow_camera_edits(since);
+        }
+    }
+
+    /// Polls in-flight Decal-to-Image lookups queued from Properties edits,
+    /// using the editor's background `AssetStore` without blocking the UI thread.
+    pub(crate) fn poll_pending_decal_replaces(&mut self) {
+        if !self.props.has_pending_decal_replaces() {
+            return;
+        }
+        let keep_other_docs = self.game.play.is_some();
+        let assets = &mut self.game.assets;
+        let logs = self
+            .props
+            .poll_decal_replaces(&mut self.game.doc, keep_other_docs, |a| assets.fetch(a));
+        for msg in logs {
+            self.info(msg);
         }
     }
 
@@ -6826,5 +6997,237 @@ mod tests {
                 "tapping mobile copy button must not open inline text edit / keyboard"
             );
         }
+    }
+
+    #[test]
+    fn decal_replace_preserves_variants_twins_and_does_not_retrigger() {
+        use rbx_dom_weak::types::{Content, ContentId, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::assets::{AssetRef, Fetch};
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+        let decal_cid = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("Legacy"));
+        let decal_content = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("Modern"));
+        let decal_url = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("LegacyUrl"));
+
+        // Edit Texture (ContentId), TextureContent (Content), and a legacy roblox.com URL.
+        ed.apply_prop_edits(
+            &[decal_cid],
+            decal_cid,
+            vec![super::Edit::Prop("Texture".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+        ed.apply_prop_edits(
+            &[decal_content],
+            decal_content,
+            vec![super::Edit::Prop("TextureContent".into(), Variant::Content(Content::from_uri("rbxassetid://406701837")))],
+        );
+        ed.apply_prop_edits(
+            &[decal_url],
+            decal_url,
+            vec![super::Edit::Prop(
+                "Texture".into(),
+                Variant::ContentId(ContentId::from("http://www.roblox.com/asset/?id=406701837")),
+            )],
+        );
+        assert!(ed.props.has_pending_decal_replaces());
+
+        let decal_xml = Arc::new(
+            br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=406701836</url></Content></Properties></Item></roblox>"#
+                .to_vec(),
+        );
+        // First poll: download still in flight -> nothing mutated, stays pending.
+        let mut calls = 0usize;
+        let logs = ed.props.poll_decal_replaces(&mut ed.game.doc, false, |a| {
+            calls += 1;
+            assert_eq!(a, AssetRef { id: 406701837, version: None });
+            Fetch::Pending
+        });
+        assert!(logs.is_empty());
+        assert_eq!(calls, 3);
+        assert!(ed.props.has_pending_decal_replaces());
+
+        // Second poll: bytes arrive -> replaces with image ID, preserving Variant::ContentId vs Variant::Content.
+        let logs = ed.props.poll_decal_replaces(&mut ed.game.doc, false, |a| {
+            assert_eq!(a, AssetRef { id: 406701837, version: None });
+            Fetch::Ready(decal_xml.clone())
+        });
+        assert_eq!(logs.len(), 3);
+        assert!(!ed.props.has_pending_decal_replaces(), "must not re-trigger another lookup");
+
+        let d1 = ed.game.doc.dom.get_by_ref(decal_cid).unwrap();
+        assert_eq!(
+            d1.properties.get(&rbx_dom_weak::ustr("Texture")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://406701836")))
+        );
+        assert_eq!(
+            d1.properties.get(&rbx_dom_weak::ustr("TextureContent")),
+            Some(&Variant::Content(Content::from_uri("rbxassetid://406701836")))
+        );
+
+        let d2 = ed.game.doc.dom.get_by_ref(decal_content).unwrap();
+        assert_eq!(
+            d2.properties.get(&rbx_dom_weak::ustr("TextureContent")),
+            Some(&Variant::Content(Content::from_uri("rbxassetid://406701836")))
+        );
+        assert_eq!(
+            d2.properties.get(&rbx_dom_weak::ustr("Texture")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://406701836")))
+        );
+
+        let d3 = ed.game.doc.dom.get_by_ref(decal_url).unwrap();
+        assert_eq!(
+            d3.properties.get(&rbx_dom_weak::ustr("Texture")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://406701836")))
+        );
+
+        // Subsequent poll must be a complete no-op (no second hop / no loop).
+        let mut after_calls = 0usize;
+        ed.props.poll_decal_replaces(&mut ed.game.doc, false, |_| {
+            after_calls += 1;
+            Fetch::Pending
+        });
+        assert_eq!(after_calls, 0);
+    }
+
+    #[test]
+    fn decal_replace_stale_edit_delete_and_multisel_guards() {
+        use rbx_dom_weak::types::{Content, ContentId, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::assets::{AssetRef, Fetch};
+        use std::sync::Arc;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+        let keep_a = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("KeepA"));
+        let keep_b = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("KeepB"));
+        let edited_midflight = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("Edited"));
+        let deleted_midflight = ed.game.doc.insert(part, InstanceBuilder::new("Decal").with_name("Deleted"));
+
+        // Multi-selection edit of 4 decals at once.
+        let sel = [keep_a, keep_b, edited_midflight, deleted_midflight];
+        ed.apply_prop_edits(
+            &sel,
+            keep_a,
+            vec![super::Edit::Prop("Texture".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+
+        // Before fetch completes: user edits one decal to a different texture and deletes another.
+        ed.game.doc.set_props(
+            "User override",
+            vec![(
+                edited_midflight,
+                rbx_dom_weak::ustr("Texture"),
+                Variant::ContentId(ContentId::from("rbxassetid://999999")),
+            )],
+            None,
+        );
+        ed.game.doc.remove(&[deleted_midflight]);
+
+        let decal_xml = Arc::new(
+            br#"<roblox version="4"><Item class="Decal"><Properties><Content name="ColorMapContent"><uri>rbxassetid://406701836</uri></Content></Properties></Item></roblox>"#
+                .to_vec(),
+        );
+        let logs = ed.props.poll_decal_replaces(&mut ed.game.doc, false, |a| {
+            assert_eq!(a, AssetRef { id: 406701837, version: None });
+            Fetch::Ready(decal_xml.clone())
+        });
+        assert_eq!(logs.len(), 1);
+        assert!(!ed.props.has_pending_decal_replaces());
+
+        // Surviving untouched decals are replaced; overridden decal keeps user's newer value.
+        for r in [keep_a, keep_b] {
+            assert_eq!(
+                ed.game.doc.dom.get_by_ref(r).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
+                Some(&Variant::ContentId(ContentId::from("rbxassetid://406701836")))
+            );
+        }
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(edited_midflight).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://999999")))
+        );
+
+        // ImageLabel.Image / ImageContent path resolves and keeps both twins synced.
+        let sg = ed.game.doc.insert(ws, InstanceBuilder::new("ScreenGui"));
+        let img = ed.game.doc.insert(sg, InstanceBuilder::new("ImageLabel"));
+        ed.apply_prop_edits(
+            &[img],
+            img,
+            vec![super::Edit::Prop("Image".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+        assert!(ed.props.has_pending_decal_replaces());
+        ed.props.poll_decal_replaces(&mut ed.game.doc, false, |_| Fetch::Ready(decal_xml.clone()));
+        let inst = ed.game.doc.dom.get_by_ref(img).unwrap();
+        assert_eq!(
+            inst.properties.get(&rbx_dom_weak::ustr("Image")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://406701836")))
+        );
+        assert_eq!(
+            inst.properties.get(&rbx_dom_weak::ustr("ImageContent")),
+            Some(&Variant::Content(Content::from_uri("rbxassetid://406701836")))
+        );
+
+        // Non-image properties (MeshId, SoundId, AnimationId) must NEVER enqueue a lookup.
+        let mesh = ed.game.doc.insert(ws, InstanceBuilder::new("MeshPart"));
+        let sound = ed.game.doc.insert(ws, InstanceBuilder::new("Sound"));
+        let anim = ed.game.doc.insert(ws, InstanceBuilder::new("Animation"));
+        ed.apply_prop_edits(
+            &[mesh],
+            mesh,
+            vec![super::Edit::Prop("MeshId".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+        ed.apply_prop_edits(
+            &[sound],
+            sound,
+            vec![super::Edit::Prop("SoundId".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+        ed.apply_prop_edits(
+            &[anim],
+            anim,
+            vec![super::Edit::Prop("AnimationId".into(), Variant::ContentId(ContentId::from("rbxassetid://406701837")))],
+        );
+        assert!(!ed.props.has_pending_decal_replaces());
+
+        // Self-referential wrapper and raw PNG image bytes leave the entered value unchanged.
+        ed.apply_prop_edits(
+            &[keep_a],
+            keep_a,
+            vec![super::Edit::Prop("Texture".into(), Variant::ContentId(ContentId::from("rbxassetid://406701836")))],
+        );
+        let self_xml = Arc::new(
+            br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>rbxassetid://406701836</url></Content></Properties></Item></roblox>"#
+                .to_vec(),
+        );
+        let logs = ed.props.poll_decal_replaces(&mut ed.game.doc, false, |_| Fetch::Ready(self_xml.clone()));
+        assert!(logs.is_empty());
+        assert!(!ed.props.has_pending_decal_replaces());
+
+        ed.apply_prop_edits(
+            &[keep_b],
+            keep_b,
+            vec![super::Edit::Prop("Texture".into(), Variant::ContentId(ContentId::from("rbxassetid://555555")))],
+        );
+        let png_bytes = Arc::new(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec());
+        let logs = ed.props.poll_decal_replaces(&mut ed.game.doc, false, |_| Fetch::Ready(png_bytes.clone()));
+        assert!(logs.is_empty());
+        assert_eq!(
+            ed.game.doc.dom.get_by_ref(keep_b).unwrap().properties.get(&rbx_dom_weak::ustr("Texture")),
+            Some(&Variant::ContentId(ContentId::from("rbxassetid://555555")))
+        );
     }
 }

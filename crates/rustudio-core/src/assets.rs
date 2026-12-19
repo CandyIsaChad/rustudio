@@ -733,11 +733,45 @@ fn decal_image_ref(uri: &str) -> Option<AssetRef> {
     (id != 0).then_some(AssetRef { id, version })
 }
 
-fn texture_asset_uri(a: AssetRef) -> String {
+/// Parses a cloud asset reference (`13646425777`, `rbxassetid://13646425777`,
+/// or `http(s)://(www.)roblox.com/asset/?id=13646425777`), ignoring local/legacy
+/// `rbxasset://` URIs and zero IDs.
+pub fn cloud_asset_ref(content: &str) -> Option<AssetRef> {
+    let s = content.trim();
+    if strip_rbxasset_prefix(s).is_some() {
+        return None;
+    }
+    if !s.starts_with("rbxassetid://")
+        && s.as_bytes()
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"rbxassetid://"))
+    {
+        let normalized = format!("rbxassetid://{}", &s[13..]);
+        return asset_ref(&normalized).filter(|a| a.id != 0);
+    }
+    asset_ref(s).filter(|a| a.id != 0)
+}
+
+/// Canonical `rbxassetid://<id>[?version=<v>]` URI for a cloud asset reference.
+pub fn texture_asset_uri(a: AssetRef) -> String {
     match a.version {
         Some(v) => format!("rbxassetid://{}?version={v}", a.id),
         None => format!("rbxassetid://{}", a.id),
     }
+}
+
+/// Extracts the underlying image asset reference from a Roblox XML or binary
+/// asset wrapper (`Decal`, `Texture`, `Shirt`, `Pants`, `ShirtGraphic`).
+///
+/// Returns `None` immediately for raw image payloads (PNG, JPEG, GIF, WebP,
+/// BMP, TGA, KTX, DDS) or any non-wrapper bytes. Used by editor-time
+/// Decal-to-Image replacement; render-time texture loading keeps using
+/// [`TextureResolver::resolve_runtime`], which rejects `Decal`/`Texture` wrappers.
+pub fn extract_wrapper_image_ref(bytes: &[u8]) -> Option<AssetRef> {
+    if image_magic(bytes) || !is_texture_wrapper(bytes) {
+        return None;
+    }
+    wrapper_xml_image(bytes, true).ok()
 }
 
 #[cfg(test)]
@@ -756,8 +790,11 @@ fn wrapper_xml_image(bytes: &[u8], allow_decal: bool) -> Result<AssetRef, Textur
         if bytes.windows(9).any(|w| w.eq_ignore_ascii_case(b"<!DOCTYPE")) {
             return Err(invalid("DTD is not allowed"));
         }
-        rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
-            .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?
+        rbx_xml::from_reader(
+            std::io::Cursor::new(texture_xml_head(bytes)),
+            rbx_xml::DecodeOptions::new().reflection_database(crate::doc::serialize_db()),
+        )
+        .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?
     };
     let mut targets = dom.descendants().filter(|i| {
         matches!(
@@ -6347,6 +6384,96 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(Arc::ptr_eq(&got, &png), "wrong image bytes for {class}.{prop}");
+        }
+    }
+
+    #[test]
+    fn extract_wrapper_image_ref_handles_xml_binary_and_skips_raw_images() {
+        use rbx_dom_weak::{types::{Content, ContentId}, InstanceBuilder, WeakDom};
+
+        // Cloud asset ref parser accepts bare numeric, rbxassetid://, and roblox.com URLs,
+        // while rejecting rbxasset://, rbxthumb://, and zero IDs.
+        assert_eq!(cloud_asset_ref("13646425777"), Some(AssetRef { id: 13646425777, version: None }));
+        assert_eq!(cloud_asset_ref("rbxassetid://13646425777"), Some(AssetRef { id: 13646425777, version: None }));
+        assert_eq!(cloud_asset_ref("RBXASSETID://13646425777"), Some(AssetRef { id: 13646425777, version: None }));
+        assert_eq!(
+            cloud_asset_ref("https://www.roblox.com/asset/?id=13646425777"),
+            Some(AssetRef { id: 13646425777, version: None })
+        );
+        assert_eq!(
+            cloud_asset_ref("http://roblox.com/asset/?id=13646425777"),
+            Some(AssetRef { id: 13646425777, version: None })
+        );
+        assert_eq!(cloud_asset_ref("0"), None);
+        assert_eq!(cloud_asset_ref("rbxassetid://0"), None);
+        assert_eq!(cloud_asset_ref("rbxasset://fonts//leftarm.mesh"), None);
+        assert_eq!(cloud_asset_ref("rbxthumb://type=Asset&id=13646425777&w=420&h=420"), None);
+
+        // Decal XML with legacy Texture <url> and modern ColorMapContent <uri>.
+        let decal_tex_xml = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="Texture"><url>http://www.roblox.com/asset/?id=406701836</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(
+            extract_wrapper_image_ref(decal_tex_xml),
+            Some(AssetRef { id: 406701836, version: None })
+        );
+
+        let decal_cm_xml = br#"<roblox version="4"><Item class="Decal"><Properties><Content name="ColorMapContent"><uri>rbxassetid://406701836</uri></Content></Properties></Item></roblox>"#;
+        assert_eq!(
+            extract_wrapper_image_ref(decal_cm_xml),
+            Some(AssetRef { id: 406701836, version: None })
+        );
+
+        // Binary .rbxm Decal with Texture (ContentId) and with ColorMapContent (Content).
+        let mut dom_tex = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let r_tex = dom_tex.insert(
+            dom_tex.root_ref(),
+            InstanceBuilder::new("Decal")
+                .with_property("Texture", ContentId::from("rbxassetid://406701836")),
+        );
+        let mut bin_tex = Vec::new();
+        rbx_binary::to_writer(&mut bin_tex, &dom_tex, &[r_tex]).unwrap();
+        assert_eq!(
+            extract_wrapper_image_ref(&bin_tex),
+            Some(AssetRef { id: 406701836, version: None })
+        );
+
+        let mut dom_cm = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let r_cm = dom_cm.insert(
+            dom_cm.root_ref(),
+            InstanceBuilder::new("Decal")
+                .with_property("ColorMapContent", Content::from_uri("rbxassetid://406701836")),
+        );
+        let mut bin_cm = Vec::new();
+        crate::doc::binary_to_writer(&mut bin_cm, &dom_cm, &[r_cm]).unwrap();
+        assert_eq!(
+            extract_wrapper_image_ref(&bin_cm),
+            Some(AssetRef { id: 406701836, version: None })
+        );
+
+        // Render-time resolve_runtime MUST keep rejecting Decal XML and binary wrappers.
+        let mut runtime_resolver = TextureResolver::default();
+        assert!(matches!(
+            runtime_resolver.resolve_runtime("rbxassetid://406701837", |_| Fetch::Ready(Arc::new(decal_tex_xml.to_vec()))),
+            Err(TextureResolveError::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            runtime_resolver.resolve_runtime("rbxassetid://406701838", |_| Fetch::Ready(Arc::new(bin_tex.clone()))),
+            Err(TextureResolveError::UnsupportedFormat(_))
+        ));
+
+        // Raw image bytes and non-wrapper payloads return None without error.
+        let png = texture_test_png();
+        let raw_samples: &[&[u8]] = &[
+            png.as_slice(),
+            b"\xFF\xD8\xFF\xE0\x00\x10JFIF",
+            b"GIF89a\x01\x00\x01\x00",
+            b"RIFF\x10\x00\x00\x00WEBPVP8 ",
+            b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00",
+            b"\xabKTX 11\xbb\r\n\x1a\n",
+            b"DDS \x7c\x00\x00\x00",
+            b"<roblox version=\"4\"><Item class=\"Part\"></Item></roblox>",
+        ];
+        for bytes in raw_samples {
+            assert_eq!(extract_wrapper_image_ref(bytes), None);
         }
     }
 
