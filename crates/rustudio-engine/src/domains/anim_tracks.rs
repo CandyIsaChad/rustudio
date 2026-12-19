@@ -2532,7 +2532,10 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                     let d = w.d();
                     t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.active) || d.dom.get_by_ref(*r).is_some()).collect()
                 };
-                t.all.retain(|r, _| alive.contains(r));
+                if alive.len() != t.all.len() {
+                    let alive_set: FxHashSet<Ref> = alive.iter().copied().collect();
+                    t.all.retain(|r, _| alive_set.contains(r));
+                }
                 t.order = alive;
             }
         }

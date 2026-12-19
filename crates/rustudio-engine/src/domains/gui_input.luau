@@ -8,26 +8,39 @@ local fire, log = G.fire, G.log
 -- last refresh, including when the editor replaces the whole document.
 local game = game
 local workspace = workspace
+local methods, get, set = {}, {}, {}
+local M = { methods = methods, get = get, set = set, _svc = {} }
+local LM = __rs_lua_methods -- library methods this domain takes over
+
 local function refresh_game()
     local ok, g, w = pcall(G.world_roots)
     if ok then
-        if g then game = g end
+        if g then
+            if g ~= game then table.clear(M._svc) end
+            game = g
+        end
         if w then workspace = w end
     end
 end
-
-local methods, get, set = {}, {}, {}
-local M = { methods = methods, get = get, set = set }
-local LM = __rs_lua_methods -- library methods this domain takes over
 
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
     if game == nil then refresh_game() end
     if game == nil then return nil end
-    local ok, s = pcall(game.GetService, game, name)
-    if ok and s and pcall(function() return s.Parent end) then return s end
-    return game:FindFirstChildOfClass(name)
+    local cached = M._svc[name]
+    if cached ~= nil then
+        if cached.Parent == game then return cached end
+        M._svc[name] = nil
+    end
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if ok and s and s.Parent == game then
+        M._svc[name] = s
+        return s
+    end
+    local found = game:FindFirstChildOfClass(name)
+    if found then M._svc[name] = found end
+    return found
 end
 local function changed(inst, prop)
     fire(inst, "Changed", prop)
@@ -4655,6 +4668,7 @@ methods["HapticEffect.SetWaveformKeys"] = function(fx, keys)
     fx_keys[fx] = copy(keys)
 end
 local function step_fx()
+    if next(playing_fx) == nil then return end
     local now = G.time()
     for fx, at in playing_fx do
         if now >= at then
@@ -5563,6 +5577,9 @@ local function step_prompts()
             prompt_ui_state.start_fallback()
         end
     end
+    if next(tracked.ProximityPrompt) == nil and next(holds) == nil and next(shown_prompts) == nil then
+        return
+    end
     local now = G.time()
     for p, h in holds do
         if not h.done and now - h.t0 >= p.HoldDuration then
@@ -5756,45 +5773,56 @@ end
 
 local last_prune_rev = { -1, -1 }
 local function step_all(dt)
-    G.profile_step(24, refresh_game)
+    local prof = G.prof_on()
+    if prof then G.profile_step(24, refresh_game) else refresh_game() end
     local tree_rev, style_rev, vw, vh, hover_sig, destroy_rev = G.style_state()
     if destroy_rev ~= last_prune_rev[1] then
         last_prune_rev[1] = destroy_rev
         last_prune_rev[2] = tree_rev
-        G.profile_step(1, prune, true)
+        if prof then G.profile_step(1, prune, true) else prune(true) end
     elseif tree_rev ~= last_prune_rev[2] then
         last_prune_rev[2] = tree_rev
         if next(action_state) ~= nil then
-            G.profile_step(1, prune, false)
+            if prof then G.profile_step(1, prune, false) else prune(false) end
         end
     end
-    G.profile_step(12, step_fx)
+    if prof then G.profile_step(12, step_fx) else step_fx() end
     if not G.is_client() then
-        G.profile_step(14, start_tracking)
+        if not tracking then
+            if prof then G.profile_step(14, start_tracking) else start_tracking() end
+        end
         -- Play resolves server styles after due waits, before their defers.
         if G.is_play() then return styles_dirty end
         local has_tr = M._step_style_transitions(dt)
-        G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+        if prof then G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig) else step_styles(style_rev, vw, vh, hover_sig) end
         return styles_dirty or has_tr
     end
     local edit = G.is_edit()
-    if not edit then G.profile_step(13, step_inspect) end
-    G.profile_step(14, start_tracking)
-    if not edit then G.profile_step(15, step_topbar) end
-    G.profile_step(16, step_focus)
-    G.profile_step(18, step_pages, dt)
-    G.profile_step(19, step_drags)
-    G.profile_step(20, step_adorns)
-    G.profile_step(21, step_mouse)
-    if not edit then G.profile_step(22, step_prompts) end
+    if not edit then
+        if prof then G.profile_step(13, step_inspect) else step_inspect() end
+    end
+    if not tracking then
+        if prof then G.profile_step(14, start_tracking) else start_tracking() end
+    end
+    if not edit then
+        if prof then G.profile_step(15, step_topbar) else step_topbar() end
+    end
+    if prof then G.profile_step(16, step_focus) else step_focus() end
+    if prof then G.profile_step(18, step_pages, dt) else step_pages(dt) end
+    if prof then G.profile_step(19, step_drags) else step_drags() end
+    if prof then G.profile_step(20, step_adorns) else step_adorns() end
+    if prof then G.profile_step(21, step_mouse) else step_mouse() end
+    if not edit then
+        if prof then G.profile_step(22, step_prompts) else step_prompts() end
+    end
     local has_tr = false
     -- (an edit session driven a frame at a time runs its style pass in the
     -- render step, after the bindings: runtime.rs `Runtime::edit_frame`)
     if edit and not __rs_edit_frames then
         has_tr = M._step_style_transitions(dt)
-        G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+        if prof then G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig) else step_styles(style_rev, vw, vh, hover_sig) end
     end
-    G.profile_step(23, step_ui_buttons)
+    if prof then G.profile_step(23, step_ui_buttons) else step_ui_buttons() end
     return styles_dirty
         or has_tr
         or next(playing_fx) ~= nil

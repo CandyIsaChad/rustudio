@@ -8306,6 +8306,27 @@ impl ReadLayout {
     }
 }
 
+/// Sub-pixel tolerance for `AbsolutePosition` / `AbsoluteSize` / `AbsoluteRotation`
+/// change detection so 1–2 ULP `f32` rounding differences between the renderer's
+/// drawn layout (`gui_walk`) and on-demand script reads (`abs_compute`) do not
+/// trigger spurious per-frame `Changed` ping-pong storms.
+const ABS_CHANGE_EPS: f32 = 1e-3;
+
+#[inline]
+pub(crate) fn abs_scalar_same(a: f32, b: f32) -> bool {
+    a == b || (a - b).abs() <= ABS_CHANGE_EPS
+}
+
+#[inline]
+pub(crate) fn abs_vec2_same(a: [f32; 2], b: [f32; 2]) -> bool {
+    abs_scalar_same(a[0], b[0]) && abs_scalar_same(a[1], b[1])
+}
+
+#[inline]
+pub(crate) fn abs_box_same(a: AbsBox, b: AbsBox) -> bool {
+    abs_vec2_same(a.pos, b.pos) && abs_vec2_same(a.size, b.size) && abs_scalar_same(a.rot, b.rot)
+}
+
 fn drawn_box(w: &World, r: Ref) -> Option<AbsBox> {
     w.input.gui_layout.get(&r).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot })
 }
@@ -8551,8 +8572,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             if let Some(now) = drawn_box(&w, r) {
                 let newly_laid = laid.insert(r);
                 let prev = w.abs_seen.get(&r).copied();
-                let box_changed = prev != Some(now);
-                let size_changed = prev.is_none_or(|p| p.size != now.size);
+                let box_changed = prev.is_none_or(|p| !abs_box_same(p, now));
+                let size_changed = prev.is_none_or(|p| !abs_vec2_same(p.size, now.size));
                 if box_changed {
                     boxes.push((r, Some(now)));
                 }
@@ -8612,20 +8633,27 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 continue;
             }
             let now = drawn.unwrap_or_else(|| abs_now(&mut w, r));
-            if let Some(old) = w.abs_seen.insert(r, now) {
-                if old.pos != now.pos || old.size != now.size {
-                    changed_boxes.insert(r);
-                }
-                if old.pos != now.pos {
-                    fires.push((r, "AbsolutePosition"));
-                }
-                if old.size != now.size {
-                    fires.push((r, "AbsoluteSize"));
-                }
-                if old.rot != now.rot {
-                    fires.push((r, "AbsoluteRotation"));
+            if let Some(old) = w.abs_seen.get(&r).copied() {
+                let pos_diff = !abs_vec2_same(old.pos, now.pos);
+                let size_diff = !abs_vec2_same(old.size, now.size);
+                let rot_diff = !abs_scalar_same(old.rot, now.rot);
+                if pos_diff || size_diff || rot_diff {
+                    w.abs_seen.insert(r, now);
+                    if pos_diff || size_diff {
+                        changed_boxes.insert(r);
+                    }
+                    if pos_diff {
+                        fires.push((r, "AbsolutePosition"));
+                    }
+                    if size_diff {
+                        fires.push((r, "AbsoluteSize"));
+                    }
+                    if rot_diff {
+                        fires.push((r, "AbsoluteRotation"));
+                    }
                 }
             } else {
+                w.abs_seen.insert(r, now);
                 changed_boxes.insert(r);
             }
         }
@@ -8640,8 +8668,13 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 continue;
             }
             let now = text_bounds_read(&mut w, r);
-            if w.text_seen.insert(r, now).is_some_and(|old| old != now) {
-                fires.push((r, "TextBounds"));
+            if let Some(old) = w.text_seen.get(&r).copied() {
+                if !abs_vec2_same(old, now) {
+                    w.text_seen.insert(r, now);
+                    fires.push((r, "TextBounds"));
+                }
+            } else {
+                w.text_seen.insert(r, now);
             }
         }
         drop(scope);
@@ -8745,9 +8778,12 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             w.layout_content.insert(r, deps);
             let now = AbsBox { pos: [0.0; 2], size, rot: 0.0 };
             // The first layout arrives from a zero-size state.
-            let old = w.abs_seen.insert(r, now).map_or([0.0; 2], |b| b.size);
-            if old != size {
+            let old = w.abs_seen.get(&r).map_or([0.0; 2], |b| b.size);
+            if !abs_vec2_same(old, size) {
+                w.abs_seen.insert(r, now);
                 fires.push((r, "AbsoluteContentSize"));
+            } else {
+                w.abs_seen.entry(r).or_insert(now);
             }
         }
         drop(scope);
@@ -9380,7 +9416,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 && w.abs_seen
                     .get(&r)
                     .is_some_and(|s| s.size == [0.0; 2] && s.pos == [0.0; 2]);
-            if !keep_zero {
+            if !keep_zero && w.abs_seen.get(&r).is_none_or(|&prev| !abs_box_same(prev, b)) {
                 // (what the script saw: a later layout that differs fires Changed)
                 w.abs_seen.insert(r, b);
             }
@@ -17314,5 +17350,101 @@ print("READY")
             doc.prop(face, "Texture"),
             Some(Variant::ContentId(rbx_types::ContentId::from("rbxassetid://654321")))
         );
+    }
+
+    #[test]
+    fn layout_changes_ignores_subpixel_float_jitter_between_drawn_and_computed_boxes() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let pg = d
+            .find_child(root, "StarterGui")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("StarterGui")));
+        let sg = d.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let frame = d.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("F")
+                .with_property("Size", Variant::UDim2(rbx_types::UDim2::new(
+                    rbx_types::UDim::new(0.0, 566),
+                    rbx_types::UDim::new(0.0, 188),
+                ))),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.input.view_size = [1600.0, 900.0];
+        w.input.gui_layout_gen = 1;
+        w.input.gui_layout.insert(
+            frame,
+            crate::gui::GuiBox {
+                pos: [100.0, 200.0],
+                size: [566.181824, 188.727264],
+                rot: 0.0,
+                ..Default::default()
+            },
+        );
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                _G.size_fires = 0
+                local f = game:GetService("StarterGui").ScreenGui.F
+                local _ = f.AbsoluteSize
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    _G.size_fires += 1
+                    local _ = f.AbsoluteSize
+                end)
+                "#,
+            )
+            .set_name("test")
+            .exec()
+            .unwrap();
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        rt.lua.globals().set("size_fires", 0i64).unwrap();
+        // Simulate 1–2 ULP float32 drift between drawn gui_walk and computed abs_now across frames.
+        for i in 0..5u64 {
+            {
+                let mut w = world(&rt.lua).unwrap();
+                w.input.gui_layout_gen = i + 2;
+                let size = if i % 2 == 0 {
+                    [566.181885, 188.727295]
+                } else {
+                    [566.181824, 188.727264]
+                };
+                w.input.gui_layout.insert(
+                    frame,
+                    crate::gui::GuiBox {
+                        pos: [100.0, 200.0],
+                        size,
+                        rot: 0.0,
+                        ..Default::default()
+                    },
+                );
+            }
+            fire_layout_changes(&rt.lua).unwrap();
+            rt.dispatch();
+        }
+        let fires: i64 = rt.lua.globals().get("size_fires").unwrap();
+        assert_eq!(fires, 0, "1-2 ULP float drift must not trigger spurious AbsoluteSize signals");
+
+        // A real layout resize (>= 1 px) must still fire normally.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.input.gui_layout_gen = 99;
+            w.input.gui_layout.insert(
+                frame,
+                crate::gui::GuiBox {
+                    pos: [100.0, 200.0],
+                    size: [600.0, 200.0],
+                    rot: 0.0,
+                    ..Default::default()
+                },
+            );
+        }
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        let fires_after: i64 = rt.lua.globals().get("size_fires").unwrap();
+        assert_eq!(fires_after, 1, "real resize must still fire AbsoluteSize");
     }
 }

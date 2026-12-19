@@ -411,6 +411,11 @@ side {
     actor_disconnects: Vec<(Option<Ref>, (Ref, rbx_dom_weak::Ustr), u64)>,
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
+    /// Cached `UserGameSettings.ReducedMotion` mirrored to `GuiService.ReducedMotionEnabled`.
+    pub reduced_motion_enabled: bool,
+    /// Cached `(doc_id, camera_ref)` for a client camera already verified as screened,
+    /// enabling zero-lock `Camera.ViewportSize` reads on the hot path.
+    pub camera_screened: Option<(u64, Ref)>,
     pub doc: Option<Document>,
     pub mode: RunMode,
     pub side: Side,
@@ -1849,6 +1854,20 @@ impl Signals {
         })
     }
 
+    /// Whether `r` has any active `Changed` or `Changed:<prop>` connection or waiter.
+    #[inline]
+    pub(crate) fn has_prop_changed_listener(&self, r: Ref, prop: &str) -> bool {
+        let Some(names) = self.conn_names.get(&r) else { return false };
+        names.iter().any(|&name| {
+            let s = name.as_str();
+            let matches = s == "Changed"
+                || s.strip_prefix("Changed:").is_some_and(|p| p == prop);
+            matches
+                && (self.conns.get(&(r, name)).is_some_and(|v| !v.is_empty())
+                    || self.waiters.get(&(r, name)).is_some_and(|v| !v.is_empty()))
+        })
+    }
+
     /// Whether `cur` has any active ancestry listener (`DescendantAdded`/`DescendantRemoving`,
     /// plus `ChildAdded`/`ChildRemoved` when `direct` is true) in `conns` or `waiters`.
     #[inline]
@@ -2320,6 +2339,8 @@ impl World {
             stitch: Default::default(),
             doc,
             shutdown_requested: false,
+            reduced_motion_enabled: false,
+            camera_screened: None,
             mode,
             side: Side::Server,
             has_peer: false,
@@ -5457,8 +5478,12 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     {
         crate::spatial_grid::on_prop_written(lua, w.d(), r, canon);
         if carry.is_some() {
-            drop(w);
-            return Some(carry_assembly(lua, r, carry).map(|_| true));
+            let needs_carry = !w.walking.is_empty()
+                || domains::world::part::with_graph(w.d(), |g| g.has_joints(r));
+            if needs_carry {
+                drop(w);
+                return Some(carry_assembly(lua, r, carry).map(|_| true));
+            }
         }
         return Some(Ok(true));
     }
@@ -5474,6 +5499,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
 /// without `with_current_state`, `ReentrantMutex`, `Arc`, or `catch_unwind`.
 /// Returns `true` when completed, `false` to fall back to `typed_write` / `newindex_entry`.
 pub(crate) fn typed_write_direct(
+    l: *mut mlua::ffi::lua_State,
     w: &mut World,
     r: Ref,
     class_u: rbx_dom_weak::Ustr,
@@ -5635,7 +5661,38 @@ pub(crate) fn typed_write_direct(
         return true;
     }
     if w.listening.contains(&r) {
-        return false;
+        // Instances with unrelated listeners (e.g. Destroying, AbsoluteSize, Activated)
+        // still take the fast path for plain non-twin properties when nobody listens to
+        // Changed or GetPropertyChangedSignal(canon).
+        let twin_or_special = matches!(
+            canon,
+            "Color"
+                | "CustomPhysicalProperties"
+                | "PlaybackSpeed"
+                | "Character"
+                | "Size"
+                | "CFrame"
+                | "Material"
+                | "Massless"
+                | "Anchored"
+                | "Value"
+                | "TeamColor"
+                | "Neutral"
+                | "RobloxLocked"
+                | "WorldPivotData"
+                | "Scale"
+        ) || canon.ends_with("Content")
+            || doc::content_twin(canon).is_some();
+        if twin_or_special {
+            return false;
+        }
+        let listened = unsafe {
+            Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| s.has_prop_changed_listener(r, canon))
+                .unwrap_or(true)
+        };
+        if listened {
+            return false;
+        }
     }
     if canon == "CFrame" && is_base_part && !unparented_part_xf {
         if domains::world::part::with_graph(w.d(), |g| g.has_joints(r)) {
@@ -5653,16 +5710,30 @@ pub(crate) fn typed_write_direct(
                     | "Frame"
                     | "TextLabel"
                     | "TextButton"
+                    | "TextBox"
                     | "ImageLabel"
                     | "ImageButton"
                     | "ScrollingFrame"
                     | "CanvasGroup"
+                    | "ViewportFrame"
+                    | "BillboardGui"
+                    | "SurfaceGui"
                     | "Folder"
                     | "UIListLayout"
                     | "UIGridLayout"
                     | "UIPadding"
                     | "UICorner"
                     | "UIStroke"
+                    | "UIScale"
+                    | "UIGradient"
+                    | "Part"
+                    | "MeshPart"
+                    | "WedgePart"
+                    | "CornerWedgePart"
+                    | "TrussPart"
+                    | "UnionOperation"
+                    | "Decal"
+                    | "Texture"
                     | "IntValue"
                     | "NumberValue"
                     | "BoolValue"

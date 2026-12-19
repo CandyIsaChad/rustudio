@@ -992,6 +992,66 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     return 1;
                 }
             }
+            if key == "ReducedMotionEnabled" && class == "GuiService" && !rt.restricted {
+                if let Some(on) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    w.d().dom.get_by_ref(r).is_some().then_some(w.reduced_motion_enabled)
+                })
+                .flatten()
+                {
+                    ffi::lua_pushboolean(l, on as _);
+                    return 1;
+                }
+            }
+            if key == "ViewportSize" && class == "Camera" && !rt.restricted {
+                if let Some(vs) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    (w.side == Side::Client
+                        && w.camera_screened == Some((w.d().id, r))
+                        && w.input.view_size[0] > 0.0
+                        && w.input.view_size[1] > 0.0)
+                        .then_some(w.input.view_size)
+                })
+                .flatten()
+                {
+                    crate::ltypes::vector2_push(l, crate::ltypes::LVector2(glam::Vec2::new(vs[0], vs[1])));
+                    return 1;
+                }
+            }
+            if key == "Transparency"
+                && !rt.restricted
+                && matches!(
+                    class.as_str(),
+                    "Frame"
+                        | "TextLabel"
+                        | "TextButton"
+                        | "TextBox"
+                        | "ImageLabel"
+                        | "ImageButton"
+                        | "ScrollingFrame"
+                        | "CanvasGroup"
+                        | "ViewportFrame"
+                )
+            {
+                if let Some(n) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    let d = w.d();
+                    let i = d.dom.get_by_ref(r)?;
+                    let k = rustudio_core::ukey!("BackgroundTransparency");
+                    match i.properties.get(&k) {
+                        Some(Variant::Float32(f)) => Some(*f as f64),
+                        Some(Variant::Float64(f)) => Some(*f),
+                        None => match d.prop_key(r, k) {
+                            Some(Variant::Float32(f)) => Some(f as f64),
+                            Some(Variant::Float64(f)) => Some(f),
+                            _ => Some(0.0),
+                        },
+                        _ => None,
+                    }
+                })
+                .flatten()
+                {
+                    ffi::lua_pushnumber(l, n);
+                    return 1;
+                }
+            }
             if matches!(key, "AbsoluteSize" | "AbsolutePosition" | "AbsoluteRotation")
                 && !rt.restricted
                 && matches!(
@@ -1037,7 +1097,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                         && w.abs_seen
                             .get(&r)
                             .is_some_and(|s| s.size == [0.0; 2] && s.pos == [0.0; 2]);
-                    if !keep_zero && w.abs_seen.get(&r) != Some(&b) {
+                    if !keep_zero && w.abs_seen.get(&r).is_none_or(|&prev| !ext::abs_box_same(prev, b)) {
                         w.abs_seen.insert(r, b);
                     }
                     super::server_gui::note_read(w, r);
@@ -1564,10 +1624,132 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         return 0;
                     }
                 }
+            } else if key == "Transform"
+                && matches!(class.as_str(), "Motor6D" | "Bone" | "AnimationConstraint")
+                && ffi::lua_type(l, 3) == ffi::LUA_TUSERDATA
+            {
+                if let Some(FastVal::CFrame(x)) = fast_val_at(l, 3) {
+                    let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                        if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed {
+                            return false;
+                        }
+                        let k = rustudio_core::ukey!("Transform");
+                        let stored = Variant::CFrame(x.to_cframe());
+                        let d = w.dm();
+                        let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                        if inst.properties.get(&k) == Some(&stored) {
+                            return true;
+                        }
+                        inst.properties.insert(k, stored);
+                        d.mark_prop(r, k);
+                        true
+                    });
+                    if done == Some(true) {
+                        return 0;
+                    }
+                }
+            } else if key == "Transparency"
+                && ffi::lua_type(l, 3) == ffi::LUA_TNUMBER
+                && matches!(
+                    class.as_str(),
+                    "Frame"
+                        | "TextLabel"
+                        | "TextButton"
+                        | "TextBox"
+                        | "ImageLabel"
+                        | "ImageButton"
+                        | "ScrollingFrame"
+                        | "CanvasGroup"
+                        | "ViewportFrame"
+                )
+            {
+                let n = ffi::lua_tonumber(l, 3) as f32;
+                let is_text = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
+                let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                    if !w.now.is_empty()
+                        || w.mode == RunMode::Edit
+                        || w.item_changed
+                        || (w.side == Side::Server && w.has_peer)
+                    {
+                        return false;
+                    }
+                    if w.listening.contains(&r) {
+                        let listened = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
+                            s.has_prop_changed_listener(r, "BackgroundTransparency")
+                                || (is_text && s.has_prop_changed_listener(r, "TextTransparency"))
+                                || s.has_prop_changed_listener(r, "Transparency")
+                        })
+                        .unwrap_or(true);
+                        if listened {
+                            return false;
+                        }
+                    }
+                    let k_bg = rustudio_core::ukey!("BackgroundTransparency");
+                    let k_txt = rustudio_core::ukey!("TextTransparency");
+                    let v = Variant::Float32(n);
+                    let d = w.dm();
+                    let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                    let mut bg_changed = false;
+                    let mut txt_changed = false;
+                    if inst.properties.get(&k_bg) != Some(&v) {
+                        inst.properties.insert(k_bg, v.clone());
+                        bg_changed = true;
+                    }
+                    if is_text && inst.properties.get(&k_txt) != Some(&v) {
+                        inst.properties.insert(k_txt, v);
+                        txt_changed = true;
+                    }
+                    if bg_changed {
+                        d.mark_prop(r, k_bg);
+                    }
+                    if txt_changed {
+                        d.mark_prop(r, k_txt);
+                    }
+                    true
+                });
+                if done == Some(true) {
+                    return 0;
+                }
+            } else if key == "Scale" && class == "UIScale" && ffi::lua_type(l, 3) == ffi::LUA_TNUMBER {
+                let n = ffi::lua_tonumber(l, 3);
+                if n.is_finite() {
+                    let clamped = n.clamp(1e-7_f32 as f64, 1000.0) as f32;
+                    let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                        if !w.now.is_empty()
+                            || w.mode == RunMode::Edit
+                            || w.item_changed
+                            || (w.side == Side::Server && w.has_peer)
+                        {
+                            return false;
+                        }
+                        if w.listening.contains(&r) {
+                            let listened = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
+                                s.has_prop_changed_listener(r, "Scale")
+                            })
+                            .unwrap_or(true);
+                            if listened {
+                                return false;
+                            }
+                        }
+                        let k = rustudio_core::ukey!("Scale");
+                        let v = Variant::Float32(clamped);
+                        let d = w.dm();
+                        let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                        if inst.properties.get(&k) == Some(&v) {
+                            return true;
+                        }
+                        inst.properties.insert(k, v);
+                        d.mark_prop(r, k);
+                        true
+                    });
+                    if done == Some(true) {
+                        return 0;
+                    }
+                }
             } else if key != "Parent" && key != "Brightness" {
                 if let Some(val) = fast_val_at(l, 3) {
                     let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
-                        typed_write_direct(w, r, class, key, atom, val)
+                        typed_write_direct(l, w, r, class, key, atom, val)
                     });
                     if done == Some(true) {
                         return 0;
@@ -1883,6 +2065,31 @@ unsafe fn fast_namecall(
                                 }
                             }
                         }
+                    }
+                    ("IsClient" | "IsServer" | "IsStudio" | "IsRunning" | "IsRunMode" | "IsEdit", 1)
+                        if inline_class == "RunService" =>
+                    {
+                        if let Some(val) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| match name {
+                            "IsClient" => w.side == Side::Client || w.mode == RunMode::Edit,
+                            "IsServer" => w.side == Side::Server,
+                            "IsStudio" => w.is_studio,
+                            "IsRunning" => w.mode != RunMode::Edit,
+                            "IsRunMode" => w.mode == RunMode::Run,
+                            _ => w.mode == RunMode::Edit,
+                        }) {
+                            ffi::lua_pushboolean(l, val as _);
+                            return 1;
+                        }
+                    }
+                    ("GetServerTimeNow", 1) if inline_class == "Workspace" => {
+                        let fixed = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                            (!w.realtime && fixed_dt_env_active()).then(|| 1_767_225_600.0 + w.time)
+                        })
+                        .flatten();
+                        let t = fixed.unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
+                            + game_clock_spent();
+                        ffi::lua_pushnumber(l, t);
+                        return 1;
                     }
                     ("GetService" | "FindService", 2)
                         if inline_class == "DataModel" && ffi::lua_type(l, 2) == ffi::LUA_TSTRING =>

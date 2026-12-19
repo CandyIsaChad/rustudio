@@ -4700,6 +4700,9 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
             }
         }
         "ReducedMotion" | "PreferredTransparency" | "PreferredTextSize" => {
+            if key == "ReducedMotion" {
+                world(lua)?.reduced_motion_enabled = matches!(v, Value::Boolean(true));
+            }
             let gs_prop = if key == "ReducedMotion" { "ReducedMotionEnabled" } else { key };
             let gs_ref = {
                 let w = world(lua)?;
@@ -4890,6 +4893,11 @@ fn hydrate_persisted_ugs(lua: &Lua) -> mlua::Result<()> {
                 }
                 "UiNavigationKeyBindEnabled" => {
                     crate::gui::share().ui_nav_toggle_disabled = !matches!(lv, Value::Boolean(true));
+                }
+                "ReducedMotion" => {
+                    if let Ok(mut w) = world(lua) {
+                        w.reduced_motion_enabled = matches!(lv, Value::Boolean(true));
+                    }
                 }
                 "SavedQualityLevel" => {
                     let level = match &lv {

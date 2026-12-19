@@ -129,8 +129,13 @@ fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
             return Ok((800.0, 600.0));
         }
     }
-    let v = world(lua)?.input.view_size;
+    let mut w = world(lua)?;
+    let v = w.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
+        if w.side == Side::Client {
+            let doc_id = w.d().id;
+            w.camera_screened = Some((doc_id, cam));
+        }
         Ok((v[0], v[1]))
     } else {
         Ok((1265.0, 836.0))

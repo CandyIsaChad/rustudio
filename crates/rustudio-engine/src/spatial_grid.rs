@@ -1711,8 +1711,12 @@ pub fn on_prop_written(lua: &Lua, d: &Document, r: Ref, name: &str) {
         }
         _ => {
             if place != Place::Waits {
-                let parts = sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
-                let np = unit_place(d, &parts);
+                let np = if !several {
+                    unit_place(d, &[r])
+                } else {
+                    let parts = sg.worlds[&root].units[uid as usize].as_ref().unwrap().parts.clone();
+                    unit_place(d, &parts)
+                };
                 if let Some(wg) = sg.worlds.get_mut(&root) {
                     wg.set_place(uid, np, false);
                 }

@@ -361,7 +361,6 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("GuiService", "SendCoreUiNotification"),
     ("GuiService", "PreferredTextSize"),
     ("GuiService", "PreferredTransparency"),
-    ("GuiService", "ReducedMotionEnabled"),
     ("GuiService", "TopbarInset"),
     ("GuiService", "ViewportDisplaySize"),
     ("GuiService", "SelectedCoreObject"),
@@ -376,7 +375,6 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("UserInputService", "UserHeadCFrame"),
     ("GuiObject", "GuiState"),
     ("GuiObject", "InputSink"),
-    ("GuiObject", "Transparency"),
     ("BillboardGui", "CurrentDistance"),
     ("PlayerGui", "CurrentScreenOrientation"),
     ("CoreGui", "Version"),
@@ -436,7 +434,6 @@ const LUA_WRITES: &[(&str, &str)] = &[
     ("GuiService", "SendCoreUiNotification"),
     ("GuiObject", "InputSink"),
     ("GuiObject", "Interactable"),
-    ("GuiObject", "Transparency"),
     ("VRService", "GuiInputUserCFrame"),
     ("Dialog", "InUse"),
     ("InputAction", "Type"),
@@ -533,6 +530,18 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             None => default_of(lua, s.4)?,
         }));
     }
+    if class == "GuiService" && key == "ReducedMotionEnabled" {
+        return Ok(Some(Value::Boolean(world(lua)?.reduced_motion_enabled)));
+    }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "GuiObject") {
+        let v = world(lua)?.d().prop_key(r, rustudio_core::ukey!("BackgroundTransparency"));
+        let n = match v {
+            Some(Variant::Float32(f)) => f as f64,
+            Some(Variant::Float64(f)) => f,
+            _ => 0.0,
+        };
+        return Ok(Some(Value::Number(n)));
+    }
     if class == "ScrollingFrame" && matches!(key, "AbsoluteCanvasSize" | "AbsoluteWindowSize") {
         return crate::runtime::ext::scrolling_prop(lua, r, key).map(Some);
     }
@@ -609,6 +618,27 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             lua.remove_app_data::<EditStepCache>();
             return Ok(true);
         }
+    }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "GuiObject") {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+            _ => None,
+        };
+        let Some(n) = n else {
+            return Err(rt_err(format!(
+                "Unable to assign property Transparency. number expected, got {}",
+                value.type_name()
+            )));
+        };
+        let v = Variant::Float32(n as f32);
+        store_prop(lua, r, "BackgroundTransparency", v.clone())?;
+        if matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+            store_prop(lua, r, "TextTransparency", v)?;
+        }
+        lua.remove_app_data::<EditStepCache>();
+        return Ok(true);
     }
     // Ranges a numeric write is clamped to (REE api_747 "ranges",
     // "ranges-2d": TimeScale -1 -> 0, 7 -> 1; Brightness 1e9 -> 10000;
@@ -1356,6 +1386,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             }
             Ok(t)
         })?,
+    )?;
+    g.set(
+        "prof_on",
+        lua.create_function(|_, ()| Ok(rustudio_core::profiler::active()))?,
     )?;
     g.set(
         "profile_step",
@@ -3913,5 +3947,127 @@ mod prompt_ui_tests {
         let w = rt.leave();
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert!(w.output.iter().any(|(_, s)| s.contains("OK")), "{:?}", w.output);
+    }
+
+    #[test]
+    fn fast_paths_match_semantics_for_transparency_reduced_motion_transform_viewport_and_runservice() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1600.0, 900.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local RS = game:GetService("RunService")
+                local GS = game:GetService("GuiService")
+                local ugs = UserSettings():GetService("UserGameSettings")
+                assert(RS:IsClient() == true)
+                assert(RS:IsServer() == false)
+                assert(RS:IsRunning() == true)
+                assert(RS:IsEdit() == false)
+                assert(workspace:GetServerTimeNow() > 0)
+
+                -- ReducedMotionEnabled fast path reflects default false
+                assert(GS.ReducedMotionEnabled == false)
+
+                -- Camera.ViewportSize fast path
+                local cam = workspace.CurrentCamera
+                assert(cam.ViewportSize == Vector2.new(1600, 900))
+                assert(cam.ViewportSize == Vector2.new(1600, 900))
+
+                -- GuiObject.Transparency sets BackgroundTransparency and (for text) TextTransparency
+                local f = Instance.new("Frame")
+                f.Transparency = 0.25
+                assert(math.abs(f.Transparency - 0.25) < 1e-4)
+                assert(math.abs(f.BackgroundTransparency - 0.25) < 1e-4)
+
+                local lbl = Instance.new("TextLabel")
+                lbl.Transparency = 0.75
+                assert(math.abs(lbl.BackgroundTransparency - 0.75) < 1e-4)
+                assert(math.abs(lbl.TextTransparency - 0.75) < 1e-4)
+
+                -- Unrelated listener (Destroying) must not break writes, while property listeners must still fire
+                local bg_fires = 0
+                local rot_fires = 0
+                lbl.Destroying:Connect(function() end)
+                lbl.TextSize = 24
+                assert(lbl.TextSize == 24)
+                lbl:GetPropertyChangedSignal("BackgroundTransparency"):Connect(function() bg_fires += 1 end)
+                lbl:GetPropertyChangedSignal("Rotation"):Connect(function() rot_fires += 1 end)
+                lbl.Transparency = 0.5
+                lbl.Rotation = 45
+                _G._bg_fires = function() return bg_fires end
+                _G._rot_fires = function() return rot_fires end
+
+                -- UIScale.Scale fast path clamps like gui_input domain
+                local us = Instance.new("UIScale")
+                us.Destroying:Connect(function() end)
+                us.Scale = 2.5
+                assert(math.abs(us.Scale - 2.5) < 1e-4)
+                us.Scale = 0
+                assert(us.Scale > 0 and us.Scale < 1e-5)
+                us.Scale = 5000
+                assert(math.abs(us.Scale - 1000) < 1e-3)
+
+                -- Motor6D.Transform fast path
+                local m = Instance.new("Motor6D")
+                local cf = CFrame.new(1, 2, 3)
+                m.Transform = cf
+                assert((m.Transform.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4)
+                "#,
+            )
+            .set_name("fast_paths_test")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+        rt.lua
+            .load(r#"assert(_G._bg_fires() == 1 and _G._rot_fires() == 1)"#)
+            .exec()
+            .unwrap();
+
+        // Toggling UserGameSettings.ReducedMotion (CORE identity) updates GuiService.ReducedMotionEnabled
+        // observed from both CORE and ordinary game script identity.
+        crate::runtime::security::with_main_identity(
+            &rt.lua,
+            crate::runtime::security::CORE,
+            || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ugs = UserSettings():GetService("UserGameSettings")
+                        ugs.ReducedMotion = true
+                        "#,
+                    )
+                    .exec()
+            },
+        )
+        .unwrap();
+        rt.lua
+            .load(r#"assert(game:GetService("GuiService").ReducedMotionEnabled == true)"#)
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(
+            &rt.lua,
+            crate::runtime::security::CORE,
+            || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ugs = UserSettings():GetService("UserGameSettings")
+                        ugs.ReducedMotion = false
+                        "#,
+                    )
+                    .exec()
+            },
+        )
+        .unwrap();
+        rt.lua
+            .load(r#"assert(game:GetService("GuiService").ReducedMotionEnabled == false)"#)
+            .exec()
+            .unwrap();
     }
 }
