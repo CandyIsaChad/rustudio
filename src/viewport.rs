@@ -2891,7 +2891,8 @@ impl Editor {
         if self.game.play.is_none() {
             self.game
                 .extra_adorn
-                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc));
+                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc, self.game.cam.pos));
+
         }
         self.game.finish_view_gui(&ctx, rect, dt);
         // The frame's rounded screen corners and cut-out, over the picture.

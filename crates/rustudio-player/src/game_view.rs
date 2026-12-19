@@ -3935,6 +3935,15 @@ impl Game {
             }
             if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
+                // Collect 3D viewport adornments (editor/collaborator gizmos + Workspace/PlayerGui
+                // SelectionBox/SelectionSphere/SurfaceSelection/HandleAdornments, adorn.rs).
+                self.gui.sync_roots(&mut self.doc);
+                let mut adorn_list = self.extra_adorn.clone();
+                adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
+
+                // Depth-tested adornments render in MSAA HDR scene space before world GUIs,
+                // ForceField, and post-processing.
+                r.draw_adorn_scene(rs, &adorn_list);
                 // The same tone curve rule as the 3D view (lighting::tone_curve_on).
                 let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
                 r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
@@ -3951,11 +3960,7 @@ impl Game {
                 // The post chain over the scene and its effects, on to the
                 // render thread with the rest of the frame's commands.
                 r.finish_frame(rs);
-                // 3D viewport adornments (editor/collaborator gizmos + Workspace/PlayerGui
-                // SelectionBox/SelectionSphere/SurfaceSelection/HandleAdornments, adorn.rs).
-                self.gui.sync_roots(&mut self.doc);
-                let mut adorn_list = self.extra_adorn.clone();
-                adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc));
+                // Always-on-top adornments draw over the finished tone-mapped image.
                 r.draw_adorn(rs, &adorn_list);
                 // Highlights last, over the finished image (highlight.rs).
                 r.draw_highlights(rs, &hl);

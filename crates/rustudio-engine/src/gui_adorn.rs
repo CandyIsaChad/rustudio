@@ -464,7 +464,7 @@ impl Gui {
 
     /// Collects depth-tested (`AlwaysOnTop == false`) 3D adornments for GPU `AdornPass`,
     /// so walls and parts occlude them against the scene depth buffer.
-    pub fn collect_depth_tested_adornments(&mut self, d: &Document) -> Vec<rustudio_render::adorn::AdornDraw> {
+    pub fn collect_depth_tested_adornments(&mut self, d: &Document, cam_pos: Vec3) -> Vec<rustudio_render::adorn::AdornDraw> {
         use rustudio_render::adorn::{AdornDraw, AdornShading, AdornShape};
         self.depth_tested_adorn_gpu = true;
         let mut out = Vec::new();
@@ -498,7 +498,7 @@ impl Gui {
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
                         out.push(AdornDraw {
                             xf: cf,
-                            scale: size + Vec3::splat(0.01),
+                            scale: size + Vec3::splat(2.0 * rustudio_core::mech::SELECTION_BOX_SURFACE_PAD),
                             shape: AdornShape::Box,
                             color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
@@ -506,33 +506,47 @@ impl Gui {
                         });
                     }
                     if alpha > 0.001 {
-                        // LineThickness is the half-width of each edge bar (full cross-section = 2 * lt).
-                        // X bars cover the corners; Y and Z bars butt cleanly against them without overlap.
                         let lt = num(d, a, "LineThickness", 0.15).max(0.001);
-                        let w = lt * 2.0;
-                        for (axis, len, u, v) in [
-                            (0, size.x + w, h.y, h.z),
-                            (1, size.y - w, h.x, h.z),
-                            (2, size.z - w, h.x, h.y),
-                        ] {
-                            if len <= 1e-5 {
-                                continue;
-                            }
-                            for su in [-1.0_f32, 1.0] {
-                                for sv in [-1.0_f32, 1.0] {
-                                    let (off, sc) = match axis {
-                                        0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, w, w)),
-                                        1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(w, len, w)),
-                                        _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(w, w, len)),
-                                    };
-                                    out.push(AdornDraw {
-                                        xf: Xform { pos: cf.apply(off), rot: cf.rot },
-                                        scale: sc,
-                                        shape: AdornShape::Box,
-                                        color,
-                                        always_on_top: false,
-                                        shading: AdornShading::Unlit,
-                                    });
+                        let max_dim = size.max_element();
+                        let dist_sq = (cf.pos - cam_pos).length_squared();
+                        let lod_thresh = rustudio_core::mech::SELECTION_BOX_LINE_LOD_FACTOR * lt;
+                        if dist_sq > max_dim * max_dim && (dist_sq - max_dim * max_dim) > lod_thresh * lod_thresh {
+                            out.push(AdornDraw {
+                                xf: cf,
+                                scale: size,
+                                shape: AdornShape::WireBox,
+                                color,
+                                always_on_top: false,
+                                shading: AdornShading::Unlit,
+                            });
+                        } else {
+                            // LineThickness is the half-width of each edge bar (full cross-section = 2 * lt).
+                            // X bars cover the corners; Y and Z bars butt cleanly against them without overlap.
+                            let w = lt * 2.0;
+                            for (axis, len, u, v) in [
+                                (0, size.x + w, h.y, h.z),
+                                (1, size.y - w, h.x, h.z),
+                                (2, size.z - w, h.x, h.y),
+                            ] {
+                                if len <= 1e-5 {
+                                    continue;
+                                }
+                                for su in [-1.0_f32, 1.0] {
+                                    for sv in [-1.0_f32, 1.0] {
+                                        let (off, sc) = match axis {
+                                            0 => (Vec3::new(0.0, su * u, sv * v), Vec3::new(len, w, w)),
+                                            1 => (Vec3::new(su * u, 0.0, sv * v), Vec3::new(w, len, w)),
+                                            _ => (Vec3::new(su * u, sv * v, 0.0), Vec3::new(w, w, len)),
+                                        };
+                                        out.push(AdornDraw {
+                                            xf: Xform { pos: cf.apply(off), rot: cf.rot },
+                                            scale: sc,
+                                            shape: AdornShape::Box,
+                                            color,
+                                            always_on_top: false,
+                                            shading: AdornShading::Unlit,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -548,10 +562,7 @@ impl Gui {
                         let srgb = adorn_rgb(d, a, "SurfaceColor3", "SurfaceColor", rgb);
                         out.push(AdornDraw {
                             xf: cf,
-                            scale: Vec3::splat(
-                                rad * rustudio_core::mech::SELECTION_SPHERE_SURFACE_SCALE
-                                    + rustudio_core::mech::SELECTION_SPHERE_SURFACE_PAD,
-                            ),
+                            scale: Vec3::splat(rad),
                             shape: AdornShape::Sphere,
                             color: [srgb[0], srgb[1], srgb[2], 1.0 - surf_t],
                             always_on_top: false,
@@ -585,9 +596,9 @@ impl Gui {
                         _ => (2, -1.0, 0, 1),                    // Front (-Z)
                     };
                     let n_off = n_s * h[n_ax];
-                    // Two bars along u_ax cover the corners; two bars along v_ax butt cleanly against them.
-                    for &(bar_ax, perp_ax, corner_pad) in &[(u_ax, v_ax, w), (v_ax, u_ax, -w)] {
-                        let len = size[bar_ax] + corner_pad;
+                    // All four border bars span [-half - t, +half + t] so corners meet flush without exposed end caps.
+                    for &(bar_ax, perp_ax) in &[(u_ax, v_ax), (v_ax, u_ax)] {
+                        let len = size[bar_ax] + w;
                         if len <= 1e-5 {
                             continue;
                         }
@@ -1557,12 +1568,10 @@ mod tests {
         );
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
-        let draws = gui.collect_depth_tested_adornments(&d);
+        let draws = gui.collect_depth_tested_adornments(&d, Vec3::ZERO);
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].shape, AdornShape::Sphere);
-        let want = rustudio_core::mech::SELECTION_SPHERE_SURFACE_SCALE
-            + rustudio_core::mech::SELECTION_SPHERE_SURFACE_PAD;
-        assert!((draws[0].scale.x - want).abs() < 1e-5);
+        assert!((draws[0].scale.x - 1.0).abs() < 1e-5);
         assert!((draws[0].color[3] - 1.0).abs() < 1e-5);
 
         // SelectionSphere with Transparency=0, SurfaceTransparency=1 -> outline shell at r + 0.2.
@@ -1576,12 +1585,12 @@ mod tests {
         );
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
-        let draws = gui.collect_depth_tested_adornments(&d);
+        let draws = gui.collect_depth_tested_adornments(&d, Vec3::ZERO);
         assert_eq!(draws.len(), 1);
         assert_eq!(draws[0].shape, AdornShape::OutlineSphere);
         assert!((draws[0].scale.x - 0.7).abs() < 1e-5);
 
-        // SelectionBox uses LineThickness as half-width (full bar cross-section = 2 * lt) and renders unlit.
+        // SelectionBox close to camera uses LineThickness as half-width (full bar cross-section = 2 * lt).
         let (d, _p, a) = make_part_and_adorn(
             "SelectionBox",
             Vec3::splat(2.0),
@@ -1593,13 +1602,19 @@ mod tests {
         );
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
-        let draws = gui.collect_depth_tested_adornments(&d);
+        let draws = gui.collect_depth_tested_adornments(&d, Vec3::new(0.0, 0.0, 5.0));
         assert_eq!(draws.len(), 13);
         assert!((draws[0].color[3] - 0.5).abs() < 1e-5);
         assert_eq!(draws[0].shading, rustudio_render::adorn::AdornShading::Unlit);
         assert!((draws[1].scale.y - 0.02).abs() < 1e-5);
         assert!((draws[1].scale.x - 2.02).abs() < 1e-5);
         assert!((draws[5].scale.y - 1.98).abs() < 1e-5);
+
+        // Distant thin SelectionBox switches to single wireframe outline draw when dist^2 - max^2 > (1500 * lt)^2.
+        let far_draws = gui.collect_depth_tested_adornments(&d, Vec3::new(0.0, 0.0, 30.0));
+        assert_eq!(far_draws.len(), 2);
+        assert_eq!(far_draws[1].shape, AdornShape::WireBox);
+        assert_eq!(far_draws[1].scale, Vec3::splat(2.0));
 
         // SurfaceSelection ignores Transparency=1, emits 4 opaque scene-lit border bars of width 2 * 0.2 = 0.4.
         let (d, _p, a) = make_part_and_adorn(
@@ -1609,7 +1624,7 @@ mod tests {
         );
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
-        let draws = gui.collect_depth_tested_adornments(&d);
+        let draws = gui.collect_depth_tested_adornments(&d, Vec3::ZERO);
         assert_eq!(draws.len(), 4);
         assert!(draws.iter().all(|d| {
             d.shape == AdornShape::Box
@@ -1617,8 +1632,7 @@ mod tests {
                 && (d.color[3] - 1.0).abs() < 1e-5
                 && (d.scale.min_element() - 0.4).abs() < 1e-5
         }));
-        assert!((draws[0].scale.max_element() - 4.4).abs() < 1e-5);
-        assert!((draws[2].scale.max_element() - 3.6).abs() < 1e-5);
+        assert!(draws.iter().all(|d| (d.scale.max_element() - 4.4).abs() < 1e-5));
 
         let (d, _p, a) = make_part_and_adorn(
             "SurfaceSelection",
@@ -1627,6 +1641,7 @@ mod tests {
         );
         let mut gui = Gui::default();
         gui.adorn_roots.insert(a);
-        assert!(gui.collect_depth_tested_adornments(&d).is_empty());
+        assert!(gui.collect_depth_tested_adornments(&d, Vec3::ZERO).is_empty());
+
     }
 }

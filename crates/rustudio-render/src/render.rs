@@ -10454,19 +10454,14 @@ impl Renderer {
         }
     }
 
-    /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
-    /// onto the finished image, depth-tested against the scene's depth buffer.
-    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        if list.is_empty() {
-            return;
-        }
-        let Some(t) = self.target.as_ref() else { return };
-        let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
-        });
-        let lighting = if let Some(g) = self.vf.base {
+    fn adorn_lighting(&self) -> crate::adorn::AdornLighting {
+        if let Some(g) = self.vf.base {
             let sun_dir = Vec3::new(g.sun_dir[0], g.sun_dir[1], g.sun_dir[2]).normalize_or(Vec3::Y);
             let lamp0 = Vec3::new(g.sun_color[0], g.sun_color[1], g.sun_color[2]) * g.sun_dir[3];
+            let (fog_g, fog_c) = self.gui_fog;
+            let use_sky_env = g.fog[2] > 2.5 && g.atmos_glare[3] > 0.5 && g.params[3] > 0.5;
+            let top_lod = self.sky_tex.mip_level_count().saturating_sub(1) as f32;
+            let base_lod = (top_lod - (rustudio_core::mech::ATMOS_ENV_CUBE_LEVELS - 1.0)).max(0.0);
             crate::adorn::AdornLighting {
                 sun_dir,
                 ambient: Vec3::new(g.low_ambient[0], g.low_ambient[1], g.low_ambient[2]),
@@ -10474,11 +10469,73 @@ impl Renderer {
                 lamp1: Vec3::new(g.lamp1[0], g.lamp1[1], g.lamp1[2]),
                 exposure: g.params[1].max(1e-4),
                 no_tone: g.params[2] >= 0.5,
+                fog: [fog_g[0], fog_g[1], fog_g[2], g.atmos_sky[3]],
+                fog_color: [fog_c[0], fog_c[1], fog_c[2], if use_sky_env { 1.0 } else { 0.0 }],
+                sky_lod: [base_lod, top_lod],
             }
         } else {
             crate::adorn::AdornLighting::default()
-        };
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, lighting, list);
+        }
+    }
+
+    /// Depth-tested 3D adornments drawn into the MSAA scene HDR target with
+    /// hardware depth test/write before world GUIs, ForceField, and post-processing.
+    pub fn draw_adorn_scene(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        if !self.post_due || !list.iter().any(|d| !d.always_on_top) {
+            return;
+        }
+        let lighting = self.adorn_lighting();
+        let Some(t) = self.target.as_ref() else { return };
+        let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+            crate::with_shader_stack(|| {
+                crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+            })
+        });
+        let encoder = self.post_encoder.get_or_insert_with(|| begin_post_encoder(rs));
+        pass.draw_scene(
+            &rs.device,
+            &rs.queue,
+            encoder,
+            &t.msaa,
+            (t.samples > 1).then_some(&t.hdr_view),
+            &t.depth,
+            &self.sky_view,
+            &self.sky_sampler,
+            self.last_view_proj,
+            self.last_cam_pos,
+            lighting,
+            list,
+        );
+    }
+
+    /// Always-on-top 3D viewport adornments (editor gizmos, adorn.rs) drawn
+    /// over the tone-mapped display image after `finish_frame`.
+    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        let has_overlay = list.iter().any(|d| d.always_on_top);
+        let has_any = !list.is_empty();
+        if !has_any {
+            return;
+        }
+        let lighting = self.adorn_lighting();
+        let Some(t) = self.target.as_ref() else { return };
+        if has_overlay {
+            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| {
+                    crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                })
+            });
+            pass.draw_overlay(
+                &rs.device,
+                &rs.queue,
+                &t.display_view,
+                &self.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                self.last_cam_pos,
+                lighting,
+                list,
+            );
+        }
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -12788,7 +12845,7 @@ impl Renderer {
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                        store: if last && samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -13210,14 +13267,15 @@ impl Renderer {
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
-            let apply_pipe = if split {
+            let apply_pipe = if samples > 1 {
                 normal_viewport.ssao_apply_msaa(device)
             } else {
                 normal_viewport.ssao_apply(device)
             };
-            let apply_view = if split { &target.msaa } else { &target.hdr_view };
-            let apply_resolve = (split && samples > 1 && (snapshot || inspect_scene))
+            let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (samples > 1 && (!split || snapshot || inspect_scene))
                 .then_some(&target.hdr_view);
+
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
                 ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], None, true),
                 ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], None, true),
