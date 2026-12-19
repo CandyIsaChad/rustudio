@@ -7360,7 +7360,8 @@ mod tests {
             ("one two", "yiwP", "oneone two"),
             ("a\nb\nc", "Gdgg", ""),
             ("abc", "x2p", "baac"),
-            ("aé日 b", "de", " b"),
+            ("aé日 b", "de", "日 b"),
+            ("aé日 b", "dE", " b"),
             ("  local a = 1", "gcc", "  -- local a = 1"),
             ("\t-- print('é')", "gcc", "\tprint('é')"),
             ("", "gcc", "-- "),
@@ -7381,6 +7382,74 @@ mod tests {
             }
             assert_eq!(text, expected, "{keys} on {before:?}");
             apply_key(&mut host, &mut text, &mut pos, &mut mark, false, "Escape", "");
+        }
+
+        // Text and zero-based UTF-8 byte offsets from Vim 9.2, with shiftwidth=4.
+        for (before, keys, expected, cursor) in [
+            ("abcde\nx\nabcdef", "3ljj", "abcde\nx\nabcdef", 11),
+            ("abcde\nx\nabcdef", "$jj", "abcde\nx\nabcdef", 13),
+            ("abcde\nx\nabcdef", "2$", "abcde\nx\nabcdef", 6),
+            ("one\n  two\n    three", "99G", "one\n  two\n    three", 14),
+            ("one two\n  next", "wdw", "one \n  next", 3),
+            ("one two\n  next", "2dw", "\n  next", 0),
+            ("one\n\ntwo", "w", "one\n\ntwo", 4),
+            ("one\n\ntwo", "Gb", "one\n\ntwo", 4),
+            ("one\n\ntwo", "d}", "\ntwo", 0),
+            ("one two three", "wge", "one two three", 2),
+            ("one two three", "d2iw", "two three", 0),
+            ("foo.bar qw", "dW", "qw", 0),
+            ("alpha.beta gamma", "WdB", "gamma", 0),
+            ("a.b.c def", "diW", " def", 0),
+            ("ab", "w", "ab", 1),
+            ("foo foobar foo foo", "*n", "foo foobar foo foo", 15),
+            ("foo foobar foo foo", "*N", "foo foobar foo foo", 0),
+            ("foo foobar foo foo", "#", "foo foobar foo foo", 15),
+            ("a,b,c,d", "dt,", ",b,c,d", 0),
+            ("a,b,c,d", "2df,", "c,d", 0),
+            ("a,b,c,d", "t,;;,", "a,b,c,d", 2),
+            ("a,b,c,d", "$dF,", "a,b,cd", 5),
+            ("a,b,c,d", "$d2T,", "a,b,d", 4),
+            ("a,b,c,d", "f,d;", "ac,d", 1),
+            ("a,b,c,d", "v2t,d", ",c,d", 0),
+            ("a,b,c", "dfz", "a,b,c", 0),
+            ("xéyéz", "2fé", "xéyéz", 4),
+            ("call(one, f(two))", "%", "call(one, f(two))", 16),
+            ("a(b)c", "%d%", "ac", 1),
+            ("call(one, f(two))", "ftdi(", "call(one, f())", 12),
+            ("call(one, f(two))", "ftd2ib", "call()", 5),
+            ("f(a, b) zz", "va(d", "f zz", 1),
+            ("local x = {a, b}", "viBd", "local x = {}", 11),
+            ("x = \"a\\\"b\"", "di\"", "x = \"\"", 5),
+            ("a = \"b\" .. c", "da\"", "a = .. c", 4),
+            ("one.foo bar", "viWU", "ONE.FOO bar", 0),
+            ("one two three", "gUiw", "ONE two three", 0),
+            ("a\nb\nc", "GVd", "a\nb", 2),
+            ("a\nb\nc", "GVkd", "a", 0),
+            ("a\nb", "GVyp", "a\nb\nb", 4),
+            ("  foo\n  bar", "yyp", "  foo\n  foo\n  bar", 8),
+            ("abc\ndef", "Vvld", "c\ndef", 0),
+            ("a b c", "vllowd", "a  c", 2),
+            ("abc\nd", "v$d", "d", 0),
+            ("ab\ncd", "Vjrx", "xx\nxx", 0),
+            ("a(é)\nb", "vi(rX", "a(X)\nb", 2),
+            ("a\nb\nc", "Vj>", "\ta\n\tb\nc", 1),
+            ("  a\n   b", "Vj<", "a\nb", 0),
+            ("a\n  b\n  c", "3J", "a b c", 3),
+            ("a\n  b", "gJ", "a  b", 1),
+            ("a \nb", "J", "a b", 2),
+            ("xx abc", "2rZ.", "ZZZabc", 2),
+            ("abc def", "x2.", " def", 0),
+            ("foo bar baz", "dw.", "baz", 0),
+            ("foo bar", "vld.", "bar", 0),
+            ("a\nb\nc\nd", "dd.", "c\nd", 0),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                let result = apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+                assert!(result.consumed, "{ch} in {keys} on {before:?}");
+            }
+            assert_eq!((text.as_str(), pos, mark), (expected, cursor, cursor), "{keys} on {before:?}");
         }
 
         let key = |text| ScriptKeyEvent {
