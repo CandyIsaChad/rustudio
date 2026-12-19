@@ -14336,7 +14336,8 @@ impl Renderer {
 
     /// Updates the set of invisible (`Transparency >= 1`) Glass parts kept alive
     /// in the refractive Glass pass because an enabled `Highlight` targets them.
-    pub fn set_highlighted_glass(&mut self, next: rustc_hash::FxHashSet<Ref>) {
+    pub fn set_highlighted_glass(&mut self, next: impl IntoIterator<Item = Ref>) {
+        let next: RefSet = next.into_iter().collect();
         if next == self.highlighted_glass {
             return;
         }

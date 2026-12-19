@@ -15,7 +15,7 @@
 //! whole-scene sort drew them.
 
 use super::{
-    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, to_raw, total_order_bits, Batch, InstanceRaw, Item,
+    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, shows_for, to_raw, total_order_bits, Batch, InstanceRaw, Item,
     ItemState, Pass, RefSet, Renderer, StaticLayout, CELL, HIDDEN, NO_CELL,
 };
 use crate::occlusion::{OccluderBox, OccluderCell};
