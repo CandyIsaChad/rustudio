@@ -4375,14 +4375,14 @@ fn method_fn(
             rustudio_core::bench::api_timed("call", name, || {
                 checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| {
                     let w = world(lua)?;
-                    Ok(match name {
+                    Ok(MultiValue::from_iter([Value::Boolean(match name {
                         "IsClient" => w.side == Side::Client || w.mode == RunMode::Edit,
                         "IsServer" => w.side == Side::Server,
                         "IsStudio" => w.is_studio,
                         "IsRunning" => w.mode != RunMode::Edit,
                         "IsRunMode" => w.mode == RunMode::Run,
                         _ => w.mode == RunMode::Edit,
-                    })
+                    })]))
                 }))
             })
         })?

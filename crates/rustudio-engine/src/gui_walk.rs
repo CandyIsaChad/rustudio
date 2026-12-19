@@ -168,7 +168,7 @@ pub(super) struct TextFitCache {
 struct TextNodeKey {
     text: String,
     family: FontFamily,
-    font_weight: u16,
+    font_weight: u32,
     font_italic: bool,
     legacy_scale: u32,
     col: [u32; 3],
@@ -191,6 +191,8 @@ struct CachedTextNode {
     size: f32,
     has_custom_size: bool,
     at_end_width: Option<f32>,
+    runs: Arc<Vec<Run>>,
+    run_fonts: Arc<Vec<(FontFamily, f32, bool, bool)>>,
     galley: Arc<egui::Galley>,
 }
 
@@ -5276,6 +5278,7 @@ impl Walk<'_, '_> {
             | ((trunc_mode & 0x3) << 5)
             | ((xa & 0x3) << 7)
             | ((ya & 0x3) << 9);
+        let ctx = self.ctx;
         let can_node_cache = !focused && !has_preedit && !pending;
         let node_hit = if can_node_cache {
             self.gui.text_fit.nodes.get(&r).filter(|c| {
@@ -5301,8 +5304,8 @@ impl Walk<'_, '_> {
         } else {
             None
         };
-        let (size, has_custom_size, at_end_width, galley) = if let Some(hit) = node_hit {
-            (hit.size, hit.has_custom_size, hit.at_end_width, hit.galley.clone())
+        let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some(hit) = node_hit {
+            (hit.size, hit.has_custom_size, hit.at_end_width, hit.runs.clone(), hit.run_fonts.clone(), hit.galley.clone())
         } else {
             let mut runs = if rich {
                 let mut rlist = rich_runs(&text);
@@ -5497,6 +5500,8 @@ impl Walk<'_, '_> {
             let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
                 return (None, false);
             };
+            let runs = Arc::new(runs);
+            let run_fonts = Arc::new(run_fonts);
             if fresh_galley && !focused && !has_preedit && !pending && text.len() <= 256 {
                 self.gui.text_fit.nodes.insert(
                     r,
@@ -5524,11 +5529,13 @@ impl Walk<'_, '_> {
                         size,
                         has_custom_size,
                         at_end_width,
+                        runs: runs.clone(),
+                        run_fonts: run_fonts.clone(),
                         galley: galley.clone(),
                     },
                 );
             }
-            (size, has_custom_size, at_end_width, galley)
+            (size, has_custom_size, at_end_width, runs, run_fonts, galley)
         };
         let gs = galley.size();
         let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
@@ -5701,7 +5708,7 @@ impl Walk<'_, '_> {
             job.halign = galley.job.halign;
             job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
             job.round_output_to_gui = galley.job.round_output_to_gui;
-            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
+            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
                 let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
                 if run.smallcaps {
                     rs *= 0.78;
@@ -5819,7 +5826,6 @@ impl Walk<'_, '_> {
             );
         }
         let full_w = text_bound(at_end_width.unwrap_or(galley.rect.width()));
-        let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
         // (TextFits compares the text as laid out; TextBounds reads it rounded up)
         let raw_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
             galley.rect.height()
