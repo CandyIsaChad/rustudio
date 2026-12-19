@@ -23,8 +23,6 @@ use super::{tokenize, Tok};
 
 const MAX_ITEMS: usize = 100;
 const POPUP_MAX_VISIBLE_ROWS: usize = 10;
-const POPUP_ROW_H: f32 = 22.0;
-const POPUP_WIDTH: f32 = 340.0;
 
 // ------------------------------------------------------------------ config
 
@@ -4840,12 +4838,31 @@ pub fn paint_inline_ghost(
     );
 }
 
+pub(super) fn popup_rect(anchor: Rect, screen: Rect, width: f32, row_h: f32, count: usize) -> Rect {
+    let bounds = screen.shrink(4.0);
+    let below = bounds.bottom() - anchor.bottom() - 2.0;
+    let above = anchor.top() - bounds.top() - 2.0;
+    let rows = ((below.max(above) - 8.0) / row_h).floor().max(1.0) as usize;
+    let height = (count.min(POPUP_MAX_VISIBLE_ROWS).min(rows) as f32 * row_h + 8.0)
+        .min(bounds.height().max(8.0));
+    let width = width.min(bounds.width().max(8.0));
+    let y = if below >= height { anchor.bottom() + 2.0 } else { anchor.top() - height - 2.0 };
+    let y = y.min(bounds.bottom() - height).max(bounds.top());
+    let x = if y < anchor.bottom() && y + height > anchor.top() && anchor.right() + width + 12.0 <= bounds.right() {
+        anchor.right() + 12.0
+    } else {
+        anchor.left().min(bounds.right() - width).max(bounds.left())
+    };
+    Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height))
+}
+
 /// Renders the floating autocomplete popup anchored at `caret_rect`.
 /// Returns `Some(clicked_index)` if the user clicked an item.
 pub fn show_popup(
     ctx: &egui::Context,
     editor_id: egui::Id,
     caret_rect: Option<Rect>,
+    screen: Rect,
     ac: &mut State,
     font: &FontId,
     colors: &ThemeColors,
@@ -4858,42 +4875,22 @@ pub fn show_popup(
         ac.anchor_rect = Some(r);
     }
     let anchor = ac.anchor_rect?;
-    let screen = ctx.content_rect();
-    let ime_h = crate::android_bridge::ime_height_for(ctx);
-    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
-    let avail_h = (visible_bottom - screen.top() - 8.0).max(POPUP_ROW_H + 6.0);
-    let max_rows_for_screen = ((avail_h - 6.0) / POPUP_ROW_H).floor().max(1.0) as usize;
-    let visible_rows = ac
-        .items
-        .len()
-        .min(POPUP_MAX_VISIBLE_ROWS)
-        .min(max_rows_for_screen);
-    let content_h = visible_rows as f32 * POPUP_ROW_H + 6.0;
-    let popup_w = POPUP_WIDTH.min((screen.width() - 16.0).max(160.0));
-
-    let mut pos = Pos2::new(anchor.left(), anchor.bottom() + 2.0);
-    if pos.y + content_h > visible_bottom {
-        if anchor.top() - content_h - 2.0 >= screen.top() + 4.0 {
-            pos.y = anchor.top() - content_h - 2.0;
-        } else {
-            // Tiny landscape viewport above mobile keyboard: keep entirely visible
-            // above the keyboard and nudge horizontally clear of the caret if possible.
-            pos.y = (visible_bottom - content_h).max(screen.top() + 4.0);
-            if anchor.right() + 12.0 + popup_w <= screen.right() - 4.0 {
-                pos.x = anchor.right() + 12.0;
-            }
-        }
-    }
-    pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0));
-
-    let mut clicked: Option<usize> = None;
-    let popup_id = editor_id.with("autocomplete_popup");
     let detail_font = FontId::proportional((font.size - 1.5).max(10.0));
     let badge_font = FontId::monospace((font.size - 2.0).max(9.5));
+    let (row_h, badge_w) = ctx.fonts_mut(|f| {
+        let height = f.row_height(font).max(f.row_height(&detail_font)).max(f.row_height(&badge_font));
+        ((height + 6.0).max(22.0), (2.0 * f.glyph_width(&badge_font, 'M') + 6.0).max(22.0))
+    });
+    let popup = popup_rect(anchor, screen, (font.size * 30.0).max(340.0), row_h, ac.items.len());
+    let mut clicked: Option<usize> = None;
+    let popup_id = editor_id.with("autocomplete_popup");
+    let content_size = popup.size() - Vec2::splat(8.0);
 
     let area_resp = egui::Area::new(popup_id)
         .order(egui::Order::Tooltip)
-        .fixed_pos(pos)
+        .fixed_pos(popup.min)
+        .constrain(false)
+        .default_size(popup.size())
         .interactable(true)
         .show(ctx, |ui| {
             let frame = egui::Frame::NONE
@@ -4908,10 +4905,12 @@ pub fn show_popup(
                     color: Color32::from_black_alpha(110),
                 });
             frame.show(ui, |ui| {
-                ui.set_width(popup_w - 6.0);
+                ui.set_width(content_size.x);
                 egui::ScrollArea::vertical()
                     .id_salt(popup_id.with("scroll"))
-                    .max_height(visible_rows as f32 * POPUP_ROW_H)
+                    // Area remembers the last list's height, even when more rows now fit.
+                    .min_scrolled_height(content_size.y)
+                    .max_height(content_size.y)
                     .auto_shrink([false, true])
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
@@ -4922,13 +4921,19 @@ pub fn show_popup(
                         for (idx, item) in ac.items.iter().enumerate() {
                             let is_sel = idx == ac.selected;
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), POPUP_ROW_H),
+                                Vec2::new(ui.available_width(), row_h),
                                 Sense::click(),
                             );
                             if is_sel && scroll_sel {
                                 ui.scroll_to_rect(row_rect, None);
                             }
-                            let p = ui.painter();
+                            if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                            if !ui.is_rect_visible(row_rect) {
+                                continue;
+                            }
+                            let p = ui.painter_at(row_rect);
                             if is_sel {
                                 p.rect_filled(row_rect, 2.0, colors.selected_bg);
                             } else if resp.hovered() {
@@ -4937,8 +4942,8 @@ pub fn show_popup(
 
                             // Kind badge pill.
                             let badge_rect = Rect::from_min_size(
-                                Pos2::new(row_rect.left() + 4.0, row_rect.center().y - 8.0),
-                                Vec2::new(22.0, 16.0),
+                                Pos2::new(row_rect.left() + 4.0, row_rect.top() + 2.0),
+                                Vec2::new(badge_w, row_h - 4.0),
                             );
                             let badge_color = colors.kind_color(item.kind);
                             p.rect_filled(
@@ -4962,33 +4967,43 @@ pub fn show_popup(
                             } else {
                                 colors.primary_text
                             };
-                            let label_x = badge_rect.right() + 6.0;
-                            p.text(
-                                Pos2::new(label_x, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &item.label,
-                                font.clone(),
-                                text_color,
-                            );
-
-                            // Secondary detail (right-aligned).
-                            if !item.detail.is_empty() {
-                                let detail_color = if is_sel {
-                                    colors.selected_text.gamma_multiply(0.75)
-                                } else {
-                                    colors.secondary_text
-                                };
-                                p.text(
-                                    Pos2::new(row_rect.right() - 6.0, row_rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &item.detail,
-                                    detail_font.clone(),
-                                    detail_color,
+                            // Give the name priority, then fit the signature in the remaining space.
+                            let left = badge_rect.right() + 6.0;
+                            let right = row_rect.right() - 8.0;
+                            let layout = |text: &str, font: &FontId, color, width: f32| {
+                                let mut job = egui::text::LayoutJob::single_section(
+                                    text.to_owned(), egui::TextFormat::simple(font.clone(), color),
                                 );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
+                                p.layout_job(job)
+                            };
+                            let label = layout(&item.label, font, text_color, right - left);
+                            let detail_w = right - left - label.size().x - font.size;
+                            let mut clipped = label.elided;
+                            let cy = row_rect.center().y;
+                            p.galley(Pos2::new(left, cy - label.size().y / 2.0), label, text_color);
+                            if !item.detail.is_empty() {
+                                if detail_w >= detail_font.size * 2.0 {
+                                    let color = if is_sel {
+                                        colors.selected_text.gamma_multiply(0.75)
+                                    } else {
+                                        colors.secondary_text
+                                    };
+                                    let detail = layout(&item.detail, &detail_font, color, detail_w);
+                                    clipped |= detail.elided;
+                                    let pos = Pos2::new(right - detail.size().x, cy - detail.size().y / 2.0);
+                                    p.galley(pos, detail, color);
+                                } else {
+                                    clipped = true;
+                                }
                             }
-
-                            if resp.clicked() {
-                                clicked = Some(idx);
+                            if clipped {
+                                resp.on_hover_ui(|ui| {
+                                    ui.label(egui::RichText::new(&item.label).monospace());
+                                    if !item.detail.is_empty() {
+                                        ui.label(&item.detail);
+                                    }
+                                });
                             }
                         }
                     });
@@ -6250,6 +6265,39 @@ mod tests {
     }
 
     #[test]
+    fn large_completion_names_and_signatures_stay_in_separate_columns() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 480.0));
+        let caret = Rect::from_min_size(Pos2::new(700.0, 60.0), Vec2::new(2.0, 32.0));
+        let signature = "(childName: string, timeOut: number) → Instance · Instance";
+        let mut ac = State {
+            open: true,
+            items: vec![Item::new("NumberSequenceKeypoint", ItemKind::Class, "Datatype")],
+            ..Default::default()
+        };
+        let paint = |ac: &mut State| ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default());
+        });
+        let _ = paint(&mut ac);
+        let _ = paint(&mut ac);
+        ac.items.push(Item::new("WaitForChild", ItemKind::Method, signature));
+        let output = paint(&mut ac);
+        let text = |name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+            _ => None,
+        }).unwrap();
+        let name = text("NumberSequenceKeypoint").visual_bounding_rect();
+        let kind = text("Datatype").visual_bounding_rect();
+        let method = text("WaitForChild").visual_bounding_rect();
+        let detail = text(signature);
+        assert!(name.right() < kind.left() && name.bottom() < method.top());
+        assert!(method.right() < detail.visual_bounding_rect().left());
+        assert!(detail.galley.elided && !text("NumberSequenceKeypoint").galley.elided);
+        let popup = ac.popup_rect.unwrap();
+        assert!(screen.contains_rect(popup) && popup.contains_rect(method));
+    }
+
+    #[test]
     fn plugin_items_and_chained_calls_and_popup_render_and_undo() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
@@ -6329,7 +6377,7 @@ mod tests {
                 if let Some(rect) = caret {
                     paint_inline_ghost(ui.painter(), text, rect, ac, &font, &colors);
                 }
-                let _ = show_popup(ui.ctx(), id, caret, ac, &font, &colors);
+                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), ac, &font, &colors);
             });
             out.textures_delta.clear();
         };

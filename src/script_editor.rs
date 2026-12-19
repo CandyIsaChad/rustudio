@@ -5304,20 +5304,12 @@ impl Editor {
                 }
             }
 
-            // Render floating completion popup anchored at the caret (clamped above mobile IME
-            // and any bottom-docked script toolbar).
-            let popup_caret = caret_rect.map(|cr| {
-                clamp_autocomplete_anchor(
-                    cr,
-                    screen_rect,
-                    full_avail.max.y,
-                    ime_h_raw,
-                    zoom,
-                    b.autocomplete.items.len(),
-                )
-            });
             let clicked = if !web_dom_mode && ac_cfg.enabled {
-                autocomplete::show_popup(ui.ctx(), editor_id, popup_caret, &mut b.autocomplete, &font, &ac_colors)
+                let mut bounds = screen_rect;
+                if ime_h > 0.0 {
+                    bounds.max.y = full_avail.bottom();
+                }
+                autocomplete::show_popup(ui.ctx(), editor_id, caret_rect, bounds, &mut b.autocomplete, &font, &ac_colors)
             } else {
                 None
             };
@@ -5924,52 +5916,6 @@ fn word_at_byte(text: &str, byte: usize) -> String {
         e += 1;
     }
     text.get(s..e).unwrap_or("").to_string()
-}
-
-fn clamp_autocomplete_anchor(
-    caret: egui::Rect,
-    screen: egui::Rect,
-    editor_bottom: f32,
-    ime_h_raw: f32,
-    zoom: f32,
-    item_count: usize,
-) -> egui::Rect {
-    if ime_h_raw <= 0.0 || item_count == 0 {
-        return caret;
-    }
-    const ROW_H: f32 = 22.0;
-    const MAX_ROWS: usize = 10;
-    const POPUP_W: f32 = 340.0;
-    let ime_h = ime_h_raw / zoom.max(0.5);
-    let visible_bottom = (screen.bottom() - ime_h - 4.0)
-        .min(editor_bottom)
-        .max(screen.top() + 56.0);
-    let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
-    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(ROW_H + 6.0);
-    let raw_max_rows = ((raw_avail_h - 6.0) / ROW_H).floor().max(1.0) as usize;
-    let visible_rows = item_count.min(MAX_ROWS).min(raw_max_rows);
-    let popup_h = visible_rows as f32 * ROW_H + 6.0;
-    let popup_w = POPUP_W.min((screen.width() - 16.0).max(160.0));
-
-    if caret.bottom() + 2.0 + popup_h <= visible_bottom {
-        return caret;
-    }
-    let desired_top = if caret.top() - popup_h - 2.0 >= screen.top() + 4.0 {
-        (caret.top() - popup_h - 2.0).min((visible_bottom - popup_h).max(screen.top() + 4.0))
-    } else {
-        (visible_bottom - popup_h).max(screen.top() + 4.0)
-    };
-    let mut x = caret.left();
-    if desired_top + popup_h > caret.top() && desired_top < caret.bottom() {
-        if caret.right() + 12.0 + popup_w <= screen.right() - 4.0 {
-            x = caret.right() + 12.0;
-        }
-    }
-    let anchor_bottom = desired_top - 2.0;
-    egui::Rect::from_min_max(
-        egui::pos2(x, anchor_bottom - caret.height()),
-        egui::pos2(x + caret.width(), anchor_bottom),
-    )
 }
 
 #[cfg(test)]
@@ -6756,15 +6702,11 @@ mod tests {
 
     #[test]
     fn autocomplete_anchor_clamps_above_portrait_bottom_toolbar() {
-        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 840.0));
-        let ime_h = 300.0;
-        // Portrait script editor ends 34dp above the IME (at y = 500) to leave room
-        // for the bottom-docked script toolbar.
-        let editor_bottom = 500.0;
-        let caret = egui::Rect::from_min_max(egui::pos2(40.0, 440.0), egui::pos2(42.0, 456.0));
-        // A 3-row popup (~72dp tall) below y=456 would reach 530 > editor_bottom (500),
-        // even though 530 <= screen.bottom() - ime_h - 4 (536). It must flip above the caret.
-        let anchored = clamp_autocomplete_anchor(caret, screen, editor_bottom, ime_h, 1.0, 3);
+        // Portrait screen above the keyboard and bottom-docked toolbar.
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 500.0));
+        let caret = egui::Rect::from_min_max(egui::pos2(340.0, 440.0), egui::pos2(342.0, 456.0));
+        let anchored = autocomplete::popup_rect(caret, bounds, 820.0, 42.0, 3);
+        assert!(bounds.contains_rect(anchored));
         assert!(
             anchored.bottom() < caret.top(),
             "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"
