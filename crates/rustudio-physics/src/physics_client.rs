@@ -842,18 +842,29 @@ impl ClientSim {
                 p.set_velocity(*r, *v);
             }
         }
-        // Nothing of its own to move: skip the solver (the usual case). Its broad
-        // phase still takes the parts that came or moved: the player's character
-        // finds the client's own anchored parts near it there (physics_client_link.rs).
+        // Nothing of its own to move: skip the solver (the usual case). Broad-phase
+        // refresh is deferred to `ensure_broadphase` right before `query_pipeline()`
+        // is actually called (`extract_remote_link` / `link_client_bodies`), so
+        // moving anchored/VFX parts at 200+ Hz never pay full `detect_collisions`
+        // when no client-link spatial query runs.
         if p.asms.is_empty() {
-            if !p.parts.is_empty() {
-                let _b = rustudio_core::bench::scope("pc_broad");
-                p.world.detect_collisions(&(), &());
-            }
             return StepResult::default();
         }
         let _sc = rustudio_core::bench::scope("pc_step");
         p.step(cd, dt)
+    }
+
+    /// Flushes the client world's broad-phase on demand before spatial queries
+    /// (`extract_remote_link`, `link_client_bodies`) when colliders changed since
+    /// the last step or query flush.
+    pub(crate) fn ensure_broadphase(&mut self) {
+        if let Some(p) = self.physics.as_mut() {
+            if p.broadphase_dirty && !p.parts.is_empty() {
+                let _b = rustudio_core::bench::scope("pc_broad");
+                p.world.detect_collisions(&(), &());
+                p.broadphase_dirty = false;
+            }
+        }
     }
 }
 
@@ -1169,4 +1180,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn static_client_sim_updates_broadphase_only_when_colliders_change() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+        let mut server_doc = Document::new_place();
+        let mut client_doc = Document::new_place();
+        let ws = client_doc.workspace().unwrap();
+        let local_part = client_doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("LocalFloor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(Vector3::new(10.0, 2.0, 10.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 5.0, 0.0), CFrame::identity().orientation))),
+        );
+        client_doc.mark_tree(local_part);
+        let server = Physics::new(&mut server_doc);
+        let s2c = rustudio_core::RefMap::default();
+        let c2s = rustudio_core::RefMap::default();
+        let mut sim = ClientSim::default();
+
+        // First step builds the local static part; broadphase refresh is deferred until queried.
+        sim.step(&server, &server_doc, &mut client_doc, &s2c, &c2s, &[], 1.0 / 60.0);
+        let p = sim.physics().expect("client physics built");
+        assert!(p.asms.is_empty());
+        assert!(p.broadphase_dirty, "idle step must defer broadphase refresh until queried");
+        // Querying with no character must not flush broadphase.
+        let (empty, _) = sim.extract_remote_link(&client_doc, &c2s, None, 0.0);
+        assert!(empty.is_empty());
+        assert!(sim.physics().unwrap().broadphase_dirty);
+        // Querying with a character flushes broadphase on demand and finds the local floor.
+        let (statics, _) = sim.extract_remote_link(&client_doc, &c2s, Some(Vec3::new(0.0, 6.0, 0.0)), 0.0);
+        assert!(!sim.physics().unwrap().broadphase_dirty, "query must flush broadphase_dirty");
+        assert!(statics.iter().any(|s| s.part == local_part), "local floor must be queryable");
+
+        // Second idle step must keep broadphase clean (no redundant detect_collisions).
+        sim.step(&server, &server_doc, &mut client_doc, &s2c, &c2s, &[], 1.0 / 60.0);
+        assert!(!sim.physics().unwrap().broadphase_dirty);
+
+        // Moving the local static part must dirty broadphase and update its query AABB on next query.
+        client_doc.set_prop_live(
+            local_part,
+            ustr("CFrame"),
+            Variant::CFrame(CFrame::new(Vector3::new(200.0, 5.0, 0.0), CFrame::identity().orientation)),
+        );
+        sim.step(&server, &server_doc, &mut client_doc, &s2c, &c2s, &[], 1.0 / 60.0);
+        assert!(sim.physics().unwrap().broadphase_dirty);
+        let (near_old, _) = sim.extract_remote_link(&client_doc, &c2s, Some(Vec3::new(0.0, 6.0, 0.0)), 0.0);
+        assert!(!sim.physics().unwrap().broadphase_dirty);
+        let (near_new, _) = sim.extract_remote_link(&client_doc, &c2s, Some(Vec3::new(200.0, 6.0, 0.0)), 0.0);
+        assert!(!near_old.iter().any(|s| s.part == local_part), "moved part must leave old broadphase region");
+        assert!(near_new.iter().any(|s| s.part == local_part), "moved part must appear at new broadphase region");
+    }
 }

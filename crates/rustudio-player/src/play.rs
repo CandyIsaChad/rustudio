@@ -8702,7 +8702,7 @@ impl Game {
                     }
                 }
                 let model = s.character.as_ref().map(|c| c.model);
-                s.physics.link_client_bodies(&s.client_sim, &s.map.c2s, model);
+                s.physics.link_client_bodies(&mut s.client_sim, &s.map.c2s, model);
             } else if s.authority.server || s.client_count > 1 {
                 s.physics.clear_remote_client_link(&self.doc);
             }
