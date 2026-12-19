@@ -2367,4 +2367,91 @@ mod weld_tool_tests {
         assert_eq!(ed.game.cam.mode, rustudio_render::camera::CameraMode::Orbit);
         assert!((ed.game.cam.focus - glam::Vec3::new(12.0, 5.0, -8.0)).length() < 1e-3);
     }
+
+    #[test]
+    fn menu_bar_hover_switches_between_open_dropdowns() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut rects = [egui::Rect::NOTHING; 3];
+        let mut ids = [egui::Id::NULL; 3];
+
+        let mut step = |events: Vec<egui::Event>, t: f64| {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("test_menu_bar").show_inside(ui, |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        for (idx, label) in ["File", "Edit", "View"].iter().enumerate() {
+                            let r = ui.menu_button(*label, |ui| {
+                                let _ = ui.button(format!("{label} Action"));
+                            });
+                            rects[idx] = r.response.rect;
+                            ids[idx] = egui::Popup::default_response_id(&r.response);
+                        }
+                    });
+                });
+            });
+        };
+
+        // Initial layout pass.
+        step(vec![], 0.0);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Hovering Edit while no menu is open must NOT open Edit.
+        step(vec![egui::Event::PointerMoved(rects[1].center())], 0.1);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Clicking File opens File.
+        let p0 = rects[0].center();
+        step(
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.2,
+        );
+        assert!(egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over Edit while File is open immediately switches to Edit.
+        step(vec![egui::Event::PointerMoved(rects[1].center())], 0.3);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over View immediately switches to View.
+        step(vec![egui::Event::PointerMoved(rects[2].center())], 0.4);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[2]));
+
+        // Pressing Escape closes View; subsequent hover over File must NOT reopen File.
+        step(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.5,
+        );
+        assert!(!egui::Popup::is_id_open(&ctx, ids[2]));
+        step(vec![egui::Event::PointerMoved(rects[0].center())], 0.6);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+    }
 }
