@@ -148,6 +148,10 @@ pub(super) struct TextFitCache {
     probe_building: Option<std::sync::mpsc::Receiver<Fonts>>,
     probe_frame: Option<u64>,
     galleys: TextMemo<Arc<egui::Galley>, 1024>,
+    // Per-node resolved layout cache: on repeated root walks (e.g. animated
+    // sibling/parent properties), unchanged text nodes skip rich-text parsing,
+    // ligatures, TextScaled fitting, and LayoutJob allocation completely.
+    nodes: rustc_hash::FxHashMap<Ref, CachedTextNode>,
     // Each object's last drawn text, drawn again while its new size or
     // layout waits for a later frame's budget.
     drawn: rustc_hash::FxHashMap<Ref, Arc<egui::Galley>>,
@@ -158,6 +162,36 @@ pub(super) struct TextFitCache {
     screen: bool,
     budgeted: bool,
     deferred: u64,
+}
+
+#[derive(PartialEq)]
+struct TextNodeKey {
+    text: String,
+    family: FontFamily,
+    font_weight: u16,
+    font_italic: bool,
+    legacy_scale: u32,
+    col: [u32; 3],
+    tt: u32,
+    tint: [u32; 3],
+    alpha: u32,
+    ui_scale: u32,
+    rect_w: u32,
+    rect_h: u32,
+    line_height: u32,
+    text_size: u32,
+    tsc_bounds: Option<(u32, u32)>,
+    max_vis: i32,
+    flags: u32,
+    ppp: u32,
+}
+
+struct CachedTextNode {
+    key: TextNodeKey,
+    size: f32,
+    has_custom_size: bool,
+    at_end_width: Option<f32>,
+    galley: Arc<egui::Galley>,
 }
 
 #[derive(Clone, Copy)]
@@ -377,6 +411,7 @@ impl TextFitCache {
 
     pub(super) fn clear_galleys(&mut self) {
         self.galleys = Default::default();
+        self.nodes.clear();
         self.drawn.clear();
     }
 
@@ -398,6 +433,7 @@ impl TextFitCache {
     /// Forgets the last drawn text of objects that are gone.
     pub(super) fn retain_drawn(&mut self, mut keep: impl FnMut(Ref) -> bool) {
         self.drawn.retain(|r, _| keep(*r));
+        self.nodes.retain(|r, _| keep(*r));
     }
 
     fn size(
@@ -5169,18 +5205,21 @@ impl Walk<'_, '_> {
         let has_preedit = !preedit.is_empty();
         let is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
         // Roblox shows PlaceholderText whenever Text is empty, even while focused.
-        let mut text = if is_placeholder {
+        let keep_raw = is_textbox || focused;
+        let (mut text, raw_text_for_tb) = if is_placeholder {
             col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
-            text_prop(d, r, "PlaceholderText")
+            (text_prop(d, r, "PlaceholderText"), keep_raw.then_some(raw_text))
         } else if has_preedit {
             let cur_b = if tb_cur < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (tb_cur - 1) as usize) };
             let mut composed = String::with_capacity(raw_text.len() + preedit.len());
             composed.push_str(&raw_text[..cur_b]);
             composed.push_str(preedit);
             composed.push_str(&raw_text[cur_b..]);
-            composed
+            (composed, keep_raw.then_some(raw_text))
+        } else if keep_raw {
+            (raw_text.clone(), Some(raw_text))
         } else {
-            raw_text.clone()
+            (raw_text, None)
         };
         if !is_textbox || is_placeholder {
             if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
@@ -5188,17 +5227,33 @@ impl Walk<'_, '_> {
             }
         }
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
+        // Disable RichText while a TextBox is actively focused for editing.
+        let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
+        let scaled = boolp(d, r, "TextScaled", false);
+        let tsc = child_of_class(d, r, "UITextSizeConstraint");
+        let tsc_bounds = tsc.map(|c| text_size_bounds(d, c));
+        let base_text_size = num(d, r, "TextSize", 14.0);
+        let ppp = self.ctx.pixels_per_point();
+        // Fast-exit empty non-focused labels before resolving font families or building runs.
+        if text.is_empty() && !focused {
+            let font = font_of(d, r);
+            let legacy_scale = legacy_text_scale(&font);
+            let mut size = scaled_text_size(base_text_size, me.scale);
+            if !scaled {
+                if let Some((lo, hi)) = tsc_bounds {
+                    size = size.clamp(lo, hi);
+                }
+            }
+            size = safe_font_size(device_text_size(size, legacy_scale, ppp));
+            return (Some([0.0, size]), size <= rect.height() + 0.5);
+        }
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
         // (a face still loading or added this frame: egui's default font
         // draws in its place, and scripts measure the face itself, `pending`)
         let mut pending = self.gui.face_pending;
-        // Disable RichText while a TextBox is actively focused for editing.
-        let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
         let wrapped = boolp(d, r, "TextWrapped", false);
-        let scaled = boolp(d, r, "TextScaled", false);
         let line_height = num(d, r, "LineHeight", 1.0);
-        let tsc = child_of_class(d, r, "UITextSizeConstraint");
         // TextTruncate: None 0, AtEnd 1, SplitWord 2.
         let trunc_mode = enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0);
         let truncate = trunc_mode != 0;
@@ -5212,197 +5267,268 @@ impl Walk<'_, '_> {
         if !pending {
             note_text_face(self.ctx, &font, &family, em_per_size);
         }
-        let mut runs = if rich {
-            let mut rlist = rich_runs(&text);
-            if !is_placeholder && max_vis >= 0 {
-                rlist = truncate_runs_graphemes(rlist, max_vis);
-            }
-            rlist
-        } else {
-            if !is_placeholder && max_vis >= 0 {
-                text = textbox::limit_visible_graphemes(&text, max_vis).to_string();
-            }
-            vec![Run {
-                text: apply_font_ligatures(&family, &text).into_owned(),
-                italic: font.2,
-                ..Default::default()
-            }]
-        };
-        // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
-        let base_is_italic_file = crate::gui::face_is_italic(&family);
-        let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
-        for run in &mut runs {
-            if rich {
-                let rf = resolve_run_font(&font, run);
-                let (fam, em, real_it, has_b) = if rf == font {
-                    (family.clone(), em_per_size, base_is_italic_file, font.1 >= 600)
-                } else {
-                    let fam = self.gui.family(self.ctx, self.input.store, &rf);
-                    let em = self.em_per_size(&fam);
-                    if self.gui.face_pending {
-                        pending = true;
-                    } else {
-                        note_text_face(self.ctx, &rf, &fam, em);
-                    }
-                    let r_it = crate::gui::face_is_italic(&fam);
-                    let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
-                    (fam, em, r_it, h_b)
-                };
-                if let Cow::Owned(s) = apply_font_ligatures(&fam, &run.text) {
-                    run.text = s;
-                }
-                run_fonts.push((fam, em, real_it, has_b));
-            } else {
-                run_fonts.push((family.clone(), em_per_size, base_is_italic_file, font.1 >= 600));
-            }
-        }
         let legacy_scale = legacy_text_scale(&font);
-        let ppp = self.ctx.pixels_per_point();
-        let build = |size: f32, wrap: bool| -> LayoutJob {
-            let mut job = LayoutJob::default();
-            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
-                let mut rs = run.size.map(|s| device_text_size(s * ui_scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
-                if run.smallcaps {
-                    rs *= 0.78;
-                }
-                let rs = safe_font_size(rs);
-                let c = run.color.unwrap_or(col);
-                let color = rgba(
-                    [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
-                    (1.0 - run.transparency.unwrap_or(tt)) * alpha,
-                );
-                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
-                f.studio_text_size = Some(rs);
-                f.studio_advance = Some(text_advance());
-                f.line_height = Some(rs * line_height);
-                f.italics = run.italic && !*real_italic;
-                if run.underline {
-                    f.underline = Stroke::new((rs / 14.0).max(1.0), color);
-                }
-                if run.strike {
-                    f.strikethrough = Stroke::new((rs / 14.0).max(1.0), color);
-                }
-                if let Some(mc) = run.mark_color {
-                    let mtr = run.mark_transparency.unwrap_or(0.0).clamp(0.0, 1.0);
-                    f.background = rgba(
-                        [mc[0] * tint[0], mc[1] * tint[1], mc[2] * tint[2]],
-                        (1.0 - mtr) * alpha,
-                    );
-                }
-                if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
-                    f.extra_letter_spacing = rs * 0.04;
-                }
-                job.append(&run.text, 0.0, f);
-            }
-            job.wrap.max_width = if truncate && !wrap {
-                (rect.width().max(1.0) + 0.5).round()
-            } else if wrap || truncate {
-                wrap_width(rect.width().max(1.0), rich && !scaled, ppp)
-            } else {
-                f32::INFINITY
-            };
-            if truncate {
-                if !wrap {
-                    job.wrap.max_rows = 1;
-                    job.wrap.break_anywhere = trunc_mode == 2;
-                } else {
-                    let row_step = (size * line_height).max(1.0);
-                    let max_rows = ((rect.height() + size * (line_height - 1.0) + 0.5) / row_step)
-                        .floor()
-                        .max(1.0) as usize;
-                    job.wrap.max_rows = max_rows;
-                    job.wrap.break_anywhere = trunc_mode == 2;
-                }
-                job.wrap.overflow_character = Some('…');
-            }
-            job.halign = match xa {
-                0 => egui::Align::LEFT,
-                1 => egui::Align::RIGHT,
-                _ => egui::Align::Center,
-            };
-            job.keep_trailing_whitespace = true;
-            job.round_output_to_gui = false;
-            job
+        let node_flags = (u32::from(rich))
+            | (u32::from(wrapped) << 1)
+            | (u32::from(scaled) << 2)
+            | (u32::from(is_placeholder) << 3)
+            | (u32::from(self.screen.is_none()) << 4)
+            | ((trunc_mode & 0x3) << 5)
+            | ((xa & 0x3) << 7)
+            | ((ya & 0x3) << 9);
+        let can_node_cache = !focused && !has_preedit && !pending;
+        let node_hit = if can_node_cache {
+            self.gui.text_fit.nodes.get(&r).filter(|c| {
+                c.key.text == text
+                    && c.key.family == family
+                    && c.key.font_weight == font.1
+                    && c.key.font_italic == font.2
+                    && c.key.legacy_scale == legacy_scale.to_bits()
+                    && c.key.col == col.map(f32::to_bits)
+                    && c.key.tt == tt.to_bits()
+                    && c.key.tint == tint.map(f32::to_bits)
+                    && c.key.alpha == alpha.to_bits()
+                    && c.key.ui_scale == ui_scale.to_bits()
+                    && c.key.rect_w == rect.width().to_bits()
+                    && c.key.rect_h == rect.height().to_bits()
+                    && c.key.line_height == line_height.to_bits()
+                    && c.key.text_size == base_text_size.to_bits()
+                    && c.key.tsc_bounds == tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits()))
+                    && c.key.max_vis == max_vis
+                    && c.key.flags == node_flags
+                    && c.key.ppp == ppp.to_bits()
+            })
+        } else {
+            None
         };
-        let ctx = self.ctx;
-        let mut size = scaled_text_size(num(d, r, "TextSize", 14.0), me.scale);
-        if !scaled {
-            if let Some(c) = tsc {
-                let (lo, hi) = text_size_bounds(d, c);
-                size = size.clamp(lo, hi);
-            }
-        }
-        size = safe_font_size(device_text_size(size, legacy_scale, ppp));
-        let empty_runs = runs.iter().all(|run| run.text.is_empty());
-        if empty_runs && !focused {
-            return (Some([0.0, size]), size <= rect.height() + 0.5);
-        }
-        let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
-        let simple = !rich && !truncate && single_line_ascii(&text);
-        let mut fitted = Some(size);
-        if scaled {
-            let max = match tsc {
-                Some(c) => text_size_bounds(d, c).1.min(100.0),
-                None => 100.0 * me.scale.max(1.0),
-            }
-            .max(1.0);
-            #[cfg(target_arch = "wasm32")]
-            let max = if rustudio_core::rustudio_settings::mobile_ui() {
-                max.min(64.0)
+        let (size, has_custom_size, at_end_width, galley) = if let Some(hit) = node_hit {
+            (hit.size, hit.has_custom_size, hit.at_end_width, hit.galley.clone())
+        } else {
+            let mut runs = if rich {
+                let mut rlist = rich_runs(&text);
+                if !is_placeholder && max_vis >= 0 {
+                    rlist = truncate_runs_graphemes(rlist, max_vis);
+                }
+                rlist
             } else {
-                max
+                let vis = if !is_placeholder && max_vis >= 0 {
+                    Cow::Borrowed(textbox::limit_visible_graphemes(&text, max_vis))
+                } else {
+                    Cow::Borrowed(text.as_str())
+                };
+                let lig = apply_font_ligatures(&family, &vis);
+                vec![Run {
+                    text: lig.into_owned(),
+                    italic: font.2,
+                    ..Default::default()
+                }]
             };
-            fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
-            if let Some(fitted) = fitted {
-                let least = tsc.map_or(fitted, |c| fitted.max(text_size_bounds(d, c).0));
-                size = device_text_size(least, 1.0, ppp);
+            // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
+            let base_is_italic_file = crate::gui::face_is_italic(&family);
+            let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
+            for run in &mut runs {
+                if rich {
+                    let rf = resolve_run_font(&font, run);
+                    let (fam, em, real_it, has_b) = if rf == font {
+                        (family.clone(), em_per_size, base_is_italic_file, font.1 >= 600)
+                    } else {
+                        let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                        let em = self.em_per_size(&fam);
+                        if self.gui.face_pending {
+                            pending = true;
+                        } else {
+                            note_text_face(self.ctx, &rf, &fam, em);
+                        }
+                        let r_it = crate::gui::face_is_italic(&fam);
+                        let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
+                        (fam, em, r_it, h_b)
+                    };
+                    if let Cow::Owned(s) = apply_font_ligatures(&fam, &run.text) {
+                        run.text = s;
+                    }
+                    run_fonts.push((fam, em, real_it, has_b));
+                } else {
+                    run_fonts.push((family.clone(), em_per_size, base_is_italic_file, font.1 >= 600));
+                }
+            }
+            let build = |size: f32, wrap: bool| -> LayoutJob {
+                let mut job = LayoutJob::default();
+                for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
+                    let mut rs = run.size.map(|s| device_text_size(s * ui_scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
+                    if run.smallcaps {
+                        rs *= 0.78;
+                    }
+                    let rs = safe_font_size(rs);
+                    let c = run.color.unwrap_or(col);
+                    let color = rgba(
+                        [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]],
+                        (1.0 - run.transparency.unwrap_or(tt)) * alpha,
+                    );
+                    let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
+                    f.studio_text_size = Some(rs);
+                    f.studio_advance = Some(text_advance());
+                    f.line_height = Some(rs * line_height);
+                    f.italics = run.italic && !*real_italic;
+                    if run.underline {
+                        f.underline = Stroke::new((rs / 14.0).max(1.0), color);
+                    }
+                    if run.strike {
+                        f.strikethrough = Stroke::new((rs / 14.0).max(1.0), color);
+                    }
+                    if let Some(mc) = run.mark_color {
+                        let mtr = run.mark_transparency.unwrap_or(0.0).clamp(0.0, 1.0);
+                        f.background = rgba(
+                            [mc[0] * tint[0], mc[1] * tint[1], mc[2] * tint[2]],
+                            (1.0 - mtr) * alpha,
+                        );
+                    }
+                    if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
+                        f.extra_letter_spacing = rs * 0.04;
+                    }
+                    job.append(&run.text, 0.0, f);
+                }
+                job.wrap.max_width = if truncate && !wrap {
+                    (rect.width().max(1.0) + 0.5).round()
+                } else if wrap || truncate {
+                    wrap_width(rect.width().max(1.0), rich && !scaled, ppp)
+                } else {
+                    f32::INFINITY
+                };
+                if truncate {
+                    if !wrap {
+                        job.wrap.max_rows = 1;
+                        job.wrap.break_anywhere = trunc_mode == 2;
+                    } else {
+                        let row_step = (size * line_height).max(1.0);
+                        let max_rows = ((rect.height() + size * (line_height - 1.0) + 0.5) / row_step)
+                            .floor()
+                            .max(1.0) as usize;
+                        job.wrap.max_rows = max_rows;
+                        job.wrap.break_anywhere = trunc_mode == 2;
+                    }
+                    job.wrap.overflow_character = Some('…');
+                }
+                job.halign = match xa {
+                    0 => egui::Align::LEFT,
+                    1 => egui::Align::RIGHT,
+                    _ => egui::Align::Center,
+                };
+                job.keep_trailing_whitespace = true;
+                job.round_output_to_gui = false;
+                job
+            };
+            let ctx = self.ctx;
+            let mut size = scaled_text_size(base_text_size, me.scale);
+            if !scaled {
+                if let Some((lo, hi)) = tsc_bounds {
+                    size = size.clamp(lo, hi);
+                }
+            }
+            size = safe_font_size(device_text_size(size, legacy_scale, ppp));
+            let empty_runs = runs.iter().all(|run| run.text.is_empty());
+            if empty_runs && !focused {
+                return (Some([0.0, size]), size <= rect.height() + 0.5);
+            }
+            let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
+            let simple = !rich && !truncate && single_line_ascii(&text);
+            let mut fitted = Some(size);
+            if scaled {
+                let max = match tsc_bounds {
+                    Some((_, hi)) => hi.min(100.0),
+                    None => 100.0 * me.scale.max(1.0),
+                }
+                .max(1.0);
                 #[cfg(target_arch = "wasm32")]
-                if rustudio_core::rustudio_settings::mobile_ui() {
-                    size = if self.screen.is_none() {
-                        if size > 32.0 {
-                            (size * 0.25).floor() * 4.0
-                        } else if size > 16.0 {
+                let max = if rustudio_core::rustudio_settings::mobile_ui() {
+                    max.min(64.0)
+                } else {
+                    max
+                };
+                fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
+                if let Some(fitted) = fitted {
+                    let least = tsc_bounds.map_or(fitted, |(lo, _)| fitted.max(lo));
+                    size = device_text_size(least, 1.0, ppp);
+                    #[cfg(target_arch = "wasm32")]
+                    if rustudio_core::rustudio_settings::mobile_ui() {
+                        size = if self.screen.is_none() {
+                            if size > 32.0 {
+                                (size * 0.25).floor() * 4.0
+                            } else if size > 16.0 {
+                                (size * 0.5).floor() * 2.0
+                            } else {
+                                size.floor()
+                            }
+                        } else if size > 24.0 {
                             (size * 0.5).floor() * 2.0
                         } else {
                             size.floor()
-                        }
-                    } else if size > 24.0 {
-                        (size * 0.5).floor() * 2.0
-                    } else {
-                        size.floor()
-                    };
+                        };
+                    }
                 }
             }
-        }
-        size = safe_font_size(size);
-        // (TruncateAtEnd's cut: the width it shows, `at_end_galley`)
-        let mut at_end_width = None;
-        let galley = if fitted.is_none() {
-            None
-        } else {
-            let _p = rustudio_core::bench::scope("gui_text_layout");
-            if scaled && simple {
-                self.gui.text_fit.layout(ctx, build(size, false)).and_then(|single| {
-                    if single.size().x + 1.0 <= rect.width().max(1.0) {
-                        Some(single)
-                    } else {
-                        self.gui.text_fit.layout(ctx, build(size, true))
-                    }
-                })
-            } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !text.contains('\n') {
-                self.at_end_galley(build(size, false), rect.width(), ppp).map(|(g, w)| {
-                    at_end_width = w;
-                    g
-                })
+            size = safe_font_size(size);
+            // (TruncateAtEnd's cut: the width it shows, `at_end_galley`)
+            let mut at_end_width = None;
+            let galley = if fitted.is_none() {
+                None
             } else {
-                self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
+                let _p = rustudio_core::bench::scope("gui_text_layout");
+                if scaled && simple {
+                    self.gui.text_fit.layout(ctx, build(size, false)).and_then(|single| {
+                        if single.size().x + 1.0 <= rect.width().max(1.0) {
+                            Some(single)
+                        } else {
+                            self.gui.text_fit.layout(ctx, build(size, true))
+                        }
+                    })
+                } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !text.contains('\n') {
+                    self.at_end_galley(build(size, false), rect.width(), ppp).map(|(g, w)| {
+                        at_end_width = w;
+                        g
+                    })
+                } else {
+                    self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
+                }
+            };
+            let fresh_galley = galley.is_some();
+            if !fresh_galley {
+                self.gui.no_cache = Some("text deferred");
             }
-        };
-        if galley.is_none() {
-            self.gui.no_cache = Some("text deferred");
-        }
-        let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
-            return (None, false);
+            let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
+                return (None, false);
+            };
+            if fresh_galley && !focused && !has_preedit && !pending && text.len() <= 256 {
+                self.gui.text_fit.nodes.insert(
+                    r,
+                    CachedTextNode {
+                        key: TextNodeKey {
+                            text: text.clone(),
+                            family,
+                            font_weight: font.1,
+                            font_italic: font.2,
+                            legacy_scale: legacy_scale.to_bits(),
+                            col: col.map(f32::to_bits),
+                            tt: tt.to_bits(),
+                            tint: tint.map(f32::to_bits),
+                            alpha: alpha.to_bits(),
+                            ui_scale: ui_scale.to_bits(),
+                            rect_w: rect.width().to_bits(),
+                            rect_h: rect.height().to_bits(),
+                            line_height: line_height.to_bits(),
+                            text_size: base_text_size.to_bits(),
+                            tsc_bounds: tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits())),
+                            max_vis,
+                            flags: node_flags,
+                            ppp: ppp.to_bits(),
+                        },
+                        size,
+                        has_custom_size,
+                        at_end_width,
+                        galley: galley.clone(),
+                    },
+                );
+            }
+            (size, has_custom_size, at_end_width, galley)
         };
         let gs = galley.size();
         let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
@@ -5498,7 +5624,7 @@ impl Walk<'_, '_> {
                     screen_origin: self.screen,
                     aff: me.aff,
                     is_placeholder,
-                    text: raw_text.clone(),
+                    text: raw_text_for_tb.unwrap_or_default(),
                 },
             );
         }
