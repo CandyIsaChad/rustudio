@@ -12955,7 +12955,7 @@ impl Renderer {
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(profile) = low_opaque.filter(|_| {
-                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3)
+                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3 && part.extra[2] == 0.0)
                 }) {
                     let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
                     if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {

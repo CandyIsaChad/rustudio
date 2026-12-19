@@ -2135,8 +2135,8 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // Performance > Shading detail: Low skips the material atlas below and
     // takes part_shade_low after the box faces' surfaces. Glass, water and
     // ViewportFrames keep their own paths.
-    let low_part = spec_pred(1u, g.perf.x < 0.5) && kind < 2.5 && !spec_pred(8u, g.lamp1.w > 1.5);
-    let cheap_material = low_part || (spec_pred(4u, g.perf.w > 0.5) && spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && !spec_pred(8u, g.lamp1.w > 1.5));
+    let low_part = spec_pred(1u, g.perf.x < 0.5) && kind < 2.5 && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5);
+    let cheap_material = low_part || (spec_pred(4u, g.perf.w > 0.5) && spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && pd.extra.z == 0.0 && !spec_pred(8u, g.lamp1.w > 1.5));
     // extra.y: placeholder (bit 0) and the six surfaces above it.
     // Material maps (Studio's part shader): colour × part colour, squared;
     // the normal map (OpenGL convention, X right, Y up the image) bends the
@@ -2426,7 +2426,7 @@ fn part_shade(in: PartOut) -> vec4<f32> {
 //#if PIXEL_PROBE
         pp_flags |= 32u | 1024u;
 //#endif
-    } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5) {
+    } else if (spec_pred(2u, g.perf.x < 1.5) && kind < 2.5 && pd.extra.z == 0.0) {
         // Performance > Shading detail "Medium": the same diffuse light as
         // High (sun shadow, sky light grid, ambient), without the
         // environment BRDF, sky reflections, sun highlight or local lights.
