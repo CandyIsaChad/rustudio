@@ -10736,7 +10736,15 @@ impl Renderer {
         let mesh_lod_view = MeshLodView::new(cam, tan_half_fov);
         // A part whose bounding radius covers less than LOD_MIN_PX pixels is skipped.
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
-        let lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
+        let base_lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
+        let lod_px = match rustudio_core::rustudio_settings::studio_num("RenderSettings", "MeshPartDetailLevel", 0.0) as u32 {
+            1 => 0.0,
+            2 => base_lod_px * 0.5,
+            3 => base_lod_px.max(1.5),
+            4 => base_lod_px.max(3.5),
+            5 => base_lod_px.max(6.0),
+            _ => base_lod_px,
+        };
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
         // Manual detail still has the highest Studio quality level's draw limit.
         // The diagnostic override bypasses it for the cloud depth probe.

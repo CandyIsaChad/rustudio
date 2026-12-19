@@ -1267,6 +1267,36 @@ pub fn install_studio_flag(read: fn(&str, &str) -> Option<bool>) {
     let _ = STUDIO_FLAG.set(read);
 }
 
+static STUDIO_NUM: std::sync::OnceLock<fn(&str, &str) -> Option<f64>> = std::sync::OnceLock::new();
+
+pub fn studio_num(class: &str, prop: &str, or: f64) -> f64 {
+    match STUDIO_NUM.get().and_then(|read| read(class, prop)) {
+        Some(n) => n,
+        None => or,
+    }
+}
+
+/// Installs `studio_num`'s reader, once (studio_settings::init).
+pub fn install_studio_num(read: fn(&str, &str) -> Option<f64>) {
+    let _ = STUDIO_NUM.set(read);
+}
+
+const EDITOR_QUALITY_UNSET: u8 = u8::MAX;
+static EDITOR_QUALITY_OVERRIDE: AtomicU8 = AtomicU8::new(EDITOR_QUALITY_UNSET);
+
+/// Explicit `RenderSettings.EditQualityLevel` override (`Some(0)` = Automatic,
+/// `Some(1..=21)` = fixed Studio quality level, `None` = follow rustudio's own
+/// Performance quality setting).
+pub fn editor_quality_override() -> Option<u8> {
+    let v = EDITOR_QUALITY_OVERRIDE.load(Ordering::Relaxed);
+    (v != EDITOR_QUALITY_UNSET).then_some(v)
+}
+
+pub fn set_editor_quality_override(level: Option<u8>) {
+    let v = level.map_or(EDITOR_QUALITY_UNSET, |l| l.min(21));
+    EDITOR_QUALITY_OVERRIDE.store(v, Ordering::Relaxed);
+}
+
 /// Play start, before the physics is built: re-reads the options the
 /// physics keeps for a whole session. Returns the solver.
 pub fn latch_for_play() -> SolverKind {

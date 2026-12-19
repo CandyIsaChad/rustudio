@@ -3291,8 +3291,8 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        let prof = if self.is_playing() {
-            if let Some(level) = rustudio_engine::gui::share().saved_quality {
+        if self.is_playing() {
+            let prof = if let Some(level) = rustudio_engine::gui::share().saved_quality {
                 Some(match level {
                     0 => self.automatic_quality.profile(),
                     1..=9 => rustudio_render::quality::Profile::at(level * 2),
@@ -3301,15 +3301,22 @@ impl Game {
             } else {
                 (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
                     .then(|| self.automatic_quality.profile())
-            }
-        } else {
-            (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                .then(|| self.automatic_quality.profile())
-        };
-        // Only cap Automatic / Play-slider profiles (`Some`); preserve `None`
-        // (explicit Manual mode) so user-selected Shading detail / High preset
-        // enables Realistic lighting on iOS, Android, and Web.
-        rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level())
+            };
+            return rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level());
+        }
+        let frm_mode = rustudio_core::rustudio_settings::studio_num("RenderSettings", "FrameRateManager", 0.0) as u32;
+        let auto_frm_cap = (rustudio_core::rustudio_settings::studio_num("RenderSettings", "AutoFRMLevel", 21.0).round() as i32)
+            .clamp(1, 21) as u8;
+        let edit_override = rustudio_core::rustudio_settings::editor_quality_override();
+        let auto_mode = rustudio_core::rustudio_settings::performance_value("quality") == "automatic";
+        resolve_editor_quality_profile(
+            self.automatic_quality.profile(),
+            auto_frm_cap,
+            frm_mode,
+            edit_override,
+            auto_mode,
+            rustudio_render::quality::max_auto_level(),
+        )
     }
 
     pub fn preparing_editor_viewport(&mut self) -> bool {
@@ -7874,6 +7881,37 @@ fn coalesce_touch_moves(
     out
 }
 
+fn resolve_editor_quality_profile(
+    auto_profile: rustudio_render::quality::Profile,
+    auto_frm_cap: u8,
+    frm_mode: u32,
+    edit_override: Option<u8>,
+    auto_mode: bool,
+    platform_auto_cap: Option<u8>,
+) -> Option<rustudio_render::quality::Profile> {
+    let auto_capped = || {
+        let p = rustudio_render::quality::Profile::at(auto_profile.level().min(auto_frm_cap.clamp(1, 21)));
+        rustudio_render::quality::cap_profile(Some(p), platform_auto_cap)
+    };
+    match frm_mode {
+        // FrameRateManager = On: always drive quality via automatic FRM.
+        1 => auto_capped(),
+        // FrameRateManager = Off: disable FRM; keep explicit fixed EditQualityLevel if set.
+        2 => match edit_override {
+            Some(lvl @ 1..=21) => Some(rustudio_render::quality::Profile::at(lvl)),
+            _ => None,
+        },
+        // FrameRateManager = Automatic: honor explicit EditQualityLevel (0 = Automatic, 1..=21 = fixed),
+        // falling back to rustudio's own Graphics quality setting when untouched.
+        _ => match edit_override {
+            Some(0) => auto_capped(),
+            Some(lvl) => Some(rustudio_render::quality::Profile::at(lvl)),
+            None if auto_mode => auto_capped(),
+            None => None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod decal_tests {
     use super::*;
@@ -8156,6 +8194,55 @@ mod decal_tests {
         assert!(
             game.vf_scene.get(part).is_none(),
             "Main viewport vf_scene must stay isolated from ClientWindow ViewportFrames"
+        );
+    }
+
+    #[test]
+    fn resolve_editor_quality_profile_respects_edit_level_frm_and_manual_mode() {
+        use rustudio_render::quality::Profile;
+
+        let auto = Profile::at(12);
+        // Default Automatic mode without override uses FRM capped by AutoFRMLevel and platform cap.
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 0, None, true, None).map(Profile::level),
+            Some(12)
+        );
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 8, 0, None, true, None).map(Profile::level),
+            Some(8)
+        );
+        // Manual mode without EditQualityLevel override returns None (uses rustudio manual knobs).
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 0, None, false, None).map(Profile::level),
+            None
+        );
+        // Explicit EditQualityLevel 1..=21 overrides Automatic without platform auto-cap.
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(21), true, Some(10)).map(Profile::level),
+            Some(21)
+        );
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(5), true, Some(10)).map(Profile::level),
+            Some(5)
+        );
+        // Explicit EditQualityLevel Automatic (0) re-enables FRM with caps.
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(0), false, Some(10)).map(Profile::level),
+            Some(10)
+        );
+        // FrameRateManager = On (1) forces FRM even when manual override was set.
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 9, 1, Some(21), false, None).map(Profile::level),
+            Some(9)
+        );
+        // FrameRateManager = Off (2) disables FRM; fixed EditQualityLevel stays fixed, Automatic falls back to Manual.
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 2, Some(15), true, None).map(Profile::level),
+            Some(15)
+        );
+        assert_eq!(
+            super::resolve_editor_quality_profile(auto, 21, 2, Some(0), true, None).map(Profile::level),
+            None
         );
     }
 }

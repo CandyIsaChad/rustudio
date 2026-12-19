@@ -123,6 +123,10 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Auto Clean Empty Line"),
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
+    ("RenderSettings", "EditQualityLevel"),
+    ("RenderSettings", "FrameRateManager"),
+    ("RenderSettings", "AutoFRMLevel"),
+    ("RenderSettings", "MeshPartDetailLevel"),
     ("RenderSettings", "ShowBoundingBoxes"),
     ("RenderSettings", "GraphicsMode"),
 ];
@@ -258,10 +262,15 @@ pub fn install_hooks() {
     // The engine's view of the store (settings() items and the runtime's
     // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
-    // Physics and Play read Studio Settings from below the engine crate
-    // through rustudio_settings (core): this is that reader.
+    // Physics, Rendering, and Play read Studio Settings from below the engine crate
+    // through rustudio_settings (core): these are those readers.
     rustudio_core::rustudio_settings::install_studio_flag(|class, prop| match get(class, prop) {
         Some(Val::Bool(b)) => Some(b),
+        _ => None,
+    });
+    rustudio_core::rustudio_settings::install_studio_num(|class, prop| match get(class, prop) {
+        Some(Val::Num(n)) => Some(n),
+        Some(Val::Enum(e)) => Some(f64::from(e)),
         _ => None,
     });
 }
@@ -415,20 +424,52 @@ pub fn reset_all() {
     if prev_graphics_mode != GRAPHICS_MODE_AUTOMATIC {
         crate::native_loop::clear_android_graphics_startup_marker();
     }
+    rustudio_core::rustudio_settings::set_editor_quality_override(None);
     apply_all();
 }
 
 /// Pushes a value into the engine parts that keep their own copy.
 fn apply(i: usize) {
+    apply_inner(i, false);
+}
+
+fn apply_inner(i: usize, startup: bool) {
     let d = &DEFS[i];
-    if (d.class, d.prop) == ("Studio", "Main Volume") {
-        rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
+    match (d.class, d.prop) {
+        ("Studio", "Main Volume") => {
+            rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
+        }
+        ("RenderSettings", "EditQualityLevel") => {
+            if let Some(Val::Enum(level)) = get(d.class, d.prop) {
+                if !startup || Val::Enum(level) != d.default_val() {
+                    rustudio_core::rustudio_settings::set_editor_quality_override(Some(level.min(21) as u8));
+                }
+            }
+        }
+        ("RenderSettings", "FrameRateManager") => {
+            if !startup {
+                if let Some(Val::Enum(mode)) = get(d.class, d.prop) {
+                    if mode == 1 {
+                        // FrameRateManager = On: let automatic FRM drive quality.
+                        rustudio_core::rustudio_settings::set_editor_quality_override(Some(0));
+                    } else if mode == 2 {
+                        // FrameRateManager = Off: honor EditQualityLevel without FRM throttling.
+                        let lvl = match get("RenderSettings", "EditQualityLevel") {
+                            Some(Val::Enum(v)) => v.min(21) as u8,
+                            _ => 21,
+                        };
+                        rustudio_core::rustudio_settings::set_editor_quality_override(Some(lvl));
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 fn apply_all() {
     for i in 0..DEFS.len() {
-        apply(i);
+        apply_inner(i, true);
     }
 }
 
@@ -1396,6 +1437,7 @@ impl Dialog {
                         .show_ui(ui, |ui| {
                             for (level, label) in labels.iter().enumerate() {
                                 if ui.selectable_label(selected == Some(level), *label).clicked() {
+                                    rs::set_editor_quality_override(None);
                                     rs::set_choice("quality", "manual", "manual");
                                     for (key, values) in qualities {
                                         let option = rs::opt(key);
@@ -1676,6 +1718,19 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
+                        if o.key == "quality" {
+                            rs::set_editor_quality_override(None);
+                        } else if matches!(
+                            o.key,
+                            "resolution" | "detail" | "ssao" | "shadows" | "grass" | "bloom" | "idle"
+                        ) {
+                            rs::set_editor_quality_override(None);
+                            if rs::performance_value("quality") == "automatic"
+                                && rs::overridden_by(rs::opt("quality")).is_none()
+                            {
+                                rs::set_choice("quality", "manual", "manual");
+                            }
+                        }
                         if o.key == "rotation_lock" {
                             crate::android_bridge::set_orientation(rs::rotation_lock_mode());
                             rs::flush();
@@ -2234,6 +2289,10 @@ mod tests {
         for (c, p) in super::HAS_EFFECT {
             assert!(super::index(c, p).is_some(), "{c}.{p}");
         }
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "EditQualityLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "FrameRateManager").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "AutoFRMLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "MeshPartDetailLevel").unwrap()]));
     }
 
     use super::*;
