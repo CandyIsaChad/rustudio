@@ -72,6 +72,9 @@ impl Game {
             let outline = color(h, "OutlineColor", [1.0, 1.0, 1.0]);
             let fa = (1.0 - num(h, "FillTransparency", 0.5)).clamp(0.0, 1.0);
             let oa = (1.0 - num(h, "OutlineTransparency", 0.0)).clamp(0.0, 1.0);
+            if fa <= 0.0 && oa <= 0.0 {
+                continue;
+            }
             let on_top = !matches!(d.prop(h, "DepthMode"), Some(V::Enum(e)) if e.to_u32() == 1);
             out.push(rustudio_render::highlight::HighlightDraw {
                 items,
@@ -83,6 +86,49 @@ impl Game {
             });
             if out.len() >= rustudio_render::highlight::MAX {
                 break;
+            }
+        }
+        out
+    }
+
+    /// Collects invisible (`Transparency >= 1`) Glass parts targeted by any
+    /// enabled `Highlight` under Workspace so they stay in the Glass refraction
+    /// pass even when the Highlight composite itself has zero fill/outline alpha.
+    fn highlighted_glass_refs(&mut self) -> rustc_hash::FxHashSet<Ref> {
+        use rbx_dom_weak::types::Variant as V;
+        let refs = {
+            let index = self
+                .highlight_index
+                .get_or_insert_with(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Highlights));
+            index.update(&mut self.doc, |c| c == "Highlight");
+            if index.list().is_empty() {
+                return rustc_hash::FxHashSet::default();
+            }
+            index.list().to_vec()
+        };
+        let d = &self.doc;
+        let Some(ws) = d.workspace() else { return rustc_hash::FxHashSet::default() };
+        let mut out = rustc_hash::FxHashSet::default();
+        for h in refs {
+            if !d.exists(h) || matches!(d.prop(h, "Enabled"), Some(V::Bool(false))) {
+                continue;
+            }
+            let adornee = match d.prop(h, "Adornee") {
+                Some(V::Ref(a)) if d.exists(a) => a,
+                _ => match d.dom.get_by_ref(h) {
+                    Some(i) => i.parent(),
+                    None => continue,
+                },
+            };
+            if adornee.is_none() || !d.is_ancestor(ws, adornee) {
+                continue;
+            }
+            for r in std::iter::once(adornee).chain(d.dom.descendants_of(adornee).map(|i| i.referent())) {
+                if self.scene.get(r).is_some_and(|sp| {
+                    sp.draw.material_id == 1568 && sp.draw.material == 3.0 && sp.draw.alpha <= 0.0
+                }) {
+                    out.insert(r);
+                }
             }
         }
         out
@@ -3431,9 +3477,11 @@ impl Game {
                 ctx.request_repaint();
             }
         }
+        let hl_glass = self.highlighted_glass_refs();
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
+                r.set_highlighted_glass(hl_glass);
                 if bg_server {
                     r.set_preserve_shadow_cache(true);
                 }
@@ -3870,6 +3918,17 @@ impl Game {
         }
     }
 
+    /// Collects all 3D viewport adornments for the current frame: editor/collaborator
+    /// gizmos in `extra_adorn` plus depth-tested Workspace, CoreGui, and PlayerGui
+    /// adornments (`SelectionBox`, `SelectionSphere`, `SurfaceSelection`,
+    /// `HandleAdornment`) synced from `self.doc`.
+    pub fn collect_viewport_adornments(&mut self) -> Vec<rustudio_render::adorn::AdornDraw> {
+        self.gui.sync_roots(&mut self.doc);
+        let mut adorn_list = self.extra_adorn.clone();
+        adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
+        adorn_list
+    }
+
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
@@ -3885,35 +3944,34 @@ impl Game {
                 let room = rustudio_render::highlight::MAX.saturating_sub(hl.len());
                 hl.extend(self.extra_highlights.iter().take(room).cloned());
             }
-            if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+            if self.renderer.is_some() && self.render_state.is_some() {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
-                // The same tone curve rule as the 3D view (lighting::tone_curve_on).
-                let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
-                r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
-                // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
-                r.draw_forcefields(
-                    rs,
-                    &ff,
-                    self.cam.pos,
-                    self.cam.right(),
-                    self.cam.up(),
-                    mech::NEAR,
-                    self.forcefield_clock,
-                );
-                // The post chain over the scene and its effects, on to the
-                // render thread with the rest of the frame's commands.
-                r.finish_frame(rs);
-                // 3D viewport adornments (Team Create collaborator camera gizmos + depth-tested
-                // HandleAdornments/SelectionBox, adorn.rs).
-                if self.play.is_some() {
-                    let mut adorn_list = self.extra_adorn.clone();
-                    adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc));
+                let adorn_list = self.collect_viewport_adornments();
+                if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
+                    // Depth-tested adornments render in MSAA HDR scene space before world GUIs,
+                    // ForceField, and post-processing.
+                    r.draw_adorn_scene(rs, &adorn_list);
+                    // The same tone curve rule as the 3D view (lighting::tone_curve_on).
+                    let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
+                    r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
+                    // ForceField energy bubbles in linear HDR before post-processing (forcefield.rs).
+                    r.draw_forcefields(
+                        rs,
+                        &ff,
+                        self.cam.pos,
+                        self.cam.right(),
+                        self.cam.up(),
+                        mech::NEAR,
+                        self.forcefield_clock,
+                    );
+                    // The post chain over the scene and its effects, on to the
+                    // render thread with the rest of the frame's commands.
+                    r.finish_frame(rs);
+                    // Always-on-top adornments draw over the finished tone-mapped image.
                     r.draw_adorn(rs, &adorn_list);
-                } else {
-                    r.draw_adorn(rs, &self.extra_adorn);
+                    // Highlights last, over the finished image (highlight.rs).
+                    r.draw_highlights(rs, &hl);
                 }
-                // Highlights last, over the finished image (highlight.rs).
-                r.draw_highlights(rs, &hl);
             }
         }
         if let Some(s) = self

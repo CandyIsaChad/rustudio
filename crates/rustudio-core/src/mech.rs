@@ -1654,3 +1654,19 @@ pub const UI_BLUR_AREA: f32 = 1.5;
 pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
 pub const UI_BLUR_DOWN: f32 = 0.25;
 pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];
+
+/// Outward radial pad per side (in studs) on SelectionBox surface fills (`size + 2 * pad`).
+pub const SELECTION_BOX_SURFACE_PAD: f32 = 0.005;
+/// Distance-LOD factor for SelectionBox edges: when `(dist^2 - max_dim^2) > (factor * LineThickness)^2`,
+/// edges render as crisp 1px wireframe lines instead of 12 extruded 3D bars.
+pub const SELECTION_BOX_LINE_LOD_FACTOR: f32 = 1500.0;
+
+/// Circumradius vertex scale (`1 / |polar_quad_midpoint|`) for the 18x9 adornment unit sphere mesh.
+pub const ADORN_SPHERE_VERTEX_SCALE: f32 = 1.0158886;
+/// SelectionSphere outline radial offset beyond `0.5 * min(size.x, size.y, size.z)`.
+pub const SELECTION_SPHERE_OUTLINE_OFFSET: f32 = 0.2;
+/// Analytical hollow-shell wall thickness for SelectionSphere outlines.
+pub const SELECTION_SPHERE_OUTLINE_SHELL: f32 = 1.0;
+/// Half-width (in studs) of each 3D border bar on SurfaceSelection face outlines (full bar width = 0.4).
+pub const SURFACE_SELECTION_BORDER_THICKNESS: f32 = 0.2;
+

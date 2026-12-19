@@ -867,7 +867,7 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
 /// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
-/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+/// go to the alpha-tested caster. Decals never cast.
 fn blend_casters(
     blended: &[(f32, (usize, usize), InstanceRaw)],
     base: u32,
@@ -875,12 +875,10 @@ fn blend_casters(
     let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
-        let force_field = (raw.extra[0] as u32 & 7) == 6;
         // Reject before planning cascades. The vertex shader masks these
         // too, but a nonempty run alone forces the sun atlas to refresh.
         if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
             || raw.extra[3] == DECAL_TEX_MODE
-            || force_field
             || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
         {
             continue;
@@ -2803,15 +2801,58 @@ mod caster_tests {
             part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
             part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
             part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
-            part(0.9, 0.0, 6.0),             // ForceField: never casts
+            part(0.9, 0.0, 6.0),             // ForceField (alpha >= 0.252): casts
+            part(2.0, 0.0, 6.0),             // ForceField (-inf transparency sentinel): casts
+            part(0.25, 0.0, 6.0),            // ForceField below cutoff: doesn't
         ];
         let (plain, cutout) = blend_casters(&blended, 100);
-        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(plain, vec![((0, 0), 100, 102), ((0, 0), 105, 107)]);
         assert_eq!(cutout, vec![((0, 0), 103, 104)]);
         let src = shader_source_all();
         assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
         assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
         assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
+    }
+
+    #[test]
+    fn shows_keeps_near_invisible_cloak_and_reflectance_is_unclamped() {
+        let mut p = PartDraw {
+            xf: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            size: Vec3::ONE,
+            color: [1.0; 3],
+            alpha: 1.0 - 0.99999994f32,
+            mesh: MeshKind::Block,
+            material: 3.0,
+            placeholder: false,
+            reflectance: 666.0,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: TexMode::None,
+            uvt: PartDraw::NO_UVT,
+            emissive: [0.0; 3],
+            tex_albedo: 1.0,
+            surfaces: 0,
+            material_id: 1568,
+            mat_layer: -1,
+            surface_tint: None,
+            cast_shadow: true,
+        };
+        assert!(shows(&p));
+        p.alpha = 0.0;
+        assert!(!shows(&p));
+        assert_eq!(material_reflectance(256, 666.0), 666.0);
+        assert_eq!(material_reflectance(272, 5.0), 5.0);
+        assert_eq!(material_reflectance(1568, 5.0), 5.0);
+        assert_eq!(material_reflectance(1088, 5.0), 0.0);
+        assert_eq!(material_reflectance(256, f32::NAN), 0.0);
+
+        // Glass with Transparency >= 1 (alpha <= 0) stays hidden unless highlighted.
+        p.alpha = -9.0;
+        assert!(!shows_for(&p, false));
+        assert!(shows_for(&p, true));
+        p.material_id = 256;
+        p.material = 0.0;
+        assert!(!shows_for(&p, true));
     }
 
     #[test]
@@ -2864,7 +2905,11 @@ mod transparent_order_tests {
 }
 
 fn shows(p: &PartDraw) -> bool {
-    p.alpha > 0.001
+    p.alpha > 0.0
+}
+
+fn shows_for(p: &PartDraw, highlighted_glass: bool) -> bool {
+    p.alpha > 0.0 || (highlighted_glass && p.material_id == 1568 && p.material == 3.0)
 }
 
 fn radius_of(p: &PartDraw) -> f32 {
@@ -4670,11 +4715,9 @@ struct ViewportPipelines {
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    /// Decals and Textures (Studio's decal technique: on the face's own
-    /// plane, winning its depth test by a depth bias): their opaque-texel
-    /// depth [two-sided, cull back], and their colour [two-sided, cull back].
-    decal_depth_biased: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
-    decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    /// Decals and Textures: drawn one-sided (back-face culled) on the face's
+    /// plane, winning its depth test by a depth bias without writing depth.
+    decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
     /// shade_decal_low): [no shadow map, shadow map].
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
@@ -4699,7 +4742,7 @@ struct ViewportPipelines {
     linear_terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    linear_decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
@@ -4999,8 +5042,7 @@ impl ViewportPipelines {
             transparent: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
-            decal_depth_biased: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            decal_color: std::sync::OnceLock::new(),
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
@@ -5021,7 +5063,7 @@ impl ViewportPipelines {
             linear_terrain: std::sync::OnceLock::new(),
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
-            linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            linear_decal_color: std::sync::OnceLock::new(),
             part_wireframe: std::sync::OnceLock::new(),
             terrain_wireframe: std::sync::OnceLock::new(),
         }
@@ -5463,19 +5505,10 @@ impl ViewportPipelines {
         })
     }
 
-    fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    fn decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None, &[], self.decal_bias())
-        })
-    }
-
-    fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
-            let buffers = part_vertex_buffers();
-            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         })
     }
 
@@ -5484,7 +5517,7 @@ impl ViewportPipelines {
         Some(slots[shadowed].get_or_init(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
-            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         }))
     }
 
@@ -5671,11 +5704,10 @@ impl ViewportPipelines {
         })
     }
 
-    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
+            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
         })
     }
 
@@ -5713,11 +5745,10 @@ impl ViewportPipelines {
         }
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
+        let _ = self.decal_color(device);
+        let _ = self.linear_decal_color(device);
         for c in 0..2 {
-            let _ = self.decal_depth_biased(device, c);
-            let _ = self.decal_color(device, c);
             let _ = self.decal_low(device, c);
-            let _ = self.linear_decal_color(device, c);
         }
         if crate::gpu_health::oom_seen() {
             return;
@@ -6209,6 +6240,8 @@ pub struct Renderer {
     per_frame: RefSet,
     /// Subset of `per_frame` items containing an opaque solid occluder candidate.
     dyn_occluders: RefSet,
+    /// Invisible Glass parts (`Transparency >= 1`) kept alive by an enabled `Highlight`.
+    highlighted_glass: RefSet,
     /// ViewportFrames' parts (vf_render.rs): never in the world's lists;
     /// each frame's items, and a generation bumped whenever one changes.
     vf: vf::Layers,
@@ -6256,6 +6289,7 @@ struct ExtraViewportScene {
     items_generation: u64,
     per_frame: RefSet,
     dyn_occluders: RefSet,
+    highlighted_glass: RefSet,
     st: StaticLayout,
     last_quiet_scan: Instant,
 }
@@ -6270,6 +6304,7 @@ impl ExtraViewportScene {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             st: StaticLayout::default(),
             last_quiet_scan: Instant::now(),
         }
@@ -7293,6 +7328,7 @@ impl Renderer {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
@@ -10177,6 +10213,7 @@ impl Renderer {
         std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+        std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10199,6 +10236,7 @@ impl Renderer {
                 std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+                std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10302,8 +10340,10 @@ impl Renderer {
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
                     // invisible parts are skipped for Roblox Highlight instances
-                    // but included for editor selection/hover outlines)
-                    if (!h.include_invisible && d.alpha <= 0.0) || d.tex_mode == TexMode::Decal {
+                    // (except Glass parts kept alive by an enabled Highlight)
+                    // and included for editor selection/hover outlines.
+                    let hl_glass = d.material_id == 1568 && d.material == 3.0 && self.highlighted_glass.contains(r);
+                    if (!h.include_invisible && d.alpha <= 0.0 && !hl_glass) || d.tex_mode == TexMode::Decal {
                         continue;
                     }
                     let ms = mesh_slot(d);
@@ -10414,17 +10454,88 @@ impl Renderer {
         }
     }
 
-    /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
-    /// onto the finished image, depth-tested against the scene's depth buffer.
-    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        if list.is_empty() {
+    fn adorn_lighting(&self) -> crate::adorn::AdornLighting {
+        if let Some(g) = self.vf.base {
+            let sun_dir = Vec3::new(g.sun_dir[0], g.sun_dir[1], g.sun_dir[2]).normalize_or(Vec3::Y);
+            let lamp0 = Vec3::new(g.sun_color[0], g.sun_color[1], g.sun_color[2]) * g.sun_dir[3];
+            let (fog_g, fog_c) = self.gui_fog;
+            let use_sky_env = g.fog[2] > 2.5 && g.atmos_glare[3] > 0.5 && g.params[3] > 0.5;
+            let top_lod = self.sky_tex.mip_level_count().saturating_sub(1) as f32;
+            let base_lod = (top_lod - (rustudio_core::mech::ATMOS_ENV_CUBE_LEVELS - 1.0)).max(0.0);
+            crate::adorn::AdornLighting {
+                sun_dir,
+                ambient: Vec3::new(g.low_ambient[0], g.low_ambient[1], g.low_ambient[2]),
+                lamp0,
+                lamp1: Vec3::new(g.lamp1[0], g.lamp1[1], g.lamp1[2]),
+                exposure: g.params[1].max(1e-4),
+                no_tone: g.params[2] >= 0.5,
+                fog: [fog_g[0], fog_g[1], fog_g[2], g.atmos_sky[3]],
+                fog_color: [fog_c[0], fog_c[1], fog_c[2], if use_sky_env { 1.0 } else { 0.0 }],
+                sky_lod: [base_lod, top_lod],
+            }
+        } else {
+            crate::adorn::AdornLighting::default()
+        }
+    }
+
+    /// Depth-tested 3D adornments drawn into the MSAA scene HDR target with
+    /// hardware depth test/write before world GUIs, ForceField, and post-processing.
+    pub fn draw_adorn_scene(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        if !self.post_due || !list.iter().any(|d| !d.always_on_top) {
             return;
         }
+        let lighting = self.adorn_lighting();
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| {
+                crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+            })
         });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
+        let encoder = self.post_encoder.get_or_insert_with(|| begin_post_encoder(rs));
+        pass.draw_scene(
+            &rs.device,
+            &rs.queue,
+            encoder,
+            &t.msaa,
+            (t.samples > 1).then_some(&t.hdr_view),
+            &t.depth,
+            &self.sky_view,
+            &self.sky_sampler,
+            self.last_view_proj,
+            self.last_cam_pos,
+            lighting,
+            list,
+        );
+    }
+
+    /// Always-on-top 3D viewport adornments (editor gizmos, adorn.rs) drawn
+    /// over the tone-mapped display image after `finish_frame`.
+    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        let has_overlay = list.iter().any(|d| d.always_on_top);
+        let has_any = !list.is_empty();
+        if !has_any {
+            return;
+        }
+        let lighting = self.adorn_lighting();
+        let Some(t) = self.target.as_ref() else { return };
+        if has_overlay {
+            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| {
+                    crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                })
+            });
+            pass.draw_overlay(
+                &rs.device,
+                &rs.queue,
+                &t.display_view,
+                &self.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                self.last_cam_pos,
+                lighting,
+                list,
+            );
+        }
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -10917,11 +11028,12 @@ impl Renderer {
             scratch.per_frame_bounds.reserve(self.per_frame.len());
             for &r in &self.per_frame {
                 let Some(item) = self.items.get(&r) else { continue };
+                let hl_glass = self.highlighted_glass.contains(&r);
                 let mut center = Vec3::ZERO;
                 let mut radius = -1.0f32;
                 let mut flags = 0u8;
                 for d in &item.draws {
-                    if !shows(d) {
+                    if !shows_for(d, hl_glass) {
                         continue;
                     }
                     let dr = radius_of(d);
@@ -10961,13 +11073,14 @@ impl Renderer {
             let Some(item) = self.items.get(&r) else {
                 continue;
             };
+            let hl_glass = self.highlighted_glass.contains(&r);
             let solid_host = item.draws.first().is_none_or(|h| {
                 h.tex_mode != TexMode::Decal
-                    && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+                    && (!shows_for(h, hl_glass) || (h.alpha >= 0.999 && h.material_id != 1584))
             });
             for d in &item.draws {
                 let rad = radius_of(d);
-                if !shows(d) {
+                if !shows_for(d, hl_glass) {
                     continue;
                 }
                 let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
@@ -12572,7 +12685,7 @@ impl Renderer {
                     .quality
                     .filter(|profile| profile.detail() < 2.0)
                     .and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0)))
-                    .unwrap_or_else(|| viewport.decal_color(device, 0));
+                    .unwrap_or_else(|| viewport.decal_color(device));
                 unbind();
                 pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -12667,7 +12780,7 @@ impl Renderer {
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
-                        viewport.decal_color(device, usize::from(self.culls_back(r.0 .0)))
+                        viewport.decal_color(device)
                     } else if self.culls_back(r.0 .0) {
                         viewport.transparent_culled(device)
                     } else {
@@ -12732,7 +12845,7 @@ impl Renderer {
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                        store: if last && samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -12914,7 +13027,7 @@ impl Renderer {
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
                 if let Some(profile) = low_opaque.filter(|_| {
-                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3)
+                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3 && part.extra[2] == 0.0)
                 }) {
                     let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
                     if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {
@@ -13100,21 +13213,6 @@ impl Renderer {
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
-            if !surface_decal_runs.is_empty() || !blend_runs.is_empty() {
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                if !surface_decal_runs.is_empty() {
-                    pass.set_pipeline(viewport.decal_depth_biased(device, 0));
-                    for r in &surface_decal_runs {
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-                for r in &blend_runs {
-                    if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                        pass.set_pipeline(viewport.decal_depth_biased(device, usize::from(self.culls_back(r.0.0))));
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-            }
             surface_decals(&mut pass, &mut calls);
             if !split {
                 see_through(&mut pass, &mut calls);
@@ -13169,14 +13267,15 @@ impl Renderer {
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
-            let apply_pipe = if split {
+            let apply_pipe = if samples > 1 {
                 normal_viewport.ssao_apply_msaa(device)
             } else {
                 normal_viewport.ssao_apply(device)
             };
-            let apply_view = if split { &target.msaa } else { &target.hdr_view };
-            let apply_resolve = (split && samples > 1 && (snapshot || inspect_scene))
+            let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (samples > 1 && (!split || snapshot || inspect_scene))
                 .then_some(&target.hdr_view);
+
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
                 ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], None, true),
                 ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], None, true),
@@ -14159,9 +14258,11 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
+            highlighted_glass,
             dynamic_caster_dirty,
             ..
         } = self;
+        let hl_glass = highlighted_glass.contains(&r);
         let push_caster_spheres = |dst: &mut Vec<(Vec3, f32)>, list: &[PartDraw]| {
             for d in list {
                 if d.cast_shadow && shows(d) && pass_of(d).is_some() {
@@ -14176,7 +14277,7 @@ impl Renderer {
                 && d.size.max_element() >= 5.0
                 && d.size.min_element() >= 0.4
         });
-        let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
+        let static_ok = draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
             let item = items.entry(r).or_insert(Item {
@@ -14198,7 +14299,9 @@ impl Renderer {
             && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
         let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
+                pass_of(a) == pass_of(b)
+                    && draw_key(a) == draw_key(b)
+                    && shows_for(a, hl_glass) == shows_for(b, hl_glass)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
@@ -14293,13 +14396,36 @@ impl Renderer {
         }
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(r);
             if item.state == ItemState::Dynamic
                 && item.moved.elapsed().as_secs_f32() >= rustudio_core::mech::DYNAMIC_SETTLE_S
-                && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
+                && item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
                 self.st.join(*r, item);
             }
+        }
+    }
+
+    /// Updates the set of invisible (`Transparency >= 1`) Glass parts kept alive
+    /// in the refractive Glass pass because an enabled `Highlight` targets them.
+    pub fn set_highlighted_glass(&mut self, next: impl IntoIterator<Item = Ref>) {
+        let next: RefSet = next.into_iter().collect();
+        if next == self.highlighted_glass {
+            return;
+        }
+        let changed: Vec<Ref> = self
+            .highlighted_glass
+            .symmetric_difference(&next)
+            .copied()
+            .collect();
+        self.highlighted_glass = next;
+        self.items_generation = self.items_generation.wrapping_add(1);
+        for r in changed {
+            let Some(item) = self.items.get_mut(&r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(&r);
+            let static_ok = item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
+            update_item_slots(r, item, &mut self.st, &mut self.per_frame, false, true, static_ok);
         }
     }
 
@@ -14333,6 +14459,7 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+        self.highlighted_glass.remove(&r);
     }
 
     /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
@@ -14354,6 +14481,9 @@ impl Renderer {
         }
         if self.dyn_occluders.remove(&old) {
             self.dyn_occluders.insert(new);
+        }
+        if self.highlighted_glass.remove(&old) {
+            self.highlighted_glass.insert(new);
         }
         self.items_generation = self.items_generation.wrapping_add(1);
         true
@@ -14406,6 +14536,13 @@ impl Renderer {
                 self.dyn_occluders.insert(nr);
             }
         }
+        let old_hl = std::mem::take(&mut self.highlighted_glass);
+        self.highlighted_glass.reserve(old_hl.len());
+        for r in old_hl {
+            if let Some(&nr) = surviving.get(&r) {
+                self.highlighted_glass.insert(nr);
+            }
+        }
         self.st.rekey_members(surviving);
     }
 
@@ -14427,6 +14564,7 @@ impl Renderer {
         }
         self.per_frame.clear();
         self.dyn_occluders.clear();
+        self.highlighted_glass.clear();
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
@@ -14695,7 +14833,7 @@ const NO_SHADOW_BIT: u32 = 1 << 19;
 // materials (including Metal) keep their texture-driven metalness/roughness.
 pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
     match material {
-        256 | 272 | 1568 => reflectance.clamp(0.0, 1.0),
+        256 | 272 | 1568 if reflectance.is_finite() => reflectance,
         _ => 0.0,
     }
 }
@@ -14742,8 +14880,12 @@ fn to_raw(p: &PartDraw) -> InstanceRaw {
         size: [p.size.x, p.size.y, p.size.z, 0.0],
         color: [
             p.color[0], p.color[1], p.color[2],
-            // scene::part_draw currently halves ForceField opacity.
-            if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
+            // scene::part_draw halves finite ForceField opacity; values > 1.5 mark shadow-only -inf ForceField.
+            if p.material_id == 1584 {
+                if p.alpha > 1.5 { p.alpha } else { (p.alpha * 2.0).min(1.0) }
+            } else {
+                p.alpha
+            },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
         // and NO_SHADOW_BIT (CastShadow false).

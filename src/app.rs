@@ -1547,6 +1547,7 @@ impl Editor {
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.props.clear_pending_decal_replaces();
         self.weld_place = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
@@ -6145,6 +6146,7 @@ impl RustudioApp {
             let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
             ed.last_frame = now;
             ed.game.poll_assets();
+            ed.poll_pending_decal_replaces();
             ed.flush_output_changes();
             if ed.game.play.is_some() {
                 let step = ed.game.play_step(dt);
@@ -6451,6 +6453,7 @@ impl RustudioApp {
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
+        ed.poll_pending_decal_replaces();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
         let play_starting = ed.poll_play_start();
@@ -7720,6 +7723,7 @@ impl RustudioApp {
         if throttle
             && ed.drag.is_none()
             && !ed.game.assets.busy()
+            && !ed.props.has_pending_decal_replaces()
             && !ed.game.textures.decoding()
             && ed.harness.run.screenshot.is_none()
             && ed.harness.selftest.is_none()
@@ -7731,6 +7735,7 @@ impl RustudioApp {
             || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
+            || ed.props.has_pending_decal_replaces()
             || ed.game.textures.decoding()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
             || ed.virtual_mouse.has_active_touch()

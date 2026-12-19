@@ -6776,6 +6776,58 @@ pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
     LEGACY.into_iter().filter(|l| content_twin(l) == Some(twin)).collect()
 }
 
+/// Whether `prop` is an image/texture asset property (legacy `ContentId`, modern
+/// `Content`, or string icon URI) eligible for editor-time Decal-to-Image
+/// replacement. Excludes non-image asset fields such as `MeshId`/`MeshContent`,
+/// `SoundId`/`AudioContent`, `AnimationId`/`AnimationContent`, `Video`,
+/// `TexturePack`, `PackageId`, `LinkedSource`, `Face`, and `SourceAssetId`.
+pub fn is_image_content_property(prop: &str) -> bool {
+    matches!(
+        content_twin(prop).unwrap_or(prop),
+        "TextureContent"
+            | "BaseTextureContent"
+            | "OverlayTextureContent"
+            | "ImageContent"
+            | "LocalizedImageContent"
+            | "LocalizedTextureContent"
+            | "ColorMapContent"
+            | "NormalMapContent"
+            | "RoughnessMapContent"
+            | "MetalnessMapContent"
+            | "EmissiveMask"
+            | "EmissiveMaskContent"
+            | "HoverImageContent"
+            | "PressedImageContent"
+            | "ShirtTemplateContent"
+            | "PantsTemplateContent"
+            | "TopImageContent"
+            | "MidImageContent"
+            | "BottomImageContent"
+            | "FallbackImageContent"
+            | "SkyboxBackContent"
+            | "SkyboxDownContent"
+            | "SkyboxFrontContent"
+            | "SkyboxLeftContent"
+            | "SkyboxRightContent"
+            | "SkyboxUpContent"
+            | "SunTextureContent"
+            | "MoonTextureContent"
+            | "CursorIconContent"
+            | "ActivatedCursorIconContent"
+            | "IconContent"
+            | "MouseIconContent"
+            | "DisplayImage"
+            | "CameraButtonIcon"
+            | "CameraButtonIconContent"
+            | "DetailContent"
+            | "WarpContent"
+            | "ExplorerIconContent"
+            | "ColorLutContent"
+            | "RewardImageContent"
+            | "ResolvedImageContent"
+    )
+}
+
 /// The instances of some classes, kept current from a document's change
 /// journal instead of walking the whole DataModel: a full scan only the first
 /// time (or when the reader fell behind), then just the subtrees that were
@@ -10425,5 +10477,75 @@ mod spill_tests {
         xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
         let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
         assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
+    }
+
+    #[test]
+    fn image_content_property_filter_matches_only_image_fields() {
+        for prop in [
+            "Texture",
+            "TextureId",
+            "TextureID",
+            "TextureContent",
+            "Image",
+            "ImageContent",
+            "ColorMap",
+            "ColorMapContent",
+            "NormalMap",
+            "NormalMapContent",
+            "MetalnessMap",
+            "MetalnessMapContent",
+            "RoughnessMap",
+            "RoughnessMapContent",
+            "EmissiveMaskContent",
+            "SkyboxBk",
+            "SkyboxBackContent",
+            "SkyboxDn",
+            "SkyboxFt",
+            "SkyboxLf",
+            "SkyboxRt",
+            "SkyboxUp",
+            "MoonTextureId",
+            "SunTextureId",
+            "ShirtTemplate",
+            "ShirtTemplateContent",
+            "PantsTemplate",
+            "PantsTemplateContent",
+            "Graphic",
+            "CursorIcon",
+            "ActivatedCursorIcon",
+            "HoverImage",
+            "PressedImage",
+            "TopImage",
+            "MidImage",
+            "BottomImage",
+            "Icon",
+            "MouseIcon",
+        ] {
+            assert!(is_image_content_property(prop), "expected image property: {prop}");
+        }
+        for prop in [
+            "MeshId",
+            "MeshContent",
+            "SoundId",
+            "AudioContent",
+            "Asset",
+            "AnimationId",
+            "AnimationContent",
+            "Video",
+            "VideoContent",
+            "SourceAssetId",
+            "SliceCenter",
+            "Face",
+            "TexturePack",
+            "TexturePackContent",
+            "PackageId",
+            "PackageContent",
+            "LinkedSource",
+            "CageMeshId",
+            "ReferenceMeshId",
+            "Name",
+        ] {
+            assert!(!is_image_content_property(prop), "expected non-image property: {prop}");
+        }
     }
 }

@@ -15,7 +15,7 @@
 //! whole-scene sort drew them.
 
 use super::{
-    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, to_raw, total_order_bits, Batch, InstanceRaw, Item,
+    morton, pass_of, radius_of, raw_aabb, raw_is_solid_occluder, shows, shows_for, to_raw, total_order_bits, Batch, InstanceRaw, Item,
     ItemState, Pass, RefSet, Renderer, StaticLayout, CELL, HIDDEN, NO_CELL,
 };
 use crate::occlusion::{OccluderBox, OccluderCell};
@@ -378,7 +378,8 @@ impl Renderer {
         let members: Vec<Ref> = self.st.cells.list[c as usize].members.iter().copied().collect();
         for r in &members {
             let Some(item) = self.items.get_mut(r) else { continue };
-            if item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some()) {
+            let hl_glass = self.highlighted_glass.contains(r);
+            if item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some()) {
                 continue;
             }
             self.st.hide(item);

@@ -2915,12 +2915,16 @@ fn part_draw_with_ctx(
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
     let raw_transparency = f32_ref(props.get(&k.transparency)).unwrap_or(0.0);
+    let neg_inf_transparency = raw_transparency.is_infinite() && raw_transparency.is_sign_negative();
+    let raw_alpha = (1.0 - raw_transparency) * (1.0 - modifier);
     let transparency = 1.0 - (1.0 - raw_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
-    let mut alpha = 1.0 - transparency;
+    let mut alpha = raw_alpha.clamp(0.0, 1.0);
     // The light grid takes Transparency itself (the physics primitive's).
-    let light_transparency = raw_transparency;
-    // Reflectance mixes in the sky's reflection (fs_part, round 26).
-    let reflectance = f32_ref(props.get(&k.reflectance)).unwrap_or(0.0).clamp(0.0, 1.0);
+    let light_transparency = if raw_transparency.is_nan() { 0.0 } else { raw_transparency.clamp(0.0, 1.0) };
+    // Reflectance mixes in the sky's reflection (fs_part, round 26); preserve unclamped finite values.
+    let reflectance = f32_ref(props.get(&k.reflectance))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
     let raw_material_id = enum_u32_ref(props.get(&k.material)).unwrap_or(256);
     let class = inst.class.as_str();
     // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
@@ -2963,6 +2967,7 @@ fn part_draw_with_ctx(
             .children()
             .iter()
             .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls"));
+    let mut in_r6_humanoid = false;
     let in_humanoid = if (has_clothing_role || is_head_name || has_face_controls)
         && parent_has_humanoid != Some(false)
     {
@@ -2972,6 +2977,9 @@ fn part_draw_with_ctx(
                 if doc.dom.get_by_ref(c).is_some_and(|ch| ch.class == "Humanoid") {
                     deps.push(c);
                     found = true;
+                    if enum_u32(doc.prop(c, "RigType")).unwrap_or(0) == 0 {
+                        in_r6_humanoid = true;
+                    }
                 }
             }
         }
@@ -3344,6 +3352,12 @@ fn part_draw_with_ctx(
             }
         }
     }
+    // On an R6 Humanoid Head with a custom textured mesh (SpecialMesh/FileMesh
+    // supplying its own TextureId), child decals such as the default face are
+    // suppressed; standard untextured R6 Head meshes keep their face decal.
+    if is_head_name && in_r6_humanoid && class != "MeshPart" && texture_id.is_some() {
+        decals.clear();
+    }
     // A nonempty MeshPart or
     // file mesh texture selects FlatOpaque/FlatTransparent before the base
     // material. Resolve this after SpecialMesh, even while the image loads.
@@ -3362,9 +3376,19 @@ fn part_draw_with_ctx(
         match material_id {
             288 => 1.0,  // Neon
             272 => 2.0,  // SmoothPlastic
-            1568 => 3.0, // Glass
+            1568 => {
+                // Preserve unclamped finite alpha (<= 0 when Transparency >= 1) so
+                // highlighted Glass lenses evaluate eta = mix(0.66, 1.0, (1 - alpha)^2).
+                alpha = if raw_alpha.is_finite() { raw_alpha.min(1.0) } else { 0.0 };
+                3.0 // Glass
+            }
             1584 => {
-                alpha *= 0.5; // ForceField
+                if neg_inf_transparency {
+                    // Finite sentinel (> 1.5): casts full shadows while ForceField FS discards color.
+                    alpha = 2.0;
+                } else {
+                    alpha *= 0.5; // ForceField
+                }
                 3.0
             }
             _ => 0.0,
@@ -3723,6 +3747,63 @@ mod tint_tests {
     }
 
     #[test]
+    fn unclamped_reflectance_and_neg_inf_forcefield_and_near_invisible_glass() {
+        use rbx_dom_weak::types::Enum;
+        let eval = |b: InstanceBuilder| {
+            let r = b.referent();
+            let doc = Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(b)),
+                "ws3".into(),
+            );
+            part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap()
+        };
+        let p_refl = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(256))
+                .with_property("Reflectance", 666.0f32),
+        );
+        assert_eq!(p_refl.draw.reflectance, 666.0);
+
+        let p_glass = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(1568))
+                .with_property("Transparency", 0.99999994f32),
+        );
+        assert!(p_glass.draw.alpha > 0.0 && p_glass.draw.alpha < 1e-6);
+
+        let p_ff = eval(
+            InstanceBuilder::new("Part")
+                .with_property("Material", Enum::from_u32(1584))
+                .with_property("Transparency", f32::NEG_INFINITY)
+                .with_property("CastShadow", true),
+        );
+        assert!(p_ff.draw.alpha > 1.5);
+        assert!(p_ff.draw.cast_shadow);
+        assert!(p_ff.light.is_some());
+
+        // Glass preserves unclamped Transparency >= 1 (alpha = 0, -1, -9 -> eta = 1.0, 2.02, 34.66)
+        // and MagnifyingLense Transparency = 0.45 (alpha = 0.55 -> eta = 0.72885).
+        let eta = |alpha: f32| {
+            let t = 1.0 - alpha;
+            0.66 + (1.0 - 0.66) * t * t
+        };
+        for (trans, want_alpha, want_eta) in [
+            (0.45f32, 0.55f32, 0.72885f32),
+            (1.0, 0.0, 1.0),
+            (2.0, -1.0, 2.02),
+            (10.0, -9.0, 34.66),
+        ] {
+            let g = eval(
+                InstanceBuilder::new("Part")
+                    .with_property("Material", Enum::from_u32(1568))
+                    .with_property("Transparency", trans),
+            );
+            assert!((g.draw.alpha - want_alpha).abs() < 1e-5, "T={trans} alpha={}", g.draw.alpha);
+            assert!((eta(g.draw.alpha) - want_eta).abs() < 1e-4, "T={trans} eta={}", eta(g.draw.alpha));
+        }
+    }
+
+    #[test]
     fn legacy_file_mesh_texture_suppresses_neon_emission() {
         use rbx_dom_weak::types::{ContentId, Enum};
         for class in ["SpecialMesh", "FileMesh"] {
@@ -3740,6 +3821,52 @@ mod tint_tests {
             assert_eq!(p.texture_id.as_deref(), Some("rbxassetid://2"));
             assert_eq!(p.draw.material, 0.0);
         }
+    }
+
+    #[test]
+    fn r6_custom_textured_head_suppresses_face_decal_while_standard_head_keeps_it() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        let build_rig = |rig_type: u32, mesh_type: u32, mesh_id: &str, tex_id: &str| {
+            let mut mesh = InstanceBuilder::new("SpecialMesh")
+                .with_property("MeshType", Enum::from_u32(mesh_type));
+            if !mesh_id.is_empty() {
+                mesh = mesh.with_property("MeshId", ContentId::from(mesh_id));
+            }
+            if !tex_id.is_empty() {
+                mesh = mesh.with_property("TextureId", ContentId::from(tex_id));
+            }
+            let face = InstanceBuilder::new("Decal")
+                .with_name("face")
+                .with_property("Face", Enum::from_u32(5))
+                .with_property("Texture", ContentId::from("rbxasset://textures/face.png"));
+            let head = InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_child(mesh)
+                .with_child(face);
+            let head_ref = head.referent();
+            let hum = InstanceBuilder::new("Humanoid")
+                .with_property("RigType", Enum::from_u32(rig_type));
+            let rig = InstanceBuilder::new("Model").with_child(hum).with_child(head);
+            let doc = Document::from_play_dom(
+                WeakDom::new(InstanceBuilder::new("DataModel").with_child(rig)),
+                "r6-head".into(),
+            );
+            part_draw(&doc, doc.dom.get_by_ref(head_ref).unwrap()).unwrap()
+        };
+
+        // Standard R6 Head (MeshType=Head, no TextureId) keeps its face decal.
+        let std_head = build_rig(0, 0, "", "");
+        assert_eq!(std_head.decals.len(), 1);
+        assert_eq!(std_head.decals[0].id, "rbxasset://textures/face.png");
+
+        // Untextured FileMesh R6 Head (classic head shapes) keeps its face decal.
+        let untex_head = build_rig(0, 5, "rbxassetid://101399032196301", "");
+        assert_eq!(untex_head.decals.len(), 1);
+
+        // Custom textured FileMesh R6 Head suppresses its face decal.
+        let custom_head = build_rig(0, 5, "rbxassetid://101399032196301", "rbxassetid://80326249811329");
+        assert!(custom_head.decals.is_empty());
+        assert_eq!(custom_head.texture_id.as_deref(), Some("rbxassetid://80326249811329"));
     }
 
     #[test]
