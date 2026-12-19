@@ -4364,14 +4364,38 @@ fn method_fn(
         cache(lua)?.methods.insert((base, cache_key), f.clone());
         return Ok(f);
     }
-    let raw = lua.create_function(move |lua, args: MultiValue| {
-        crate::lua_bridge::site(lua, "call", name);
-        let r = rustudio_core::bench::api_timed("call", name, || {
-            checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| call_method(lua, name, args)))
-        });
-        signal_timing::flush_immediate(lua);
-        r
-    })?;
+    // Hot read-only RunService predicates (130+ calls/frame in typical games):
+    // skip generic `call_method` string dispatch, MultiValue allocation, and
+    // signal flushing while preserving exact `member_self` validation.
+    let raw = if base == "RunService"
+        && matches!(name, "IsClient" | "IsServer" | "IsStudio" | "IsRunning" | "IsRunMode" | "IsEdit")
+    {
+        lua.create_function(move |lua, args: MultiValue| {
+            crate::lua_bridge::site(lua, "call", name);
+            rustudio_core::bench::api_timed("call", name, || {
+                checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| {
+                    let w = world(lua)?;
+                    Ok(match name {
+                        "IsClient" => w.side == Side::Client || w.mode == RunMode::Edit,
+                        "IsServer" => w.side == Side::Server,
+                        "IsStudio" => w.is_studio,
+                        "IsRunning" => w.mode != RunMode::Edit,
+                        "IsRunMode" => w.mode == RunMode::Run,
+                        _ => w.mode == RunMode::Edit,
+                    })
+                }))
+            })
+        })?
+    } else {
+        lua.create_function(move |lua, args: MultiValue| {
+            crate::lua_bridge::site(lua, "call", name);
+            let r = rustudio_core::bench::api_timed("call", name, || {
+                checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| call_method(lua, name, args)))
+            });
+            signal_timing::flush_immediate(lua);
+            r
+        })?
+    };
     let f = crate::cmeta::instance_method(lua, cache_key, Some(raw), None)?;
     cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)

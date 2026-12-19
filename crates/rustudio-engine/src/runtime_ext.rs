@@ -8545,6 +8545,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut deferred = Vec::new();
         let scope = rustudio_core::bench::scope("lc_listening");
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
+        let has_text_listeners = !w.text_listening.is_empty();
+        let has_roots = !roots.is_empty();
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 let newly_laid = laid.insert(r);
@@ -8554,7 +8556,8 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 if box_changed {
                     boxes.push((r, Some(now)));
                 }
-                if w.text_listening.contains(&r)
+                if has_text_listeners
+                    && w.text_listening.contains(&r)
                     && ((if only_canvas_pos { size_changed } else { box_changed })
                         || newly_laid
                         || all
@@ -8567,19 +8570,21 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                             .and_then(|b| b.text)
                             .is_some_and(|t| w.text_seen.get(&r) != Some(&t))
                         || (!only_canvas_pos
+                            && has_roots
                             && match &under {
                                 Some(under) => under.contains(&r),
-                                None => !roots.is_empty() && dirty_memo.check(w.d(), &roots, r),
+                                None => dirty_memo.check(w.d(), &roots, r),
                             }))
                 {
                     texts.push(r);
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                let is_dirty = match &under {
-                    Some(under) => under.contains(&r),
-                    None => dirty_memo.check(w.d(), &roots, r),
-                };
+                let is_dirty = has_roots
+                    && match &under {
+                        Some(under) => under.contains(&r),
+                        None => dirty_memo.check(w.d(), &roots, r),
+                    };
                 if all || was_laid || listen_new.contains(&r) || is_dirty {
                     if undrawn_left == 0 {
                         deferred.push(r);
