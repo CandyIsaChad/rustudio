@@ -263,11 +263,11 @@ impl MenuBar {
         let bar_id = ui.id().with("menu_bar");
         let open_key = bar_id.with("open_popup");
         // Drop stale open-menu tracking if the previously active menu closed.
-        let prev_open = ui.ctx().data(|d| d.get_temp::<Id>(open_key));
+        let prev_open = ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten());
         if let Some(prev_id) = prev_open
             && !Popup::is_id_open(ui.ctx(), prev_id)
         {
-            ui.ctx().data_mut(|d| d.remove_temp::<Id>(open_key));
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, None));
         }
         config.bar = true;
         config.bar_id = Some(bar_id);
@@ -351,12 +351,12 @@ impl<'a> MenuButton<'a> {
             && let Some(bar_id) = bar_id
         {
             let open_key = bar_id.with("open_popup");
-            if let Some(active_id) = ui.ctx().data(|d| d.get_temp::<Id>(open_key))
+            if let Some(active_id) = ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten())
                 && active_id != popup_id
                 && Popup::is_id_open(ui.ctx(), active_id)
             {
                 Popup::open_id(ui.ctx(), popup_id);
-                ui.ctx().data_mut(|d| d.insert_temp(open_key, popup_id));
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, Some(popup_id)));
                 ui.ctx().request_repaint();
             }
         }
@@ -374,9 +374,9 @@ impl<'a> MenuButton<'a> {
         {
             let open_key = bar_id.with("open_popup");
             if Popup::is_id_open(ui.ctx(), popup_id) {
-                ui.ctx().data_mut(|d| d.insert_temp(open_key, popup_id));
-            } else if ui.ctx().data(|d| d.get_temp::<Id>(open_key)) == Some(popup_id) {
-                ui.ctx().data_mut(|d| d.remove_temp::<Id>(open_key));
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, Some(popup_id)));
+            } else if ui.ctx().data(|d| d.get_temp::<Option<Id>>(open_key).flatten()) == Some(popup_id) {
+                ui.ctx().data_mut(|d| d.insert_temp::<Option<Id>>(open_key, None));
             }
         }
         (response, inner)

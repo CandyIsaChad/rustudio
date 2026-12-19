@@ -282,6 +282,9 @@ pub fn detect_studio_sources() -> Vec<DetectedStudioSource> {
         }
     };
 
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let _ = &mut push_root;
+
     #[cfg(target_os = "windows")]
     {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -1006,7 +1009,7 @@ pub fn apply_import(
             let target_id = if theme_name.eq_ignore_ascii_case("Light") {
                 rustudio_addons::STUDIO_LIGHT_THEME_ID
             } else {
-                crate::addons::DEFAULT_UI_THEME_ID
+                rustudio_addons::DEFAULT_UI_THEME_ID
             };
             if crate::addons::select_ui_theme(target_id) {
                 summary.theme_applied = Some(theme_name.clone());
@@ -1062,6 +1065,7 @@ impl crate::app::Editor {
             self.ui.studio_import.rescan();
         }
         let mut open = self.ui.studio_import.open;
+        let mut close_clicked = false;
         let mut do_import = false;
         let mut rescan = false;
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -1227,12 +1231,12 @@ impl crate::app::Editor {
                         do_import = true;
                     }
                     if ui.button("Close").clicked() {
-                        open = false;
+                        close_clicked = true;
                     }
                 });
             });
 
-        self.ui.studio_import.open = open;
+        self.ui.studio_import.open = open && !close_clicked;
 
         if clear_custom || new_selected != self.ui.studio_import.selected {
             self.ui.studio_import.custom_path = None;
@@ -1409,21 +1413,26 @@ mod tests {
         assert_eq!(map_studio_control(&tab.controls[5]), MappedControl::Unmapped);
 
         // Apply custom tab into an Editor and verify deduplication on re-import.
-        let mut ed = crate::app::Editor::new_blank();
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
         let preview = ImportPreview {
             move_snap: Some(0.5),
             rotate_snap: Some(15.0),
             custom_tabs: vec![tab.clone()],
             ..Default::default()
         };
-        let s1 = apply_import(&mut ed, &preview, false, false, true, true);
+        let s1 = apply_import(ed, &preview, false, false, true, true);
         assert!(s1.snap_applied);
         assert_eq!(s1.tabs_imported, 1);
         assert_eq!(ed.game.move_inc, 0.5);
         assert_eq!(ed.game.rotate_inc, 15.0);
         assert_eq!(ed.ui.custom_tabs.len(), 1);
         // Re-importing same tab name updates in place rather than duplicating.
-        let _ = apply_import(&mut ed, &preview, false, false, false, true);
+        let _ = apply_import(ed, &preview, false, false, false, true);
         assert_eq!(ed.ui.custom_tabs.len(), 1);
     }
 }

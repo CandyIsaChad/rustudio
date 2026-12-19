@@ -4234,7 +4234,7 @@ impl Editor {
             let attr_name = pop.prop.strip_prefix("attr:").map(str::to_string);
             let current = if let Some(aname) = &attr_name {
                 first.and_then(|r| match self.game.doc.prop(r, "Attributes") {
-                    Some(Variant::Attributes(a)) => match a.get(aname) {
+                    Some(Variant::Attributes(a)) => match a.get(aname.as_str()) {
                         Some(Variant::BrickColor(b)) => Some(*b),
                         _ => None,
                     },
@@ -4472,8 +4472,6 @@ impl Editor {
             Some(Variant::Attributes(a)) => Some(a),
             _ => None,
         };
-        let trimmed = dlg.name.trim();
-        let validation = validate_attribute_name(trimmed, existing_attrs.as_ref());
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
@@ -4503,7 +4501,8 @@ impl Editor {
                             resp.request_focus();
                             dlg.just_opened = false;
                         }
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && validation.is_ok() {
+                        let valid_now = validate_attribute_name(dlg.name.trim(), existing_attrs.as_ref()).is_ok();
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid_now {
                             submit = true;
                         }
                         ui.end_row();
@@ -4520,6 +4519,7 @@ impl Editor {
                         ui.end_row();
                     });
 
+                let validation = validate_attribute_name(dlg.name.trim(), existing_attrs.as_ref());
                 if !dlg.name.is_empty() {
                     if let Err(msg) = validation {
                         ui.add_space(4.0);
@@ -4542,8 +4542,9 @@ impl Editor {
                 });
             });
 
-        if submit && validation.is_ok() {
-            edits.push(Edit::SetAttribute(trimmed.to_string(), dlg.attr_type.default_value()));
+        let trimmed = dlg.name.trim().to_string();
+        if submit && validate_attribute_name(&trimmed, existing_attrs.as_ref()).is_ok() {
+            edits.push(Edit::SetAttribute(trimmed, dlg.attr_type.default_value()));
         } else if open && !cancel {
             self.props.add_attribute_dialog = Some(dlg);
         }
@@ -4587,7 +4588,7 @@ impl Editor {
             Self::name_text(p, r, 0.0, &k, text(), None);
             let mixed = sel.len() > 1
                 && sel[1..].iter().any(|&other| match self.game.doc.prop(other, "Attributes") {
-                    Some(Variant::Attributes(oa)) => oa.get(&k).is_none_or(|ov| !variant_eq(&val, ov)),
+                    Some(Variant::Attributes(oa)) => oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov)),
                     _ => true,
                 });
             let x_rect = Rect::from_center_size(Pos2::new(vr.max.x - 8.0, vr.center().y), Vec2::splat(12.0));
@@ -5112,7 +5113,7 @@ impl Editor {
                 }
                 Edit::RemoveAttribute(name) => {
                     self.edit_attributes(sel, &format!("Remove Attribute {name}"), |attrs| {
-                        attrs.remove(&name);
+                        attrs.remove(name.as_str());
                     });
                 }
             }
@@ -7766,7 +7767,13 @@ mod tests {
             Some(Variant::BrickColor(BrickColor::BrightRed))
         );
 
-        let mut ed = crate::app::Editor::new_blank();
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
         let a = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
         let b = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
@@ -7787,11 +7794,11 @@ mod tests {
         let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
         assert_eq!(attrs.get("Speed"), None);
 
-        assert!(ed.game.doc.undo());
+        assert!(ed.game.doc.undo().is_some());
         let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
         assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(32.0)));
 
-        assert!(ed.game.doc.redo());
+        assert!(ed.game.doc.redo().is_some());
         let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
         assert_eq!(attrs.get("Speed"), None);
     }
@@ -7814,7 +7821,13 @@ mod tests {
         assert!(ortho_items.iter().any(|(n, v)| n == "Diagonal" && *v == 2), "{ortho_items:?}");
         assert!(ortho_items.iter().any(|(n, v)| n == "MaxAxis" && *v == 3), "{ortho_items:?}");
 
-        let mut ed = crate::app::Editor::new_blank();
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
         let cam = ed.game.doc.ensure_current_camera().expect("CurrentCamera");
         assert_eq!(ed.game.cam.ortho, None);
 

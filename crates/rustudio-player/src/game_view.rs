@@ -7949,7 +7949,7 @@ fn resolve_editor_quality_profile(
     frm_mode: u32,
     edit_override: Option<u8>,
     auto_mode: bool,
-    platform_auto_cap: Option<u8>,
+    platform_auto_cap: u8,
 ) -> Option<rustudio_render::quality::Profile> {
     let auto_capped = || {
         let p = rustudio_render::quality::Profile::at(auto_profile.level().min(auto_frm_cap.clamp(1, 21)));
@@ -8266,44 +8266,44 @@ mod decal_tests {
         let auto = Profile::at(12);
         // Default Automatic mode without override uses FRM capped by AutoFRMLevel and platform cap.
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, None, true, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 0, None, true, 21).map(Profile::level),
             Some(12)
         );
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 8, 0, None, true, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 8, 0, None, true, 21).map(Profile::level),
             Some(8)
         );
         // Manual mode without EditQualityLevel override returns None (uses rustudio manual knobs).
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, None, false, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 0, None, false, 21).map(Profile::level),
             None
         );
         // Explicit EditQualityLevel 1..=21 overrides Automatic without platform auto-cap.
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(21), true, Some(10)).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(21), true, 10).map(Profile::level),
             Some(21)
         );
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(5), true, Some(10)).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(5), true, 10).map(Profile::level),
             Some(5)
         );
         // Explicit EditQualityLevel Automatic (0) re-enables FRM with caps.
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(0), false, Some(10)).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 0, Some(0), false, 10).map(Profile::level),
             Some(10)
         );
         // FrameRateManager = On (1) forces FRM even when manual override was set.
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 9, 1, Some(21), false, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 9, 1, Some(21), false, 21).map(Profile::level),
             Some(9)
         );
         // FrameRateManager = Off (2) disables FRM; fixed EditQualityLevel stays fixed, Automatic falls back to Manual.
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 2, Some(15), true, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 2, Some(15), true, 21).map(Profile::level),
             Some(15)
         );
         assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 2, Some(0), true, None).map(Profile::level),
+            super::resolve_editor_quality_profile(auto, 21, 2, Some(0), true, 21).map(Profile::level),
             None
         );
     }
