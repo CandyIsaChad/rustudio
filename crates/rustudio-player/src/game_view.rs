@@ -1260,9 +1260,25 @@ impl Game {
                 let shown = rustudio_engine::runtime::editable::shown_mesh(sp.r);
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
                 rustudio_engine::runtime::editable::live_user(mesh_id, sp.r);
-                let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
+                let mut active_mesh_id = mesh_id.to_string();
+                let mut got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
                     meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p))
                 });
+                // If a PartOperation's cloud AssetId/Content failed to download
+                // or parse (e.g. private/offline Studio union), fall back to
+                // re-solving its embedded ChildData2 / ChildData.
+                if got.is_none()
+                    && matches!(meshes.state(&asset.id), Some(Err(_)))
+                    && self.doc.class_of(sp.r).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "PartOperation"))
+                {
+                    if let Some(fallback) = rustudio_core::mesh::union_mesh_from_child_data(&self.doc, sp.r) {
+                        active_mesh_id = fallback.id;
+                        got = meshes.get_colored(&active_mesh_id, fallback.vertex_colors, dir, assets, &mut |p| {
+                            renderer.add_mesh_prepared(&device, p)
+                        });
+                    }
+                }
+                let mesh_id = active_mesh_id.as_str();
                 drop(sd);
                 if let Some(m) = got {
                     waiting = false;
@@ -1373,7 +1389,7 @@ impl Game {
                     // Place B), not a striped box. A pending one is redone when
                     // its mesh can get further (`wait_ids`).
                     waiting = false;
-                    if !matches!(meshes.state(&asset.id), Some(Err(_))) {
+                    if !matches!(meshes.state(mesh_id), Some(Err(_))) {
                         mesh_wait = Some(mesh_id.to_string());
                     }
                     d.alpha = 0.0;

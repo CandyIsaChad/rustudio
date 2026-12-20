@@ -86,6 +86,7 @@ pub mod telemetry;
 pub mod math;
 pub mod crt32;
 pub mod mech;
+pub mod csg;
 pub mod mesh;
 pub mod body;
 pub mod constraint;

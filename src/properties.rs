@@ -2163,6 +2163,22 @@ impl Editor {
             "WorldCFrame" if doc::is_a(class, "Attachment") => {
                 rustudio_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
             }
+            "MeshSize" if doc::is_a(class, "TriangleMeshPart") => {
+                let stored = self.game.doc.prop(r, "MeshSize");
+                let nonzero = matches!(
+                    stored,
+                    Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.x.min(v.y).min(v.z) > 1e-4
+                );
+                if nonzero {
+                    stored
+                } else if doc::is_a(class, "PartOperation") {
+                    rustudio_core::mesh::union_mesh_extent(&self.game.doc, r)
+                        .map(|ext| Variant::Vector3(rustudio_core::math::rv3(ext)))
+                        .or(stored)
+                } else {
+                    stored
+                }
+            }
             "Use2022Materials" if class == "MaterialService" => {
                 let on = self
                     .game
