@@ -124,6 +124,10 @@ impl Guest {
         self.velocities.get(&sr).copied().unwrap_or(Vec3::ZERO)
     }
 
+    pub(super) fn velocities(&self) -> &FxHashMap<Ref, Vec3> {
+        &self.velocities
+    }
+
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
         self.state_sim_gen = self.state_sim_gen.max(frame.state_sim_gen);
         for (id, value) in frame.velocities {

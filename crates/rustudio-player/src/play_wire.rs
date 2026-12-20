@@ -135,6 +135,63 @@ pub(super) struct CharacterControl {
     pub impulse: CharacterImpulse,
 }
 
+/// Who authoritatively simulates the local player's character assembly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum CharOwnerMode {
+    ClientOwned,
+    ServerOwned,
+}
+
+/// Host -> Guest authoritative character ownership grant / teleport fence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterGrant {
+    pub character: Ref,
+    pub root: Ref,
+    pub epoch: u64,
+    pub mode: CharOwnerMode,
+    pub pose: Xform,
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub state: State,
+    pub snap_pose: bool,
+}
+
+/// Host -> Guest server-authored velocity or impulse write on a ClientOwned
+/// character without snapping the client's position backward.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) enum ServerCharImpulse {
+    SetLinearVelocity { character: Ref, vel: [f32; 3] },
+    AddLinearVelocity { character: Ref, delta: [f32; 3] },
+    SetAngularVelocity { character: Ref, vel: [f32; 3] },
+    AddAngularVelocity { character: Ref, delta: [f32; 3] },
+}
+
+/// Guest -> Host authoritative physics sample for a ClientOwned character.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct CharacterPose {
+    pub character: Ref,
+    pub epoch: u64,
+    pub root_pose: Xform,
+    pub linear_velocity: [f32; 3],
+    pub angular_velocity: [f32; 3],
+    pub state: State,
+    pub state_changes: Vec<(State, State)>,
+    pub running_speed: Option<f32>,
+    pub move_event: Option<(State, f32)>,
+    pub limb_poses: Vec<(Ref, Xform)>,
+    pub died: bool,
+    pub sub_positions: Vec<[f32; 3]>,
+}
+
+/// Guest -> Host touch edge between a ClientOwned character part and a
+/// replicated BasePart (wire refs only; client-only parts never cross).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct ClientTouchEdge {
+    pub char_part: Ref,
+    pub other_part: Ref,
+    pub began: bool,
+}
+
 /// Guest world/UI interaction events forwarded to the host server.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(in crate::play) enum GuestAction {
@@ -186,6 +243,8 @@ pub(super) enum ToHost {
     Calls(Vec<Call>),
     Movement([f32; 3], bool),
     CharacterControl(Box<CharacterControl>),
+    CharacterPose(Box<CharacterPose>),
+    ClientTouch(Vec<ClientTouchEdge>),
     ClientLinkSync(Box<rustudio_physics::physics::ClientLinkSync>),
     Action(Vec<GuestAction>),
     Stream(u64, [f32; 3]),
@@ -225,6 +284,12 @@ pub(super) struct Update {
     /// Host simulation clock (`PlaySession::time`, seconds) when this update was published.
     #[serde(default)]
     pub host_time: f64,
+    /// Authoritative character ownership grant / teleport fence for the owning guest.
+    #[serde(default)]
+    pub char_grant: Option<CharacterGrant>,
+    /// Server-authored velocity/impulse writes targeting a ClientOwned character.
+    #[serde(default)]
+    pub char_impulses: Vec<ServerCharImpulse>,
 }
 
 impl Update {
@@ -247,6 +312,8 @@ impl Update {
             server_frame: None,
             server_input_depth: None,
             host_time: 0.0,
+            char_grant: None,
+            char_impulses: Vec::new(),
         }
     }
 
@@ -263,6 +330,8 @@ impl Update {
             && self.scripts.is_empty()
             && self.calls.is_empty()
             && self.streamed.is_empty()
+            && self.char_grant.is_none()
+            && self.char_impulses.is_empty()
     }
 }
 

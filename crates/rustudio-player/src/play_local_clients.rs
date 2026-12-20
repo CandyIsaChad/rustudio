@@ -51,8 +51,8 @@ pub(super) const CLIENT_JOIN_BUDGET: Duration = Duration::from_millis(3);
 /// `Main` UI work with `LocalClientWorker` before rendering the 3D client view.
 pub(super) const CLIENT_PACED_JOIN_BUDGET: Duration = Duration::from_millis(5);
 /// Extended bounded wait budget on frames carrying fresh local input (key press,
-/// jump, mouse look) so the response renders on the same display frame.
-pub(super) const CLIENT_URGENT_JOIN_BUDGET: Duration = Duration::from_millis(8);
+/// jump, mouse look, clicks, scroll) so the response renders on the same display frame.
+pub(super) const CLIENT_URGENT_JOIN_BUDGET: Duration = Duration::from_millis(11);
 /// Active-presentation recency window: while `Main` is actively advancing
 /// `frame_no`, live host packets are delivered cleanly at the top of each
 /// display step rather than mid-sleep inside `client_wait`.
@@ -182,6 +182,7 @@ impl ClientInputFrame {
             || self.phys != *prev_phys
             || !self.events.clicks.is_empty()
             || !self.events.ray_clicks.is_empty()
+            || !self.events.buttons.is_empty()
             || !self.gui_events.is_empty()
             || !self.mouse_buttons.is_empty()
             || !self.touch_input.is_empty()
@@ -356,19 +357,18 @@ impl JoinTracker {
         Vec<rustudio_core::terrain::LodMesh>,
     )> {
         let mut mb = mailbox.lock().ok()?;
-        let urgent_override = self.last_sent_urgent
-            && self.is_paced_display()
-            && self.step_secs_ema < 0.015;
+        let urgent_override = self.last_sent_urgent && self.step_secs_ema < 0.015;
+        let need_target_frame = mb.frames.is_empty() || self.last_sent_urgent;
         let should_wait = !wait_budget.is_zero()
             && mb.joined
             && mb.disconnected.is_none()
-            && mb.frames.is_empty()
+            && need_target_frame
             && (!self.overrunning || urgent_override)
             && self.last_sent_frame > 0
             && mb.published_frame < self.last_sent_frame;
         if should_wait {
             let deadline = Instant::now() + wait_budget;
-            while mb.frames.is_empty()
+            while (mb.frames.is_empty() || self.last_sent_urgent)
                 && mb.disconnected.is_none()
                 && mb.published_frame < self.last_sent_frame
             {

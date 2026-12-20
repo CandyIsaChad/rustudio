@@ -229,9 +229,94 @@ pub struct PeerVelWrite {
     pub observed_sim_gen: u64,
 }
 
+/// Who authoritatively simulates a networked peer's character assembly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerCharMode {
+    #[default]
+    ServerOwned,
+    ClientOwned,
+}
+
+/// Host -> Guest authoritative ownership grant / teleport fence staged on `PlayPeer`.
+#[derive(Clone, Debug)]
+pub struct PeerCharGrant {
+    /// Server `Ref` of `Player.Character` Model (remapped to wire ref in `Peer::publish`).
+    pub model: Ref,
+    /// Server `Ref` of `HumanoidRootPart` (remapped to wire ref in `Peer::publish`).
+    pub root: Ref,
+    pub epoch: u64,
+    pub mode: PeerCharMode,
+    pub pose: Xform,
+    pub lin_vel: Vec3,
+    pub ang_vel: Vec3,
+    pub state: rustudio_core::body::State,
+    pub snap_pose: bool,
+}
+
+/// Host -> Guest server-authored velocity/impulse write on a ClientOwned character.
+#[derive(Clone, Debug)]
+pub enum PeerCharImpulse {
+    SetLinear { model: Ref, vel: Vec3 },
+    AddLinear { model: Ref, delta: Vec3 },
+    SetAngular { model: Ref, vel: Vec3 },
+    AddAngular { model: Ref, delta: Vec3 },
+}
+
+/// Guest -> Host validated character physics sample staged on `PlayPeer`.
+#[derive(Clone, Debug)]
+pub struct PeerCharPose {
+    pub model: Ref,
+    pub epoch: u64,
+    pub root_pose: Xform,
+    pub lin_vel: Vec3,
+    pub ang_vel: Vec3,
+    pub state: rustudio_core::body::State,
+    pub state_changes: Vec<(rustudio_core::body::State, rustudio_core::body::State)>,
+    pub running_speed: Option<f32>,
+    pub move_event: Option<(rustudio_core::body::State, f32)>,
+    pub limb_poses: Vec<(Ref, Xform)>,
+    pub died: bool,
+    pub sub_positions: Vec<Vec3>,
+}
+
+/// Per-peer host-side ownership state for a Classic client-owned character.
+#[derive(Default)]
+pub struct PeerCharOwner {
+    pub epoch: u64,
+    pub acked_epoch: u64,
+    pub mode: PeerCharMode,
+    pub character: Option<Ref>,
+    pub root: Option<Ref>,
+    /// Last pose applied from client (or server grant) to detect server script CFrame writes.
+    pub last_applied_root: Option<Xform>,
+    /// Latest validated pose received from the owning client since last host step.
+    pub latest_pose: Option<PeerCharPose>,
+    /// Intermediate swept positions accumulated across multiple poses in one host tick.
+    pub pending_sub_positions: Vec<Vec3>,
+    /// Active client-reported replicated touch pairs `(server_char_part, server_other_part)`.
+    pub active_client_touch_pairs: rustc_hash::FxHashSet<(Ref, Ref)>,
+    /// Pending ownership grant / teleport to emit in the next `Peer::publish`.
+    pub pending_grant: Option<PeerCharGrant>,
+    /// Pending server velocity / impulse writes to emit in the next `Peer::publish`.
+    pub pending_impulses: Vec<PeerCharImpulse>,
+}
+
+impl PeerCharOwner {
+    /// True when the owning peer is actively simulating its own character at the
+    /// current epoch and host `Change::Moved` echoes for its parts should be suppressed.
+    pub fn suppress_moved_echo(&self) -> bool {
+        self.mode == PeerCharMode::ClientOwned
+            && self.acked_epoch == self.epoch
+            && self.pending_grant.is_none()
+            && self.character.is_some()
+    }
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
+    /// Host-side client-owned character replication & epoch fence state.
+    pub char_owner: PeerCharOwner,
     pub persistent_loaded: bool,
     pub touches: Vec<PlayTouch>,
     pub hum_events: Vec<PlayHumanoidEvent>,

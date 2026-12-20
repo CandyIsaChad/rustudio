@@ -1189,6 +1189,10 @@ pub struct PlaySession {
     server_joints: rustudio_physics::client_joints::ClientJoints,
     /// The client DataModel's own simulation (crates/rustudio-physics/src/physics_client.rs).
     client_sim: rustudio_physics::physics::client::ClientSim,
+    /// Set by `ClientCharSim::pre_sim_step` when `client_sim` already stepped
+    /// between `PreSimulation` and `PostSimulation`, avoiding a double step in
+    /// `p6e_client_physics`.
+    pub(super) client_sim_stepped_pre: bool,
     /// Touch changes between the client world's parts (client refs), fired on
     /// the client in its next script phase: Studio fires Touched where the
     /// part is simulated, so a LocalScript's clones (a pot lid and
@@ -1406,6 +1410,7 @@ impl PlaySession {
             client_joints: Default::default(),
             server_joints: Default::default(),
             client_sim: Default::default(),
+            client_sim_stepped_pre: false,
             client_touches: Vec::new(),
             state_log: Vec::new(),
             game: Default::default(),
@@ -8554,6 +8559,112 @@ impl Game {
         }
     }
 
+    /// Intercepts server-authored `AssemblyLinearVelocity`, `ApplyImpulse`,
+    /// `AssemblyAngularVelocity`, and `ApplyAngularImpulse` writes targeting any
+    /// ClientOwned character and queues them into `PeerCharOwner::pending_impulses`
+    /// so the owning client applies knockback / launch-pad velocity without a
+    /// positional snapback.
+    fn forward_server_char_impulses(&mut self) {
+        use rustudio_engine::runtime::{PeerCharImpulse, PeerCharMode};
+        let Some(s) = self.play.as_mut() else { return };
+        if s.authority.server || s.client_count == 0 {
+            return;
+        }
+        // Collect (slot_idx, model_ref) for all ClientOwned networked characters.
+        let mut owned_chars: Vec<(usize, Ref)> = Vec::new();
+        let active = s.active_client;
+        if let Some(peer) = s.client.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()) {
+            if peer.char_owner.mode == PeerCharMode::ClientOwned {
+                if let Some(m) = peer.char_owner.character {
+                    owned_chars.push((active, m));
+                }
+            }
+        }
+        for (idx, slot) in s.client_slots.iter().enumerate() {
+            if let Some(slot) = slot.as_ref() {
+                if let Some(peer) = slot.side.as_ref().and_then(|c| c.world.as_ref()).and_then(|w| w.play_peer.as_deref()) {
+                    if peer.char_owner.mode == PeerCharMode::ClientOwned {
+                        if let Some(m) = peer.char_owner.character {
+                            owned_chars.push((idx, m));
+                        }
+                    }
+                }
+            }
+        }
+        if owned_chars.is_empty() {
+            return;
+        }
+        let doc = &self.doc;
+        let find_owner_slot = |part: Ref| -> Option<(usize, Ref)> {
+            owned_chars
+                .iter()
+                .copied()
+                .find(|&(_, m)| part == m || doc.is_ancestor(m, part))
+        };
+        let mut queued: Vec<(usize, PeerCharImpulse)> = Vec::new();
+        if let Some(w) = s.server.as_mut().and_then(|sv| sv.world.as_mut()) {
+            let mut keep = Vec::new();
+            for (r, v) in std::mem::take(&mut w.velocity_requests) {
+                if let Some((slot_idx, model)) = find_owner_slot(r) {
+                    if v.is_finite() {
+                        let imp = match w.velocity_write_bases.get(&r).copied().flatten() {
+                            Some((base, true)) if base.is_finite() => PeerCharImpulse::AddLinear {
+                                model,
+                                delta: v - base,
+                            },
+                            _ => PeerCharImpulse::SetLinear { model, vel: v },
+                        };
+                        queued.push((slot_idx, imp));
+                    }
+                } else {
+                    keep.push((r, v));
+                }
+            }
+            w.velocity_requests = keep;
+        }
+        let server_doc_id = self.doc.id;
+        let spin_sets = rustudio_physics::physics::live::take_spin_sets_of(server_doc_id, |r| {
+            find_owner_slot(r).is_some()
+        });
+        for (r, w_vec) in spin_sets {
+            if let Some((slot_idx, model)) = find_owner_slot(r) {
+                if w_vec.is_finite() {
+                    queued.push((slot_idx, PeerCharImpulse::SetAngular { model, vel: w_vec }));
+                }
+            }
+        }
+        let spin_adds = rustudio_physics::physics::live::take_spins_of(server_doc_id, |r| {
+            find_owner_slot(r).is_some()
+        });
+        for (r, dw) in spin_adds {
+            if let Some((slot_idx, model)) = find_owner_slot(r) {
+                if dw.is_finite() {
+                    queued.push((slot_idx, PeerCharImpulse::AddAngular { model, delta: dw }));
+                }
+            }
+        }
+        for (slot_idx, imp) in queued {
+            let peer = if slot_idx == active {
+                s.client
+                    .as_mut()
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_deref_mut())
+            } else {
+                s.client_slots
+                    .get_mut(slot_idx)
+                    .and_then(|sl| sl.as_mut())
+                    .and_then(|sl| sl.side.as_mut())
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_deref_mut())
+            };
+            if let Some(peer) = peer {
+                if peer.char_owner.pending_impulses.len() < 32 {
+                    peer.char_owner.pending_impulses.push(imp);
+                }
+            }
+        }
+    }
+
     pub(crate) fn step_play(&mut self, dt: f32, host: &mut dyn GameHost, keyboard: &PlayKeyboard, render_in_parallel: bool) -> bool {
         self.step_play_with_pre_physics(dt, host, keyboard, render_in_parallel, |_, _| {})
     }
@@ -8793,11 +8904,13 @@ impl Game {
 
         // 1. Server script changes from last frame reach physics.
         let sc = rustudio_core::bench::scope("p1_physics_sync");
+        self.forward_server_char_impulses();
         {
             let cam_pos = self.cam.pos;
             let s = self.play.as_mut().expect("playing");
             let w = s.server.as_mut().and_then(|server| server.world.as_mut()).expect("server world");
             let vel = std::mem::take(&mut w.velocity_requests);
+            w.velocity_write_bases.clear();
             s.physics.set_terrain_focus(Some(cam_pos));
             s.physics.sync(&mut self.doc);
             if s.client_count <= 1 {
@@ -8827,7 +8940,11 @@ impl Game {
             // physics_client_link.rs). Disabled under Server Authority and multi-client.
             if studio_path() && mode == RunMode::Play && !s.authority.server && s.client_count <= 1 {
                 let _l = rustudio_core::bench::scope("p1b_client_link");
-                if s.character_server_owned(&self.doc) {
+                let remote_char = s
+                    .character
+                    .as_ref()
+                    .is_some_and(|c| s.physics.is_humanoid_remote_owned(c.model));
+                if s.character_server_owned(&self.doc) || remote_char {
                     s.physics.clear_remote_client_link(&self.doc);
                 } else if let Some(peer) = s
                     .client
@@ -8965,8 +9082,17 @@ impl Game {
         // Changes from Stepped / PreSimulation reach this frame's solve.
         {
             let _s = rustudio_core::bench::scope("p2_stepped_sync");
+            self.forward_server_char_impulses();
             if let Some(s) = self.play.as_mut() {
-                let vel = s.server.as_mut().and_then(|server| server.world.as_mut()).map(|w| std::mem::take(&mut w.velocity_requests)).unwrap_or_default();
+                let vel = s
+                    .server
+                    .as_mut()
+                    .and_then(|server| server.world.as_mut())
+                    .map(|w| {
+                        w.velocity_write_bases.clear();
+                        std::mem::take(&mut w.velocity_requests)
+                    })
+                    .unwrap_or_default();
                 s.physics.sync(&mut self.doc);
                 s.follow_clients(&self.doc);
                 for (r, v) in vel {
@@ -9791,9 +9917,22 @@ impl Game {
                     }
                     rustudio_physics::physics::live::mirror(server_doc_id, world.d().id, &map.s2c);
                 }
+                let own_client_owned = rt
+                    .world_mut()
+                    .and_then(|w| {
+                        let p = w.play_peer.as_deref()?;
+                        (p.char_owner.mode == rustudio_engine::runtime::PeerCharMode::ClientOwned)
+                            .then_some(p.char_owner.character)
+                            .flatten()
+                    });
                 phase.fire_touches(rt, Some(&map.s2c));
                 ServerPhase::fire_humanoid_list(
-                    phase.hum_events.iter().filter(|e| !e.server_seated()),
+                    phase.hum_events.iter().filter(|e| {
+                        !e.server_seated()
+                            && !(own_client_owned.is_some()
+                                && e.client_idx == client_idx
+                                && e.seat_change.is_none())
+                    }),
                     rt,
                     Some(&map.s2c),
                     true,
@@ -10651,6 +10790,12 @@ impl Game {
         let _cp = rustudio_core::bench::scope("p6e_client_physics");
         let mut client_fallen_signals: Vec<(Ref, Ref, Vec<Ref>)> = Vec::new();
         if let Some(s) = self.play.as_mut() {
+            let already_stepped = std::mem::take(&mut s.client_sim_stepped_pre);
+            let client_hum_part = |r: Ref| {
+                s.client_sim
+                    .physics()
+                    .is_some_and(|p| p.hums.of_part.contains_key(&r))
+            };
             let own: HashSet<Ref> =
                 s.physics.skip.iter().filter_map(|r| s.map.s2c.get(r).copied()).collect();
             let mut vel: Vec<(Ref, glam::Vec3)> = match s.client.as_mut().and_then(|c| c.world.as_mut()) {
@@ -10658,7 +10803,11 @@ impl Game {
                     if let Some(writes) = &mut w.guest_writes {
                         if let Some(cd) = &s.other_doc {
                             use rustudio_physics::physics::live;
-                            let mapped = |r| s.map.c2s.contains_key(&r) && !s.client_sim.delegated(r);
+                            let mapped = |r| {
+                                s.map.c2s.contains_key(&r)
+                                    && !s.client_sim.delegated(r)
+                                    && !client_hum_part(r)
+                            };
                             for (r, v) in w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)) {
                                 let (base, additive) = match w.velocity_write_bases.get(&r).copied().flatten() {
                                     Some((b, add)) => (Some(b), add),
@@ -10666,19 +10815,24 @@ impl Game {
                                 };
                                 writes.linear.push((r, v, base, additive));
                             }
-                            w.velocity_write_bases.clear();
+                            w.velocity_write_bases.retain(|r, _| client_hum_part(*r));
                             writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
                         }
                     }
                     let (keep, take) = std::mem::take(&mut w.velocity_requests)
                         .into_iter()
-                        .partition(|(r, _)| own.contains(r));
+                        .partition(|(r, _)| own.contains(r) || (already_stepped && client_hum_part(*r)));
                     w.velocity_requests = keep;
                     take
                 }
                 None => Vec::new(),
             };
+            if already_stepped {
+                return;
+            }
+            let _ = &vel;
+            // (Keep existing fallback block below when client_sim did not step in pre-sim.)
             let player = s.player;
             let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
             if let Some(owners) = owners.filter(|_| player.is_some() && !s.authority.server && s.physics.has_loose_assemblies()) {
