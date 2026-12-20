@@ -16,9 +16,9 @@ use std::sync::mpsc::Receiver;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
 
-use egui::{Align2, Color32, RichText, Vec2};
+use egui::{Color32, RichText, Vec2};
 #[cfg(not(target_arch = "wasm32"))]
-use egui::{CornerRadius, Margin, Stroke};
+use egui::{Align2, CornerRadius, Margin, Stroke};
 use rustudio_core::log::{self as core_log, LogLine};
 #[cfg(not(target_arch = "wasm32"))]
 use rustudio_core::log::Level;
@@ -528,8 +528,13 @@ impl DebugReportDialog {
         }
 
         let screen = ctx.content_rect();
+        let safe = screen.shrink(12.0);
         let max_w = (screen.width() - 24.0).clamp(280.0, 560.0);
         let max_h = (screen.height() - 40.0).clamp(240.0, 620.0);
+        let def_pos = egui::pos2(
+            (screen.center().x - max_w * 0.5).max(safe.min.x),
+            (screen.center().y - (max_h * 0.5).min(200.0)).max(safe.min.y),
+        );
         let mut open = true;
         egui::Window::new(if cfg!(target_arch = "wasm32") {
             "Debug Logging & Report"
@@ -540,10 +545,18 @@ impl DebugReportDialog {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .movable(true)
+        .constrain_to(safe)
         .default_width(max_w)
+        .default_pos(def_pos)
         .max_width(max_w)
         .max_height(max_h)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(theme::panel())
+                .stroke(egui::Stroke::new(1.0, theme::divider()))
+                .inner_margin(egui::Margin::same(12)),
+        )
         .show(ctx, |ui| {
             #[cfg(target_arch = "wasm32")]
             {
@@ -1143,5 +1156,58 @@ mod tests {
         assert!(mem_tail.contains("footprint=950 MiB"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_report_modal_is_draggable_by_title_bar() {
+        let ctx = egui::Context::default();
+        let mut state = DebugReportDialog::default();
+        state.open = true;
+        let id = egui::Id::new("rustudio_debug_report_modal");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+
+        let mut run = |raw: egui::RawInput| {
+            let mut r = raw;
+            r.screen_rect = Some(screen);
+            let mut out = ctx.run_ui(r, |ui| {
+                state.show(ui.ctx(), &[]);
+            });
+            out.textures_delta.clear();
+            ctx.memory(|m| m.area_rect(id)).expect("modal area rect")
+        };
+
+        // Two frames so egui settles the initial window size and rect.
+        let _ = run(egui::RawInput::default());
+        let before = run(egui::RawInput::default());
+        let start = egui::pos2(before.center().x, before.min.y + 12.0);
+        let end = start + Vec2::new(140.0, 80.0);
+
+        let mut press = egui::RawInput::default();
+        press.events.push(egui::Event::PointerMoved(start));
+        press.events.push(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run(press);
+
+        let mut drag = egui::RawInput::default();
+        drag.events.push(egui::Event::PointerMoved(end));
+        let _ = run(drag);
+
+        let mut release = egui::RawInput::default();
+        release.events.push(egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let after = run(release);
+
+        assert!(
+            (after.min.x - before.min.x) > 100.0 && (after.min.y - before.min.y) > 50.0,
+            "expected Send Debug Report modal to move when dragged: before={before:?} after={after:?}"
+        );
     }
 }
