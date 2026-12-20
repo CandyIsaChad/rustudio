@@ -1014,6 +1014,12 @@ impl Game {
             matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
                 || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
+        let server_joined_anchor = joints
+            && !matches!(doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
+            && rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| {
+                g.grounded(doc, root)
+            });
+        let server_anchor_fresh = s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh);
         if !s.character_server_owned(doc) {
             if let Some(peer_anc) = s
                 .client
@@ -1022,12 +1028,16 @@ impl Game {
                 .and_then(|w| w.play_peer.as_deref())
                 .and_then(|p| p.root_anchored)
             {
-                return peer_anc || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root));
+                return peer_anc
+                    || server_joined_anchor
+                    || (server_anchor_fresh && anchored(doc, root));
             }
         }
         match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.character_server_owned(doc)) {
             Some((c, cd)) => {
-                anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
+                anchored(cd, c)
+                    || server_joined_anchor
+                    || (server_anchor_fresh && anchored(doc, root))
             }
             None => anchored(doc, root),
         }
@@ -4409,6 +4419,47 @@ mod script_moves_player_character_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn server_only_anchored_camera_locker_keeps_client_character_alive() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local p = game.Players:GetPlayers()[1]
+            local ch = p.Character
+            local hrp = ch.HumanoidRootPart
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            ch:PivotTo(CFrame.new(0, 105, 0))
+            hrp:SetNetworkOwner(nil)
+
+            local cam = Instance.new("Camera")
+            cam.Parent = hrp
+            local anchor = Instance.new("Part")
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.Size = Vector3.zero
+            anchor.CFrame = hrp.CFrame
+            anchor.Parent = cam
+            local weld = Instance.new("Weld")
+            weld.Part0 = anchor
+            weld.Part1 = hrp
+            weld.Parent = cam
+        "#), None);
+
+        tick(&mut game, &ctx, 90);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local ch = game.Players.LocalPlayer.Character
+            local hrp = ch.HumanoidRootPart
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            assert(hrp.Position.Y > 95,
+                string.format("server-only anchored camera part did not hold character: Y=%.2f", hrp.Position.Y))
+            assert(hum.Health == 100, "character died while joined to server-only anchored camera part")
+        "#), None);
     }
 }
 
