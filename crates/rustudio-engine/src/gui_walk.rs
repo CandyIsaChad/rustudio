@@ -242,23 +242,61 @@ struct TextNodeKey {
     ppp: u32,
 }
 
+/// Exact monotonic bracket `(fitted, fitted + 1)` from a single-line `TextScaled`
+/// search so sub-pixel `rect` / `UIScale` animations prove the same integer
+/// fitted size in O(1) without re-running binary search or font shaping.
+#[derive(Clone, Copy)]
+struct FitBracket {
+    max_size: f32,
+    fitted: f32,
+    fit_x: f32,
+    fit_advance: f32,
+    fit_h: f32,
+    next_advance: f32,
+    next_single_h: f32,
+    next_two_row_h: f32,
+}
+
+impl FitBracket {
+    #[inline]
+    fn matches(&self, bounds: egui::Vec2, new_max: f32, ppp: f32, galley_w: f32) -> bool {
+        if self.fitted > new_max || (self.fitted >= self.max_size && new_max > self.max_size) {
+            return false;
+        }
+        let ww = wrap_width(bounds.x, false, ppp);
+        let ww_clamped = wrap_width(bounds.x.max(1.0), false, ppp);
+        let fits_lo = self.fit_advance <= ww_clamped
+            && self.fit_x <= ww
+            && self.fit_h <= bounds.y + 0.5
+            && galley_w + 1.0 <= bounds.x.max(1.0);
+        if !fits_lo {
+            return false;
+        }
+        self.fitted >= new_max
+            || self.fitted + 1.0 > bounds.y + 0.5 + ppp.recip()
+            || self.next_single_h > bounds.y + 0.5
+            || (self.next_advance > ww_clamped && self.next_two_row_h > bounds.y + 0.5)
+    }
+}
+
 struct CachedTextNode {
     key: TextNodeKey,
     size: f32,
     has_custom_size: bool,
     at_end_width: Option<f32>,
+    fit_bracket: Option<FitBracket>,
     runs: Arc<Vec<Run>>,
     run_fonts: Arc<Vec<(FontFamily, f32, bool, bool)>>,
     galley: Arc<egui::Galley>,
     /// Cached plain contextual `UIStroke` outline galley keyed by
-    /// `(radius.to_bits(), join as u32, ui_scale.to_bits())`.
-    stroke_galley: Option<([u32; 3], Arc<egui::Galley>)>,
+    /// `(radius.to_bits(), join as u32)`.
+    stroke_galley: Option<([u32; 2], Arc<egui::Galley>)>,
 }
 
 #[derive(Clone, Copy)]
 enum FitSearch {
     Pending { lo: f32, hi: f32, step: u8 },
-    Ready(f32),
+    Ready(f32, Option<FitBracket>),
 }
 
 struct UnwrappedProbes {
@@ -531,14 +569,15 @@ impl TextFitCache {
         line_height: f32,
         has_custom_size: bool,
         build: impl Fn(f32, bool) -> LayoutJob,
-    ) -> Option<f32> {
+    ) -> Option<(f32, Option<FitBracket>)> {
         let _p = rustudio_core::bench::scope("gui_text_fit");
         let style = build(1.0, !simple);
         let key = text_job_hash(&style, (bounds.x.to_bits(), bounds.y.to_bits(), max.to_bits()));
+        let max_floor = max.floor().max(1.0);
         let (mut lo, mut hi, mut step) = match self.sizes.get(key).filter(|(job, _)| *job == style) {
-            Some((_, FitSearch::Ready(size))) => return Some(*size),
+            Some((_, FitSearch::Ready(size, bracket))) => return Some((*size, *bracket)),
             Some((_, FitSearch::Pending { lo, hi, step })) => (*lo, *hi, *step),
-            None => (1.0, max.floor().max(1.0) + 1.0, 0),
+            None => (1.0, max_floor + 1.0, 0),
         };
         if !self.can_start_work() {
             return None;
@@ -617,6 +656,36 @@ impl TextFitCache {
             Some(lo.clamp(1.0, max.max(1.0)))
         };
         let size = search();
+        let bracket = size.and_then(|fitted| {
+            if !simple || style.text.is_empty() {
+                return None;
+            }
+            let &(fit_sz, fit_adv) = probes.get(&fitted.to_bits())?;
+            let ww_clamped = wrap_width(bounds.x.max(1.0), false, ctx.pixels_per_point());
+            if fit_adv > ww_clamped {
+                return None;
+            }
+            let next = fitted + 1.0;
+            let (next_advance, next_single_h, next_two_row_h) = if fitted >= max_floor {
+                (f32::INFINITY, f32::INFINITY, f32::INFINITY)
+            } else if next > height_limit {
+                (f32::INFINITY, f32::INFINITY, text_rows_height(2, next, line_height))
+            } else if let Some(&(next_sz, next_adv)) = probes.get(&next.to_bits()) {
+                (next_adv, next_sz.y, text_rows_height(2, next, line_height))
+            } else {
+                return None;
+            };
+            Some(FitBracket {
+                max_size: max_floor,
+                fitted,
+                fit_x: fit_sz.x,
+                fit_advance: fit_adv,
+                fit_h: fit_sz.y,
+                next_advance,
+                next_single_h,
+                next_two_row_h,
+            })
+        });
         if simple {
             if self.unwrapped.len() >= 256 || probes.len() >= 1024 {
                 self.unwrapped.clear();
@@ -624,8 +693,14 @@ impl TextFitCache {
                 self.unwrapped.insert(style_key, UnwrappedProbes { style: style.clone(), sizes: probes });
             }
         }
-        self.sizes.insert(key, (style, size.map_or(FitSearch::Pending { lo, hi, step }, FitSearch::Ready)));
-        size
+        self.sizes.insert(
+            key,
+            (
+                style,
+                size.map_or(FitSearch::Pending { lo, hi, step }, |s| FitSearch::Ready(s, bracket)),
+            ),
+        );
+        size.map(|s| (s, bracket))
     }
 }
 
@@ -1200,10 +1275,25 @@ impl Aff {
     }
 }
 
+/// Cached tessellation of an `Item` (shared across memo replays).
+pub(super) struct CachedTess {
+    /// Unexpanded visual bounds (after `aff`), used for exact `clip.contains_rect` checks.
+    pub raw_b: Rect,
+    /// 1-px expanded bounds (after `aff`), used for conservative screen-culling.
+    pub cull_b: Rect,
+    /// Unclipped turned mesh.
+    pub base_mesh: Arc<Mesh>,
+    /// Pre-clipped mesh cached for `(recorded_clip, rot_clips)` at `offset == Vec2::ZERO`
+    /// so stationary clipped items reuse `Arc<Mesh>` with zero clones or `clip_mesh` calls.
+    pub clipped_at_zero: Option<(Rect, Option<Arc<Mesh>>)>,
+}
+
 /// One shape in canvas space with its clip, turn and draw order.
 #[derive(Clone)]
 pub(super) struct Item {
     pub shape: Shape,
+    /// Precomputed `shape.visual_bounding_rect()` (unturned, before `offset`).
+    pub local_bounds: Rect,
     pub clip: Rect,
     /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
     /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
@@ -1219,7 +1309,7 @@ pub(super) struct Item {
     /// Its unclipped canvas bounds and triangles (turned, before `clip` and
     /// `offset`) once tessellated; shared with the memo it is replayed from, so
     /// a scrolled or replayed item is tessellated once (None: draws nothing).
-    pub tess: Arc<std::sync::OnceLock<Option<(Rect, Arc<Mesh>)>>>,
+    pub tess: Arc<std::sync::OnceLock<Option<CachedTess>>>,
 }
 
 /// A clickable / hoverable object found while drawing (canvas space).
@@ -1410,8 +1500,10 @@ impl Walk<'_, '_> {
 
     fn push(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
+        let local_bounds = shape.visual_bounding_rect();
         self.items.push(Item {
             shape,
+            local_bounds,
             clip: dn.clip,
             rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
@@ -4195,7 +4287,7 @@ impl Walk<'_, '_> {
                 if !it.aff.is_id() || it.rot_clips.is_some() {
                     top.needs_exact_origin = true;
                 }
-                let b = it.shape.visual_bounding_rect();
+                let b = it.local_bounds;
                 if !b.is_negative() {
                     let b = if it.offset == egui::Vec2::ZERO { b } else { b.translate(it.offset) };
                     top.visual_bounds = top.visual_bounds.union(b.expand(2.0));
@@ -4217,10 +4309,9 @@ impl Walk<'_, '_> {
     /// `live_clip` and skipping shapes/hits when the whole subtree is outside `live_clip`.
     fn replay_memo_shifted(
         &mut self,
-        k: Ref,
         delta: egui::Vec2,
         live_clip: Rect,
-        mut m: Memo,
+        m: &Memo,
     ) {
         let exact = delta == egui::Vec2::ZERO && m.recorded_clip == live_clip;
         let visible_subtree = live_clip == Rect::EVERYTHING
@@ -4275,7 +4366,7 @@ impl Walk<'_, '_> {
                                 if !new_clip.is_positive() {
                                     continue;
                                 }
-                                let ib = it.shape.visual_bounding_rect();
+                                let ib = it.local_bounds;
                                 if !ib.is_negative()
                                     && !ib
                                         .translate(it.offset + delta)
@@ -4317,22 +4408,24 @@ impl Walk<'_, '_> {
                             self.hits.push(h);
                         }
                     }
-                    if delta == egui::Vec2::ZERO {
-                        for (r, b) in boxes {
-                            self.gui.layout.insert(*r, *b);
-                            self.boxes.push((*r, *b));
+                    if !self.gui.walk_paint_only {
+                        if delta == egui::Vec2::ZERO {
+                            for (r, b) in boxes {
+                                self.gui.layout.insert(*r, *b);
+                                self.boxes.push((*r, *b));
+                            }
+                        } else {
+                            for (r, b) in boxes {
+                                let mut b = *b;
+                                b.pos[0] += delta.x;
+                                b.pos[1] += delta.y;
+                                self.gui.layout.insert(*r, b);
+                                self.boxes.push((*r, b));
+                            }
                         }
-                    } else {
-                        for (r, b) in boxes {
-                            let mut b = *b;
-                            b.pos[0] += delta.x;
-                            b.pos[1] += delta.y;
-                            self.gui.layout.insert(*r, b);
-                            self.boxes.push((*r, b));
-                        }
+                        self.gui.walk_reads.extend_from_slice(reads);
+                        self.gui.walk_kids.extend_from_slice(kids);
                     }
-                    self.gui.walk_reads.extend_from_slice(reads);
-                    self.gui.walk_kids.extend_from_slice(kids);
                     for &(r, size, id) in vfs {
                         self.gui.walk_vfs.push(r);
                         self.gui.walk_vf_meta.push((r, size, id));
@@ -4365,9 +4458,6 @@ impl Walk<'_, '_> {
             }
         }
         self.replaying -= 1;
-        // Keep memo anchored at its original `origin`/`recorded_clip` so `it.tess` stays valid.
-        let _ = &mut m;
-        self.gui.memo.insert(k, m);
         self.gui.memo_hits += 1;
     }
 
@@ -4382,9 +4472,10 @@ impl Walk<'_, '_> {
         }
         let origin = Self::memo_origin(parent, laid);
         let key = self.memo_key(parent, laid, &dn, canvas);
-        let memo_hit = !self.gui.memo_off
-            && self.gui.rot_clips.is_empty()
-            && self.gui.memo.get(&k).is_some_and(|m| {
+        let hit_memo = (!self.gui.memo_off && self.gui.rot_clips.is_empty())
+            .then(|| self.gui.memo.get(&k))
+            .flatten()
+            .filter(|m| {
                 if m.key != key {
                     return false;
                 }
@@ -4397,24 +4488,24 @@ impl Walk<'_, '_> {
                 }
                 // If this memo skipped painting/children due to clip culling when recorded,
                 // it can only be replayed while its culled bounds remain outside the live clip.
-            if m.had_cull && (m.recorded_clip != dn.clip || delta != egui::Vec2::ZERO) {
-                if dn.clip == Rect::EVERYTHING
-                    || m.local_cull_bounds.translate(origin.to_vec2()).intersects(dn.clip)
-                {
-                    return false;
+                if m.had_cull && (m.recorded_clip != dn.clip || delta != egui::Vec2::ZERO) {
+                    if dn.clip == Rect::EVERYTHING
+                        || m.local_cull_bounds.translate(origin.to_vec2()).intersects(dn.clip)
+                    {
+                        return false;
+                    }
                 }
-            }
                 m.segs.iter().all(|s| match s {
                     Seg::Own { vfs, .. } => vfs
                         .iter()
                         .all(|&(r, size, id)| self.gui.vf_tex.get(&r) == Some(&(id, size))),
                     Seg::Child { .. } => true,
                 })
-            });
-        if memo_hit {
-            let m = self.gui.memo.remove(&k).unwrap();
+            })
+            .cloned();
+        if let Some(m) = hit_memo {
             let delta = origin - m.origin;
-            self.replay_memo_shifted(k, delta, dn.clip, m);
+            self.replay_memo_shifted(delta, dn.clip, &m);
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();
@@ -4463,7 +4554,7 @@ impl Walk<'_, '_> {
                 };
                 self.gui.memo.insert(
                     k,
-                    Memo {
+                    Arc::new(Memo {
                         key,
                         origin,
                         recorded_clip: dn.clip,
@@ -4472,7 +4563,7 @@ impl Walk<'_, '_> {
                         local_cull_bounds,
                         needs_exact_origin: rec.needs_exact_origin,
                         segs: rec.segs,
-                    },
+                    }),
                 );
             } else {
                 self.gui.memo.remove(&k);
@@ -6149,9 +6240,41 @@ impl Walk<'_, '_> {
             [col[0] * tint[0], col[1] * tint[1], col[2] * tint[2]],
             (1.0 - tt) * alpha,
         );
+        let eff_size_bits = if scaled {
+            0u32
+        } else {
+            let mut s = scaled_text_size(base_text_size, ui_scale);
+            if let Some((lo, hi)) = tsc_bounds {
+                s = s.clamp(lo, hi);
+            }
+            safe_font_size(device_text_size(s, legacy_scale, ppp)).to_bits()
+        };
+        let key_ui_scale = if rich { ui_scale.to_bits() } else { 0u32 };
+        let key_text_size = if scaled || rich { base_text_size.to_bits() } else { eff_size_bits };
+        let key_tsc = if scaled { tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits())) } else { None };
+        let wrap_w = wrap_width(rect.width().max(1.0), rich && !scaled, ppp);
+        let scaled_max_floor = if scaled {
+            let m = match tsc_bounds {
+                Some((_, hi)) => hi.min(100.0),
+                None => (100.0 * ui_scale.max(1.0)).floor(),
+            }
+            .max(1.0);
+            #[cfg(target_arch = "wasm32")]
+            let m = if rustudio_core::rustudio_settings::mobile_ui() { m.min(64.0) } else { m };
+            m.floor().max(1.0)
+        } else {
+            0.0
+        };
+        let (key_rect_w, key_rect_h) = if !scaled && !wrapped && !truncate {
+            (0u32, 0u32)
+        } else if !scaled && wrapped && !truncate {
+            (wrap_w.to_bits(), 0u32)
+        } else {
+            (rect.width().to_bits(), rect.height().to_bits())
+        };
         let can_node_cache = !focused && !has_preedit && !pending;
         let key_matches = |c: &CachedTextNode, s: &str| {
-            c.key.text == s
+            let core_ok = c.key.text == s
                 && c.key.family == family
                 && c.key.font_weight == font.1
                 && c.key.font_italic == font.2
@@ -6160,15 +6283,34 @@ impl Walk<'_, '_> {
                 && c.key.tt == key_tt
                 && c.key.tint == key_tint
                 && c.key.alpha == key_alpha
-                && c.key.ui_scale == ui_scale.to_bits()
-                && c.key.rect_w == rect.width().to_bits()
-                && c.key.rect_h == rect.height().to_bits()
+                && c.key.ui_scale == key_ui_scale
                 && c.key.line_height == line_height.to_bits()
-                && c.key.text_size == base_text_size.to_bits()
-                && c.key.tsc_bounds == tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits()))
+                && c.key.text_size == key_text_size
+                && c.key.tsc_bounds == key_tsc
                 && c.key.max_vis == max_vis
                 && c.key.flags == node_flags
-                && c.key.ppp == ppp.to_bits()
+                && c.key.ppp == ppp.to_bits();
+            if !core_ok {
+                return false;
+            }
+            if !scaled && !wrapped && !truncate {
+                true
+            } else if !scaled && wrapped && !truncate {
+                c.key.rect_w == key_rect_w
+                    || (c.galley.rows.len() <= 1
+                        && c.galley.intrinsic_size().x <= wrap_w
+                        && c.galley.size().x + 1.0 <= wrap_w)
+            } else if scaled && !rich && !truncate {
+                (c.key.rect_w == key_rect_w
+                    && c.key.rect_h == key_rect_h
+                    && c.fit_bracket.is_none_or(|fb| fb.max_size == scaled_max_floor))
+                    || (c.galley.rows.len() <= 1
+                        && c.fit_bracket.is_some_and(|fb| {
+                            fb.matches(rect.size(), scaled_max_floor, ppp, c.galley.size().x)
+                        }))
+            } else {
+                c.key.rect_w == key_rect_w && c.key.rect_h == key_rect_h
+            }
         };
         let node_hit = if can_node_cache {
             if let Some(t) = owned_text.as_deref().or(localized_text.as_deref()) {
@@ -6182,7 +6324,7 @@ impl Walk<'_, '_> {
             None
         };
         let mut node_cached_hit = false;
-        let mut cached_stroke_galley: Option<([u32; 3], Arc<egui::Galley>)> = None;
+        let mut cached_stroke_galley: Option<([u32; 2], Arc<egui::Galley>)> = None;
         let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some(hit) = node_hit {
             node_cached_hit = true;
             cached_stroke_galley = hit.stroke_galley.clone();
@@ -6327,6 +6469,7 @@ impl Walk<'_, '_> {
             let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
             let simple = !rich && !truncate && single_line_ascii(&text);
             let mut fitted = Some(size);
+            let mut fit_bracket: Option<FitBracket> = None;
             if scaled {
                 // Roblox TextScaled picks whole-number logical font sizes.
                 let max = match tsc_bounds {
@@ -6340,7 +6483,15 @@ impl Walk<'_, '_> {
                 } else {
                     max
                 };
-                fitted = self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build);
+                match self.gui.text_fit.size(ctx, rect.size(), max, simple, line_height, has_custom_size, &build) {
+                    Some((f, br)) => {
+                        fitted = Some(f);
+                        fit_bracket = br;
+                    }
+                    None => {
+                        fitted = None;
+                    }
+                }
                 if let Some(fitted) = fitted {
                     let least = tsc_bounds.map_or(fitted, |(lo, _)| fitted.max(lo)).floor().max(1.0);
                     size = device_text_size(least, 1.0, ppp);
@@ -6438,12 +6589,12 @@ impl Walk<'_, '_> {
                             tt: key_tt,
                             tint: key_tint,
                             alpha: key_alpha,
-                            ui_scale: ui_scale.to_bits(),
-                            rect_w: rect.width().to_bits(),
-                            rect_h: rect.height().to_bits(),
+                            ui_scale: key_ui_scale,
+                            rect_w: key_rect_w,
+                            rect_h: key_rect_h,
                             line_height: line_height.to_bits(),
-                            text_size: base_text_size.to_bits(),
-                            tsc_bounds: tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits())),
+                            text_size: key_text_size,
+                            tsc_bounds: key_tsc,
                             max_vis,
                             flags: node_flags,
                             ppp: ppp.to_bits(),
@@ -6451,6 +6602,7 @@ impl Walk<'_, '_> {
                         size,
                         has_custom_size,
                         at_end_width,
+                        fit_bracket,
                         runs: runs.clone(),
                         run_fonts: run_fonts.clone(),
                         galley: galley.clone(),
@@ -6641,7 +6793,7 @@ impl Walk<'_, '_> {
                 [base_sc[0] * tint[0], base_sc[1] * tint[1], base_sc[2] * tint[2]],
                 (1.0 - base_st).clamp(0.0, 1.0) * alpha,
             );
-            let stroke_key = [base_th.to_bits(), base_join as u32, ui_scale.to_bits()];
+            let stroke_key = [base_th.to_bits(), base_join as u32];
             let ring_opt = if uniform_plain_stroke && base_th > 0.0 && base_st < 1.0 {
                 if let Some((sk, sg)) = cached_stroke_galley.take().filter(|(sk, _)| *sk == stroke_key) {
                     let _ = sk;
@@ -7292,7 +7444,7 @@ mod tests {
                                     hi = mid;
                                 }
                             }
-                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), 1.0, false, build);
+                            let fitted = cache.size(&ctx, egui::vec2(width, height), max, single_line_ascii(text), 1.0, false, build).map(|(s, _)| s);
                             assert_eq!(fitted, Some(lo as f32), "{text:?} {width}×{height} max {max}");
                         }
                     }
@@ -7319,7 +7471,7 @@ mod tests {
                     job.round_output_to_gui = false;
                     job
                 };
-                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build).unwrap();
+                let fitted = cache.size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build).unwrap().0;
                 let g = ctx.fonts_mut(|fonts| fonts.layout_job(build(fitted, true)));
                 assert_eq!(g.rows.len(), 1, "{word} at size {fitted} wrapped into {} rows", g.rows.len());
                 assert!(!has_mid_word_break(&g), "{word} broke mid-word");
@@ -7349,7 +7501,8 @@ mod tests {
             };
             let fitted_lh3 = cache
                 .size(&ctx, egui::vec2(width, height), 100.0, true, line_height, false, build)
-                .unwrap();
+                .unwrap()
+                .0;
             let build_lh1 = |size: f32, wrap: bool| {
                 let mut job = LayoutJob::simple(
                     "<0> Player, Level: 2".into(),
@@ -7363,7 +7516,8 @@ mod tests {
             };
             let fitted_lh1 = cache
                 .size(&ctx, egui::vec2(width, height), 100.0, true, 1.0, false, build_lh1)
-                .unwrap();
+                .unwrap()
+                .0;
             assert_eq!(
                 fitted_lh3, fitted_lh1,
                 "single-line TextScaled with LineHeight=3 must match LineHeight=1 (got {fitted_lh3} vs {fitted_lh1})"

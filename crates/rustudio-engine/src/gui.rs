@@ -1371,6 +1371,9 @@ pub struct Gui {
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
+    /// Images currently `Fetch::Pending` in `AssetStore`; avoids re-probing
+    /// `store.texture_content` on every walk until `wake_image_waiters` sees them land.
+    images_pending: rustc_hash::FxHashSet<String>,
     image_decode: Option<(std::sync::mpsc::Sender<DecodedImage>, std::sync::mpsc::Receiver<DecodedImage>)>,
     images_ready: std::collections::VecDeque<DecodedImage>,
     /// Straight (unpremultiplied) RGBA textures for 3D effects (`fx_texture`).
@@ -1602,7 +1605,14 @@ pub struct Gui {
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
     /// ViewportDirty bits.
-    memo: rustc_hash::FxHashMap<Ref, walk::Memo>,
+    memo: rustc_hash::FxHashMap<Ref, Arc<walk::Memo>>,
+    /// Roots evicted from `cache` solely by paint-only property marks since their
+    /// last walk (layout/boxes/read-sets unchanged; skip layout wipe & delta).
+    paint_only_roots: rustc_hash::FxHashSet<Ref>,
+    /// Roots that received any non-paint-only mark since their last walk.
+    layout_dirty_roots: rustc_hash::FxHashSet<Ref>,
+    /// True during a `Walk` whose root was evicted solely by paint-only marks.
+    walk_paint_only: bool,
     /// Cached scroll-invariant layout & AutomaticCanvasSize results per
     /// `ScrollingFrame`, preserved across `CanvasPosition`-only changes.
     scroll_cache: rustc_hash::FxHashMap<Ref, walk::ScrollLayoutCache>,
@@ -4787,6 +4797,8 @@ impl Gui {
             // the next frame instead of drawing missing textures every frame.
             self.memo.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
         }
 
@@ -4910,7 +4922,7 @@ impl Gui {
                 Img::Failed => None,
             };
         }
-        if self.images_decoding.contains(id) {
+        if self.images_decoding.contains(id) || self.images_pending.contains(id) {
             self.wait_image(id);
             return None;
         }
@@ -4921,6 +4933,7 @@ impl Gui {
         let bytes = match store.texture_content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
+                self.images_pending.insert(id.to_string());
                 self.wait_image(id);
                 return None;
             }

@@ -1314,26 +1314,36 @@ impl Walk<'_, '_> {
                 if !b.is_positive() {
                     return None;
                 }
-                Some((b.expand(1.0 / ppp), Arc::new(m)))
+                Some(walk::CachedTess {
+                    raw_b: b,
+                    cull_b: b.expand(1.0 / ppp),
+                    base_mesh: Arc::new(m),
+                    clipped_at_zero: None,
+                })
             });
-            let Some((base_bounds, base_mesh)) = base_opt else {
+            let Some(ct) = base_opt else {
                 continue;
             };
-            let shifted_bounds = if it.offset == egui::Vec2::ZERO {
-                *base_bounds
+            let shifted_cull = if it.offset == egui::Vec2::ZERO {
+                ct.cull_b
             } else {
-                base_bounds.translate(it.offset)
+                ct.cull_b.translate(it.offset)
             };
-            if !shifted_bounds.intersects(clip_r) {
+            if !shifted_cull.intersects(clip_r) {
                 continue;
             }
-            let mut m = (**base_mesh).clone();
+            let shifted_raw = if it.offset == egui::Vec2::ZERO {
+                ct.raw_b
+            } else {
+                ct.raw_b.translate(it.offset)
+            };
+            let mut m = (*ct.base_mesh).clone();
             if it.offset != egui::Vec2::ZERO {
                 for v in &mut m.vertices {
                     v.pos += it.offset;
                 }
             }
-            if !clip_r.contains_rect(shifted_bounds) {
+            if !clip_r.contains_rect(shifted_raw) {
                 m = clip_mesh(m, clip_r);
             }
             if let Some(planes) = &it.rot_clips {
@@ -1641,8 +1651,10 @@ impl Walk<'_, '_> {
 
     fn push_item(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
+        let local_bounds = shape.visual_bounding_rect();
         self.items.push(Item {
             shape,
+            local_bounds,
             clip: dn.clip,
             rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,

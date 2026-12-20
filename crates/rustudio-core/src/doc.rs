@@ -2559,6 +2559,22 @@ impl Document {
         j.marks.push(m);
     }
 
+    /// Returns true if `reader` has unread marks or must rebuild (`Marks::All`).
+    /// Cheap O(1) check used to skip redundant same-frame `sync_roots` calls.
+    pub fn has_marks_for(&self, reader: Reader) -> bool {
+        if let Some(slot) = filtered_slot(reader) {
+            return match &self.journal.filtered[slot] {
+                Some(q) => !q.is_empty(),
+                None => true,
+            };
+        }
+        let j = &self.journal;
+        match j.read[reader as usize] {
+            Some(pos) if pos >= j.base => (pos - j.base) < j.marks.len() as u64,
+            _ => true,
+        }
+    }
+
     /// The marks `reader` hasn't seen yet (All on its first call, or when it
     /// fell too far behind). Marks every reader has seen are dropped.
     pub fn marks_for(&mut self, reader: Reader) -> Marks {
