@@ -429,12 +429,17 @@ impl Walk<'_, '_> {
     /// children).
     pub(super) fn particles(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let emitters: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "ParticleEmitter2D"))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut emitters: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "ParticleEmitter2D") {
+                emitters.push(c);
+            }
+        }
         // (particles move every frame)
-        if !emitters.is_empty() { self.gui.no_cache = Some("particles2d"); }
+        if !emitters.is_empty() {
+            self.gui.no_cache = Some("particles2d");
+        }
         for em in emitters {
             self.emitter(em, rect, me);
         }
@@ -623,16 +628,23 @@ impl Walk<'_, '_> {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && !boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && !boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
         let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         let mut parent_hole: Option<Vec<Pos2>> = None;
@@ -726,16 +738,23 @@ impl Walk<'_, '_> {
         if me.aff.is_id() && !rect.intersects(me.clip) {
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
         let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         for sh in shadows {
@@ -827,16 +846,22 @@ impl Walk<'_, '_> {
         text_alpha: f32,
     ) {
         let d = self.input.doc;
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 1)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 1
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = box_rect.width().min(box_rect.height());
         for sh in shadows {
             let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
@@ -1128,15 +1153,21 @@ impl Walk<'_, '_> {
     /// anti-aliased thick ribbon with round joins/caps, and optional child `UIGradient`).
     pub(super) fn paths2d(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let mut paths: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "Path2D"))
-            .filter(|c| boolp(d, *c, "Visible", true))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut paths: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Path2D")
+                && boolp(d, c, "Visible", true)
+            {
+                paths.push(c);
+            }
+        }
         if paths.is_empty() {
             return;
         }
-        paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        if paths.len() > 1 {
+            paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        }
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         for p2d in paths {
             let pts_data = {

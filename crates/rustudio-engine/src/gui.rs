@@ -50,6 +50,178 @@ mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
 
+/// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
+pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
+
+/// Incremental per-root GUI layout update delivered from the renderer (`Gui`) to
+/// the play/script runtime without cloning unchanged `ScreenGui` trees.
+#[derive(Clone, Default)]
+pub struct GuiLayoutDelta {
+    /// True when the entire layout map was reset (document switch / clear).
+    pub reset: bool,
+    /// Roots whose laid-out boxes changed: `(root_ref, root_box, child_boxes)`.
+    pub updated: Vec<(Ref, Option<GuiBox>, Arc<[(Ref, GuiBox)]>)>,
+    /// Roots that are no longer drawn and should be removed.
+    pub removed: Vec<Ref>,
+}
+
+impl GuiLayoutDelta {
+    pub fn is_empty(&self) -> bool {
+        !self.reset && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    /// Merges a newer delta into `self` (coalescing multiple UI frames before a worker step).
+    pub fn merge(&mut self, other: GuiLayoutDelta) {
+        if other.reset {
+            *self = other;
+            return;
+        }
+        for r in other.removed {
+            self.updated.retain(|(g, _, _)| *g != r);
+            if !self.removed.contains(&r) {
+                self.removed.push(r);
+            }
+        }
+        for (g, rb, boxes) in other.updated {
+            self.removed.retain(|&x| x != g);
+            if let Some(slot) = self.updated.iter_mut().find(|(x, _, _)| *x == g) {
+                *slot = (g, rb, boxes);
+            } else {
+                self.updated.push((g, rb, boxes));
+            }
+        }
+    }
+}
+
+/// Compact class tag for hot GUI walk paths (avoids per-node `String` allocations).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum GuiClass {
+    Other = 0,
+    Frame,
+    ScrollingFrame,
+    CanvasGroup,
+    TextLabel,
+    TextButton,
+    TextBox,
+    ImageLabel,
+    ImageButton,
+    ViewportFrame,
+    VideoFrame,
+    VideoDisplay,
+    Folder,
+    ScreenGui,
+    SurfaceGui,
+    BillboardGui,
+    DockWidgetPluginGui,
+}
+
+impl GuiClass {
+    #[inline]
+    pub(super) fn from_str(s: &str) -> Self {
+        match s {
+            "Frame" => Self::Frame,
+            "ScrollingFrame" => Self::ScrollingFrame,
+            "CanvasGroup" => Self::CanvasGroup,
+            "TextLabel" => Self::TextLabel,
+            "TextButton" => Self::TextButton,
+            "TextBox" => Self::TextBox,
+            "ImageLabel" => Self::ImageLabel,
+            "ImageButton" => Self::ImageButton,
+            "ViewportFrame" => Self::ViewportFrame,
+            "VideoFrame" => Self::VideoFrame,
+            "VideoDisplay" => Self::VideoDisplay,
+            "Folder" => Self::Folder,
+            "ScreenGui" => Self::ScreenGui,
+            "SurfaceGui" => Self::SurfaceGui,
+            "BillboardGui" => Self::BillboardGui,
+            "DockWidgetPluginGui" => Self::DockWidgetPluginGui,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_text(self) -> bool {
+        matches!(self, Self::TextLabel | Self::TextButton | Self::TextBox)
+    }
+
+    #[inline]
+    pub(super) fn is_button(self) -> bool {
+        matches!(self, Self::TextButton | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_image(self) -> bool {
+        matches!(self, Self::ImageLabel | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_video(self) -> bool {
+        matches!(self, Self::VideoFrame | Self::VideoDisplay)
+    }
+}
+
+/// Bitflags for enabled UI modifiers and child presence on a `CachedGuiNode`.
+pub(super) mod mod_mask {
+    pub(super) const UI_SCALE: u32 = 1 << 0;
+    pub(super) const UI_PADDING: u32 = 1 << 1;
+    pub(super) const UI_CORNER: u32 = 1 << 2;
+    pub(super) const UI_GRADIENT: u32 = 1 << 3;
+    pub(super) const UI_STROKE: u32 = 1 << 4;
+    pub(super) const UI_SHADOW: u32 = 1 << 5;
+    pub(super) const UI_LIST_LAYOUT: u32 = 1 << 6;
+    pub(super) const UI_GRID_LAYOUT: u32 = 1 << 7;
+    pub(super) const UI_TABLE_LAYOUT: u32 = 1 << 8;
+    pub(super) const UI_PAGE_LAYOUT: u32 = 1 << 9;
+    pub(super) const UI_SIZE_CONSTRAINT: u32 = 1 << 10;
+    pub(super) const UI_ASPECT_CONSTRAINT: u32 = 1 << 11;
+    pub(super) const UI_TEXT_SIZE_CONSTRAINT: u32 = 1 << 12;
+    pub(super) const UI_FLEX_ITEM: u32 = 1 << 13;
+    pub(super) const UI_DRAG_DETECTOR: u32 = 1 << 14;
+    pub(super) const UI_BLUR: u32 = 1 << 15;
+    pub(super) const PATH2D: u32 = 1 << 16;
+    pub(super) const PARTICLE_EMITTER_2D: u32 = 1 << 17;
+    pub(super) const HAS_GUI_CHILDREN: u32 = 1 << 18;
+    pub(super) const HAS_ANY_MOD_CHILD: u32 = 1 << 19;
+    pub(super) const HAS_LAYOUT: u32 = UI_LIST_LAYOUT | UI_GRID_LAYOUT | UI_TABLE_LAYOUT | UI_PAGE_LAYOUT;
+    pub(super) const HAS_SIZE_MOD: u32 = UI_SIZE_CONSTRAINT | UI_ASPECT_CONSTRAINT;
+}
+
+/// Retained per-`Ref` snapshot of hot GUI properties and modifier links,
+/// populated lazily and invalidated surgically by `cache_marks` and style updates.
+#[derive(Clone, Copy)]
+pub(super) struct CachedGuiNode {
+    pub(super) parent: Ref,
+    pub(super) class: GuiClass,
+    pub(super) mods: u32,
+    pub(super) ui_padding: Option<Ref>,
+    pub(super) ui_corner: Option<Ref>,
+    pub(super) ui_gradient: Option<Ref>,
+    pub(super) ui_list_layout: Option<Ref>,
+    pub(super) ui_grid_layout: Option<Ref>,
+    pub(super) ui_table_layout: Option<Ref>,
+    pub(super) ui_page_layout: Option<Ref>,
+    pub(super) ui_size_constraint: Option<Ref>,
+    pub(super) ui_aspect_constraint: Option<Ref>,
+    pub(super) ui_text_size_constraint: Option<Ref>,
+    pub(super) visible: bool,
+    pub(super) clips: bool,
+    pub(super) interactable: bool,
+    pub(super) active: bool,
+    pub(super) draggable: bool,
+    pub(super) z_index: i32,
+    pub(super) auto_size: u32,
+    pub(super) size_constraint: u32,
+    pub(super) border_mode: u32,
+    pub(super) border_px: f32,
+    pub(super) bg_trans: f32,
+    pub(super) scale_val: f32,
+    pub(super) size: [f32; 4],
+    pub(super) pos: [f32; 4],
+    pub(super) anchor: [f32; 2],
+    pub(super) rotation: f32,
+}
+
 /// Where a GuiObject ended up (the values scripts read as AbsolutePosition /
 /// AbsoluteSize / AbsoluteRotation), plus its text's size (TextBounds).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -713,6 +885,60 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
     })
 }
 
+/// Borrow an effective property `&Variant` without cloning `Variant` or `String`.
+#[inline]
+pub(super) fn with_eff_prop<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(Option<&Variant>) -> R,
+) -> R {
+    ACTIVE_STYLED.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((doc_id, _, map)) = borrow.as_ref() {
+            if *doc_id == d.id {
+                if let Some(node) = map.get(&r) {
+                    let name = key.as_str();
+                    let styled_v = node.values.get(&key).or_else(|| {
+                        styled_content_twin(name)
+                            .and_then(rbx_dom_weak::Ustr::from_existing)
+                            .and_then(|k| node.values.get(&k))
+                    });
+                    let (inst, own) = match d.dom.get_by_ref(r) {
+                        Some(inst) => (Some(inst), false),
+                        None => (node.detached.as_deref(), true),
+                    };
+                    if let Some(inst) = inst {
+                        match styled_v {
+                            Some(v) if !own_prop_overrides(inst, name) => return f(Some(v)),
+                            _ if own => return f(inst.properties.get(&key)),
+                            _ => return f(inst.properties.get(&key)),
+                        }
+                    }
+                }
+            }
+        }
+        drop(borrow);
+        f(d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)))
+    })
+}
+
+/// Borrow an effective string/content property `&str` without allocating a `String`.
+#[inline]
+pub(super) fn with_eff_str<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    with_eff_prop(d, r, key, |v| match v {
+        Some(Variant::String(s)) => f(s.as_str()),
+        Some(Variant::ContentId(c)) => f(c.as_str()),
+        Some(Variant::Content(c)) => f(c.as_uri().unwrap_or("")),
+        _ => f(""),
+    })
+}
+
 /// Effective property read for GUI layout & painting: returns the StyleSheet
 /// styled value when active and not overridden by a non-default own property,
 /// otherwise falls back to `d.prop(r, name)` (for a detached style component
@@ -1111,8 +1337,8 @@ pub struct Gui {
     /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
     /// lazily and updated in place when its generation advances.
     editable_images: [HashMap<String, EditableTex>; 2],
-    /// Font file → egui family name, once added to egui.
-    fonts: HashMap<String, String>,
+    /// Font file → `(FontFamily, confirmed_ready_in_egui)` once added to egui.
+    fonts: rustc_hash::FxHashMap<String, (FontFamily, bool)>,
     /// Font files currently parsing GSUB ligatures on a background worker thread
     /// so mid-Play font additions never stall the UI thread.
     fonts_preparing: HashMap<String, std::sync::mpsc::Receiver<(Arc<Vec<u8>>, Option<HashMap<String, char>>)>>,
@@ -1122,16 +1348,22 @@ pub struct Gui {
     /// The document `preload_faces` last ran for.
     faces_preloaded: Option<u64>,
     /// egui font size per Roblox TextSize, by family.
-    em_ratio: HashMap<String, f32>,
+    em_ratio: rustc_hash::FxHashMap<FontFamily, f32>,
     /// TextScaled sizes and reusable measurements of their size probes.
     text_fit: walk::TextFitCache,
+    /// Per-root cached hit slices with bounding AABBs for O(1) root skipping
+    /// and zero-clone reuse on cached ScreenGuis.
+    hit_layers: Vec<(Rect, Arc<[Hit]>)>,
+    /// Ad-hoc/loose hits (unit tests pushing directly onto `gui.hits`).
     hits: Vec<Hit>,
     /// Layout of everything drawn last frame. Kept from frame to frame: a
     /// GUI walked again replaces its own entries (`layout_from`), one no
     /// longer drawn takes them away; `layout_changed` tells the game.
-    pub layout: HashMap<Ref, GuiBox>,
+    pub layout: GuiLayoutMap,
     layout_from: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     layout_roots: Vec<Ref>,
+    /// Pending incremental per-root layout updates for the play worker.
+    layout_delta: GuiLayoutDelta,
     /// Each drawn ScreenGui's place among ScreenGuis of its DisplayOrder:
     /// counted up when it is first drawn (it came into the PlayerGui or
     /// CoreGui, or was enabled again), the latest on top.
@@ -1262,7 +1494,7 @@ pub struct Gui {
     /// face_file per (family, weight, italic), with when it was looked up.
     faces: HashMap<(String, u32, bool), (Option<String>, rustudio_core::time::Instant)>,
     /// Each GUI root's layout from its last walk (for frames it is skipped).
-    root_boxes: rustc_hash::FxHashMap<Ref, Vec<(Ref, GuiBox)>>,
+    root_boxes: rustc_hash::FxHashMap<Ref, Arc<[(Ref, GuiBox)]>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
     cache: rustc_hash::FxHashMap<Ref, input::RootCache>,
     /// Model billboard anchors, invalidated through the document journal.
@@ -1315,6 +1547,13 @@ pub struct Gui {
     /// Cached scroll-invariant layout & AutomaticCanvasSize results per
     /// `ScrollingFrame`, preserved across `CanvasPosition`-only changes.
     scroll_cache: rustc_hash::FxHashMap<Ref, walk::ScrollLayoutCache>,
+    /// Retained per-`Ref` GUI node cache (hot properties + modifier links),
+    /// surgically invalidated on document marks and style updates.
+    node_cache: rustc_hash::FxHashMap<Ref, CachedGuiNode>,
+    /// Reverse lookup from UI modifier child `Ref` -> host `Ref` for O(1)
+    /// `node_cache` invalidation when a modifier is mutated or removed.
+    node_mod_parent: rustc_hash::FxHashMap<Ref, Ref>,
+    node_cache_doc: u64,
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
@@ -1334,14 +1573,14 @@ pub struct Gui {
     /// AutomaticSize objects whose children pushed them past the size they
     /// measured them at, with that size: their children lay out against it
     /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).
-    auto_bases: HashMap<Ref, egui::Vec2>,
+    auto_bases: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
     /// for their AbsoluteSize: a rect's max − min loses float32 bits.
-    laid_sizes: HashMap<Ref, egui::Vec2>,
+    laid_sizes: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Sizes text children keep from their AutomaticSize X parent's measure
     /// this walk, (width, height) (gui_walk.rs `Sizer::text_child_extent`,
     /// `Sizer::list_item_in_room`).
-    carries: HashMap<Ref, [Option<f32>; 2]>,
+    carries: rustc_hash::FxHashMap<Ref, [Option<f32>; 2]>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -3763,24 +4002,35 @@ impl Gui {
             self.fonts_preparing.clear();
             self.fonts_reset_gen = reset_gen;
         }
-        if let Some(name) = self.fonts.get(&path) {
-            let fam = FontFamily::Name(name.clone().into());
-            let ready = ctx.fonts(|f| f.definitions().families.contains_key(&fam));
-            if !ready {
-                self.no_cache = Some("font not ready");
-                self.face_pending = true;
+        if let Some((fam, ready)) = self.fonts.get_mut(&path) {
+            if *ready {
+                return fam.clone();
             }
-            return if ready { fam } else { FontFamily::Proportional };
+            if ctx.fonts(|f| f.definitions().families.contains_key(fam)) {
+                *ready = true;
+                return fam.clone();
+            }
+            self.no_cache = Some("font not ready");
+            self.face_pending = true;
+            return FontFamily::Proportional;
         }
         if self.fonts_failed.contains(&path) {
             return FontFamily::Proportional;
+        }
+        // Reuse font families already registered on this egui::Context by an
+        // earlier Gui (Play restart, plugin widget, multi-window client) without
+        // re-reading disk, rebuilding the font atlas, or clearing probe fonts.
+        let name = format!("rbx:{path}");
+        let existing_fam = FontFamily::Name(name.as_str().into());
+        if ctx.fonts(|f| f.definitions().families.contains_key(&existing_fam)) {
+            self.fonts.insert(path, (existing_fam.clone(), true));
+            return existing_fam;
         }
         let Some(fallbacks) = fallback_fonts_ready() else {
             self.no_cache = Some("fallback fonts loading");
             self.face_pending = true;
             return FontFamily::Proportional;
         };
-        let name = format!("rbx:{path}");
         let (bytes, parsed_ligs) = {
             let async_parse = !cfg!(any(target_arch = "wasm32", test)) && !rustudio_core::sim_clock::on();
             if async_parse {
@@ -3879,7 +4129,7 @@ impl Gui {
                 }],
             ));
         }
-        self.fonts.insert(path, name);
+        self.fonts.insert(path, (family, false));
         text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
@@ -3898,19 +4148,333 @@ impl Gui {
         text_size: f32,
     ) -> egui::FontId {
         let family = self.family(ctx, store, &legacy_font(legacy));
-        let key = format!("{family:?}");
-        let k = match self.em_ratio.get(&key) {
+        let k = match self.em_ratio.get(&family) {
             Some(k) => *k,
             None => {
                 let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, family.clone()))) / 100.0;
                 let k = rustudio_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
                 if matches!(family, FontFamily::Name(_)) {
-                    self.em_ratio.insert(key, k);
+                    self.em_ratio.insert(family.clone(), k);
                 }
                 k
             }
         };
         egui::FontId::new(text_size * k, family)
+    }
+
+    /// Returns the cached `CachedGuiNode` for `r`, populating it in one pass over
+    /// `inst.properties` and `inst.children()` on miss. Invalidated surgically by
+    /// `cache_marks` and `styled_dirty_log`.
+    pub(super) fn node_of(&mut self, d: &Document, r: Ref) -> Option<CachedGuiNode> {
+        if self.node_cache_doc != d.id {
+            self.node_cache.clear();
+            self.node_mod_parent.clear();
+            self.node_cache_doc = d.id;
+        }
+        if let Some(&cached) = self.node_cache.get(&r) {
+            return Some(cached);
+        }
+        let inst = d.dom.get_by_ref(r)?;
+        let class = GuiClass::from_str(inst.class.as_str());
+        let parent = inst.parent();
+        let (
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            size,
+            pos,
+            anchor,
+            rotation,
+            has_styled_mods,
+        ) = ACTIVE_STYLED.with(|cell| {
+            let borrow = cell.borrow();
+            let snode = borrow
+                .as_ref()
+                .filter(|(doc_id, _, _)| *doc_id == d.id)
+                .and_then(|(_, _, map)| map.get(&r));
+            let get = |key: rbx_dom_weak::Ustr| -> Option<&Variant> {
+                if let Some(sn) = snode {
+                    if let Some(sv) = sn.values.get(&key) {
+                        if !own_prop_overrides(inst, key.as_str()) {
+                            return Some(sv);
+                        }
+                    }
+                }
+                inst.properties.get(&key)
+            };
+            let bool_v = |key: rbx_dom_weak::Ustr, def: bool| match get(key) {
+                Some(Variant::Bool(b)) => *b,
+                _ => def,
+            };
+            let f32_v = |key: rbx_dom_weak::Ustr, def: f32| match get(key) {
+                Some(Variant::Float32(v)) => *v,
+                Some(Variant::Float64(v)) => *v as f32,
+                Some(Variant::Int32(v)) => *v as f32,
+                Some(Variant::Int64(v)) => *v as f32,
+                _ => def,
+            };
+            let enum_v = |key: rbx_dom_weak::Ustr, def: u32| match get(key) {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::EnumItem(e)) => e.value,
+                Some(Variant::Int32(v)) => *v as u32,
+                Some(Variant::Int64(v)) => *v as u32,
+                _ => def,
+            };
+            let udim2_v = |key: rbx_dom_weak::Ustr| match get(key) {
+                Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
+                _ => [0.0; 4],
+            };
+            let anchor_v = match get(rustudio_core::ukey!("AnchorPoint")) {
+                Some(Variant::Vector2(v)) => [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0)],
+                _ => [0.0, 0.0],
+            };
+            (
+                bool_v(rustudio_core::ukey!("Visible"), true),
+                bool_v(rustudio_core::ukey!("ClipsDescendants"), false),
+                bool_v(rustudio_core::ukey!("Interactable"), true),
+                bool_v(rustudio_core::ukey!("Active"), false),
+                bool_v(rustudio_core::ukey!("Draggable"), false),
+                f32_v(rustudio_core::ukey!("ZIndex"), 1.0) as i32,
+                enum_v(rustudio_core::ukey!("AutomaticSize"), 0),
+                enum_v(rustudio_core::ukey!("SizeConstraint"), 0),
+                enum_v(rustudio_core::ukey!("BorderMode"), 0),
+                f32_v(rustudio_core::ukey!("BorderSizePixel"), 0.0),
+                f32_v(rustudio_core::ukey!("BackgroundTransparency"), 0.0),
+                udim2_v(rustudio_core::ukey!("Size")),
+                udim2_v(rustudio_core::ukey!("Position")),
+                anchor_v,
+                f32_v(rustudio_core::ukey!("Rotation"), 0.0),
+                snode.is_some_and(|sn| !sn.modifiers.is_empty()),
+            )
+        });
+
+        let mut mods = 0u32;
+        let mut ui_scale = None;
+        let mut ui_padding = None;
+        let mut ui_corner = None;
+        let mut ui_gradient = None;
+        let mut ui_list_layout = None;
+        let mut ui_grid_layout = None;
+        let mut ui_table_layout = None;
+        let mut ui_page_layout = None;
+        let mut ui_size_constraint = None;
+        let mut ui_aspect_constraint = None;
+        let mut ui_text_size_constraint = None;
+
+        let mut record_mod = |c: Ref, k: &str, mod_parent: &mut rustc_hash::FxHashMap<Ref, Ref>| {
+            let is_enabled = || boolp(d, c, "Enabled", true);
+            match k {
+                "UIScale" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_scale.is_none() && is_enabled() {
+                        ui_scale = Some(c);
+                        mods |= mod_mask::UI_SCALE;
+                    }
+                }
+                "UIPadding" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_padding.is_none() && is_enabled() {
+                        ui_padding = Some(c);
+                        mods |= mod_mask::UI_PADDING;
+                    }
+                }
+                "UICorner" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_corner.is_none() && is_enabled() {
+                        ui_corner = Some(c);
+                        mods |= mod_mask::UI_CORNER;
+                    }
+                }
+                "UIGradient" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_gradient.is_none() && is_enabled() {
+                        ui_gradient = Some(c);
+                        mods |= mod_mask::UI_GRADIENT;
+                    }
+                }
+                "UIStroke" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_STROKE;
+                    }
+                }
+                "UIShadow" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_SHADOW;
+                    }
+                }
+                "UIListLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_list_layout.is_none() && is_enabled() {
+                        ui_list_layout = Some(c);
+                        mods |= mod_mask::UI_LIST_LAYOUT;
+                    }
+                }
+                "UIGridLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_grid_layout.is_none() && is_enabled() {
+                        ui_grid_layout = Some(c);
+                        mods |= mod_mask::UI_GRID_LAYOUT;
+                    }
+                }
+                "UITableLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_table_layout.is_none() && is_enabled() {
+                        ui_table_layout = Some(c);
+                        mods |= mod_mask::UI_TABLE_LAYOUT;
+                    }
+                }
+                "UIPageLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_page_layout.is_none() && is_enabled() {
+                        ui_page_layout = Some(c);
+                        mods |= mod_mask::UI_PAGE_LAYOUT;
+                    }
+                }
+                "UISizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_size_constraint.is_none() && is_enabled() {
+                        ui_size_constraint = Some(c);
+                        mods |= mod_mask::UI_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIAspectRatioConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_aspect_constraint.is_none() && is_enabled() {
+                        ui_aspect_constraint = Some(c);
+                        mods |= mod_mask::UI_ASPECT_CONSTRAINT;
+                    }
+                }
+                "UITextSizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_text_size_constraint.is_none() && is_enabled() {
+                        ui_text_size_constraint = Some(c);
+                        mods |= mod_mask::UI_TEXT_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIFlexItem" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_FLEX_ITEM;
+                    }
+                }
+                "UIDragDetector" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_DRAG_DETECTOR;
+                    }
+                }
+                "UIBlur" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_BLUR;
+                    }
+                }
+                "Path2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PATH2D;
+                    mod_parent.insert(c, r);
+                }
+                "ParticleEmitter2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PARTICLE_EMITTER_2D;
+                    mod_parent.insert(c, r);
+                }
+                "Folder" => {
+                    mods |= mod_mask::HAS_GUI_CHILDREN;
+                }
+                other => {
+                    if doc::is_a(other, "GuiObject") {
+                        mods |= mod_mask::HAS_GUI_CHILDREN;
+                    } else if doc::is_a(other, "UIBase") {
+                        mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                        mod_parent.insert(c, r);
+                    }
+                }
+            }
+        };
+
+        for &c in inst.children() {
+            if let Some(ci) = d.dom.get_by_ref(c) {
+                record_mod(c, ci.class.as_str(), &mut self.node_mod_parent);
+            }
+        }
+        if has_styled_mods {
+            with_style_modifiers(d, r, |smods| {
+                for &c in smods {
+                    if let Some(k) = modifier_class(d, c) {
+                        record_mod(c, k.as_str(), &mut self.node_mod_parent);
+                    }
+                }
+            });
+        }
+        let scale_val = ui_scale.map_or(1.0, |s| num(d, s, "Scale", 1.0));
+        let node = CachedGuiNode {
+            parent,
+            class,
+            mods,
+            ui_padding,
+            ui_corner,
+            ui_gradient,
+            ui_list_layout,
+            ui_grid_layout,
+            ui_table_layout,
+            ui_page_layout,
+            ui_size_constraint,
+            ui_aspect_constraint,
+            ui_text_size_constraint,
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            scale_val,
+            size,
+            pos,
+            anchor,
+            rotation,
+        };
+        self.node_cache.insert(r, node);
+        Some(node)
+    }
+
+    /// Takes the pending incremental per-root layout delta since the last call
+    /// (zero clones of unchanged `ScreenGui` trees).
+    pub fn take_layout_delta(&mut self) -> Option<GuiLayoutDelta> {
+        let changed = std::mem::take(&mut self.layout_changed);
+        if self.layout_delta.is_empty() && !changed {
+            return None;
+        }
+        Some(std::mem::take(&mut self.layout_delta))
     }
 
     /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
@@ -6460,6 +7024,7 @@ static FONT_RESET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub(super) fn text_fonts_changed() {
     MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+    walk::clear_probe_fonts_pool();
 }
 
 /// Called after `ctx.set_fonts(...)` replaces all font definitions: drops cached
@@ -6660,7 +7225,7 @@ pub(crate) fn layout_slots(
     parent: Ref,
     size: [f32; 2],
     scale: f32,
-) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
     let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
     let ctx = egui::Context::default();

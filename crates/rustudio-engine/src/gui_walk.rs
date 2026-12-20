@@ -137,21 +137,65 @@ pub(super) fn wrap_width(width: f32, ceil: bool, pixels_per_point: f32) -> f32 {
 
 /// Measures TextScaled against a canvas without laying out the same
 /// single-line text again at every projected BillboardGui width.
+/// Max text byte length eligible for `CachedTextNode` / `galleys` caching.
+const TEXT_CACHE_MAX_LEN: usize = 4096;
+/// Total text bytes retained across `TextFitCache::nodes` before clearing.
+const TEXT_NODE_BYTES_BUDGET: usize = 2 * 1024 * 1024;
+
+/// Shared pool of pre-parsed measure-only `Fonts` instances keyed by
+/// `(options_hash, definitions_hash)` so new `Gui` instances (Play restarts,
+/// plugin widgets, cold draws) skip re-parsing every TTF/OTF font file.
+static PROBE_FONTS_POOL: std::sync::Mutex<Vec<(u64, Fonts)>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn clear_probe_fonts_pool() {
+    if let Ok(mut pool) = PROBE_FONTS_POOL.lock() {
+        pool.clear();
+    }
+}
+
+fn probe_fonts_key(ctx: &egui::Context) -> u64 {
+    use std::hash::{Hash, Hasher};
+    ctx.fonts(|f| {
+        let mut h = rustc_hash::FxHasher::default();
+        let opts = f.options();
+        opts.max_texture_side.hash(&mut h);
+        opts.font_hinting.hash(&mut h);
+        opts.subpixel_binning.hash(&mut h);
+        let defs = f.definitions();
+        defs.families.len().hash(&mut h);
+        for (fam, names) in &defs.families {
+            fam.hash(&mut h);
+            names.len().hash(&mut h);
+            for n in names {
+                n.hash(&mut h);
+            }
+        }
+        defs.font_data.len().hash(&mut h);
+        for (name, data) in &defs.font_data {
+            name.hash(&mut h);
+            data.font.len().hash(&mut h);
+            data.index.hash(&mut h);
+        }
+        h.finish()
+    })
+}
+
 #[derive(Default)]
 pub(super) struct TextFitCache {
     sizes: TextMemo<(LayoutJob, FitSearch), 4096>,
     wrapped: TextMemo<(LayoutJob, egui::Vec2, bool), 4096>,
     unwrapped: rustc_hash::FxHashMap<u64, UnwrappedProbes>,
-    probe_fonts: Option<Fonts>,
+    probe_fonts: Option<(u64, Fonts)>,
     /// The probe fonts being made on another thread (live runs: parsing every
     /// face is tens of millions of instructions, after each font change).
-    probe_building: Option<std::sync::mpsc::Receiver<Fonts>>,
+    probe_building: Option<(u64, std::sync::mpsc::Receiver<Fonts>)>,
     probe_frame: Option<u64>,
     galleys: TextMemo<Arc<egui::Galley>, 1024>,
     // Per-node resolved layout cache: on repeated root walks (e.g. animated
     // sibling/parent properties), unchanged text nodes skip rich-text parsing,
     // ligatures, TextScaled fitting, and LayoutJob allocation completely.
     nodes: rustc_hash::FxHashMap<Ref, CachedTextNode>,
+    node_text_bytes: usize,
     // Each object's last drawn text, drawn again while its new size or
     // layout waits for a later frame's budget.
     drawn: rustc_hash::FxHashMap<Ref, Arc<egui::Galley>>,
@@ -162,6 +206,18 @@ pub(super) struct TextFitCache {
     screen: bool,
     budgeted: bool,
     deferred: u64,
+}
+
+impl Drop for TextFitCache {
+    fn drop(&mut self) {
+        if let Some(entry) = self.probe_fonts.take() {
+            if let Ok(mut pool) = PROBE_FONTS_POOL.lock() {
+                if pool.len() < 4 {
+                    pool.push(entry);
+                }
+            }
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -194,6 +250,9 @@ struct CachedTextNode {
     runs: Arc<Vec<Run>>,
     run_fonts: Arc<Vec<(FontFamily, f32, bool, bool)>>,
     galley: Arc<egui::Galley>,
+    /// Cached plain contextual `UIStroke` outline galley keyed by
+    /// `(radius.to_bits(), join as u32, ui_scale.to_bits())`.
+    stroke_galley: Option<([u32; 3], Arc<egui::Galley>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -289,7 +348,7 @@ impl TextFitCache {
         if self.frame == Some(frame) && self.ppp == ppp {
             return;
         }
-        if let Some(fonts) = &self.probe_fonts {
+        if let Some((_, fonts)) = &self.probe_fonts {
             let options = ctx.fonts(|fonts| fonts.options().clone());
             if fonts.options() != &options {
                 *self = Self::default();
@@ -327,15 +386,26 @@ impl TextFitCache {
         // TextScaled tries fractional sizes that never get painted. Keep
         // their glyphs away from the uploaded atlas and its world-GUI mips.
         if self.probe_fonts.is_none() {
+            let pkey = probe_fonts_key(ctx);
+            let cur_opts = ctx.fonts(|f| f.options().clone());
+            if let Ok(mut pool) = PROBE_FONTS_POOL.lock() {
+                if let Some(idx) = pool.iter().position(|(k, f)| *k == pkey && *f.options() == cur_opts) {
+                    self.probe_fonts = Some(pool.swap_remove(idx));
+                }
+            }
+        }
+        if self.probe_fonts.is_none() {
+            let pkey = probe_fonts_key(ctx);
             let make = |options, definitions| {
                 let mut probe = Fonts::new(options, probe_font_definitions(definitions));
                 // Only their sizes are read: no glyphs are rasterized.
                 probe.set_measure_only(true);
                 probe
             };
-            if let Some(rx) = &self.probe_building {
+            if let Some((bkey, rx)) = &self.probe_building {
+                let bkey = *bkey;
                 match rx.try_recv() {
-                    Ok(fonts) => self.probe_fonts = Some(fonts),
+                    Ok(fonts) => self.probe_fonts = Some((bkey, fonts)),
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => self.probe_building = None,
                     Err(std::sync::mpsc::TryRecvError::Empty) if self.budgeted => {
                         self.deferred += 1;
@@ -343,7 +413,7 @@ impl TextFitCache {
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         let _p = rustudio_core::bench::scope("gui_text_probe_wait");
-                        self.probe_fonts = rx.recv().ok();
+                        self.probe_fonts = rx.recv().ok().map(|f| (bkey, f));
                     }
                 }
                 if self.probe_fonts.is_some() {
@@ -360,17 +430,17 @@ impl TextFitCache {
                     repaint.request_repaint();
                 });
                 if spawned.is_ok() {
-                    self.probe_building = Some(rx);
+                    self.probe_building = Some((pkey, rx));
                     self.deferred += 1;
                     return None;
                 }
             }
             if self.probe_fonts.is_none() {
                 let _p = rustudio_core::bench::scope("gui_text_probe_init");
-                self.probe_fonts = Some(ctx.fonts(|f| make(f.options().clone(), f.definitions().clone())));
+                self.probe_fonts = Some((pkey, ctx.fonts(|f| make(f.options().clone(), f.definitions().clone()))));
             }
         }
-        let fonts = self.probe_fonts.as_mut().expect("probe fonts");
+        let (_, fonts) = self.probe_fonts.as_mut().expect("probe fonts");
         if self.probe_frame != self.frame || fonts.font_atlas_fill_ratio() > 0.8 {
             let _p = rustudio_core::bench::scope("gui_text_probe_pass");
             fonts.begin_pass(fonts.options().clone());
@@ -392,7 +462,7 @@ impl TextFitCache {
             return Some(galley.clone());
         }
         let start = self.can_start_work().then(Instant::now)?;
-        let cache = job.text.len() <= 256;
+        let cache = job.text.len() <= TEXT_CACHE_MAX_LEN;
         let galley = ctx.fonts_mut(|fonts| fonts.layout_job(job));
         self.finish_work(start);
         if cache {
@@ -414,6 +484,7 @@ impl TextFitCache {
     pub(super) fn clear_galleys(&mut self) {
         self.galleys = Default::default();
         self.nodes.clear();
+        self.node_text_bytes = 0;
         self.drawn.clear();
     }
 
@@ -440,7 +511,15 @@ impl TextFitCache {
     /// Forgets the last drawn text of objects that are gone.
     pub(super) fn retain_drawn(&mut self, mut keep: impl FnMut(Ref) -> bool) {
         self.drawn.retain(|r, _| keep(*r));
-        self.nodes.retain(|r, _| keep(*r));
+        let mut bytes = 0usize;
+        self.nodes.retain(|r, v| {
+            let k = keep(*r);
+            if k {
+                bytes += v.key.text.len();
+            }
+            k
+        });
+        self.node_text_bytes = bytes;
     }
 
     fn size(
@@ -1410,9 +1489,25 @@ impl Walk<'_, '_> {
             self.gui.folder_has_gui.clear();
             self.gui.folder_has_gui_rev = rev;
         }
+        let pnode = self.gui.node_of(d, parent);
+        let has_gui_kids = pnode.is_none_or(|n| (n.mods & mod_mask::HAS_GUI_CHILDREN) != 0);
+        let has_layout = pnode.is_none_or(|n| (n.mods & mod_mask::HAS_LAYOUT) != 0);
+        let has_paths = pnode.is_none_or(|n| (n.mods & mod_mask::PATH2D) != 0);
+        if !has_gui_kids && !has_layout && !has_paths && self.table_cells.is_empty() {
+            self.gui.walk_kids.push(parent);
+            return;
+        }
         let mut kids = Vec::new();
-        gui_children(d, parent, &mut kids, self.gui, self.cur);
-        let placed = self.place_children(parent, content, dn.scale, false, canvas);
+        if has_gui_kids {
+            gui_children(d, parent, &mut kids, self.gui, self.cur);
+        } else {
+            self.gui.walk_kids.push(parent);
+        }
+        let placed = if has_layout || !self.table_cells.is_empty() {
+            self.place_children(parent, content, dn.scale, false, canvas)
+        } else {
+            rustc_hash::FxHashMap::default()
+        };
         // Under ZIndexBehavior.Sibling, siblings draw and hit-test in ZIndex
         // order (ties by child order). Under ZIndexBehavior.Global, items and
         // hits are stably sorted by ZIndex across the entire root after walking,
@@ -1420,14 +1515,16 @@ impl Walk<'_, '_> {
         // (preventing a lower-ZIndex container's higher-ZIndex child buttons
         // from being pushed behind an earlier sibling with the same ZIndex).
         let mut sorted = kids;
-        if !self.global_z {
-            sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        if !self.global_z && sorted.len() > 1 {
+            sorted.sort_by_cached_key(|&k| self.gui.node_of(d, k).map_or(1, |n| n.z_index));
         }
         for k in sorted {
             self.object_memo(k, content, placed.get(&k).copied(), dn, canvas);
         }
         // Path2D children of GuiBase2d containers (drawn over siblings in ZIndex order).
-        self.paths2d(parent, content, &dn);
+        if has_paths {
+            self.paths2d(parent, content, &dn);
+        }
     }
 
     /// Variant of `children_in` for `ScrollingFrame` that captures the sorted
@@ -1523,16 +1620,16 @@ impl Walk<'_, '_> {
             placed_local.insert(k, (rc.translate(inv_origin), laid_sz));
         }
         let mut sorted = kids;
-        if !self.global_z {
-            sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        if !self.global_z && sorted.len() > 1 {
+            sorted.sort_by_cached_key(|&k| self.gui.node_of(d, k).map_or(1, |n| n.z_index));
         }
         for &k in &sorted {
             self.object_memo(k, content, placed.get(&k).copied(), dn, canvas);
         }
-        let has_paths2d = d
-            .dom
-            .get_by_ref(parent)
-            .is_some_and(|i| i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("Path2D")));
+        let has_paths2d = self
+            .gui
+            .node_of(d, parent)
+            .is_some_and(|n| (n.mods & mod_mask::PATH2D) != 0);
         if has_paths2d {
             self.paths2d(parent, content, &dn);
         }
@@ -1541,23 +1638,39 @@ impl Walk<'_, '_> {
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
     /// `basis`: the content's local size when the walk carries it (`children_in`'s `canvas`).
-    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, reading: bool, basis: Option<egui::Vec2>) -> HashMap<Ref, Rect> {
+    pub(super) fn place_children(&mut self, parent: Ref, content: Rect, scale: f32, reading: bool, basis: Option<egui::Vec2>) -> rustc_hash::FxHashMap<Ref, Rect> {
         let d = self.input.doc;
+        let pnode = self.gui.node_of(d, parent);
+        let (list_layout, page_layout, grid_layout, table_layout) = match pnode {
+            Some(n) => (n.ui_list_layout, n.ui_page_layout, n.ui_grid_layout, n.ui_table_layout),
+            None => (
+                child_of_class(d, parent, "UIListLayout"),
+                child_of_class(d, parent, "UIPageLayout"),
+                child_of_class(d, parent, "UIGridLayout"),
+                child_of_class(d, parent, "UITableLayout"),
+            ),
+        };
+        let mut placed: rustc_hash::FxHashMap<Ref, Rect> = rustc_hash::FxHashMap::default();
+        if list_layout.is_none() && page_layout.is_none() && grid_layout.is_none() && table_layout.is_none() && self.table_cells.is_empty() {
+            return placed;
+        }
         // UIGridStyleLayouts lay out only direct visible GuiObject children of
         // `parent` (not GuiObjects nested inside a Folder child, though those
         // are still rendered via `kids`).
-        let direct_kids: Vec<Ref> = children(d, parent)
-            .into_iter()
-            .filter(|k| {
-                d.class_of(*k).is_some_and(|c| doc::is_a(&c, "GuiObject"))
-                    && boolp(d, *k, "Visible", true)
-            })
-            .collect();
-        let list_layout = child_of_class(d, parent, "UIListLayout");
-        let page_layout = child_of_class(d, parent, "UIPageLayout");
-        let grid_layout = child_of_class(d, parent, "UIGridLayout");
-        let table_layout = child_of_class(d, parent, "UITableLayout");
-        let mut placed: HashMap<Ref, Rect> = HashMap::new();
+        let mut direct_kids: Vec<Ref> = Vec::new();
+        if let Some(pinst) = d.dom.get_by_ref(parent) {
+            direct_kids.reserve(pinst.children().len());
+            for &k in pinst.children() {
+                if let Some(kn) = self.gui.node_of(d, k) {
+                    if kn.visible && (kn.class != GuiClass::Other && kn.class != GuiClass::Folder
+                        && !matches!(kn.class, GuiClass::ScreenGui | GuiClass::SurfaceGui | GuiClass::BillboardGui | GuiClass::DockWidgetPluginGui)
+                        || d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")))
+                    {
+                        direct_kids.push(k);
+                    }
+                }
+            }
+        }
         let mut from_table = false;
         if !self.table_cells.is_empty() {
             for k in &direct_kids {
@@ -2586,8 +2699,7 @@ impl Walk<'_, '_> {
     /// egui font size per Roblox TextSize for a family: Roblox sizes a font so
     /// a line (ascent + descent) is TextSize tall; egui sizes by the em.
     fn em_per_size(&mut self, family: &FontFamily) -> f32 {
-        let key = format!("{family:?}");
-        if let Some(k) = self.gui.em_ratio.get(&key) {
+        if let Some(k) = self.gui.em_ratio.get(family) {
             return *k;
         }
         let fam = family.clone();
@@ -2596,7 +2708,7 @@ impl Walk<'_, '_> {
             .fonts_mut(|f| f.row_height(&FontId::new(100.0, fam)))
             / 100.0;
         let k = mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
-        self.gui.em_ratio.insert(key, k);
+        self.gui.em_ratio.insert(family.clone(), k);
         k
     }
 
@@ -2742,6 +2854,20 @@ impl Walk<'_, '_> {
 
     fn own_size_signed(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize) -> egui::Vec2 {
         let d = self.input.doc;
+        if let Some(n) = self.gui.node_of(d, r) {
+            if n.auto_size == 0 && (n.mods & mod_mask::HAS_SIZE_MOD) == 0 {
+                let (sw, sh) = match n.size_constraint {
+                    1 => (parent.width(), parent.width()),
+                    2 => (parent.height(), parent.height()),
+                    _ => (parent.width(), parent.height()),
+                };
+                let mut size = egui::vec2(n.size[0] * sw + n.size[1] * scale, n.size[2] * sh + n.size[3] * scale);
+                if n.scale_val != 1.0 {
+                    size *= n.scale_val;
+                }
+                return size;
+            }
+        }
         Sizer::new(d, self).own_size_signed(r, parent, scale, depth)
     }
 }
@@ -2762,6 +2888,9 @@ pub(super) trait AutoText {
     fn note_carry(&mut self, _r: Ref, _carry: [Option<f32>; 2]) {}
     fn carried(&self, _r: Ref) -> [Option<f32>; 2] {
         [None, None]
+    }
+    fn node_of(&mut self, _r: Ref) -> Option<CachedGuiNode> {
+        None
     }
 }
 
@@ -2785,6 +2914,9 @@ impl AutoText for &mut Walk<'_, '_> {
             Some(b) => self.gui.auto_bases.insert(r, b),
             None => self.gui.auto_bases.remove(&r),
         };
+    }
+    fn node_of(&mut self, r: Ref) -> Option<CachedGuiNode> {
+        self.gui.node_of(self.input.doc, r)
     }
     fn note_carry(&mut self, r: Ref, carry: [Option<f32>; 2]) {
         self.gui.carries.insert(r, carry);
@@ -2855,8 +2987,13 @@ impl<M: AutoText> Sizer<'_, M> {
         // is 58 tall; r-engine gui/layout/pass.rs `compute_size`'s
         // `padding_offsets`); the children laid out in the size it finds
         // place it against that size (`laid_out_extent`).
-        let inset = border_inset(d, r, scale);
-        let pad = |name: &str| child_of_class(d, r, "UIPadding").map_or(0.0, |p| udim(d, p, name)[1] * scale) + inset;
+        let rnode = self.m.node_of(r);
+        let inset = match rnode {
+            Some(n) if n.border_px <= 0.0 || n.ui_corner.is_some() => 0.0,
+            _ => border_inset(d, r, scale),
+        };
+        let pad_ref = rnode.map_or_else(|| child_of_class(d, r, "UIPadding"), |n| n.ui_padding);
+        let pad = |name: &str| pad_ref.map_or(0.0, |p| udim(d, p, name)[1] * scale) + inset;
         let (pl, pr, pt, pb) = (pad("PaddingLeft"), pad("PaddingRight"), pad("PaddingTop"), pad("PaddingBottom"));
         let inner = Rect::from_min_size(
             Pos2::ZERO,
@@ -2920,13 +3057,32 @@ impl<M: AutoText> Sizer<'_, M> {
                 }
             }
         }
-        let kids: Vec<Ref> = children(d, r)
-            .into_iter()
-            .filter(|c| {
-                d.class_of(*c).is_some_and(|k| doc::is_a(&k, "GuiObject"))
-                    && boolp(d, *c, "Visible", true)
-            })
-            .collect();
+        let mut kids: Vec<Ref> = Vec::new();
+        if rnode.is_none_or(|n| (n.mods & mod_mask::HAS_GUI_CHILDREN) != 0) {
+            if let Some(rinst) = d.dom.get_by_ref(r) {
+                kids.reserve(rinst.children().len());
+                for &c in rinst.children() {
+                    if let Some(kn) = self.m.node_of(c) {
+                        if kn.visible
+                            && (kn.class != GuiClass::Other
+                                && kn.class != GuiClass::Folder
+                                && !matches!(
+                                    kn.class,
+                                    GuiClass::ScreenGui
+                                        | GuiClass::SurfaceGui
+                                        | GuiClass::BillboardGui
+                                        | GuiClass::DockWidgetPluginGui
+                                )
+                                || d.class_of(c).is_some_and(|k| doc::is_a(&k, "GuiObject")))
+                        {
+                            kids.push(c);
+                        }
+                    } else if d.class_of(c).is_some_and(|k| doc::is_a(&k, "GuiObject")) && boolp(d, c, "Visible", true) {
+                        kids.push(c);
+                    }
+                }
+            }
+        }
         // Growing on X, its children may take the room its parent leaves
         // it, not its width before growing: a wrapped label sized by Scale
         // in a frame of no width otherwise wrapped a character per line
@@ -2948,21 +3104,18 @@ impl<M: AutoText> Sizer<'_, M> {
                 inner.height()
             },
         );
-        if let Some(lay) = child_of_class(d, r, "UIListLayout") {
+        let list_lay = rnode.map_or_else(|| child_of_class(d, r, "UIListLayout"), |n| n.ui_list_layout);
+        if let Some(lay) = list_lay {
             let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
             // Growing along the list with room to grow into, its scale
             // Padding resolves against its own Size there, the room less its
-            // padding against its base size (a Roblox 0.747 client, RUR
-            // fixtures/layout-autolist-scalepad.luau: a (1, 0, 0.2, 0) frame
-            // with 0.1 + 4 and 6 px of padding in 150 px measures its gaps
-            // against 0.2 × (150 − 7 − 6) = 27.4 and is 62.74 tall; r-engine
-            // `compute_size`'s gap basis); else its content.
+            // padding against its base size; else its content.
             let (axis, grows, own, room_main) = if vertical { (2, auto & 2 != 0, size.y, room.y) } else { (1, auto & 1 != 0, size.x, room.x) };
             let main_basis = if grows && room_main.is_finite() {
-                let s = udim2(d, r, "Size");
+                let s = rnode.map_or_else(|| udim2(d, r, "Size"), |n| n.size);
                 let (sc, off) = if axis == 2 { (s[2], s[3]) } else { (s[0], s[1]) };
-                let base_pads = child_of_class(d, r, "UIPadding").map_or(0.0, |pd| {
+                let base_pads = pad_ref.map_or(0.0, |pd| {
                     let (a, b) = if axis == 2 { ("PaddingTop", "PaddingBottom") } else { ("PaddingLeft", "PaddingRight") };
                     let (a, b) = (udim(d, pd, a), udim(d, pd, b));
                     a[0] * own + a[1] * scale + b[0] * own + b[1] * scale
@@ -3028,7 +3181,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 egui::vec2(along, across)
             };
             ext = ext.max(e);
-        } else if let Some(lay) = child_of_class(d, r, "UIGridLayout") {
+        } else if let Some(lay) = rnode.map_or_else(|| child_of_class(d, r, "UIGridLayout"), |n| n.ui_grid_layout) {
             // A grid holds its cells (CellSize, not the children's Size), in
             // as many lines as the fill axis fits (as `children` places them).
             let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
@@ -3088,7 +3241,7 @@ impl<M: AutoText> Sizer<'_, M> {
                     rows as f32 * ch + rows.saturating_sub(1) as f32 * py,
                 ));
             }
-        } else if let Some(lay) = child_of_class(d, r, "UITableLayout") {
+        } else if let Some(lay) = rnode.map_or_else(|| child_of_class(d, r, "UITableLayout"), |n| n.ui_table_layout) {
             let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let major_col = (enum_u32(eff_prop(d, lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
             let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
@@ -3156,8 +3309,10 @@ impl<M: AutoText> Sizer<'_, M> {
                 // (only on the axes it grows on itself: deeper down, a holder
                 // measured for its parent sizes them against its box)
                 let grows = auto & enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
-                let cap = child_of_class(d, r, "UISizeConstraint").map(|c| vec2(d, c, "MaxSize", [f32::INFINITY; 2]));
-                let pads = child_of_class(d, r, "UIPadding").map_or([0.0; 2], |p| {
+                let cap = rnode
+                    .map_or_else(|| child_of_class(d, r, "UISizeConstraint"), |n| n.ui_size_constraint)
+                    .map(|c| vec2(d, c, "MaxSize", [f32::INFINITY; 2]));
+                let pads = pad_ref.map_or([0.0; 2], |p| {
                     let side = |n: &str, along: f32| {
                         let u = udim(d, p, n);
                         u[0] * along + u[1] * scale
@@ -3619,6 +3774,21 @@ impl<M: AutoText> Sizer<'_, M> {
 
     /// `parent_room`: the size the parent may be, for what grows in it.
     fn own_size_in_auto(&mut self, r: Ref, parent: Rect, scale: f32, depth: usize, parent_auto: u32, parent_room: egui::Vec2) -> egui::Vec2 {
+        let cached_node = self.m.node_of(r);
+        if let Some(n) = cached_node {
+            if n.auto_size == 0 && (n.mods & mod_mask::HAS_SIZE_MOD) == 0 {
+                let (sw, sh) = match n.size_constraint {
+                    1 => (parent.width(), parent.width()),
+                    2 => (parent.height(), parent.height()),
+                    _ => (parent.width(), parent.height()),
+                };
+                let mut size = egui::vec2(n.size[0] * sw + n.size[1] * scale, n.size[2] * sh + n.size[3] * scale);
+                if n.scale_val != 1.0 {
+                    size *= n.scale_val;
+                }
+                return size;
+            }
+        }
         // (an AutomaticSize object is sized by its first measure and by where
         // its children end up: memoized below the top so a chain of them stays linear)
         let memo_key = (r, parent.width().to_bits(), parent.height().to_bits(), scale.to_bits(), parent_auto, parent_room.x.to_bits(), parent_room.y.to_bits());
@@ -3628,16 +3798,18 @@ impl<M: AutoText> Sizer<'_, M> {
             }
         }
         let d = self.d;
-        let s = udim2(d, r, "Size");
+        let s = cached_node.map_or_else(|| udim2(d, r, "Size"), |n| n.size);
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
-        let (sw, sh) = match enum_u32(eff_prop(d, r, "SizeConstraint")) {
+        let (sw, sh) = match cached_node.map(|n| n.size_constraint).or_else(|| enum_u32(eff_prop(d, r, "SizeConstraint"))) {
             Some(1) => (parent.width(), parent.width()),
             Some(2) => (parent.height(), parent.height()),
             _ => (parent.width(), parent.height()),
         };
         let mut size = egui::vec2(s[0] * sw + s[1] * scale, s[2] * sh + s[3] * scale);
+        let sc_ref = cached_node.map_or_else(|| child_of_class(d, r, "UISizeConstraint"), |n| n.ui_size_constraint);
+        let ar_ref = cached_node.map_or_else(|| child_of_class(d, r, "UIAspectRatioConstraint"), |n| n.ui_aspect_constraint);
         let apply_constraints = |size: &mut egui::Vec2| {
-            if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+            if let Some(c) = sc_ref {
                 let min = vec2(d, c, "MinSize", [0.0, 0.0]);
                 let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
                 if min[0] <= max[0] && min[1] <= max[1] {
@@ -3645,7 +3817,7 @@ impl<M: AutoText> Sizer<'_, M> {
                     size.y = size.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
                 }
             }
-            if let Some(c) = child_of_class(d, r, "UIAspectRatioConstraint") {
+            if let Some(c) = ar_ref {
                 let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
                 let auto_gx = parent_auto & 1 != 0 && s[0] != 0.0;
                 let auto_gy = parent_auto & 2 != 0 && s[2] != 0.0;
@@ -3871,8 +4043,22 @@ impl<M: AutoText> Sizer<'_, M> {
     /// `compute_size`, `place_child_resolved`).
     fn laid_out_extent(&mut self, r: Ref, size: egui::Vec2, scale: f32, depth: usize) -> egui::Vec2 {
         let d = self.d;
-        let list = child_of_class(d, r, "UIListLayout");
-        if ["UIGridLayout", "UITableLayout", "UIPageLayout"].iter().any(|c| child_of_class(d, r, c).is_some())
+        let rnode = self.m.node_of(r);
+        let (list, has_other_layout, sc_ref, pad_ref) = match rnode {
+            Some(n) => (
+                n.ui_list_layout,
+                n.ui_grid_layout.is_some() || n.ui_table_layout.is_some() || n.ui_page_layout.is_some(),
+                n.ui_size_constraint,
+                n.ui_padding,
+            ),
+            None => (
+                child_of_class(d, r, "UIListLayout"),
+                ["UIGridLayout", "UITableLayout", "UIPageLayout"].iter().any(|c| child_of_class(d, r, c).is_some()),
+                child_of_class(d, r, "UISizeConstraint"),
+                child_of_class(d, r, "UIPadding"),
+            ),
+        };
+        if has_other_layout
             || list.is_some_and(|l| {
                 boolp(d, l, "Wraps", false) || ["HorizontalFlex", "VerticalFlex"].iter().any(|f| enum_u32(eff_prop(d, l, f)).unwrap_or(0) != 0)
             })
@@ -3880,7 +4066,7 @@ impl<M: AutoText> Sizer<'_, M> {
             return egui::Vec2::ZERO;
         }
         let mut basis = size;
-        if let Some(c) = child_of_class(d, r, "UISizeConstraint") {
+        if let Some(c) = sc_ref {
             let min = vec2(d, c, "MinSize", [0.0, 0.0]);
             let max = vec2(d, c, "MaxSize", [f32::INFINITY, f32::INFINITY]);
             if min[0] <= max[0] && min[1] <= max[1] {
@@ -3888,28 +4074,27 @@ impl<M: AutoText> Sizer<'_, M> {
                 basis.y = basis.y.clamp(constraint_bound(min[1], scale), constraint_bound(max[1], scale));
             }
         }
-        let pad = child_of_class(d, r, "UIPadding");
-        let pad = |name: &str, along: f32| pad.map_or(0.0, |p| {
+        let pad = |name: &str, along: f32| pad_ref.map_or(0.0, |p| {
             let u = udim(d, p, name);
             u[0] * along + u[1] * scale
         });
         let (pl, pr, pt, pb) = (pad("PaddingLeft", basis.x), pad("PaddingRight", basis.x), pad("PaddingTop", basis.y), pad("PaddingBottom", basis.y));
         let inner = Rect::from_min_size(Pos2::ZERO, egui::vec2((size.x - pl - pr).max(0.0), (size.y - pt - pb).max(0.0)));
+        let Some(rinst) = d.dom.get_by_ref(r) else { return egui::Vec2::ZERO };
         let mut ext = egui::Vec2::ZERO;
         if let Some(lay) = list {
             // A list is laid out in that size too, its scale Padding against
-            // it: where its items end pushes the object further (a Roblox
-            // 0.747 client, RUR fixtures/layout-autolist-scalepad.luau: a (1,
-            // 0) AutomaticSize Y frame holding 30 and 20 px items 0.1 apart
-            // measures 50, lays them 5 apart there and ends 55 tall; r-engine
-            // gui/layout/pass.rs `list_layout`, the Anime-Vanguards
-            // r-interface project's reference).
+            // it: where its items end pushes the object further.
             let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
             let gap = p[0] * if vertical { inner.height() } else { inner.width() } + p[1] * scale;
             let (mut along, mut across, mut count) = (0.0f32, 0.0f32, 0usize);
-            for k in children(d, r) {
-                if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) || !boolp(d, k, "Visible", true) {
+            for &k in rinst.children() {
+                if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) {
+                    continue;
+                }
+                let vis = self.m.node_of(k).map_or_else(|| boolp(d, k, "Visible", true), |n| n.visible);
+                if !vis {
                     continue;
                 }
                 let s = with_carry(self.own_size_in_auto(k, inner, scale, depth + 1, 0, inner.size()).max(egui::Vec2::ZERO), self.m.carried(k));
@@ -3922,14 +4107,21 @@ impl<M: AutoText> Sizer<'_, M> {
             }
             return if vertical { egui::vec2(across, along) } else { egui::vec2(along, across) };
         }
-        for k in children(d, r) {
-            if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) || !boolp(d, k, "Visible", true) {
+        for &k in rinst.children() {
+            if !d.class_of(k).is_some_and(|c| doc::is_a(&c, "GuiObject")) {
+                continue;
+            }
+            let kn = self.m.node_of(k);
+            let vis = kn.map_or_else(|| boolp(d, k, "Visible", true), |n| n.visible);
+            if !vis {
                 continue;
             }
             let mut s = self.own_size_in_auto(k, inner, scale, depth + 1, 0, inner.size()).max(egui::Vec2::ZERO);
             s = with_carry(s, self.m.carried(k));
-            let p = udim2(d, k, "Position");
-            let anchor = anchor_point(d, k);
+            let (p, anchor) = match kn {
+                Some(n) => (n.pos, n.anchor),
+                None => (udim2(d, k, "Position"), anchor_point(d, k)),
+            };
             let at = egui::vec2(p[0] * inner.width() + p[1] * scale, p[2] * inner.height() + p[3] * scale);
             ext = ext.max(at + egui::vec2(s.x * (1.0 - anchor[0]), s.y * (1.0 - anchor[1])));
         }
@@ -4283,35 +4475,35 @@ impl Walk<'_, '_> {
             matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")
         }
         let d = self.input.doc;
-        let Some(class) = d.class_of(r).map(|c| c.to_string()) else {
+        let Some(node) = self.gui.node_of(d, r) else {
             return;
         };
-        if !boolp(d, r, "Visible", true) {
+        if !node.visible {
             return;
         }
+        let class = node.class;
         self.gui.walk_kids.push(r);
         // Keep a canvas child's unscaled basis independent of its screen
         // position. A Rect's max - min would lose precision far from zero.
         let local = canvas.or_else(|| {
-            (class == "ScrollingFrame" && dn.scale > 0.0).then(|| parent.size() / dn.scale)
+            (class == GuiClass::ScrollingFrame && dn.scale > 0.0).then(|| parent.size() / dn.scale)
         }).filter(|_| laid.is_none() && dn.scale > 0.0
-            && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
-            && child_of_class(d, r, "UISizeConstraint").is_none()
-            && child_of_class(d, r, "UIAspectRatioConstraint").is_none());
+            && node.auto_size == 0
+            && (node.mods & mod_mask::HAS_SIZE_MOD) == 0);
         // (its Size against that basis, before its own UIScale: placed and
         // sized through f32(parent scale × own scale) as a Roblox client
         // does, f32(unscaled × scale) and f32(f32(anchor × unscaled) × scale);
         // r-engine gui/layout/pass.rs `place_child_resolved`)
         let local_size = local.map(|basis| {
-            let s = udim2(d, r, "Size");
-            let (sw, sh) = match enum_u32(eff_prop(d, r, "SizeConstraint")) {
-                Some(1) => (basis.x, basis.x),
-                Some(2) => (basis.y, basis.y),
+            let s = node.size;
+            let (sw, sh) = match node.size_constraint {
+                1 => (basis.x, basis.x),
+                2 => (basis.y, basis.y),
                 _ => (basis.x, basis.y),
             };
             egui::vec2(s[0] * sw + s[1], s[2] * sh + s[3])
         });
-        let own_scale = child_of_class(d, r, "UIScale").map_or(1.0, |s| num(d, s, "Scale", 1.0));
+        let own_scale = node.scale_val;
         let total_scale = dn.scale * own_scale;
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
@@ -4327,8 +4519,8 @@ impl Walk<'_, '_> {
                 if let Some(&carry) = self.gui.carries.get(&r) {
                     signed = with_carry(signed, carry);
                 }
-                let p = udim2(d, r, "Position");
-                let anchor = anchor_point(d, r);
+                let p = node.pos;
+                let anchor = node.anchor;
                 let at = if let Some(basis) = local {
                     parent.min + egui::vec2(p[0] * basis.x + p[1], p[2] * basis.y + p[3]) * dn.scale
                 } else {
@@ -4351,19 +4543,17 @@ impl Walk<'_, '_> {
         // [verified: Studio, AbsoluteRotation 0 for a Rotation 45 child of a
         // list or grid, 45 for its unlaid sibling; a game's overhead
         // streak icon stood tilted].
-        let rot = if laid.is_some() { 0.0 } else { num(d, r, "Rotation", 0.0) };
+        let rot = if laid.is_some() { 0.0 } else { node.rotation };
         let mut me = dn;
-        me.scale *= child_of_class(d, r, "UIScale")
-            .map(|s| num(d, s, "Scale", 1.0))
-            .unwrap_or(1.0);
+        me.scale *= own_scale;
         if self.global_z {
-            me.z = num(d, r, "ZIndex", 1.0) as i32;
+            me.z = node.z_index;
         }
         if rot.abs() > 1e-3 {
             me.aff = Aff::rotate_about(rect.center(), rot).then(&dn.aff);
         }
         me.turn += rot;
-        let is_canvas_group = class == "CanvasGroup";
+        let is_canvas_group = class == GuiClass::CanvasGroup;
         let group_t = if is_canvas_group { num(d, r, "GroupTransparency", 0.0).clamp(0.0, 1.0) } else { 0.0 };
         let group_c = if is_canvas_group { color(d, r, "GroupColor3", [1.0, 1.0, 1.0]) } else { [1.0, 1.0, 1.0] };
         let outer_me = me;
@@ -4371,63 +4561,47 @@ impl Walk<'_, '_> {
         // thickness, and UIShadow blur+offset+spread so offscreen cards with
         // strokes/shadows are culled accurately instead of disabling culling.
         let mut cull_bounds = rect.expand(mech::GUI_CULL_MARGIN * me.scale);
-        let border_px = num(d, r, "BorderSizePixel", 0.0) * me.scale;
+        let border_px = node.border_px * me.scale;
         if border_px > 0.0 {
             cull_bounds = cull_bounds.expand(border_px);
         }
-        let has_stroke_or_shadow = if let Some(inst) = d.dom.get_by_ref(r) {
-            let mut found = false;
-            for &c in inst.children() {
-                match d.class_of(c).as_deref() {
-                    Some("UIStroke") => {
-                        found = true;
-                        if boolp(d, c, "Enabled", true) {
-                            let th = num(d, c, "Thickness", 1.0) * me.scale;
-                            let ox = udim(d, c, "BorderOffset");
-                            let extra = th * 2.0 + ox[0].abs() * rect.width().max(rect.height()) + ox[1].abs() * me.scale;
-                            cull_bounds = cull_bounds.expand(extra.max(0.0));
-                        }
+        let has_stroke = (node.mods & mod_mask::UI_STROKE) != 0;
+        let has_shadow = (node.mods & mod_mask::UI_SHADOW) != 0;
+        if has_stroke || has_shadow {
+            let mut expand_mod = |c: Ref, k: &str| match k {
+                "UIStroke" if has_stroke && boolp(d, c, "Enabled", true) => {
+                    let th = num(d, c, "Thickness", 1.0) * me.scale;
+                    let ox = udim(d, c, "BorderOffset");
+                    let extra = th * 2.0 + ox[0].abs() * rect.width().max(rect.height()) + ox[1].abs() * me.scale;
+                    cull_bounds = cull_bounds.expand(extra.max(0.0));
+                }
+                "UIShadow" if has_shadow && boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) => {
+                    let short = rect.width().min(rect.height()).max(0.0);
+                    let br = udim(d, c, "BlurRadius");
+                    let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
+                    let o = udim2(d, c, "Offset");
+                    let off = egui::vec2(o[0] * rect.width() + o[1] * me.scale, o[2] * rect.height() + o[3] * me.scale);
+                    let sp = udim2(d, c, "Spread");
+                    let half_sp = egui::vec2(
+                        (sp[0] * rect.width() + sp[1] * me.scale) * 0.5,
+                        (sp[2] * rect.height() + sp[3] * me.scale) * 0.5,
+                    );
+                    let sh_rect = rect.translate(off).expand2(half_sp).expand(1.5 * blur + 2.0 * me.scale);
+                    cull_bounds = cull_bounds.union(sh_rect);
+                }
+                _ => {}
+            };
+            if let Some(inst) = d.dom.get_by_ref(r) {
+                for &c in inst.children() {
+                    if let Some(ci) = d.dom.get_by_ref(c) {
+                        expand_mod(c, ci.class.as_str());
                     }
-                    Some("UIShadow") => {
-                        found = true;
-                        if boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) {
-                            let short = rect.width().min(rect.height()).max(0.0);
-                            let br = udim(d, c, "BlurRadius");
-                            let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
-                            let o = udim2(d, c, "Offset");
-                            let off = egui::vec2(o[0] * rect.width() + o[1] * me.scale, o[2] * rect.height() + o[3] * me.scale);
-                            let sp = udim2(d, c, "Spread");
-                            let half_sp = egui::vec2(
-                                (sp[0] * rect.width() + sp[1] * me.scale) * 0.5,
-                                (sp[2] * rect.height() + sp[3] * me.scale) * 0.5,
-                            );
-                            let sh_rect = rect.translate(off).expand2(half_sp).expand(1.5 * blur + 2.0 * me.scale);
-                            cull_bounds = cull_bounds.union(sh_rect);
-                        }
-                    }
-                    _ => {}
                 }
             }
-            found
-        } else {
-            false
-        };
-        // Also check style-injected UIStroke/UIShadow modifiers if any exist.
-        if !has_stroke_or_shadow {
             crate::gui::with_style_modifiers(d, r, |mods| {
                 for &c in mods {
-                    match crate::gui::modifier_class(d, c).as_deref() {
-                        Some("UIStroke") if boolp(d, c, "Enabled", true) => {
-                            let th = num(d, c, "Thickness", 1.0) * me.scale;
-                            cull_bounds = cull_bounds.expand((th * 2.0).max(0.0));
-                        }
-                        Some("UIShadow") if boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) => {
-                            let short = rect.width().min(rect.height()).max(0.0);
-                            let br = udim(d, c, "BlurRadius");
-                            let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
-                            cull_bounds = cull_bounds.expand(1.5 * blur + 32.0 * me.scale);
-                        }
-                        _ => {}
+                    if let Some(k) = crate::gui::modifier_class(d, c) {
+                        expand_mod(c, k.as_str());
                     }
                 }
             });
@@ -4447,21 +4621,22 @@ impl Walk<'_, '_> {
         // or script/Folder children (handled by `children()`). Culled objects
         // skip painting and never sample UIGradient, so off-screen shimmers
         // do not re-walk the ScreenGui every frame.
-        if let Some(inst) = d.dom.get_by_ref(r) {
-            for &c in inst.children() {
-                let Some(k) = d.class_of(c) else { continue };
-                if doc::is_a(&k, "GuiObject") || k == "Folder" || !is_ui_modifier(&k) {
-                    continue;
-                }
-                if culled && k == "UIGradient" {
-                    continue;
-                }
-                self.gui.walk_reads.push((c, r));
-                if matches!(k.as_str(), "UIStroke" | "UIShadow" | "Path2D" | "UIGridLayout") {
-                    if let Some(ci) = d.dom.get_by_ref(c) {
+        if (node.mods & mod_mask::HAS_ANY_MOD_CHILD) != 0 {
+            if let Some(inst) = d.dom.get_by_ref(r) {
+                for &c in inst.children() {
+                    let Some(ci) = d.dom.get_by_ref(c) else { continue };
+                    let k = ci.class.as_str();
+                    if k == "Folder" || doc::is_a(k, "GuiObject") || !is_ui_modifier(k) {
+                        continue;
+                    }
+                    if culled && k == "UIGradient" {
+                        continue;
+                    }
+                    self.gui.walk_reads.push((c, r));
+                    if matches!(k, "UIStroke" | "UIShadow" | "Path2D" | "UIGridLayout") {
                         self.gui.walk_kids.push(c);
                         for &x in ci.children() {
-                            if d.class_of(x).is_some_and(|xk| is_ui_modifier(&xk)) {
+                            if d.dom.get_by_ref(x).is_some_and(|xi| is_ui_modifier(xi.class.as_str())) {
                                 self.gui.walk_reads.push((x, r));
                             }
                         }
@@ -4487,26 +4662,31 @@ impl Walk<'_, '_> {
 
         let items_before = self.items.len();
         // Per-corner UICorner radii `[TL, TR, BR, BL]` in canvas pixels.
-        let mut corner: Option<[f32; 4]> = child_of_class(d, r, "UICorner").map(|c| {
+        let mut corner: Option<[f32; 4]> = node.ui_corner.map(|c| {
             let base = udim(d, c, "CornerRadius");
             let short = rect.width().min(rect.height());
-            let keys = ["TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"];
+            let keys = [
+                rustudio_core::ukey!("TopLeftRadius"),
+                rustudio_core::ukey!("TopRightRadius"),
+                rustudio_core::ukey!("BottomRightRadius"),
+                rustudio_core::ukey!("BottomLeftRadius"),
+            ];
             std::array::from_fn(|i| {
-                let u = match eff_prop(d, c, keys[i]) {
+                let u = crate::gui::with_eff_prop(d, c, keys[i], |v| match v {
                     Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                     _ => base,
-                };
+                });
                 (u[0] * short + u[1] * me.scale).max(0.0)
             })
         });
-        let is_button = doc::is_a(&class, "GuiButton");
-        let frame_style = if class == "Frame" {
-            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
+        let is_button = class.is_button();
+        let frame_style = if class == GuiClass::Frame {
+            crate::gui::with_eff_prop(d, r, rustudio_core::ukey!("Style"), |v| v.cloned().and_then(|v| enum_u32(Some(v)))).unwrap_or(0)
         } else {
             0
         };
         let button_style = if is_button {
-            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
+            crate::gui::with_eff_prop(d, r, rustudio_core::ukey!("Style"), |v| v.cloned().and_then(|v| enum_u32(Some(v)))).unwrap_or(0)
         } else {
             0
         };
@@ -4515,7 +4695,7 @@ impl Walk<'_, '_> {
         }
         let corner_arr = corner.unwrap_or([0.0; 4]);
         let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
-        let gradient = child_of_class(d, r, "UIGradient");
+        let gradient = node.ui_gradient;
         let has_tint = (group_c[0] - 1.0).abs() > 1e-3
             || (group_c[1] - 1.0).abs() > 1e-3
             || (group_c[2] - 1.0).abs() > 1e-3;
@@ -4533,11 +4713,11 @@ impl Walk<'_, '_> {
             me.tint = [me.tint[0] * group_c[0], me.tint[1] * group_c[1], me.tint[2] * group_c[2]];
         }
         // UIBlur: what's behind, blurred, under the object's own background.
-        if !culled {
+        if !culled && (node.mods & mod_mask::UI_BLUR) != 0 {
             self.blur(r, rect, &me, corner_arr, gradient);
         }
         // UIShadow: outer drop shadows, behind the background.
-        if !culled {
+        if !culled && has_shadow {
             let shadow_me = if offscreen_canvas {
                 Down {
                     alpha: outer_me.alpha * (1.0 - group_t),
@@ -4575,14 +4755,13 @@ impl Walk<'_, '_> {
         } else {
             me
         };
-        let mut bg_t = num(d, r, "BackgroundTransparency", 0.0);
-        let mut bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
-        let has_drag_detector = child_of_class(d, r, "UIDragDetector")
-            .is_some_and(|dd| boolp(d, dd, "Enabled", true));
+        let mut bg_t = node.bg_trans;
+        let has_drag_detector = (node.mods & mod_mask::UI_DRAG_DETECTOR) != 0;
         let btn_auto_color = is_button && !has_drag_detector && boolp(d, r, "AutoButtonColor", true);
         if is_button {
-            let image_hover_reactive = class == "ImageButton"
-                && (!text_prop(d, r, "HoverImage").is_empty() || !text_prop(d, r, "PressedImage").is_empty());
+            let image_hover_reactive = class == GuiClass::ImageButton
+                && (crate::gui::with_eff_str(d, r, rustudio_core::ukey!("HoverImage"), |s| !s.is_empty())
+                    || crate::gui::with_eff_str(d, r, rustudio_core::ukey!("PressedImage"), |s| !s.is_empty()));
             if btn_auto_color || image_hover_reactive {
                 self.gui.hover_visual.insert(r);
             } else {
@@ -4591,19 +4770,26 @@ impl Walk<'_, '_> {
         }
         let btn_pressed = is_button && self.gui.pressed.is_some_and(|(p, _)| p == r);
         let btn_hovered = is_button && self.gui.hovered.contains(&r);
-        if btn_auto_color && button_style == 0 {
-            if btn_pressed {
-                let k = mech::GUI_BUTTON_PRESS_LIGHTEN;
-                bg = [
-                    bg[0] + (1.0 - bg[0]) * k,
-                    bg[1] + (1.0 - bg[1]) * k,
-                    bg[2] + (1.0 - bg[2]) * k,
-                ];
-            } else if btn_hovered {
-                let k = mech::GUI_BUTTON_HOVER_DARKEN;
-                bg = [bg[0] * (1.0 - k), bg[1] * (1.0 - k), bg[2] * (1.0 - k)];
+        let mut bg = if !culled && bg_t < 1.0 {
+            let mut c = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
+            if btn_auto_color && button_style == 0 {
+                if btn_pressed {
+                    let k = mech::GUI_BUTTON_PRESS_LIGHTEN;
+                    c = [
+                        c[0] + (1.0 - c[0]) * k,
+                        c[1] + (1.0 - c[1]) * k,
+                        c[2] + (1.0 - c[2]) * k,
+                    ];
+                } else if btn_hovered {
+                    let k = mech::GUI_BUTTON_HOVER_DARKEN;
+                    c = [c[0] * (1.0 - k), c[1] * (1.0 - k), c[2] * (1.0 - k)];
+                }
             }
-        }
+            c
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let _ = &mut bg;
         // Frame.Style 1..=6 (ChatBlue, RobloxSquare, RobloxRound, ChatGreen, ChatRed, DropShadow):
         // 9-sliced textures replace BackgroundColor3 and BorderSizePixel.
         let chat_style = matches!(frame_style, 1 | 4 | 5);
@@ -4633,39 +4819,44 @@ impl Walk<'_, '_> {
             bg_t = 1.0;
         }
         // A ViewportFrame's background is inside its image (vf_render.rs).
-        if class == "ViewportFrame" {
+        if class == GuiClass::ViewportFrame {
             bg_t = 1.0;
         }
-        let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
+        let text_class = class.is_text();
         // UIStrokes: a text object's first Contextual stroke outlines its text;
         // every other stroke borders the box (ZIndex ascending). Skip reading
-        // stroke geometry when the object is clip-culled.
+        // stroke geometry when the object is clip-culled or has no UIStroke.
         let mut text_stroke = None;
         let mut border_strokes: Vec<BorderStroke> = Vec::new();
-        if !culled {
-            let strokes = crate::gui::with_style_modifiers(d, r, |mods| {
-                let mut kids = children(d, r);
-                kids.extend_from_slice(mods);
-                kids
-            });
-            for s in strokes {
+        if !culled && has_stroke {
+            let mut visit_stroke = |s: Ref| {
                 if crate::gui::modifier_class(d, s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
-                    continue;
+                    return;
                 }
                 if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
                     text_stroke.get_or_insert(s);
-                    continue;
+                    return;
                 }
                 if let Some(b) = BorderStroke::read(d, s, rect, me.scale) {
                     border_strokes.push(b);
                 }
+            };
+            if let Some(inst) = d.dom.get_by_ref(r) {
+                for &s in inst.children() {
+                    visit_stroke(s);
+                }
             }
+            crate::gui::with_style_modifiers(d, r, |mods| {
+                for &s in mods {
+                    visit_stroke(s);
+                }
+            });
             border_strokes.sort_by_key(|b| b.z);
         }
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
-        let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
+        let border = border_px;
         // BorderMode: Outline 0, Middle 1, Inset 2.
-        let border_mode = enum_u32(eff_prop(d, r, "BorderMode")).unwrap_or(0);
+        let border_mode = node.border_mode;
         let border_active = border > 0.0 && corner.is_none() && !has_frame_style && !matches!(button_style, 1..=5);
         let border_inset = if border_active {
             match border_mode {
@@ -4803,26 +4994,26 @@ impl Walk<'_, '_> {
                 }
             }
         }
-        if !culled && matches!(class.as_str(), "ImageLabel" | "ImageButton") {
+        if !culled && class.is_image() {
             self.image(r, rect, &draw_me, gradient, corner, btn_hovered, btn_pressed);
         }
         // VideoFrame / VideoDisplay: the video's current frame (media domain).
-        if !culled && matches!(class.as_str(), "VideoFrame" | "VideoDisplay") {
+        if !culled && class.is_video() {
             self.image(r, rect, &draw_me, gradient, corner, false, false);
         }
-        if !culled && class == "ViewportFrame" {
+        if !culled && class == GuiClass::ViewportFrame {
             self.viewport_frame(r, rect, &draw_me, corner, gradient);
         }
         if text_class && !culled {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
-            let text_rect = padded(d, r, text_base, me.scale);
+            let text_rect = if node.ui_padding.is_some() { padded(d, r, text_base, me.scale) } else { text_base };
             let fill_grad = gradient.map(|g| Grad::new(d, g, rect));
-            let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
+            let (tb, fits) = self.text(r, class, node, text_rect, &draw_me, text_stroke, fill_grad, rect);
             gb.text = tb;
             gb.text_fits = fits;
         }
         // UIShadow with Inset = true: inner shadows over background/content, clipped to rounded rect.
-        if !culled {
+        if !culled && has_shadow {
             self.shadow_inset(r, rect, corner_arr, &draw_me);
         }
         // Border strokes go over the object's own content (image, text) and under its children.
@@ -4832,7 +5023,7 @@ impl Walk<'_, '_> {
             }
         }
         // ParticleEmitter2D children, over the object, under its children.
-        if !culled {
+        if !culled && (node.mods & mod_mask::PARTICLE_EMITTER_2D) != 0 {
             self.particles(r, rect, &draw_me);
         }
         // GuiService.SelectedCoreObject / SelectedObject (keyboard / gamepad selection).
@@ -4844,13 +5035,13 @@ impl Walk<'_, '_> {
             }
         }
 
-        let interactable = boolp(d, r, "Interactable", true);
-        let textbox = interactable && class == "TextBox";
-        let scrolling = class == "ScrollingFrame";
+        let interactable = node.interactable;
+        let textbox = interactable && class == GuiClass::TextBox;
+        let scrolling = class == GuiClass::ScrollingFrame;
         let scrolling_enabled = interactable && scrolling && boolp(d, r, "ScrollingEnabled", true);
         let page_layout = interactable
             .then(|| {
-                child_of_class(d, r, "UIPageLayout").and_then(|pl| {
+                node.ui_page_layout.and_then(|pl| {
                     let wheel = boolp(d, pl, "ScrollWheelInputEnabled", true);
                     let touch = boolp(d, pl, "TouchInputEnabled", true);
                     let vertical = enum_u32(eff_prop(d, pl, "FillDirection")).unwrap_or(0) == 1;
@@ -4858,8 +5049,8 @@ impl Walk<'_, '_> {
                 })
             })
             .flatten();
-        let active = boolp(d, r, "Active", false);
-        let draggable = interactable && active && boolp(d, r, "Draggable", false);
+        let active = node.active;
+        let draggable = interactable && active && node.draggable;
         let scroll_vpos = if scrolling { enum_u32(eff_prop(d, r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
         let scroll_th = if scrolling {
             num(d, r, "ScrollBarThickness", 12.0) * me.scale
@@ -4908,12 +5099,22 @@ impl Walk<'_, '_> {
         self.gui.layout.insert(r, gb);
         self.boxes.push((r, gb));
 
+        // Fast leaf exit: no children, no layout, no Path2D, not a ScrollingFrame
+        // or offscreen CanvasGroup -> skip padding, clip setup, and children_in.
+        if !scrolling
+            && !offscreen_canvas
+            && (node.mods & (mod_mask::HAS_GUI_CHILDREN | mod_mask::HAS_LAYOUT | mod_mask::PATH2D)) == 0
+            && self.table_cells.is_empty()
+        {
+            return;
+        }
+
         // Children: inside the border inset + padding; clipped by ClipsDescendants (not when turned).
         // (an AutomaticSize object its children pushed further lays them out
         // against the size they measured it at, `Sizer::own_size_in_auto`)
         let base_rect = self.gui.auto_bases.get(&r).map_or(rect, |&b| Rect::from_min_size(rect.min, b));
         let child_base = if border_inset > 0.0 { collapse_inverted(base_rect.shrink(border_inset)) } else { base_rect };
-        let mut content = padded(d, r, child_base, me.scale);
+        let mut content = if node.ui_padding.is_some() { padded(d, r, child_base, me.scale) } else { child_base };
         if chat_style {
             content = content.shrink(17.0 * me.scale);
         } else if drop_shadow_style {
@@ -4925,7 +5126,7 @@ impl Walk<'_, '_> {
         }
         let mut child_me = draw_me;
         let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
-        let clips_children = boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group;
+        let clips_children = node.clips || scrolling || is_canvas_group;
         if clips_children {
             let mut clip_box = rect;
             if !offscreen_canvas {
@@ -5251,11 +5452,10 @@ impl Walk<'_, '_> {
             // gui/layout/pass.rs `place_child_resolved`, `locate`).
             let local = (me.scale > 0.0 && border_inset <= 0.0 && !chat_style && !drop_shadow_style && !matches!(button_style, 1..=5))
                 .then(|| {
-                    let size = udim2(d, r, "Size");
+                    let size = node.size;
                     let own = if me.scale != 1.0 && laid.is_none() && size[0] == 0.0 && size[2] == 0.0
-                        && enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0) == 0
-                        && child_of_class(d, r, "UISizeConstraint").is_none()
-                        && child_of_class(d, r, "UIAspectRatioConstraint").is_none()
+                        && node.auto_size == 0
+                        && (node.mods & mod_mask::HAS_SIZE_MOD) == 0
                     {
                         egui::vec2(size[1].abs(), size[3].abs())
                     } else if let (Some(ls), None) = (local_size, self.gui.auto_bases.get(&r)) {
@@ -5264,7 +5464,11 @@ impl Walk<'_, '_> {
                     } else {
                         self.gui.auto_bases.get(&r).copied().unwrap_or(egui::vec2(abs_size.x.abs(), abs_size.y.abs())) / me.scale
                     };
-                    content_local(d, r, own)
+                    if node.ui_padding.is_some() {
+                        content_local(d, r, own)
+                    } else {
+                        Some((egui::Vec2::ZERO, own))
+                    }
                 })
                 .flatten();
             let content = match local {
@@ -5776,10 +5980,12 @@ impl Walk<'_, '_> {
 
     /// Text with its font, size (TextScaled, UITextSizeConstraint), wrapping,
     /// truncation, alignment, rich text and outline. Returns `(TextBounds, TextFits)`.
+    #[allow(clippy::too_many_arguments)]
     fn text(
         &mut self,
         r: Ref,
-        class: &str,
+        class: GuiClass,
+        node: CachedGuiNode,
         rect: Rect,
         me: &Down,
         ui_stroke: Option<Ref>,
@@ -5789,9 +5995,6 @@ impl Walk<'_, '_> {
         let d = self.input.doc;
         let _text = rustudio_core::bench::scope("gui_text");
         let edit = self.gui.cache_with.focus.as_ref().filter(|f| f.r == r);
-        let raw_text = edit
-            .and_then(|f| f.pending_text.clone())
-            .unwrap_or_else(|| text_prop(d, r, "Text"));
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
@@ -5799,52 +6002,88 @@ impl Walk<'_, '_> {
         let (tb_cur, tb_sel) = edit.map_or((-1, -1), |f| (f.cursor, f.selection));
         let blink_on = edit.is_some_and(|f| f.caret_visible);
         let preedit = edit.map_or("", |f| f.preedit.as_str());
-        let is_textbox = class == "TextBox";
+        let is_textbox = class == GuiClass::TextBox;
         let has_preedit = !preedit.is_empty();
-        let is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
-        // Roblox shows PlaceholderText whenever Text is empty, even while focused.
         let keep_raw = is_textbox || focused;
-        let (mut text, raw_text_for_tb) = if is_placeholder {
-            col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
-            (text_prop(d, r, "PlaceholderText"), keep_raw.then_some(raw_text))
-        } else if has_preedit {
-            let cur_b = if tb_cur < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (tb_cur - 1) as usize) };
-            let mut composed = String::with_capacity(raw_text.len() + preedit.len());
-            composed.push_str(&raw_text[..cur_b]);
-            composed.push_str(preedit);
-            composed.push_str(&raw_text[cur_b..]);
-            (composed, keep_raw.then_some(raw_text))
-        } else if keep_raw {
-            (raw_text.clone(), Some(raw_text))
-        } else {
-            (raw_text, None)
-        };
-        if !is_textbox || is_placeholder {
-            if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
-                text = loc;
-            }
-        }
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         // Disable RichText while a TextBox is actively focused for editing.
         let rich = boolp(d, r, "RichText", false) && !(is_textbox && focused);
         let scaled = boolp(d, r, "TextScaled", false);
-        let tsc = child_of_class(d, r, "UITextSizeConstraint");
+        let tsc = node.ui_text_size_constraint;
         let tsc_bounds = tsc.map(|c| text_size_bounds(d, c));
         let base_text_size = num(d, r, "TextSize", 14.0);
         let ppp = self.ctx.pixels_per_point();
-        // Fast-exit empty non-focused labels before resolving font families or building runs.
-        if text.is_empty() && !focused {
-            let font = font_of(d, r);
-            let legacy_scale = legacy_text_scale(&font);
-            let mut size = scaled_text_size(base_text_size, me.scale);
-            if !scaled {
-                if let Some((lo, hi)) = tsc_bounds {
-                    size = size.clamp(lo, hi);
+
+        // Zero-alloc fast check for non-focused non-TextBox labels: borrow `Text`
+        // directly from DOM/style storage and check empty or `CachedTextNode` hit
+        // without allocating a `String`.
+        let mut owned_text: Option<String> = None;
+        let mut raw_text_for_tb: Option<String> = None;
+        let mut is_placeholder = false;
+        let mut fast_empty = false;
+        let mut localized_text: Option<String> = None;
+        if !keep_raw {
+            crate::gui::with_eff_str(d, r, rustudio_core::ukey!("Text"), |raw| {
+                if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, raw) {
+                    fast_empty = loc.is_empty();
+                    localized_text = Some(loc);
+                } else {
+                    fast_empty = raw.is_empty();
+                }
+            });
+            if fast_empty {
+                let font = font_of(d, r);
+                let legacy_scale = legacy_text_scale(&font);
+                let mut size = scaled_text_size(base_text_size, me.scale);
+                if !scaled {
+                    if let Some((lo, hi)) = tsc_bounds {
+                        size = size.clamp(lo, hi);
+                    }
+                }
+                size = safe_font_size(device_text_size(size, legacy_scale, ppp));
+                return (Some([0.0, size]), size <= rect.height() + 0.5);
+            }
+        } else {
+            let raw_text = edit
+                .and_then(|f| f.pending_text.clone())
+                .unwrap_or_else(|| text_prop(d, r, "Text"));
+            is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
+            let mut t = if is_placeholder {
+                col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
+                raw_text_for_tb = Some(raw_text);
+                text_prop(d, r, "PlaceholderText")
+            } else if has_preedit {
+                let cur_b = if tb_cur < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (tb_cur - 1) as usize) };
+                let mut composed = String::with_capacity(raw_text.len() + preedit.len());
+                composed.push_str(&raw_text[..cur_b]);
+                composed.push_str(preedit);
+                composed.push_str(&raw_text[cur_b..]);
+                raw_text_for_tb = Some(raw_text);
+                composed
+            } else {
+                raw_text_for_tb = Some(raw_text.clone());
+                raw_text
+            };
+            if is_placeholder {
+                if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &t) {
+                    t = loc;
                 }
             }
-            size = safe_font_size(device_text_size(size, legacy_scale, ppp));
-            return (Some([0.0, size]), size <= rect.height() + 0.5);
+            if t.is_empty() && !focused {
+                let font = font_of(d, r);
+                let legacy_scale = legacy_text_scale(&font);
+                let mut size = scaled_text_size(base_text_size, me.scale);
+                if !scaled {
+                    if let Some((lo, hi)) = tsc_bounds {
+                        size = size.clamp(lo, hi);
+                    }
+                }
+                size = safe_font_size(device_text_size(size, legacy_scale, ppp));
+                return (Some([0.0, size]), size <= rect.height() + 0.5);
+            }
+            owned_text = Some(t);
         }
+
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
         // (a face still loading or added this frame: egui's default font
@@ -5889,44 +6128,62 @@ impl Walk<'_, '_> {
             (1.0 - tt) * alpha,
         );
         let can_node_cache = !focused && !has_preedit && !pending;
+        let key_matches = |c: &CachedTextNode, s: &str| {
+            c.key.text == s
+                && c.key.family == family
+                && c.key.font_weight == font.1
+                && c.key.font_italic == font.2
+                && c.key.legacy_scale == legacy_scale.to_bits()
+                && c.key.col == key_col
+                && c.key.tt == key_tt
+                && c.key.tint == key_tint
+                && c.key.alpha == key_alpha
+                && c.key.ui_scale == ui_scale.to_bits()
+                && c.key.rect_w == rect.width().to_bits()
+                && c.key.rect_h == rect.height().to_bits()
+                && c.key.line_height == line_height.to_bits()
+                && c.key.text_size == base_text_size.to_bits()
+                && c.key.tsc_bounds == tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits()))
+                && c.key.max_vis == max_vis
+                && c.key.flags == node_flags
+                && c.key.ppp == ppp.to_bits()
+        };
         let node_hit = if can_node_cache {
-            self.gui.text_fit.nodes.get(&r).filter(|c| {
-                c.key.text == text
-                    && c.key.family == family
-                    && c.key.font_weight == font.1
-                    && c.key.font_italic == font.2
-                    && c.key.legacy_scale == legacy_scale.to_bits()
-                    && c.key.col == key_col
-                    && c.key.tt == key_tt
-                    && c.key.tint == key_tint
-                    && c.key.alpha == key_alpha
-                    && c.key.ui_scale == ui_scale.to_bits()
-                    && c.key.rect_w == rect.width().to_bits()
-                    && c.key.rect_h == rect.height().to_bits()
-                    && c.key.line_height == line_height.to_bits()
-                    && c.key.text_size == base_text_size.to_bits()
-                    && c.key.tsc_bounds == tsc_bounds.map(|(a, b)| (a.to_bits(), b.to_bits()))
-                    && c.key.max_vis == max_vis
-                    && c.key.flags == node_flags
-                    && c.key.ppp == ppp.to_bits()
-            })
+            if let Some(t) = owned_text.as_deref().or(localized_text.as_deref()) {
+                self.gui.text_fit.nodes.get(&r).filter(|c| key_matches(c, t))
+            } else {
+                crate::gui::with_eff_str(d, r, rustudio_core::ukey!("Text"), |raw| {
+                    self.gui.text_fit.nodes.get(&r).filter(|c| key_matches(c, raw))
+                })
+            }
         } else {
             None
         };
+        let mut node_cached_hit = false;
+        let mut cached_stroke_galley: Option<([u32; 3], Arc<egui::Galley>)> = None;
         let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some(hit) = node_hit {
+            node_cached_hit = true;
+            cached_stroke_galley = hit.stroke_galley.clone();
             (hit.size, hit.has_custom_size, hit.at_end_width, hit.runs.clone(), hit.run_fonts.clone(), hit.galley.clone())
         } else {
+            let text_storage = owned_text
+                .take()
+                .or_else(|| localized_text.take())
+                .unwrap_or_else(|| text_prop(d, r, "Text"));
+            // Re-expose for later `focused` / `owned_text` if needed.
+            owned_text = Some(text_storage);
+            let text = owned_text.as_deref().unwrap();
             let mut runs = if rich {
-                let mut rlist = rich_runs(&text);
+                let mut rlist = rich_runs(text);
                 if !is_placeholder && max_vis >= 0 {
                     rlist = truncate_runs_graphemes(rlist, max_vis);
                 }
                 rlist
             } else {
                 let vis = if !is_placeholder && max_vis >= 0 {
-                    Cow::Borrowed(textbox::limit_visible_graphemes(&text, max_vis))
+                    Cow::Borrowed(textbox::limit_visible_graphemes(text, max_vis))
                 } else {
-                    Cow::Borrowed(text.as_str())
+                    Cow::Borrowed(text)
                 };
                 let lig = apply_font_ligatures(&family, &vis);
                 vec![Run {
@@ -6134,12 +6391,23 @@ impl Walk<'_, '_> {
             };
             let runs = Arc::new(runs);
             let run_fonts = Arc::new(run_fonts);
-            if fresh_galley && !focused && !has_preedit && !pending && text.len() <= 256 {
+            if fresh_galley && !focused && !has_preedit && !pending && text.len() <= TEXT_CACHE_MAX_LEN {
+                let text_len = text.len();
+                if self.gui.text_fit.node_text_bytes + text_len > TEXT_NODE_BYTES_BUDGET {
+                    self.gui.text_fit.nodes.clear();
+                    self.gui.text_fit.node_text_bytes = 0;
+                }
+                if let Some(prev) = self.gui.text_fit.nodes.remove(&r) {
+                    self.gui.text_fit.node_text_bytes =
+                        self.gui.text_fit.node_text_bytes.saturating_sub(prev.key.text.len());
+                }
+                self.gui.text_fit.node_text_bytes += text_len;
+                node_cached_hit = true;
                 self.gui.text_fit.nodes.insert(
                     r,
                     CachedTextNode {
                         key: TextNodeKey {
-                            text: text.clone(),
+                            text: text.to_string(),
                             family,
                             font_weight: font.1,
                             font_italic: font.2,
@@ -6164,11 +6432,13 @@ impl Walk<'_, '_> {
                         runs: runs.clone(),
                         run_fonts: run_fonts.clone(),
                         galley: galley.clone(),
+                        stroke_galley: None,
                     },
                 );
             }
             (size, has_custom_size, at_end_width, runs, run_fonts, galley)
         };
+        let text_ref: &str = owned_text.as_deref().unwrap_or("");
         let gs = galley.size();
         let vis_h = if has_custom_size && (line_height - 1.0).abs() < 1e-4 {
             gs.y
@@ -6189,11 +6459,11 @@ impl Walk<'_, '_> {
             if b < 1 || is_placeholder {
                 return 0;
             }
-            let clamped = textbox::clamp_byte_pos(&text, (b - 1) as usize);
-            text[..clamped].chars().count()
+            let clamped = textbox::clamp_byte_pos(text_ref, (b - 1) as usize);
+            text_ref[..clamped].chars().count()
         };
         let caret_local_rect = if focused {
-            if is_placeholder || text.is_empty() {
+            if is_placeholder || text_ref.is_empty() {
                 let cx = 0.0;
                 Rect::from_min_max(Pos2::new(cx, 0.0), Pos2::new(cx, size * line_height))
             } else {
@@ -6269,11 +6539,11 @@ impl Walk<'_, '_> {
         }
         // Selection highlight (drawn BEHIND text, Roblox cornflower blue rgb(107, 161, 249)).
         if focused && !is_placeholder && tb_sel >= 1 && tb_cur >= 1 && tb_sel != tb_cur {
-            let lo_b = textbox::clamp_byte_pos(&text, (tb_cur.min(tb_sel) - 1) as usize);
-            let hi_b = textbox::clamp_byte_pos(&text, (tb_cur.max(tb_sel) - 1) as usize);
+            let lo_b = textbox::clamp_byte_pos(text_ref, (tb_cur.min(tb_sel) - 1) as usize);
+            let hi_b = textbox::clamp_byte_pos(text_ref, (tb_cur.max(tb_sel) - 1) as usize);
             if lo_b < hi_b {
-                let lo_c = text[..lo_b].chars().count();
-                let hi_c = text[..hi_b].chars().count();
+                let lo_c = text_ref[..lo_b].chars().count();
+                let hi_c = text_ref[..hi_b].chars().count();
                 let lc_lo = galley.layout_from_cursor(egui::text::CCursor::new(lo_c));
                 let lc_hi = galley.layout_from_cursor(egui::text::CCursor::new(hi_c));
                 let sel_col = Color32::from_rgba_unmultiplied(
@@ -6305,8 +6575,10 @@ impl Walk<'_, '_> {
             }
         }
         // UIShadow with Mode = Text (1): drawn behind text strokes and fill.
-        let shadow_text_alpha = if rich { 1.0 } else { (1.0 - tt).clamp(0.0, 1.0) * alpha.clamp(0.0, 1.0) };
-        self.text_shadows(r, box_rect, pos, &galley, &text_down, shadow_text_alpha);
+        if (node.mods & mod_mask::UI_SHADOW) != 0 {
+            let shadow_text_alpha = if rich { 1.0 } else { (1.0 - tt).clamp(0.0, 1.0) * alpha.clamp(0.0, 1.0) };
+            self.text_shadows(r, box_rect, pos, &galley, &text_down, shadow_text_alpha);
+        }
         // Contextual UIStroke, RichText <stroke>, or legacy TextStrokeTransparency.
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
@@ -6341,58 +6613,95 @@ impl Walk<'_, '_> {
                 [base_sc[0] * tint[0], base_sc[1] * tint[1], base_sc[2] * tint[2]],
                 (1.0 - base_st).clamp(0.0, 1.0) * alpha,
             );
-            let mut job = LayoutJob::default();
-            job.wrap = galley.job.wrap.clone();
-            job.halign = galley.job.halign;
-            job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
-            job.round_output_to_gui = galley.job.round_output_to_gui;
-            for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
-                let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
-                if run.smallcaps {
-                    rs *= 0.78;
-                }
-                let rs = safe_font_size(rs);
-                let r_sc = run.stroke_color.unwrap_or(base_sc);
-                let r_sc = [r_sc[0] * tint[0], r_sc[1] * tint[1], r_sc[2] * tint[2]];
-                let has_tag = run.stroke_color.is_some()
-                    || run.stroke_thickness.is_some()
-                    || run.stroke_joins.is_some();
-                let r_th = run
-                    .stroke_thickness
-                    .map(|t| t * me.scale)
-                    .unwrap_or(if has_tag { 1.0 * me.scale } else { base_th });
-                let r_join = run
-                    .stroke_joins
-                    .map(|j| match StrokeJoin::from_enum(j) {
-                        StrokeJoin::Round => OutlineJoin::Round,
-                        StrokeJoin::Bevel => OutlineJoin::Bevel,
-                        StrokeJoin::Miter => OutlineJoin::Miter,
-                    })
-                    .unwrap_or(base_join);
-                let a = if run.transparency.is_some_and(|t| t >= 1.0) {
-                    0.0
+            let stroke_key = [base_th.to_bits(), base_join as u32, ui_scale.to_bits()];
+            let ring_opt = if uniform_plain_stroke && base_th > 0.0 && base_st < 1.0 {
+                if let Some((sk, sg)) = cached_stroke_galley.take().filter(|(sk, _)| *sk == stroke_key) {
+                    let _ = sk;
+                    Some(sg)
                 } else {
-                    let st = run.stroke_transparency.unwrap_or(if has_tag { 0.0 } else { base_st });
-                    (1.0 - st).clamp(0.0, 1.0)
-                };
-                let (color, outline) = if r_th > 0.0 && a > 0.0 {
-                    let c = if uniform_plain_stroke { Color32::WHITE } else { rgba(r_sc, a * alpha) };
-                    (c, Some(GlyphOutline { radius: r_th, join: r_join }))
-                } else {
-                    (Color32::TRANSPARENT, None)
-                };
-                let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
-                f.studio_text_size = Some(rs);
-                f.studio_advance = Some(text_advance());
-                f.line_height = Some(rs * line_height);
-                f.italics = run.italic && !*real_italic;
-                f.outline = outline;
-                if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
-                    f.extra_letter_spacing = rs * 0.04;
+                    let mut job = LayoutJob::default();
+                    job.wrap = galley.job.wrap.clone();
+                    job.halign = galley.job.halign;
+                    job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
+                    job.round_output_to_gui = galley.job.round_output_to_gui;
+                    for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
+                        let rs = safe_font_size(size);
+                        let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), Color32::WHITE);
+                        f.studio_text_size = Some(rs);
+                        f.studio_advance = Some(text_advance());
+                        f.line_height = Some(rs * line_height);
+                        f.italics = run.italic && !*real_italic;
+                        f.outline = Some(GlyphOutline { radius: base_th, join: base_join });
+                        if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
+                            f.extra_letter_spacing = rs * 0.04;
+                        }
+                        job.append(&run.text, 0.0, f);
+                    }
+                    let laid = self.gui.text_fit.layout(ctx, job);
+                    if let Some(g) = &laid {
+                        if node_cached_hit {
+                            if let Some(cn) = self.gui.text_fit.nodes.get_mut(&r) {
+                                cn.stroke_galley = Some((stroke_key, g.clone()));
+                            }
+                        }
+                    }
+                    laid
                 }
-                job.append(&run.text, 0.0, f);
-            }
-            match self.gui.text_fit.layout(ctx, job) {
+            } else {
+                let mut job = LayoutJob::default();
+                job.wrap = galley.job.wrap.clone();
+                job.halign = galley.job.halign;
+                job.keep_trailing_whitespace = galley.job.keep_trailing_whitespace;
+                job.round_output_to_gui = galley.job.round_output_to_gui;
+                for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
+                    let mut rs = run.size.map(|s| s * ui_scale * legacy_scale).unwrap_or(size);
+                    if run.smallcaps {
+                        rs *= 0.78;
+                    }
+                    let rs = safe_font_size(rs);
+                    let r_sc = run.stroke_color.unwrap_or(base_sc);
+                    let r_sc = [r_sc[0] * tint[0], r_sc[1] * tint[1], r_sc[2] * tint[2]];
+                    let has_tag = run.stroke_color.is_some()
+                        || run.stroke_thickness.is_some()
+                        || run.stroke_joins.is_some();
+                    let r_th = run
+                        .stroke_thickness
+                        .map(|t| t * me.scale)
+                        .unwrap_or(if has_tag { 1.0 * me.scale } else { base_th });
+                    let r_join = run
+                        .stroke_joins
+                        .map(|j| match StrokeJoin::from_enum(j) {
+                            StrokeJoin::Round => OutlineJoin::Round,
+                            StrokeJoin::Bevel => OutlineJoin::Bevel,
+                            StrokeJoin::Miter => OutlineJoin::Miter,
+                        })
+                        .unwrap_or(base_join);
+                    let a = if run.transparency.is_some_and(|t| t >= 1.0) {
+                        0.0
+                    } else {
+                        let st = run.stroke_transparency.unwrap_or(if has_tag { 0.0 } else { base_st });
+                        (1.0 - st).clamp(0.0, 1.0)
+                    };
+                    let (color, outline) = if r_th > 0.0 && a > 0.0 {
+                        let c = if uniform_plain_stroke { Color32::WHITE } else { rgba(r_sc, a * alpha) };
+                        (c, Some(GlyphOutline { radius: r_th, join: r_join }))
+                    } else {
+                        (Color32::TRANSPARENT, None)
+                    };
+                    let mut f = TextFormat::simple(FontId::new(safe_font_size(rs * *em), fam.clone()), color);
+                    f.studio_text_size = Some(rs);
+                    f.studio_advance = Some(text_advance());
+                    f.line_height = Some(rs * line_height);
+                    f.italics = run.italic && !*real_italic;
+                    f.outline = outline;
+                    if (run.bold || run.weight.is_some_and(|w| w >= 600)) && !*has_bold {
+                        f.extra_letter_spacing = rs * 0.04;
+                    }
+                    job.append(&run.text, 0.0, f);
+                }
+                self.gui.text_fit.layout(ctx, job)
+            };
+            match ring_opt {
                 Some(ring) => {
                     if let Some(g) = stroke_grad {
                         let gl = Grad::new(d, g, box_rect);
@@ -8534,14 +8843,14 @@ mod layout_tests {
         assert!(exit_painted, "styled negative-width Exit button must paint its background");
     }
 
-    fn walk_boxes(doc: &Document, parent: Ref, size: [f32; 2]) -> HashMap<Ref, GuiBox> {
+    fn walk_boxes(doc: &Document, parent: Ref, size: [f32; 2]) -> GuiLayoutMap {
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
         let cam = Camera::default();
         let mut store = AssetStore::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(size[0], size[1]));
         let mut input = DrawIn { render_state: None, doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
-        let mut map = HashMap::new();
+        let mut map = GuiLayoutMap::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
             walk.children(parent, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });

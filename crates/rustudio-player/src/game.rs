@@ -783,8 +783,8 @@ pub trait GameHost {
     }
     fn keep_play_layout(
         &self,
-        _old: &HashMap<Ref, rustudio_engine::gui::GuiBox>,
-        _new: &mut HashMap<Ref, rustudio_engine::gui::GuiBox>,
+        _old: &rustudio_engine::gui::GuiLayoutMap,
+        _new: &mut rustudio_engine::gui::GuiLayoutMap,
     ) {}
     fn end_test(&mut self, value: String, log: &[LogLine]) {
         rustudio_engine::runtime::domains::testing::report_test_run(&value, log);

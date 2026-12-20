@@ -318,9 +318,8 @@ pub struct GameState {
     pub gui_events: Vec<rustudio_engine::gui::GuiEvent>,
     /// Highest `GuiEvent::TextBoxUpdate::seq` processed by this client so far.
     pub tb_ack_seq: u64,
-    /// Where the client's GUI objects were drawn (AbsolutePosition / AbsoluteSize).
-    pub gui_layout: HashMap<Ref, rustudio_engine::gui::GuiBox>,
-    pub(crate) gui_layout_changed: bool,
+    /// Pending incremental per-root GUI layout updates from the viewport.
+    pub gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     pub(crate) input_active: bool,
     /// Mouse buttons for UserInputService: (button, down, gameProcessedEvent).
     pub uis_mouse: Vec<(u8, bool, bool)>,

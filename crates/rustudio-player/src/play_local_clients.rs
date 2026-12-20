@@ -152,7 +152,7 @@ pub(super) struct ClientInputFrame {
     pub profile_lua: bool,
     pub events: PlayInput,
     pub gui_events: Vec<GuiEvent>,
-    pub gui_layout: Option<HashMap<Ref, GuiBox>>,
+    pub gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     pub mouse_delta: glam::Vec2,
     pub mouse_moved: bool,
     pub mouse_move_processed: bool,
@@ -530,8 +530,8 @@ impl PendingClientInput {
             p.input.slot_moves.extend(frame.events.slot_moves);
             p.input.drop_tool |= frame.events.drop_tool;
             p.gui_events.extend(frame.gui_events);
-            if let Some(layout) = frame.gui_layout {
-                p.gui_layout = layout;
+            if !frame.gui_layout_delta.is_empty() {
+                p.gui_layout_delta.merge(frame.gui_layout_delta);
             }
             s.mouse_delta += frame.mouse_delta;
             s.mouse_moved |= frame.mouse_moved;
@@ -1207,7 +1207,7 @@ mod tests {
             profile_lua: false,
             events: PlayInput::default(),
             gui_events: Vec::new(),
-            gui_layout: None,
+            gui_layout_delta: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
             mouse_moved: false,
             mouse_move_processed: false,

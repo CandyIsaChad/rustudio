@@ -7,7 +7,6 @@
 //! cargo test --release -p rustudio-engine --lib gui_perf_bench -- --ignored --nocapture
 //! ```
 
-use std::collections::HashMap;
 
 use egui::{Pos2, Rect};
 use rbx_dom_weak::types::{Color3, Enum, Ref, Tags, UDim, UDim2, Variant, Vector2};
@@ -18,7 +17,7 @@ use rustudio_core::time::Instant;
 use rustudio_render::camera::Camera;
 use rustudio_render::snapshot::{SnapshotReceiver, SnapshotSource};
 
-use crate::gui::{self, DrawIn, Gui, GuiBox, GuiEvent, Roots};
+use crate::gui::{self, DrawIn, Gui, GuiEvent, GuiLayoutMap, Roots};
 use crate::runtime::domains::gui_input;
 use crate::runtime::{RunMode, Runtime, Side, World};
 
@@ -622,6 +621,8 @@ fn bench_cold_layout_and_draw_1000_nodes() {
     let mut warm = Gui::default();
     draw_frame(&ctx, &mut warm, &mut doc, &cam, &mut store, rect, None, false);
 
+    let before_sections: rustc_hash::FxHashMap<&'static str, f64> =
+        rustudio_core::bench::totals().into_iter().collect();
     let runs = 5usize;
     let t0 = Instant::now();
     let mut last_boxes = 0usize;
@@ -635,9 +636,20 @@ fn bench_cold_layout_and_draw_1000_nodes() {
     eprintln!(
         "[bench] bench_cold_layout_and_draw_1000_nodes: avg={ms_per_run:.2}ms/cold_draw ({runs} runs) layout_boxes={last_boxes}"
     );
+    if std::env::var_os("RUSTUDIO_BENCH_DETAIL").is_some() {
+        let mut deltas: Vec<(&'static str, f64)> = rustudio_core::bench::totals()
+            .into_iter()
+            .map(|(k, v)| (k, (v - before_sections.get(k).copied().unwrap_or(0.0)) / runs as f64))
+            .filter(|(_, v)| *v >= 0.05)
+            .collect();
+        deltas.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (k, v) in deltas {
+            eprintln!("  [detail] {k}: {v:.2}ms/run");
+        }
+    }
 }
 
-fn assert_layout_parity(label: &str, warm: &HashMap<Ref, GuiBox>, cold: &HashMap<Ref, GuiBox>) {
+fn assert_layout_parity(label: &str, warm: &GuiLayoutMap, cold: &GuiLayoutMap) {
     assert_eq!(
         warm.len(),
         cold.len(),

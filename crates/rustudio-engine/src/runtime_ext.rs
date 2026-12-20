@@ -198,7 +198,9 @@ pub struct Inputs {
     /// Sounds paused (Pause, or Playing = false) and not stopped since.
     pub sound_paused: HashSet<Ref>,
     /// Where the GUI was last drawn (client): AbsolutePosition / Size / TextBounds.
-    pub gui_layout: HashMap<Ref, crate::gui::GuiBox>,
+    pub gui_layout: crate::gui::GuiLayoutMap,
+    /// Per-root refs stored in `gui_layout` for O(changed_root) incremental delta updates.
+    pub gui_layout_by_root: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// The simulated device (flags, safe area, orientation).
     pub device: DeviceInput,
     /// The gamepad slot the simulated device's own pad (or the Controller
@@ -209,6 +211,41 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Applies an incremental per-root `GuiLayoutDelta` in place without
+    /// replacing or cloning unchanged `ScreenGui` trees.
+    pub fn apply_gui_layout_delta(&mut self, delta: crate::gui::GuiLayoutDelta) {
+        if delta.reset {
+            self.gui_layout.clear();
+            self.gui_layout_by_root.clear();
+        }
+        for g in delta.removed {
+            if let Some(old_refs) = self.gui_layout_by_root.remove(&g) {
+                for r in old_refs {
+                    self.gui_layout.remove(&r);
+                }
+            }
+            self.gui_layout.remove(&g);
+        }
+        for (g, root_box, boxes) in delta.updated {
+            if let Some(old_refs) = self.gui_layout_by_root.remove(&g) {
+                for r in old_refs {
+                    if r != g {
+                        self.gui_layout.remove(&r);
+                    }
+                }
+            }
+            if let Some(rb) = root_box {
+                self.gui_layout.insert(g, rb);
+            }
+            let mut refs = Vec::with_capacity(boxes.len());
+            for &(r, b) in boxes.iter() {
+                self.gui_layout.insert(r, b);
+                refs.push(r);
+            }
+            self.gui_layout_by_root.insert(g, refs);
+        }
+    }
+
     /// Connected gamepad slots, from the least significant bit (Gamepad1).
     pub fn gamepad_mask(&self) -> u8 {
         self.gamepads.iter().enumerate().fold(0, |m, (i, p)| m | (u8::from(p.is_some()) << i))
@@ -8226,7 +8263,7 @@ fn invalidate_layout_ancestors(
 /// a container until a relevant write invalidates it.
 pub(crate) struct ReadLayout {
     basis: Option<([f32; 2], f32)>,
-    slots: std::collections::HashMap<Ref, egui::Rect>,
+    slots: rustc_hash::FxHashMap<Ref, egui::Rect>,
     extents: Vec<(Ref, crate::gui::GuiBox)>,
     own_scale: f32,
     padding: Option<Ref>,

@@ -4211,10 +4211,9 @@ impl Game {
             .filter(|s| s.showing == rustudio_engine::runtime::Side::Client)
         {
             s.game.gui_events.append(&mut self.gui.events);
-            // (handed over only when it changed: the game keeps the last one)
-            if self.gui.take_layout_change() {
-                s.game.gui_layout = self.gui.layout.clone();
-                s.game.gui_layout_changed = true;
+            // (handed over incrementally only for roots whose boxes changed)
+            if let Some(delta) = self.gui.take_layout_delta() {
+                s.game.gui_layout_delta.merge(delta);
             }
         } else {
             self.gui.events.clear();
@@ -7182,9 +7181,8 @@ impl Game {
                     hotbar_touch_slot.clear();
                 }
                 win.pending_gui_events.append(&mut win.gui.events);
-                if win.gui.take_layout_change() {
-                    win.pending_gui_layout = win.gui.layout.clone();
-                    win.pending_gui_layout_changed = true;
+                if let Some(delta) = win.gui.take_layout_delta() {
+                    win.pending_gui_layout_delta.merge(delta);
                 }
             }
             took

@@ -66,7 +66,8 @@ pub(super) fn local_player_gui(d: &Document) -> Option<Ref> {
 pub(super) struct RootCache {
     key: [u32; 13],
     shapes: Vec<Shape>,
-    hits: Vec<Hit>,
+    hits: Arc<[Hit]>,
+    hit_bounds: Rect,
     /// Stats.UI2D: draw calls, triangles.
     ui2d: (u64, u64),
     vfs: Vec<Ref>,
@@ -205,7 +206,7 @@ fn billboard_scale_score(cached: [u32; 13], target: [u32; 13]) -> f32 {
 /// without revisiting the GUI tree.
 struct BillboardCanvas {
     output: RootCache,
-    boxes: Vec<(Ref, GuiBox)>,
+    boxes: Arc<[(Ref, GuiBox)]>,
     reads: Vec<(Ref, Ref)>,
     children: Vec<Ref>,
 }
@@ -456,7 +457,7 @@ impl Gui {
         if bg_t >= 0.99 && text_t >= 0.99 {
             return false;
         }
-        let Some(h) = self.hits.iter().rev().find(|h| h.r == r) else {
+        let Some(h) = self.hit_iter_rev().find(|h| h.r == r) else {
             return false;
         };
         let sr = self.hit_screen_rect(h);
@@ -472,8 +473,53 @@ impl Gui {
         }
     }
 
+    fn hit_iter(&self) -> impl Iterator<Item = &Hit> {
+        self.hit_layers
+            .iter()
+            .flat_map(|(_, hs)| hs.iter())
+            .chain(self.hits.iter())
+    }
+
+    fn hit_iter_rev(&self) -> impl Iterator<Item = &Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .chain(self.hit_layers.iter().rev().flat_map(|(_, hs)| hs.iter().rev()))
+    }
+
+    fn hit_iter_at(&self, p: Pos2) -> impl Iterator<Item = &Hit> {
+        self.hit_layers
+            .iter()
+            .filter(move |(b, _)| b.contains(p))
+            .flat_map(|(_, hs)| hs.iter())
+            .chain(self.hits.iter())
+    }
+
+    fn hit_iter_at_rev(&self, p: Pos2) -> impl Iterator<Item = &Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .chain(
+                self.hit_layers
+                    .iter()
+                    .rev()
+                    .filter(move |(b, _)| b.contains(p))
+                    .flat_map(|(_, hs)| hs.iter().rev()),
+            )
+    }
+
+    fn hits_bounds(hits: &[Hit]) -> Rect {
+        let mut b = Rect::NOTHING;
+        for h in hits {
+            for &pt in &h.quad {
+                b.extend_with(pt);
+            }
+        }
+        b
+    }
+
     fn ime_rect_for(&self, ctx: &egui::Context, r: Ref) -> Rect {
-        if let Some(h) = self.hits.iter().rev().find(|h| h.r == r) {
+        if let Some(h) = self.hit_iter_rev().find(|h| h.r == r) {
             let sr = self.hit_screen_rect(h);
             if sr.is_positive() {
                 return sr;
@@ -584,7 +630,7 @@ impl Gui {
         };
         let mut single = Vec::new();
         let mut double = Vec::new();
-        for (idx, h) in self.hits.iter().enumerate() {
+        for (idx, h) in self.hit_iter().enumerate() {
             let is_inline = inline_target == Some(h.r);
             let is_editable_tb = h.textbox && (!playing || boolp(doc, h.r, "TextEditable", true));
             let is_edit_label = !playing
@@ -604,7 +650,7 @@ impl Gui {
             // drawn over the TextBox pill (e.g. ExperienceChat's SendButton) so
             // tapping the button does not trigger synchronous keyboard focus.
             if playing && is_editable_tb {
-                for above in &self.hits[idx + 1..] {
+                for above in self.hit_iter().skip(idx + 1) {
                     if !above.button {
                         continue;
                     }
@@ -830,6 +876,7 @@ impl Gui {
                 self.layout.clear();
                 self.layout_from.clear();
                 self.layout_changed = true;
+                self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
             }
         }
     }
@@ -850,6 +897,7 @@ impl Gui {
             self.layout.clear();
             self.layout_from.clear();
             self.layout_changed = true;
+            self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
         }
     }
 
@@ -920,6 +968,7 @@ impl Gui {
                 self.layout.clear();
                 self.layout_from.clear();
                 self.layout_changed = true;
+                self.layout_delta = GuiLayoutDelta { reset: true, ..Default::default() };
             }
         }
     }
@@ -987,10 +1036,12 @@ impl Gui {
                 self.cache.clear();
                 self.memo.clear();
                 self.scroll_cache.clear();
+                self.node_cache.clear();
+                self.node_mod_parent.clear();
                 return;
             }
         };
-        if self.cache_owner.is_empty() && self.billboard_archive_owner.is_empty() {
+        if self.cache_owner.is_empty() && self.billboard_archive_owner.is_empty() && self.node_cache.is_empty() {
             return;
         }
         let why_on = debug_env(DebugEnv::Why);
@@ -999,6 +1050,23 @@ impl Gui {
                 doc::Mark::Prop(_, key) if key.as_str() == "Transform" => continue,
                 doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
             };
+            // Surgically evict `node_cache` for `r` and its parent/modifier host.
+            if let Some(old_node) = self.node_cache.remove(&r) {
+                if matches!(*m, doc::Mark::Tree(_)) {
+                    self.node_cache.remove(&old_node.parent);
+                }
+            }
+            if let Some(host) = self.node_mod_parent.get(&r).copied() {
+                self.node_cache.remove(&host);
+                if matches!(*m, doc::Mark::Tree(_)) {
+                    self.node_mod_parent.remove(&r);
+                }
+            }
+            if matches!(*m, doc::Mark::Tree(_)) {
+                if let Some(p) = d.dom.get_by_ref(r).map(|i| i.parent()) {
+                    self.node_cache.remove(&p);
+                }
+            }
             self.invalidate_billboard_archive(r);
             let (read, listed) = match *m {
                 doc::Mark::Prop(r, _) => (self.cache_owner.get(&r).map(|o| (o.0, o.1)), None),
@@ -1434,6 +1502,12 @@ impl Gui {
             }
             self.layout.extend(previous.boxes.iter().copied());
             self.layout_from.insert(g, previous.boxes.iter().map(|(r, _)| *r).collect());
+            let rb = self.layout.get(&g).copied();
+            self.layout_delta.merge(GuiLayoutDelta {
+                reset: false,
+                updated: vec![(g, rb, Arc::clone(&previous.boxes))],
+                removed: Vec::new(),
+            });
             self.root_boxes.insert(g, previous.boxes);
             self.layout_changed = true;
             self.walk_reads = previous.reads;
@@ -1769,9 +1843,20 @@ impl Gui {
             self.cache.clear();
             self.memo.clear();
             self.scroll_cache.clear();
+            self.node_cache.clear();
+            self.node_mod_parent.clear();
             self.clear_billboard_canvases();
         } else if !surgical_refs.is_empty() {
             for r in surgical_refs {
+                self.node_cache.remove(&r);
+                if let Some(host) = self
+                    .node_mod_parent
+                    .get(&r)
+                    .copied()
+                    .or_else(|| d.dom.get_by_ref(r).map(|i| i.parent()))
+                {
+                    self.node_cache.remove(&host);
+                }
                 self.invalidate_billboard_archive(r);
                 let owner = self.cache_owner.get(&r).copied().or_else(|| {
                     d.dom
@@ -1805,6 +1890,7 @@ impl Gui {
     pub fn draw(&mut self, ctx: &egui::Context, painter: &egui::Painter, mut inp: DrawIn<'_>) {
         let _styled = super::enter_styled(inp.doc.id);
         self.vf_live.clear();
+        self.hit_layers.clear();
         self.hits.clear();
         for b in self.world_batches.drain(..) {
             rustudio_render::world_gui::recycle_batch(&mut self.world_batch_pool, b);
@@ -2308,8 +2394,15 @@ impl Gui {
                 rot: 0.0,
                 ..Default::default()
             };
-            if self.layout.insert(g, root_box) != Some(root_box) {
+            let root_box_changed = self.layout.insert(g, root_box) != Some(root_box);
+            if root_box_changed {
                 self.layout_changed = true;
+                let boxes = self.root_boxes.get(&g).cloned().unwrap_or_else(|| Arc::from([]));
+                self.layout_delta.merge(GuiLayoutDelta {
+                    reset: false,
+                    updated: vec![(g, Some(root_box), boxes)],
+                    removed: Vec::new(),
+                });
             }
             drawn_roots.push(g);
             // A clipped SurfaceGui that can't colour a pixel of the view
@@ -2389,6 +2482,11 @@ impl Gui {
                             self.layout.extend(boxes.iter().copied());
                             entry.insert(boxes.iter().map(|(r, _)| *r).collect());
                             self.layout_changed = true;
+                            self.layout_delta.merge(GuiLayoutDelta {
+                                reset: false,
+                                updated: vec![(g, Some(root_box), Arc::clone(boxes))],
+                                removed: Vec::new(),
+                            });
                         }
                     }
                 }
@@ -2397,7 +2495,9 @@ impl Gui {
                 } else if vfs_ok && screen_root {
                     let c = self.cache.get(&g).unwrap();
                     out.extend(c.shapes.iter().cloned());
-                    self.hits.extend(c.hits.iter().cloned());
+                    if !c.hits.is_empty() {
+                        self.hit_layers.push((c.hit_bounds, Arc::clone(&c.hits)));
+                    }
                     crate::runtime::domains::services::perf::draw(crate::runtime::domains::services::perf::UI2D, c.ui2d.0, c.ui2d.1);
                     cached_roots += 1;
                     continue;
@@ -2535,7 +2635,8 @@ impl Gui {
                 s.is_positive() && contains_pixel_center(s.min.x, s.max.x, ppp)
                     && contains_pixel_center(s.min.y, s.max.y, ppp)
             };
-            let (out_from, hits_from) = (out.len(), self.hits.len());
+            let out_from = out.len();
+            let mut root_hits: Vec<Hit> = Vec::new();
             // The walk and the canvas triangles (or the kept ones).
             self.text_fit.set_screen(screen_root);
             let (citems, lhits) = match reuse.as_mut() {
@@ -2756,10 +2857,17 @@ impl Gui {
                         }
                     }
                     self.layout_from.insert(g, boxes.iter().map(|b| b.0).collect());
-                    if self.root_boxes.get(&g) != Some(&boxes) {
+                    let boxes_changed = self.root_boxes.get(&g).map(|b| b.as_ref()) != Some(boxes.as_slice());
+                    let arc_boxes: Arc<[(Ref, GuiBox)]> = Arc::from(boxes);
+                    if boxes_changed {
                         self.layout_changed = true;
+                        self.layout_delta.merge(GuiLayoutDelta {
+                            reset: false,
+                            updated: vec![(g, Some(root_box), Arc::clone(&arc_boxes))],
+                            removed: Vec::new(),
+                        });
                     }
-                    self.root_boxes.insert(g, boxes);
+                    self.root_boxes.insert(g, arc_boxes);
                     // (what it read: for the marks that drop kept output)
                     self.cache_own(g);
                     if global_z {
@@ -3048,7 +3156,7 @@ impl Gui {
                         };
                         h.aff.inverse().map(|inv| to_canvas.then(&inv))
                     });
-                    self.hits.push(Hit {
+                    root_hits.push(Hit {
                         r: h.r,
                         quad,
                         clip,
@@ -3068,6 +3176,11 @@ impl Gui {
                 }
             }
             drop(hit_scope);
+            let hit_bounds = Self::hits_bounds(&root_hits);
+            let arc_hits: Arc<[Hit]> = Arc::from(root_hits);
+            if !arc_hits.is_empty() {
+                self.hit_layers.push((hit_bounds, Arc::clone(&arc_hits)));
+            }
             if let Some(mut c) = reuse {
                 // (drawn from what was kept: keep it)
                 c.citems = citems;
@@ -3076,7 +3189,7 @@ impl Gui {
                 continue;
             }
             if let Some(k) = kept.take() {
-                self.cache_verify(d, g, &k, screen_root, &out[out_from..], &self.hits[hits_from..], &citems, &lhits);
+                self.cache_verify(d, g, &k, screen_root, &out[out_from..], &arc_hits, &citems, &lhits);
             }
             for (id, r) in std::mem::take(&mut self.walk_waits) {
                 let at = self.image_waiters.entry(id).or_default();
@@ -3085,10 +3198,10 @@ impl Gui {
                 }
             }
             if self.no_cache.is_none() {
-                let (shapes, hits) = if screen_root {
-                    (out[out_from..].to_vec(), self.hits[hits_from..].to_vec())
+                let (shapes, hits, hb) = if screen_root {
+                    (out[out_from..].to_vec(), arc_hits, hit_bounds)
                 } else {
-                    (Vec::new(), Vec::new())
+                    (Vec::new(), Arc::from([]), Rect::NOTHING)
                 };
                 let visual_bounds = matches!(target, Target::Billboard(..))
                     .then(|| BillboardVisualBounds::from_items(&citems, canvas));
@@ -3099,6 +3212,7 @@ impl Gui {
                         key,
                         shapes,
                         hits,
+                        hit_bounds: hb,
                         ui2d,
                         vfs: std::mem::take(&mut self.walk_vfs),
                         citems,
@@ -3232,13 +3346,20 @@ impl Gui {
             }
             self.layout.remove(g);
             self.layout_changed = true;
+            self.layout_delta.merge(GuiLayoutDelta {
+                reset: false,
+                updated: Vec::new(),
+                removed: vec![*g],
+            });
         }
         if debug_env(DebugEnv::Verify) || debug_env(DebugEnv::LayoutVerify) {
             // The layout as a fresh frame would write it.
-            let mut fresh: HashMap<Ref, GuiBox> = HashMap::new();
+            let mut fresh: GuiLayoutMap = GuiLayoutMap::default();
             for g in &drawn_roots {
-                for (r, b) in self.root_boxes.get(g).into_iter().flatten() {
-                    fresh.insert(*r, *b);
+                if let Some(boxes) = self.root_boxes.get(g) {
+                    for &(r, b) in boxes.iter() {
+                        fresh.insert(r, b);
+                    }
                 }
             }
             for g in &drawn_roots {
@@ -3406,22 +3527,17 @@ impl Gui {
     /// consumes scroll / pointer input (an Active/sink object, ScrollingFrame, or UIPageLayout).
     pub fn sinks_wheel_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
-            .any(|h| {
-                (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
-                    && point_in_hit(h, p)
-            })
+        self.hit_iter_at_rev(p).any(|h| {
+            (h.sink || h.scrolling || h.page_layout.is_some_and(|(_, wheel, _, _)| wheel))
+                && point_in_hit(h, p)
+        })
     }
 
     /// Whether screen point `p` lands on a GUI object that sinks pointer clicks
     /// (`Active`, GuiButton, or TextBox).
     pub fn sinks_pointer_at(&self, p: Pos2) -> bool {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .any(|h| (h.sink || h.button || h.textbox) && point_in_hit(h, p))
     }
 
@@ -3432,9 +3548,7 @@ impl Gui {
     /// checks/plugins/ref/captures/xdrag.txt S1, S4).
     pub fn drop_release(&mut self, p: Pos2, rect: Rect) {
         let Some(t) = self
-            .hits
-            .iter()
-            .rev()
+            .hit_iter_at_rev(p)
             .find(|h| h.sink && point_in_hit(h, p))
             .cloned()
         else {
@@ -3467,8 +3581,7 @@ impl Gui {
             let p = map.map_or(raw_pos, |m| m * raw_pos);
             let in_bounds = bounds.contains(p);
             let under: Vec<Hit> = if in_bounds {
-                self.hits
-                    .iter()
+                self.hit_iter_at(p)
                     .filter(|h| point_in_hit(h, p))
                     .cloned()
                     .collect()
@@ -3858,13 +3971,13 @@ impl Gui {
                         self.events.push(GuiEvent::GuiStateChanged(pr));
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                && self.hits.iter().any(|h| {
+                                && self.hit_iter().any(|h| {
                                     h.r == pr
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
                                 }));
                         if !was_scrolling && !was_dragging {
-                            if pressed_is_button || self.hits.iter().any(|h| h.r == pr && h.button) {
+                            if pressed_is_button || self.hit_iter().any(|h| h.r == pr && h.button) {
                                 self.events.push(GuiEvent::Fire(
                                     pr,
                                     "MouseButton1Up",
@@ -4147,8 +4260,7 @@ impl Gui {
             .filter(|p| bounds.contains(*p) && touching);
         let under: Vec<Hit> = match pointer {
             Some(p) => self
-                .hits
-                .iter()
+                .hit_iter_at(p)
                 .filter(|h| point_in_hit(h, p))
                 .cloned()
                 .collect(),
@@ -4515,7 +4627,7 @@ impl Gui {
                         continue;
                     }
                     took = true;
-                    if self.hits.iter().any(|h| h.r == pr && h.button) {
+                    if self.hit_iter().any(|h| h.r == pr && h.button) {
                         let up_at = self.events.len();
                         self.events.push(GuiEvent::Fire(
                             pr,
@@ -4529,7 +4641,7 @@ impl Gui {
                         let release_on_pressed = top.as_ref().is_some_and(|t| t.r == pr)
                             || (!raw_touches.is_empty()
                                 && top.as_ref().is_none_or(|t| !t.button && !t.textbox)
-                                && self.hits.iter().any(|h| {
+                                && self.hit_iter().any(|h| {
                                     h.r == pr
                                         && Rect::from_points(&h.quad).expand(8.0).contains(p)
                                         && h.clip.is_none_or(|c| Rect::from_points(&c).expand(8.0).contains(p))
@@ -5620,18 +5732,22 @@ impl Gui {
                     sh.selection_visible = next;
                     drop(sh);
                     if next && selected_core.is_none() {
-                        if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
-                            self.events.push(GuiEvent::SelectCore(Some(h.r)));
+                        let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                        if let Some(hr) = found {
+                            self.events.push(GuiEvent::SelectCore(Some(hr)));
                         }
                     }
                 } else if selected_game.is_some() {
                     sh.selection_visible = false;
                     drop(sh);
                     self.events.push(GuiEvent::Select(None));
-                } else if let Some(h) = self.hits.iter().find(|h| is_selectable(h)) {
-                    sh.selection_visible = true;
-                    drop(sh);
-                    self.events.push(GuiEvent::Select(Some(h.r)));
+                } else {
+                    let found = self.hit_iter().find(|h| is_selectable(h)).map(|h| h.r);
+                    if let Some(hr) = found {
+                        sh.selection_visible = true;
+                        drop(sh);
+                        self.events.push(GuiEvent::Select(Some(hr)));
+                    }
                 }
             }
             return;
@@ -5731,7 +5847,7 @@ impl Gui {
         );
         let mut best: Option<(f32, Ref)> = None;
         let mut wrap_best: Option<(f32, Ref)> = None;
-        for h in &self.hits {
+        for h in self.hit_iter() {
             if h.r == sel {
                 continue;
             }
@@ -5786,9 +5902,7 @@ impl Gui {
     pub fn object_at(&self, p: Pos2) -> Option<Ref> {
         // (window points; a simulated device's GUI was laid out in its own)
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .find(|h| h.painted && point_in_hit(h, p))
             .map(|h| h.r)
     }
@@ -5812,9 +5926,7 @@ impl Gui {
     /// 3D viewport, matching Roblox Studio.
     pub fn core_hit_at(&self, p: Pos2) -> Option<Ref> {
         let p = self.pointer_map.map_or(p, |m| m * p);
-        self.hits
-            .iter()
-            .rev()
+        self.hit_iter_at_rev(p)
             .find(|h| (h.button || h.textbox || h.sink || h.scrolling || h.drag) && point_in_hit(h, p))
             .map(|h| h.r)
     }
@@ -5824,7 +5936,7 @@ impl Gui {
     pub fn objects_at(&self, p: Pos2) -> Vec<Ref> {
         let p = self.pointer_map.map_or(p, |m| m * p);
         let mut out = Vec::new();
-        for h in self.hits.iter().rev() {
+        for h in self.hit_iter_at_rev(p) {
             if h.painted && point_in_hit(h, p) && !out.contains(&h.r) {
                 out.push(h.r);
             }
@@ -5857,7 +5969,7 @@ impl Gui {
             Some(Variant::Bool(b)) => b,
             _ => d,
         };
-        for h in self.hits.iter().rev() {
+        for h in self.hit_iter_at_rev(p) {
             if (!include_unpainted && !h.painted)
                 || !point_in_quad(&h.quad, p)
                 || !h.clip.is_none_or(|c| point_in_quad(&c, p))
@@ -6267,7 +6379,7 @@ impl Gui {
 
     /// Screen centre of a drawn GuiObject (the self-test clicks there).
     pub fn screen_center(&self, r: Ref) -> Option<Pos2> {
-        let h = self.hits.iter().find(|h| h.r == r)?;
+        let h = self.hit_iter().find(|h| h.r == r)?;
         Some((h.quad.iter().fold(egui::Vec2::ZERO, |a, p| a + p.to_vec2()) / 4.0).to_pos2())
     }
 
@@ -7543,7 +7655,8 @@ mod billboard_canvas_tests {
         let output = || RootCache {
             key: [24; 13],
             shapes: Vec::new(),
-            hits: Vec::new(),
+            hits: Arc::from([]),
+            hit_bounds: Rect::NOTHING,
             ui2d: (0, 0),
             vfs: Vec::new(),
             citems: Vec::new(),
@@ -7551,11 +7664,11 @@ mod billboard_canvas_tests {
             visual_bounds: None,
         };
         gui.cache.insert(root, output());
-        gui.root_boxes.insert(root, Vec::new());
+        gui.root_boxes.insert(root, Arc::from([]));
         gui.cache_owned.insert(root, (vec![(label, label)], vec![root]));
         gui.reuse_billboard_canvas(root, [36; 13]);
         gui.cache.insert(other_root, output());
-        gui.root_boxes.insert(other_root, Vec::new());
+        gui.root_boxes.insert(other_root, Arc::from([]));
         gui.cache_owned.insert(other_root, (vec![(other_root, other_root)], vec![other_root]));
         gui.reuse_billboard_canvas(other_root, [36; 13]);
 
@@ -7577,7 +7690,7 @@ mod billboard_canvas_tests {
         let root = Ref::new();
         let child = Ref::new();
         let make_output = |key| RootCache {
-            key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
+            key, shapes: Vec::new(), hits: Arc::from([]), hit_bounds: Rect::NOTHING, ui2d: (0, 0),
             vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
             visual_bounds: None,
         };
@@ -7587,14 +7700,14 @@ mod billboard_canvas_tests {
         let small = GuiBox { size: [24.0, 24.0], ..GuiBox::default() };
         let large = GuiBox { size: [36.0, 36.0], ..GuiBox::default() };
         gui.cache.insert(root, make_output(small_key));
-        gui.root_boxes.insert(root, vec![(child, small)]);
+        gui.root_boxes.insert(root, Arc::from([(child, small)]));
         gui.cache_owned.insert(root, (vec![(child, child)], vec![root]));
         gui.reuse_billboard_canvas(root, large_key);
 
         gui.cache.insert(root, make_output(large_key));
         gui.layout.insert(child, large);
         gui.layout_from.insert(root, vec![child]);
-        gui.root_boxes.insert(root, vec![(child, large)]);
+        gui.root_boxes.insert(root, Arc::from([(child, large)]));
         gui.reuse_billboard_canvas(root, small_key);
 
         assert_eq!(gui.cache[&root].key, small_key);
@@ -7629,7 +7742,7 @@ mod billboard_canvas_tests {
     fn billboard_archive_evicts_lru_above_capacity() {
         let mut gui = Gui::default();
         let make_output = |key| RootCache {
-            key, shapes: Vec::new(), hits: Vec::new(), ui2d: (0, 0),
+            key, shapes: Vec::new(), hits: Arc::from([]), hit_bounds: Rect::NOTHING, ui2d: (0, 0),
             vfs: Vec::new(), citems: Vec::new(), lhits: Vec::new(),
             visual_bounds: None,
         };
@@ -7643,7 +7756,7 @@ mod billboard_canvas_tests {
         let k2 = bb_key(200.0, 40.0, false);
         for &r in &roots[..512] {
             gui.cache.insert(r, make_output(k1));
-            gui.root_boxes.insert(r, Vec::new());
+            gui.root_boxes.insert(r, Arc::from([]));
             gui.cache_owned.insert(r, (vec![(r, r)], vec![r]));
             gui.reuse_billboard_canvas(r, k2);
         }
@@ -7655,7 +7768,7 @@ mod billboard_canvas_tests {
         // Archiving root #513 must evict `second`, keeping `first`.
         let extra = roots[512];
         gui.cache.insert(extra, make_output(k1));
-        gui.root_boxes.insert(extra, Vec::new());
+        gui.root_boxes.insert(extra, Arc::from([]));
         gui.cache_owned.insert(extra, (vec![(extra, extra)], vec![extra]));
         gui.reuse_billboard_canvas(extra, k2);
 

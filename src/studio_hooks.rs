@@ -76,7 +76,7 @@ impl GameHost for StudioGameHost<'_> {
         crate::plugin_host::vm::pinned(lua)
     }
 
-    fn keep_play_layout(&self, old: &HashMap<Ref, GuiBox>, new: &mut HashMap<Ref, GuiBox>) {
+    fn keep_play_layout(&self, old: &rustudio_engine::gui::GuiLayoutMap, new: &mut rustudio_engine::gui::GuiLayoutMap) {
         crate::plugin_host::widgets_ui::keep_play_layout(old, new);
     }
 

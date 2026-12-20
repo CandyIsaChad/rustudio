@@ -114,7 +114,7 @@ pub fn note_play_laid(r: Ref) {
 
 /// The client's game GUI laid out anew (`new`): the plugin widgets' boxes
 /// of the last layout (`old`) stay in it.
-pub fn keep_play_layout(old: &HashMap<Ref, GuiBox>, new: &mut HashMap<Ref, GuiBox>) {
+pub fn keep_play_layout(old: &rustudio_engine::gui::GuiLayoutMap, new: &mut rustudio_engine::gui::GuiLayoutMap) {
     let g = play_laid();
     let Some(set) = g.as_ref() else { return };
     for r in set {
@@ -488,7 +488,7 @@ pub struct PluginUi {
     queue: Vec<In>,
     play_q: [Vec<In>; 2],
     /// The Play widgets' boxes last given to the server / client world.
-    play_sent: [HashMap<Ref, GuiBox>; 2],
+    play_sent: [rustudio_engine::gui::GuiLayoutMap; 2],
     view: ViewIn,
     frame: u64,
     /// The widget the keyboard is in (a TextBox in it has focus).
@@ -509,7 +509,7 @@ pub struct PluginUi {
     uis_left_held: bool,
     keys_down: HashSet<String>,
     keys_sent: HashSet<String>,
-    layout_sent: HashMap<Ref, GuiBox>,
+    layout_sent: rustudio_engine::gui::GuiLayoutMap,
     ui_rev_seen: u64,
     had_play: bool,
     /// workspace.CurrentCamera as last written from the editor's view
@@ -2042,7 +2042,7 @@ impl Editor {
                 None
             }
         } else {
-            let mut l: HashMap<Ref, GuiBox> = if world { self.game.gui.layout.clone() } else { HashMap::new() };
+            let mut l: rustudio_engine::gui::GuiLayoutMap = if world { self.game.gui.layout.clone() } else { Default::default() };
             l.extend(self.plugin_ui.core.layout.iter().map(|(k, v)| (*k, *v)));
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == Where::Edit) {
                 if s.drawn + 2 >= frame || s.open || s.enabled {
@@ -2147,7 +2147,7 @@ impl Editor {
         for side in self.game.play_sides() {
             let at = Where::Play(side);
             let ix = side_ix(side);
-            let mut layout: HashMap<Ref, GuiBox> = HashMap::new();
+            let mut layout: rustudio_engine::gui::GuiLayoutMap = Default::default();
             let mut live = false;
             for s in self.plugin_ui.slots.iter().filter(|s| s.at == at) {
                 live |= s.r.is_some();
@@ -2164,7 +2164,7 @@ impl Editor {
             let old = if changed {
                 std::mem::replace(&mut self.plugin_ui.play_sent[ix], layout.clone())
             } else {
-                HashMap::new()
+                Default::default()
             };
             if changed {
                 let mut g = play_laid();
@@ -2222,7 +2222,7 @@ impl Editor {
 }
 
 pub(super) struct PluginUiFlush {
-    layout: Option<HashMap<Ref, GuiBox>>,
+    layout: Option<rustudio_engine::gui::GuiLayoutMap>,
     queue: Vec<In>,
     view: ViewIn,
     active_mouse: Option<Ref>,
@@ -3220,8 +3220,8 @@ mod tests {
         let (w, game) = (Ref::new(), Ref::new());
         note_play_laid(w);
         let b = GuiBox { size: [10.0, 20.0], ..Default::default() };
-        let old: HashMap<Ref, GuiBox> = [(w, b), (game, b)].into_iter().collect();
-        let mut new: HashMap<Ref, GuiBox> = HashMap::new();
+        let old: rustudio_engine::gui::GuiLayoutMap = [(w, b), (game, b)].into_iter().collect();
+        let mut new: rustudio_engine::gui::GuiLayoutMap = Default::default();
         keep_play_layout(&old, &mut new);
         assert!(new.contains_key(&w) && !new.contains_key(&game));
     }

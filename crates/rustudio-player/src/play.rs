@@ -934,8 +934,7 @@ pub struct ClientWindowState {
     pub(crate) pending_keyboard: Option<PlayKeyboard>,
     pub pending_input: game::PlayInput,
     pub pending_gui_events: Vec<GuiEvent>,
-    pub pending_gui_layout: HashMap<Ref, rustudio_engine::gui::GuiBox>,
-    pub pending_gui_layout_changed: bool,
+    pub pending_gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     pub pending_mouse_delta: glam::Vec2,
     pub pending_mouse_moved: bool,
     pub pending_mouse_move_processed: bool,
@@ -1016,8 +1015,7 @@ impl ClientWindowState {
             pending_keyboard: None,
             pending_input: game::PlayInput::default(),
             pending_gui_events: Vec::new(),
-            pending_gui_layout: HashMap::default(),
-            pending_gui_layout_changed: false,
+            pending_gui_layout_delta: Default::default(),
             pending_mouse_delta: glam::Vec2::ZERO,
             pending_mouse_moved: false,
             pending_mouse_move_processed: false,
@@ -8138,7 +8136,7 @@ impl Game {
             return;
         }
         let prev_active = self.play.as_ref().map_or(0, |s| s.active_client);
-        let mut layouts: Vec<(usize, HashMap<Ref, rustudio_engine::gui::GuiBox>)> = Vec::new();
+        let mut layouts: Vec<(usize, rustudio_engine::gui::GuiLayoutDelta)> = Vec::new();
         let mut viewports: Vec<(usize, egui::Rect)> = Vec::new();
         let mut full_qualities: Vec<(usize, bool)> = Vec::new();
         let mut focused_viewport = None;
@@ -8149,9 +8147,8 @@ impl Game {
                 if win.viewport_rect.is_positive() {
                     viewports.push((idx, win.viewport_rect));
                 }
-                if win.pending_gui_layout_changed {
-                    win.pending_gui_layout_changed = false;
-                    layouts.push((idx, win.pending_gui_layout.clone()));
+                if !win.pending_gui_layout_delta.is_empty() {
+                    layouts.push((idx, std::mem::take(&mut win.pending_gui_layout_delta)));
                 }
             }
             if let Some(idx) = focused.filter(|&i| i < s.client_windows.len()) {
@@ -8203,10 +8200,10 @@ impl Game {
                 s.full_quality = hq;
             }
         }
-        for (idx, layout) in layouts {
+        for (idx, delta) in layouts {
             self.swap_client(idx);
             if let Some(s) = self.play.as_mut() {
-                s.game.gui_layout = layout;
+                s.game.gui_layout_delta.merge(delta);
             }
         }
         for (idx, rect) in viewports {
@@ -10017,11 +10014,11 @@ impl Game {
             .map(|s| std::mem::take(&mut s.client_touches))
             .unwrap_or_default();
         let humanoid_client = humanoid_server.and_then(|h| map_s2c.get(&h).copied());
-        let (gui_events, gui_layout, mouse_events, menu_events, menu_open) =
+        let (gui_events, gui_layout_delta, mouse_events, menu_events, menu_open) =
             match self.play.as_mut() {
                 Some(s) => (
                     std::mem::take(&mut s.game.gui_events),
-                    std::mem::take(&mut s.game.gui_layout),
+                    std::mem::take(&mut s.game.gui_layout_delta),
                     std::mem::take(&mut s.game.uis_mouse),
                     std::mem::take(&mut s.game.menu_events),
                     s.game.menu_open,
@@ -10324,9 +10321,12 @@ impl Game {
                 w.keys_down = keys.clone();
                 w.humanoid_states = client_states;
                 let phys_hums: Vec<Ref> = w.humanoid_states.keys().copied().collect();
-                if !gui_layout.is_empty() {
-                    let old = std::mem::replace(&mut w.input.gui_layout, gui_layout);
-                    host.keep_play_layout(&old, &mut w.input.gui_layout);
+                if !gui_layout_delta.is_empty() {
+                    let old = gui_layout_delta.reset.then(|| std::mem::take(&mut w.input.gui_layout));
+                    w.input.apply_gui_layout_delta(gui_layout_delta);
+                    if let Some(old) = old {
+                        host.keep_play_layout(&old, &mut w.input.gui_layout);
+                    }
                     w.input.gui_layout_gen = w.input.gui_layout_gen.wrapping_add(1).max(1);
                 }
                 w.input.menu_open = menu_open;

@@ -1769,7 +1769,7 @@ impl GameHost for WorkerHost {
         self.hooks.plugin_pins(lua)
     }
 
-    fn keep_play_layout(&self, old: &std::collections::HashMap<Ref, GuiBox>, new: &mut std::collections::HashMap<Ref, GuiBox>) {
+    fn keep_play_layout(&self, old: &rustudio_engine::gui::GuiLayoutMap, new: &mut rustudio_engine::gui::GuiLayoutMap) {
         self.hooks.keep_play_layout(old, new);
     }
 
@@ -1791,7 +1791,7 @@ struct Input {
     profile_lua: bool,
     events: PlayInput,
     gui_events: Vec<GuiEvent>,
-    gui_layout: Option<std::collections::HashMap<Ref, GuiBox>>,
+    gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     mouse_delta: glam::Vec2,
     mouse_moved: bool,
     mouse_move_processed: bool,
@@ -1812,7 +1812,7 @@ struct Input {
     multi_window_focused: Option<Option<usize>>,
     /// Per-client GUI layout boxes and viewport rects from all open Client OS
     /// windows so every client keeps accurate AbsoluteSize/AbsolutePosition.
-    client_gui_layouts: Vec<(usize, std::collections::HashMap<Ref, GuiBox>)>,
+    client_gui_layouts: Vec<(usize, rustudio_engine::gui::GuiLayoutDelta)>,
     client_viewports: Vec<(usize, Rect)>,
     /// Per-client Full Quality (HQ) overrides keyed by `client_id`.
     client_full_quality: Vec<(u64, bool)>,
@@ -1839,7 +1839,7 @@ impl Input {
             profile_lua: rustudio_core::bench::lua_prof_on(),
             events: PlayInput::default(),
             gui_events: Vec::new(),
-            gui_layout: None,
+            gui_layout_delta: Default::default(),
             mouse_delta: glam::Vec2::ZERO,
             mouse_moved: false,
             mouse_move_processed: false,
@@ -1874,8 +1874,8 @@ impl Input {
                 if win.viewport_rect != Rect::NOTHING {
                     client_viewports.push((idx, win.viewport_rect));
                 }
-                if std::mem::take(&mut win.pending_gui_layout_changed) {
-                    client_gui_layouts.push((idx, std::mem::take(&mut win.pending_gui_layout)));
+                if !win.pending_gui_layout_delta.is_empty() {
+                    client_gui_layouts.push((idx, std::mem::take(&mut win.pending_gui_layout_delta)));
                 }
                 if focused != Some(idx) {
                     win.pending_keyboard = None;
@@ -1963,7 +1963,7 @@ impl Input {
                 profile_lua: rustudio_core::bench::lua_prof_on(),
                 events,
                 gui_events,
-                gui_layout: None,
+                gui_layout_delta: Default::default(),
                 mouse_delta,
                 mouse_moved,
                 mouse_move_processed,
@@ -1986,8 +1986,7 @@ impl Input {
             };
         }
         let p = &mut s.game;
-        let gui_layout = std::mem::take(&mut p.gui_layout_changed)
-            .then(|| std::mem::take(&mut p.gui_layout));
+        let gui_layout_delta = std::mem::take(&mut p.gui_layout_delta);
         Self {
             keyboard,
             phys: game.phys.clone(),
@@ -2001,7 +2000,7 @@ impl Input {
             profile_lua: rustudio_core::bench::lua_prof_on(),
             events: std::mem::take(&mut p.input),
             gui_events: std::mem::take(&mut p.gui_events),
-            gui_layout,
+            gui_layout_delta,
             mouse_delta: std::mem::take(&mut s.mouse_delta),
             mouse_moved: std::mem::take(&mut s.mouse_moved),
             mouse_move_processed: std::mem::take(&mut s.mouse_move_processed),
@@ -2058,10 +2057,10 @@ impl Input {
                     }
                 }
             }
-            for (idx, layout) in self.client_gui_layouts {
+            for (idx, delta) in self.client_gui_layouts {
                 game.swap_client(idx);
                 if let Some(s) = game.play.as_mut() {
-                    s.game.gui_layout = layout;
+                    s.game.gui_layout_delta.merge(delta);
                 }
             }
             for (idx, rect) in self.client_viewports {
@@ -2136,8 +2135,8 @@ impl Input {
             p.input.slot_moves.extend(self.events.slot_moves);
             p.input.drop_tool |= self.events.drop_tool;
             p.gui_events.extend(self.gui_events);
-            if let Some(layout) = self.gui_layout {
-                p.gui_layout = layout;
+            if !self.gui_layout_delta.is_empty() {
+                p.gui_layout_delta.merge(self.gui_layout_delta);
             }
             s.mouse_delta += self.mouse_delta;
             s.mouse_moved |= self.mouse_moved;
@@ -3965,8 +3964,7 @@ impl ThreadedPlay {
                     } else {
                         main.viewport_rect
                     };
-                    let gui_layout = std::mem::take(&mut win.pending_gui_layout_changed)
-                        .then(|| std::mem::take(&mut win.pending_gui_layout));
+                    let gui_layout_delta = std::mem::take(&mut win.pending_gui_layout_delta);
                     if is_focused {
                         let kb = win.pending_keyboard.take().unwrap_or_else(PlayKeyboard::unfocused);
                         let (mo, me, st, rst, lv, mut ti) = target_menu.unwrap_or_default();
@@ -3983,7 +3981,7 @@ impl ThreadedPlay {
                             profile_lua,
                             events: std::mem::take(&mut win.pending_input),
                             gui_events: std::mem::take(&mut win.pending_gui_events),
-                            gui_layout,
+                            gui_layout_delta,
                             mouse_delta: std::mem::take(&mut win.pending_mouse_delta),
                             mouse_moved: std::mem::take(&mut win.pending_mouse_moved),
                             mouse_move_processed: std::mem::take(&mut win.pending_mouse_move_processed),
@@ -4017,7 +4015,7 @@ impl ThreadedPlay {
                         win.pending_wheel_processed = false;
                         win.pending_key_taps.clear();
                         win.pending_active = false;
-                        if gui_layout.is_some() || !edits.is_empty() || has_menu_work {
+                        if !gui_layout_delta.is_empty() || !edits.is_empty() || has_menu_work {
                             let (mo, me, st, rst, lv, ti) = target_menu.unwrap_or_default();
                             Some(ClientInputFrame {
                                 keyboard: PlayKeyboard::unfocused(),
@@ -4031,7 +4029,7 @@ impl ThreadedPlay {
                                 profile_lua,
                                 events: PlayInput::default(),
                                 gui_events: Vec::new(),
-                                gui_layout,
+                                gui_layout_delta,
                                 mouse_delta: glam::Vec2::ZERO,
                                 mouse_moved: false,
                                 mouse_move_processed: false,
@@ -4088,8 +4086,7 @@ impl ThreadedPlay {
                     let kb = std::mem::replace(keyboard, PlayKeyboard::unfocused());
                     let s = main.play.as_mut().expect("Play presentation session");
                     let p = &mut s.game;
-                    let gui_layout = std::mem::take(&mut p.gui_layout_changed)
-                        .then(|| std::mem::take(&mut p.gui_layout));
+                    let gui_layout_delta = std::mem::take(&mut p.gui_layout_delta);
                     let frame = ClientInputFrame {
                         keyboard: kb,
                         phys: main.phys.clone(),
@@ -4102,7 +4099,7 @@ impl ThreadedPlay {
                         profile_lua,
                         events: std::mem::take(&mut p.input),
                         gui_events: std::mem::take(&mut p.gui_events),
-                        gui_layout,
+                        gui_layout_delta,
                         mouse_delta: std::mem::take(&mut s.mouse_delta),
                         mouse_moved: std::mem::take(&mut s.mouse_moved),
                         mouse_move_processed: std::mem::take(&mut s.mouse_move_processed),
