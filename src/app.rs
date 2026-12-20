@@ -775,6 +775,8 @@ impl RustudioApp {
         if open.is_some() {
             rustudio_player::play::prefetch_for_play();
         }
+        // [kbm-bridge] On iOS, start the WiFi KBM UDP bridge and switch to Desktop UI mode.
+        crate::kbm_bridge::init_desktop_mode();
         let mut app = Self::new_in(&cc.egui_ctx, cc.wgpu_render_state.clone(), wayland, open, harness, demo);
         app.ed.plugins.set_repaint_context(cc.egui_ctx.clone());
         app.ed.plugin_store.set_repaint_context(cc.egui_ctx.clone());
@@ -5520,7 +5522,9 @@ fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
     #[cfg(any(target_os = "ios", target_os = "android"))]
     let lift_delta = lift_for_keyboard(ctx);
     #[cfg(target_os = "ios")]
-    crate::android_bridge::sync_ios_keyboard_and_selection(ctx, lift_delta);
+    if !crate::kbm_bridge::suppress_soft_keyboard() {
+        crate::android_bridge::sync_ios_keyboard_and_selection(ctx, lift_delta);
+    }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     // Mobile soft keyboard is owned exclusively by `RustudioActivity`'s
     // `ImeBridgeView` (Android) and `RustudioIosTextInputView` (iOS) via
@@ -5699,7 +5703,12 @@ impl eframe::App for RustudioApp {
         #[cfg(target_os = "android")]
         drain_android_ime_events(raw);
         #[cfg(target_os = "ios")]
-        let ios_paste_hydrated = drain_ios_input_events(ctx, raw);
+        let ios_paste_hydrated = {
+            let native_paste = drain_ios_input_events(ctx, raw);
+            // [kbm-bridge] Drain WiFi KBM bridge events (and drop touch when disabled).
+            let kbm_paste = crate::kbm_bridge::drain_into_raw_input(ctx, raw);
+            native_paste || kbm_paste
+        };
         #[cfg(target_os = "android")]
         let ios_paste_hydrated = false;
         // Mobile soft keyboards (iOS UIKit, some Android IMEs, mobile web) often
@@ -5853,6 +5862,9 @@ impl eframe::App for RustudioApp {
                     modifiers: egui::Modifiers::NONE,
                 });
             }
+            // [kbm-bridge] When touch is disabled in iOS Desktop KBM mode, keep real
+            // desktop click tolerances, hover tooltips, and skip mobile TouchScroll.
+            if !crate::kbm_bridge::suppress_touch() {
             ctx.options_mut(|options| {
                 options.input_options.max_click_dist = options.input_options.max_click_dist.max(20.0);
                 options.input_options.max_click_duration = options.input_options.max_click_duration.max(1.2);
@@ -5965,6 +5977,7 @@ impl eframe::App for RustudioApp {
             } else if self.touch_scroll.pending_hold() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
             }
+            } // end !kbm_bridge::suppress_touch()
         }
         // A scripted run's window on Windows sits on the real desktop: the
         // person's (or an idle session's) mouse pointer over it would hover
@@ -6080,6 +6093,8 @@ impl eframe::App for RustudioApp {
                 rustudio_core::ios_ffi::set_input_wake_callback(move || {
                     wake_ctx.request_repaint();
                 });
+                // [kbm-bridge] Register egui context for instant UDP packet repaints.
+                crate::kbm_bridge::register_context(&ctx_clone);
             }
             self.egui_ctx = Some(ctx_clone);
         }
@@ -6918,7 +6933,8 @@ impl RustudioApp {
                 ctx.request_repaint();
             }
             ed.generator_floating_popovers_ui(&ctx);
-        crate::christmas::paint_overlay(&ctx);
+            crate::christmas::paint_overlay(&ctx);
+            crate::kbm_bridge::paint_status_overlay(&ctx); // [kbm-bridge]
             finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
@@ -7932,6 +7948,7 @@ impl RustudioApp {
         }
         ed.generator_floating_popovers_ui(&ctx);
         crate::christmas::paint_overlay(&ctx);
+        crate::kbm_bridge::paint_status_overlay(&ctx); // [kbm-bridge]
         ed.harness_tick(&ctx, &self.watchdog);
         #[cfg(unix)]
         ed.control_tick(&ctx);
