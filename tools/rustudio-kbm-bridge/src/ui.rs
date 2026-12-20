@@ -12,6 +12,8 @@ pub fn draw_hud(
     height: u32,
     captured: bool,
     auto_capture: bool,
+    sidecar_connected: bool,
+    banner: Option<&str>,
     device_label: &str,
     target_addr: &str,
     target_ip: &str,
@@ -83,9 +85,10 @@ pub fn draw_hud(
     draw_text(&mut buf, w, h, 22, 72, 2, 0x93C5FD, &link_line);
 
     let stats_line = format!(
-        "SENS: {:.2}X   RATE: {} HZ   AUTO-FOCUS: {}   TX: {} PKTS",
+        "SENS: {:.2}X   RATE: {} HZ   CLIP/SHOT: {}   AUTO: {}   TX: {}",
         sens,
         rate_hz,
+        if sidecar_connected { "OK" } else { "WAIT" },
         if auto_capture { "ON" } else { "OFF" },
         snap.tx_packets
     );
@@ -109,7 +112,9 @@ pub fn draw_hud(
 
     fill_rect(&mut buf, w, h, 20, 166, w.saturating_sub(40), 2, 0x1E293B);
 
-    if captured {
+    if let Some(msg) = banner {
+        draw_text(&mut buf, w, h, 22, 184, 2, 0x38BDF8, msg);
+    } else if captured {
         draw_text(
             &mut buf,
             w,
@@ -149,6 +154,16 @@ pub fn draw_hud(
         h,
         22,
         248,
+        2,
+        0x94A3B8,
+        "PRINTSCREEN                 : IPAD SCREENSHOT -> PC + CLIP",
+    );
+    draw_text(
+        &mut buf,
+        w,
+        h,
+        22,
+        276,
         2,
         0x94A3B8,
         "ALT + UP / DOWN             : ADJUST SENSITIVITY",
@@ -252,6 +267,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
         ',' => [0x00, 0x00, 0x00, 0x00, 0x0C, 0x04, 0x08],
         '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '>' => [0x10, 0x08, 0x04, 0x02, 0x04, 0x08, 0x10],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],

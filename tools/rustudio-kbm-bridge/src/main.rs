@@ -2,6 +2,7 @@ mod discovery;
 mod protocol;
 mod scancode;
 mod sender;
+mod sidecar;
 mod ui;
 
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +21,7 @@ use discovery::discover_ipads;
 use protocol::DEFAULT_PORT;
 use scancode::{is_repeatable_edit_key, to_hid_scancode};
 use sender::InputSender;
+use sidecar::SidecarClient;
 
 struct Config {
     host: Option<String>,
@@ -89,6 +91,7 @@ fn new_session_id() -> u32 {
 
 struct BridgeApp {
     sender: InputSender,
+    sidecar: SidecarClient,
     device_label: String,
     sens: f32,
     rate_hz: u32,
@@ -102,14 +105,17 @@ struct BridgeApp {
     modifiers: ModifiersState,
     right_ctrl_held: bool,
     right_shift_held: bool,
+    suppress_v_up: bool,
     pixel_scroll_accum_x: f32,
     pixel_scroll_accum_y: f32,
     last_hud_redraw: Instant,
+    last_clip_poll: Instant,
 }
 
 impl BridgeApp {
     fn new(
         sender: InputSender,
+        sidecar: SidecarClient,
         device_label: String,
         sens: f32,
         rate_hz: u32,
@@ -117,6 +123,7 @@ impl BridgeApp {
     ) -> Self {
         Self {
             sender,
+            sidecar,
             device_label,
             sens,
             rate_hz,
@@ -130,9 +137,11 @@ impl BridgeApp {
             modifiers: ModifiersState::empty(),
             right_ctrl_held: false,
             right_shift_held: false,
+            suppress_v_up: false,
             pixel_scroll_accum_x: 0.0,
             pixel_scroll_accum_y: 0.0,
             last_hud_redraw: Instant::now(),
+            last_clip_poll: Instant::now(),
         }
     }
 
@@ -161,6 +170,7 @@ impl BridgeApp {
         self.pending_auto_capture = false;
         self.right_ctrl_held = false;
         self.right_shift_held = false;
+        self.suppress_v_up = false;
         self.pixel_scroll_accum_x = 0.0;
         self.pixel_scroll_accum_y = 0.0;
         self.sender.release_all();
@@ -183,12 +193,15 @@ impl BridgeApp {
         let target = self.sender.target();
         let addr_str = target.to_string();
         let ip_str = target.ip().to_string();
+        let banner = self.sidecar.active_banner();
         ui::draw_hud(
             surface,
             size.width,
             size.height,
             self.captured,
             self.auto_capture,
+            self.sidecar.is_connected(),
+            banner.as_deref(),
             &self.device_label,
             &addr_str,
             &ip_str,
@@ -206,7 +219,7 @@ impl ApplicationHandler for BridgeApp {
         }
         let attrs = WindowAttributes::default()
             .with_title("Rustudio iOS WiFi KBM Bridge")
-            .with_inner_size(LogicalSize::new(860.0, 290.0));
+            .with_inner_size(LogicalSize::new(860.0, 320.0));
         let win = Rc::new(
             event_loop
                 .create_window(attrs)
@@ -230,6 +243,7 @@ impl ApplicationHandler for BridgeApp {
                 self.window_focused = focused;
                 let win = self.window.clone();
                 if focused {
+                    self.sidecar.sync_clipboard_if_changed();
                     if self.auto_capture {
                         if let Some(w) = win.as_deref() {
                             if !self.enter_capture(w) {
@@ -330,7 +344,30 @@ impl ApplicationHandler for BridgeApp {
                         return;
                     }
 
+                    if pressed && !event.repeat && code == KeyCode::PrintScreen {
+                        self.sidecar.request_screenshot();
+                        self.redraw_hud();
+                        return;
+                    }
+
                     if !self.captured {
+                        return;
+                    }
+
+                    // Race-free Linux -> iPad paste: if clipboard changed since last sync,
+                    // send atomic SIDE_PASTE_TEXT over TCP instead of racing UDP Ctrl+V.
+                    if pressed
+                        && !event.repeat
+                        && code == KeyCode::KeyV
+                        && self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && self.sidecar.maybe_send_paste_override(self.modifiers.shift_key())
+                    {
+                        self.suppress_v_up = true;
+                        return;
+                    }
+                    if !pressed && code == KeyCode::KeyV && self.suppress_v_up {
+                        self.suppress_v_up = false;
                         return;
                     }
 
@@ -376,6 +413,10 @@ impl ApplicationHandler for BridgeApp {
             }
         }
         let now = Instant::now();
+        if self.window_focused && now.duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
+            self.last_clip_poll = now;
+            self.sidecar.sync_clipboard_if_changed();
+        }
         if now.duration_since(self.last_hud_redraw) >= Duration::from_millis(250) {
             self.last_hud_redraw = now;
             self.redraw_hud();
@@ -455,7 +496,8 @@ fn main() {
         std::process::exit(1);
     });
 
+    let sidecar = SidecarClient::start(target);
     let event_loop = EventLoop::new().expect("create winit EventLoop");
-    let mut app = BridgeApp::new(sender, label, cfg.sens, cfg.rate_hz, cfg.auto_capture);
+    let mut app = BridgeApp::new(sender, sidecar, label, cfg.sens, cfg.rate_hz, cfg.auto_capture);
     event_loop.run_app(&mut app).expect("run winit event loop");
 }

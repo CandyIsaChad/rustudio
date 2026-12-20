@@ -3077,7 +3077,8 @@ impl Editor {
         let has_raw_touch = ctx.input(|i| {
             i.any_touches() || i.events.iter().any(|ev| matches!(ev, egui::Event::Touch { .. }))
         });
-        let touch_look_mode = cfg!(any(target_os = "android", target_os = "ios"))
+        let touch_look_mode = (cfg!(any(target_os = "android", target_os = "ios"))
+            && !crate::kbm_bridge::suppress_touch())
             || mobile_on
             || touch_dev
             || (desktop_fly_pad && has_raw_touch);

@@ -580,9 +580,16 @@ impl Editor {
         }
     }
 
-    /// View > Screenshot: the window as a PNG in ~/Pictures.
+    /// View > Screenshot: the window as a PNG in ~/Pictures (and streamed to PC over KBM bridge).
     pub fn user_screenshot_tick(&mut self, ctx: &egui::Context) {
-        if self.pending_user_shot.is_none() {
+        if crate::kbm_bridge::take_screenshot_request() {
+            let kbm_tag = egui::Id::new("kbm_bridge_screenshot_pending");
+            ctx.data_mut(|d| d.insert_temp(kbm_tag, true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        let kbm_tag = egui::Id::new("kbm_bridge_screenshot_pending");
+        let kbm_pending = ctx.data(|d| d.get_temp::<bool>(kbm_tag).unwrap_or(false));
+        if self.pending_user_shot.is_none() && !kbm_pending {
             return;
         }
         let shot = ctx.input(|i| {
@@ -591,18 +598,26 @@ impl Editor {
                 _ => None,
             })
         });
-        if let (Some(image), Some(path)) = (shot, self.pending_user_shot.clone()) {
-            self.pending_user_shot = None;
-            match crate::app::save_png(&image, &path) {
-                Ok(()) => {
-                    #[cfg(target_os = "android")]
-                    if let Some(gallery_path) = rustudio_core::android_ffi::save_screenshot_to_gallery(&path) {
-                        self.info(format!("Screenshot saved to {gallery_path}"));
-                        return;
-                    }
-                    self.info(format!("Screenshot saved to {}", path.display()));
+        if let Some(image) = shot {
+            if kbm_pending {
+                ctx.data_mut(|d| d.remove_temp::<bool>(kbm_tag));
+                crate::kbm_bridge::send_screenshot_png(&image);
+            }
+            if let Some(path) = self.pending_user_shot.take() {
+                if !kbm_pending {
+                    crate::kbm_bridge::send_screenshot_png(&image);
                 }
-                Err(e) => self.warn(format!("Screenshot failed: {e}")),
+                match crate::app::save_png(&image, &path) {
+                    Ok(()) => {
+                        #[cfg(target_os = "android")]
+                        if let Some(gallery_path) = rustudio_core::android_ffi::save_screenshot_to_gallery(&path) {
+                            self.info(format!("Screenshot saved to {gallery_path}"));
+                            return;
+                        }
+                        self.info(format!("Screenshot saved to {}", path.display()));
+                    }
+                    Err(e) => self.warn(format!("Screenshot failed: {e}")),
+                }
             }
         }
     }

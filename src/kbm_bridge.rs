@@ -10,8 +10,12 @@
 
 use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rustudio_core::time::{Duration, Instant};
@@ -19,6 +23,17 @@ use rustudio_core::time::{Duration, Instant};
 pub const MAGIC: [u8; 2] = [b'R', b'S'];
 pub const VERSION: u8 = 1;
 pub const DEFAULT_PORT: u16 = 27411;
+pub const DEFAULT_SIDECAR_PORT: u16 = DEFAULT_PORT + 1;
+
+// Companion TCP sidecar framing (`RSXB`) for large/reliable payloads
+// (bidirectional clipboard text & PNG screenshots).
+pub const SIDECAR_MAGIC: [u8; 4] = *b"RSXB";
+pub const SIDECAR_HEADER_LEN: usize = 9;
+pub const SIDECAR_MAX_PAYLOAD: usize = 32 * 1024 * 1024;
+pub const SIDE_CLIP_TEXT: u8 = 0x01;
+pub const SIDE_PASTE_TEXT: u8 = 0x02;
+pub const SIDE_SCREENSHOT_REQ: u8 = 0x10;
+pub const SIDE_SCREENSHOT_PNG: u8 = 0x11;
 
 pub const MSG_DISCOVER_REQ: u8 = 0x01;
 pub const MSG_DISCOVER_RESP: u8 = 0x02;
@@ -133,10 +148,12 @@ enum QueuedEvent {
     MouseButton { button: u8, down: bool },
     Wheel { x: f32, y: f32 },
     Text(String),
+    Paste { text: String, shift: bool },
 }
 
 struct BridgeShared {
     port: u16,
+    sidecar_port: u16,
     device_name: String,
     win_w: AtomicU16,
     win_h: AtomicU16,
@@ -144,7 +161,12 @@ struct BridgeShared {
     px_h: AtomicU16,
     mcp_lan_port: AtomicU16,
     rx_packets: AtomicU32,
+    screenshot_requested: AtomicBool,
     wake_ctx: Mutex<Option<egui::Context>>,
+    last_synced_clip: Mutex<String>,
+    pending_copy_poll_at: Mutex<Option<Instant>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    sidecar_tx: Mutex<Option<mpsc::Sender<(u8, Vec<u8>)>>>,
     rx: Mutex<RxState>,
 }
 
@@ -316,13 +338,14 @@ pub fn init_desktop_mode() {
     }
 }
 
-/// Starts the background UDP receiver once (idempotent).
+/// Starts the background UDP receiver and TCP sidecar listener once (idempotent).
 pub fn ensure_started() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = BRIDGE.get_or_init(|| {
             let shared = Arc::new(BridgeShared {
                 port: DEFAULT_PORT,
+                sidecar_port: DEFAULT_SIDECAR_PORT,
                 device_name: device_name(),
                 win_w: AtomicU16::new(0),
                 win_h: AtomicU16::new(0),
@@ -330,15 +353,256 @@ pub fn ensure_started() {
                 px_h: AtomicU16::new(0),
                 mcp_lan_port: AtomicU16::new(0),
                 rx_packets: AtomicU32::new(0),
+                screenshot_requested: AtomicBool::new(false),
                 wake_ctx: Mutex::new(None),
+                last_synced_clip: Mutex::new(String::new()),
+                pending_copy_poll_at: Mutex::new(None),
+                sidecar_tx: Mutex::new(None),
                 rx: Mutex::new(RxState::default()),
             });
             let worker = Arc::clone(&shared);
             let _ = std::thread::Builder::new()
                 .name("kbm-bridge-rx".into())
                 .spawn(move || rx_loop(worker));
+            let sidecar_worker = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("kbm-bridge-sidecar".into())
+                .spawn(move || sidecar_accept_loop(sidecar_worker));
             shared
         });
+    }
+}
+
+/// True when the PC bridge has an active TCP sidecar connected for clipboard/screenshot sync.
+pub fn sidecar_connected() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(b) = BRIDGE.get() else {
+            return false;
+        };
+        b.sidecar_tx.lock().is_ok_and(|g| g.is_some())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sidecar_send(shared: &BridgeShared, msg_type: u8, payload: Vec<u8>) -> bool {
+    let Ok(mut guard) = shared.sidecar_tx.lock() else {
+        return false;
+    };
+    let Some(tx) = guard.as_ref() else {
+        return false;
+    };
+    if tx.send((msg_type, payload)).is_err() {
+        *guard = None;
+        return false;
+    }
+    true
+}
+
+/// Mirrors a locally copied text string (from `OutputCommand::CopyText` or pasteboard polling)
+/// to the connected desktop bridge over the TCP sidecar.
+pub fn on_local_clipboard_copy(text: &str) {
+    if !is_desktop_kbm_mode() || text.is_empty() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(shared) = BRIDGE.get() else {
+            return;
+        };
+        if let Ok(mut last) = shared.last_synced_clip.lock() {
+            if *last == text {
+                return;
+            }
+            *last = text.to_string();
+        }
+        let _ = sidecar_send(shared, SIDE_CLIP_TEXT, text.as_bytes().to_vec());
+    }
+}
+
+/// Consumes a pending screenshot request triggered by the desktop bridge (e.g. `PrintScreen`).
+pub fn take_screenshot_request() -> bool {
+    if !is_desktop_kbm_mode() {
+        return false;
+    }
+    BRIDGE
+        .get()
+        .is_some_and(|b| b.screenshot_requested.swap(false, Ordering::AcqRel))
+}
+
+/// Encodes `image` as PNG on a background thread and streams it to the connected PC bridge.
+pub fn send_screenshot_png(image: &egui::ColorImage) {
+    if !is_desktop_kbm_mode() {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(shared) = BRIDGE.get().cloned() else {
+            return;
+        };
+        if !sidecar_connected() {
+            return;
+        }
+        let [w, h] = image.size;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for c in &image.pixels {
+            rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
+        }
+        let _ = std::thread::Builder::new()
+            .name("kbm-bridge-shot".into())
+            .spawn(move || {
+                use image::ImageEncoder;
+                let mut png_bytes = Vec::new();
+                if image::codecs::png::PngEncoder::new(&mut png_bytes)
+                    .write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8)
+                    .is_ok()
+                {
+                    let _ = sidecar_send(&shared, SIDE_SCREENSHOT_PNG, png_bytes);
+                }
+            });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sidecar_write_frame(stream: &mut TcpStream, msg_type: u8, payload: &[u8]) -> std::io::Result<()> {
+    let len = payload.len() as u32;
+    let mut header = [0u8; SIDECAR_HEADER_LEN];
+    header[0..4].copy_from_slice(&SIDECAR_MAGIC);
+    header[4] = msg_type;
+    header[5..9].copy_from_slice(&len.to_le_bytes());
+    stream.write_all(&header)?;
+    if !payload.is_empty() {
+        stream.write_all(payload)?;
+    }
+    stream.flush()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sidecar_read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    let mut header = [0u8; SIDECAR_HEADER_LEN];
+    stream.read_exact(&mut header)?;
+    if header[0..4] != SIDECAR_MAGIC {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad sidecar magic"));
+    }
+    let msg_type = header[4];
+    let len = u32::from_le_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if len > SIDECAR_MAX_PAYLOAD {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "sidecar payload too large"));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        stream.read_exact(&mut payload)?;
+    }
+    Ok((msg_type, payload))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, shared.sidecar_port);
+    let listener = match TcpListener::bind(bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            log::warn!(target: "rustudio::kbm_bridge", "failed to bind TCP sidecar :{}: {e}", shared.sidecar_port);
+            return;
+        }
+    };
+    log::info!(target: "rustudio::kbm_bridge", "WiFi KBM sidecar listening on TCP 0.0.0.0:{}", shared.sidecar_port);
+
+    for incoming in listener.incoming() {
+        let Ok(stream) = incoming else {
+            continue;
+        };
+        let Ok(SocketAddr::V4(peer)) = stream.peer_addr() else {
+            continue;
+        };
+        // Only accept sidecar connections from the active UDP peer IP (when known).
+        let peer_allowed = shared
+            .rx
+            .lock()
+            .is_ok_and(|rx| rx.peer_ip.is_none_or(|active| active == *peer.ip()));
+        if !peer_allowed {
+            log::warn!(target: "rustudio::kbm_bridge", "rejected TCP sidecar from unexpected peer {}", peer.ip());
+            continue;
+        }
+        let _ = stream.set_nodelay(true);
+        let Ok(mut writer_stream) = stream.try_clone() else {
+            continue;
+        };
+        let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
+        if let Ok(mut guard) = shared.sidecar_tx.lock() {
+            *guard = Some(tx);
+        }
+        let _ = std::thread::Builder::new()
+            .name("kbm-bridge-sidecar-tx".into())
+            .spawn(move || {
+                while let Ok((msg_type, payload)) = rx.recv() {
+                    if sidecar_write_frame(&mut writer_stream, msg_type, &payload).is_err() {
+                        break;
+                    }
+                }
+            });
+
+        let mut reader_stream = stream;
+        let _ = reader_stream.set_read_timeout(None);
+        loop {
+            match sidecar_read_frame(&mut reader_stream) {
+                Ok((SIDE_CLIP_TEXT, payload)) => {
+                    if let Ok(text) = String::from_utf8(payload) {
+                        if !text.is_empty() {
+                            if let Ok(mut last) = shared.last_synced_clip.lock() {
+                                *last = text.clone();
+                            }
+                            #[cfg(target_os = "ios")]
+                            rustudio_core::ios_ffi::clipboard_set(&text);
+                        }
+                    }
+                }
+                Ok((SIDE_PASTE_TEXT, payload)) => {
+                    if let Some((&shift_byte, rest)) = payload.split_first() {
+                        if let Ok(text) = String::from_utf8(rest.to_vec()) {
+                            if !text.is_empty() {
+                                if let Ok(mut last) = shared.last_synced_clip.lock() {
+                                    *last = text.clone();
+                                }
+                                #[cfg(target_os = "ios")]
+                                rustudio_core::ios_ffi::clipboard_set(&text);
+                                if let Ok(mut rx_st) = shared.rx.lock() {
+                                    rx_st.enqueue(QueuedEvent::Paste {
+                                        text,
+                                        shift: shift_byte != 0,
+                                    });
+                                }
+                                if let Ok(guard) = shared.wake_ctx.lock() {
+                                    if let Some(ctx) = guard.as_ref() {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((SIDE_SCREENSHOT_REQ, _)) => {
+                    shared.screenshot_requested.store(true, Ordering::Release);
+                    if let Ok(guard) = shared.wake_ctx.lock() {
+                        if let Some(ctx) = guard.as_ref() {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut guard) = shared.sidecar_tx.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -766,9 +1030,19 @@ fn push_key_transition(
         match key {
             egui::Key::C if !mods.shift => {
                 raw_events.push(egui::Event::Copy);
+                if let Some(b) = BRIDGE.get() {
+                    if let Ok(mut poll) = b.pending_copy_poll_at.lock() {
+                        *poll = Some(Instant::now() + Duration::from_millis(120));
+                    }
+                }
             }
             egui::Key::X if !mods.shift => {
                 raw_events.push(egui::Event::Cut);
+                if let Some(b) = BRIDGE.get() {
+                    if let Ok(mut poll) = b.pending_copy_poll_at.lock() {
+                        *poll = Some(Instant::now() + Duration::from_millis(120));
+                    }
+                }
             }
             egui::Key::V => {
                 #[cfg(target_os = "ios")]
@@ -1001,6 +1275,44 @@ pub fn drain_into_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) -> bo
                     raw.events.push(egui::Event::Text(text));
                 }
             }
+            QueuedEvent::Paste { text, shift } => {
+                let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::os_clipboard::note_paste_key(shift);
+                if !norm.is_empty() {
+                    raw.events.push(egui::Event::Paste(norm));
+                    paste_hydrated = true;
+                }
+            }
+        }
+    }
+
+    // After Ctrl+C / Ctrl+X, poll the iOS pasteboard once shortly after so copies
+    // triggered inside plugins/TextBoxes that bypass OutputCommand::CopyText still mirror to PC.
+    #[cfg(target_os = "ios")]
+    {
+        let poll_due = shared
+            .pending_copy_poll_at
+            .lock()
+            .ok()
+            .and_then(|mut slot| {
+                if slot.is_some_and(|at| Instant::now() >= at) {
+                    slot.take()
+                } else {
+                    None
+                }
+            })
+            .is_some();
+        if poll_due {
+            if let Some(clip) = rustudio_core::ios_ffi::clipboard_get() {
+                on_local_clipboard_copy(&clip);
+            }
+        } else if shared
+            .pending_copy_poll_at
+            .lock()
+            .is_ok_and(|slot| slot.is_some())
+        {
+            ctx.request_repaint_after(Duration::from_millis(60));
         }
     }
 

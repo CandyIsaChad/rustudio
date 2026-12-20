@@ -209,7 +209,7 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
     }
     let layer = egui::LayerId::new(Order::Debug, Id::new("rustudio_virtual_cursor"));
     let painter = ctx.layer_painter(layer);
-    if primary_held {
+    if primary_held && !crate::kbm_bridge::suppress_touch() {
         painter.circle_stroke(pos, 5.5, Stroke::new(1.5, theme::accent()));
     }
     let fill = Color32::WHITE;

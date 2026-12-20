@@ -5571,6 +5571,8 @@ fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
     let copied = ctx.output(|o| last_copy_text_command(&o.commands).map(str::to_owned));
     if let Some(text) = copied {
         crate::android_bridge::clipboard_set(&text);
+        #[cfg(target_os = "ios")]
+        crate::kbm_bridge::on_local_clipboard_copy(&text);
     }
 }
 
