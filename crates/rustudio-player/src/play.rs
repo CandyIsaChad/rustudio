@@ -7699,10 +7699,7 @@ impl Game {
             if !(jump || gone || dead) {
                 return None;
             }
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
-                rt.dispatch();
-            });
+            self.unseat_humanoid(humanoid, seat, root);
             // Out of the seat: the capsule rises clear of the seat's top (it
             // sat sunk into it).
             let top = rustudio_render::scene::xform_of(&self.doc, seat).map(|xf| {
@@ -7833,6 +7830,13 @@ impl Game {
             active: true,
             seat: Some(pick),
         })
+    }
+
+    fn unseat_humanoid(&mut self, humanoid: Ref, seat: Ref, root: Ref) {
+        self.with_side(Side::Server, |rt, _, _| {
+            rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat), rt.inst(root)]);
+            rt.dispatch();
+        });
     }
 
     /// Whether `r` is a Seat / VehicleSeat still parented in the DataModel.

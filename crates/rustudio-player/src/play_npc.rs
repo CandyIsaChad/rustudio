@@ -393,23 +393,8 @@ impl Game {
                 s.physics.set_velocity(*r, v);
             }
         }
-        if let Some(seat) = n.seat.filter(|&r| self.doc.exists(r)) {
-            let hum = n.humanoid;
-            let root = n.root;
-            let occ_ours = match self.doc.prop(seat, "Occupant") {
-                Some(Variant::Ref(o)) if o.is_some() && self.doc.exists(o) => o == hum,
-                _ => true,
-            };
-            let weld_ours = self.doc.find_named(seat, "SeatWeld").is_none_or(|w| match self.doc.prop(w, "Part1") {
-                Some(Variant::Ref(p)) if p.is_some() && self.doc.exists(p) => p == root,
-                _ => true,
-            });
-            if occ_ours && weld_ours {
-                self.with_side(Side::Server, |rt, _, _| {
-                    rt.spawn_global("__rs_unseat", vec![rt.inst(hum), rt.inst(seat)]);
-                    rt.dispatch();
-                });
-            }
+        if let Some(seat) = n.seat {
+            self.unseat_humanoid(n.humanoid, seat, n.root);
         }
     }
 
@@ -504,10 +489,7 @@ impl Game {
             if !(jump || gone) {
                 return (Some(seat), false);
             }
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
-                rt.dispatch();
-            });
+            self.unseat_humanoid(humanoid, seat, root);
             if let Some(s) = self.play.as_mut() {
                 if let Some(n) = s.npcs.by_model.get_mut(&model) {
                     n.seat = None;
@@ -679,6 +661,9 @@ impl Game {
                 Some(Variant::Bool(false))
             );
             if !eval_sm {
+                // Keep an existing hold in sync with its weld even while state
+                // evaluation is paused. Don't initiate a sit or jump here.
+                self.update_npc_seat(model, humanoid, root, false, true);
                 if let Some(s) = self.play.as_mut() {
                     s.physics.set_humanoid_ctl(model, None);
                 }
@@ -2429,28 +2414,22 @@ mod tests {
         );
     }
 
-    /// Matches Studio's observed behavior for NPC seating:
-    /// - `Seat:Sit(npc)` seats on the same frame as spawn (and on `Disabled` seats)
-    /// - `Humanoid.Seated` fires `(true, seat)` on enter and `(false, nil)` on exit (server & client)
-    /// - Competing same-frame NPC-to-NPC `Seat:Sit` calls resolve in call order (first call wins)
-    /// - Replacing a `SeatWeld` in the same frame (NPC→NPC and player→NPC) clears the old occupant without disturbing the new one
-    /// - Unseating via `Sit = false`, `Jump = true`, death, or `Destroy()` clears `Occupant` and `SeatWeld`
-    /// - Unhandled `Seat:Sit` on an anchored NPC does not linger after unanchoring
-    #[test]
-    fn npc_seat_sit_and_unseat_lifecycle() {
+    fn step(g: &mut Game, n: usize) {
+        let ctx = egui::Context::default();
+        for _ in 0..n {
+            g.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+    }
+
+    fn run(g: &mut Game, side: Side, code: &str) {
+        assert_eq!(g.run_luau(side, code), None, "{code}");
+    }
+
+    fn seated_npc() -> Game {
         let mut game = Game::new(None);
         game.fixed_dt = Some(1.0 / 60.0);
         game.start_play_joined();
         assert!(game.is_playing());
-        let ctx = egui::Context::default();
-        let step = |g: &mut Game, n: usize| {
-            for _ in 0..n {
-                g.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
-            }
-        };
-        let run = |g: &mut Game, side: Side, code: &str| {
-            assert_eq!(g.run_luau(side, code), None);
-        };
         for _ in 0..90 {
             if game.play_has_character() {
                 break;
@@ -2493,7 +2472,88 @@ mod tests {
         "#);
         step(&mut game, 5);
 
-        // Verify npc1 seated, server Seated(true, seat) fired, and attach client Seated listener.
+        run(&mut game, Side::Server, r#"
+            assert(workspace.NpcTestSeat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+        "#);
+        game
+    }
+
+    fn check_seat_reuse(action: &str) {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, action);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == nil, "old occupant retained")
+            assert(not seat:FindFirstChild("SeatWeld"), "orphaned weld")
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+            assert(seat.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_destroy_humanoid_leaves_root_but_frees_seat() {
+        check_seat_reuse(r#"workspace.Npc1:FindFirstChildOfClass("Humanoid"):Destroy()"#);
+    }
+
+    #[test]
+    fn npc_seat_detach_humanoid_frees_seat() {
+        check_seat_reuse(r#"workspace.Npc1:FindFirstChildOfClass("Humanoid").Parent = nil"#);
+    }
+
+    #[test]
+    fn npc_seat_disconnected_weld_frees_seat() {
+        check_seat_reuse("workspace.NpcTestSeat.SeatWeld.Part1 = nil");
+    }
+
+    #[test]
+    fn npc_seat_destroy_seat_clears_humanoid() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, "workspace.NpcTestSeat:Destroy()");
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local h = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(h.SeatPart == nil and not h.Sit)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_lost_weld_while_state_machine_paused() {
+        check_seat_reuse(r#"
+            workspace.Npc1:FindFirstChildOfClass("Humanoid").EvaluateStateMachine = false
+            workspace.NpcTestSeat.SeatWeld:Destroy()
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_weld_swap_while_old_rig_leaves_workspace() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local w = seat.SeatWeld:Clone()
+            seat.SeatWeld:Destroy()
+            w.Part1 = workspace.Npc2.HumanoidRootPart
+            w.Parent = seat
+            workspace.Npc1.Parent = game.ServerStorage
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local old = game.ServerStorage.Npc1:FindFirstChildOfClass("Humanoid")
+            assert(not old.Sit and old.SeatPart == nil, "old occupant still seated")
+            assert(seat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+            assert(seat.SeatWeld.Part1 == workspace.Npc2.HumanoidRootPart)
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_spawn_rejects_second_occupant_and_replicates_events() {
+        let mut game = seated_npc();
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
             local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
@@ -2539,8 +2599,11 @@ mod tests {
             assert(_G.cliSeated[2].on == true and _G.cliSeated[2].part == seat,
                 "client Seated must fire (true, clientSeat), got " .. tostring(_G.cliSeated[2].part))
         "#);
+    }
 
-        // Same-frame SeatWeld replacement (Npc1 -> Npc2): Npc1 clears cleanly without disturbing Npc2.
+    #[test]
+    fn npc_seat_weld_swap_and_jump() {
+        let mut game = seated_npc();
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
             local w = seat.SeatWeld:Clone()
@@ -2559,12 +2622,26 @@ mod tests {
         "#);
         step(&mut game, 5);
 
-        // Jump = true unseated Npc2; test alternating same-frame competing Seat:Sit (first call wins).
+        run(&mut game, Side::Server, r#"
+            local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
+            assert(workspace.NpcTestSeat.Occupant == nil and h2.SeatPart == nil, "Jump = true must unseat Npc2")
+        "#);
+    }
+
+    fn empty_seat() -> Game {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, "workspace.NpcTestSeat.Occupant.Sit = false");
+        step(&mut game, 5);
+        game
+    }
+
+    #[test]
+    fn npc_seat_competing_requests_follow_call_order() {
+        let mut game = empty_seat();
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
             local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
             local h2 = workspace.Npc2:FindFirstChildOfClass("Humanoid")
-            assert(seat.Occupant == nil and h2.SeatPart == nil, "Jump = true must unseat Npc2")
             seat:Sit(h2)
             seat:Sit(h1)
         "#);
@@ -2588,11 +2665,12 @@ mod tests {
             local seat = workspace.NpcTestSeat
             local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
             assert(seat.Occupant == h1, "first competing Seat:Sit (h1) must win")
-            h1.Sit = false
         "#);
-        step(&mut game, 5);
+    }
 
-        // Same-frame SeatWeld replacement (player -> Npc2): player clears cleanly without disturbing Npc2 or its weld.
+    #[test]
+    fn npc_seat_replaces_player_weld() {
+        let mut game = empty_seat();
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
             local ph = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
@@ -2617,11 +2695,12 @@ mod tests {
             assert(seat.Occupant == h2 and h2.SeatPart == seat and h2.Sit, "Npc2 must own seat after player->NPC swap")
             assert(sw ~= nil and sw.Part1 == workspace.Npc2.HumanoidRootPart, "Npc2 SeatWeld must remain intact")
             assert(ph.SeatPart == nil and not ph.Sit, "player must clear SeatPart and Sit after player->NPC SeatWeld swap")
-            h2.Sit = false
         "#);
-        step(&mut game, 5);
+    }
 
-        // Seat:Sit on Disabled seat + Destroy() cleanup.
+    #[test]
+    fn npc_seat_disabled_and_destroy_model() {
+        let mut game = empty_seat();
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
             seat.Disabled = true
@@ -2639,8 +2718,13 @@ mod tests {
             local seat = workspace.NpcTestSeat
             assert(seat.Occupant == nil and seat:FindFirstChild("SeatWeld") == nil,
                 "Destroy() must clear Occupant and SeatWeld")
-            -- Stale Seat:Sit on anchored NPC must not linger after unanchoring.
-            seat.Disabled = false
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_anchored_request_does_not_linger() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
             workspace.Npc1.HumanoidRootPart.Anchored = true
         "#);
         step(&mut game, 3);
@@ -2654,12 +2738,13 @@ mod tests {
         step(&mut game, 5);
         run(&mut game, Side::Server, r#"
             local seat = workspace.NpcTestSeat
-            local h1 = workspace.Npc1:FindFirstChildOfClass("Humanoid")
             assert(seat.Occupant == nil, "stale Seat:Sit on anchored NPC must not linger")
-            -- Death while seated clears Occupant, SeatWeld, SeatPart, and Sit.
-            seat:Sit(h1)
         "#);
-        step(&mut game, 5);
+    }
+
+    #[test]
+    fn npc_seat_death_cleanup() {
+        let mut game = seated_npc();
         run(&mut game, Side::Server, r#"
             workspace.Npc1:FindFirstChildOfClass("Humanoid").Health = 0
         "#);
