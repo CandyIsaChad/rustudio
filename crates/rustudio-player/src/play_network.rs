@@ -898,6 +898,10 @@ pub(crate) struct Guest {
     pub(crate) last_recv_drain_ms: f64,
     /// Count of host messages drained on the last tick (for opt-in stall tracing).
     pub(crate) last_host_msgs_drained: u32,
+    /// Last time a reliable `ToHost::Calls` triggered an urgent host wake,
+    /// preventing continuous 60+ Hz telemetry remotes from accelerating the
+    /// 60 Hz server while keeping discrete click/ability remotes low-latency.
+    last_call_host_wake: Option<Instant>,
 }
 
 impl Guest {
@@ -950,6 +954,7 @@ impl Guest {
             char_vel_overlay: None,
             last_recv_drain_ms: 0.0,
             last_host_msgs_drained: 0,
+            last_call_host_wake: None,
         }
     }
 
@@ -2946,7 +2951,7 @@ impl Guest {
                     .filter_map(|(r, v)| Some((*s.map.c2s.get(&r)?, v)))
                     .collect::<Vec<_>>();
                 if !motions.is_empty() {
-                    self.link.send_with_host_wake(ToHost::Bodies(motions), false, true)?;
+                    self.link.send(ToHost::Bodies(motions), false)?;
                 }
             }
             let mut calls = w
@@ -2955,10 +2960,18 @@ impl Guest {
                 .filter_map(|m| Call::from_vm(m, &s.map.c2s))
                 .collect::<Vec<_>>();
             for call in calls.extract_if(.., |c| matches!(c.kind, CallKind::Unreliable)) {
-                self.link.send_with_host_wake(ToHost::Calls(vec![call]), true, true)?;
+                self.link.send(ToHost::Calls(vec![call]), true)?;
             }
             if !calls.is_empty() {
-                self.link.send_with_host_wake(ToHost::Calls(calls), false, true)?;
+                const CALL_HOST_WAKE_COOLDOWN: Duration = Duration::from_millis(80);
+                let now = Instant::now();
+                let wake = self
+                    .last_call_host_wake
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= CALL_HOST_WAKE_COOLDOWN);
+                if wake {
+                    self.last_call_host_wake = Some(now);
+                }
+                self.link.send_with_host_wake(ToHost::Calls(calls), false, wake)?;
             }
             if !w.stream_requests.is_empty() {
                 let local = s.map.s2c.get(&s.player).copied().filter(|_| !self.low_memory);

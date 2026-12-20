@@ -1517,7 +1517,7 @@ impl ClientCharSim {
 
         if !self.pending_wire_touches.is_empty() {
             let edges = std::mem::take(&mut self.pending_wire_touches);
-            link.send_with_host_wake(ToHost::ClientTouch(edges), false, true)?;
+            link.send_with_host_wake(ToHost::ClientTouch(edges), false, false)?;
         }
         Ok(())
     }
