@@ -950,14 +950,16 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
             let mut replace_start = quote_pos + 1;
             let mut word_end = cursor;
             while word_end < b.len() && b[word_end] != q as u8 && b[word_end] != b'\n' {
-                if matches!(ctx, CompletionCtx::RequirePathString { .. }) && b[word_end] == b'/' {
+                if matches!(ctx, CompletionCtx::RequirePathString { .. })
+                    && (b[word_end] == b'/' || b[word_end] == b'\\')
+                {
                     break;
                 }
                 word_end += 1;
             }
             let full_prefix = &src[replace_start..cursor];
             let prefix = if let CompletionCtx::RequirePathString { ref mut dir_prefix } = ctx {
-                if let Some(slash) = full_prefix.rfind('/') {
+                if let Some(slash) = full_prefix.rfind(['/', '\\']) {
                     *dir_prefix = full_prefix[..=slash].to_string();
                     replace_start = quote_pos + 1 + slash + 1;
                     full_prefix[slash + 1..].to_string()
@@ -1282,26 +1284,253 @@ fn append_doc(base: String, doc: Option<String>) -> String {
     }
 }
 
-/// Resolves a Luau string-based `require` path (`./Mod`, `../Shared/Mod`, `@self/Sub`)
-/// relative to `script_ref` in `dom`.
-fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Option<Ref> {
-    let mut cur: Ref;
-    let rest: &str;
-    if let Some(after) = path.strip_prefix("@self/") {
-        cur = script_ref;
-        rest = after;
-    } else if path == "@self" {
-        return Some(script_ref);
-    } else if let Some(after) = path.strip_prefix("./") {
-        cur = dom.get_by_ref(script_ref)?.parent();
-        rest = after;
-    } else if path.starts_with("../") || path == ".." {
-        cur = dom.get_by_ref(script_ref)?.parent();
-        rest = path;
-    } else {
+fn is_config_script_name(name: &str) -> bool {
+    matches!(name, ".config" | ".config.luau" | ".luaurc")
+}
+
+fn is_valid_require_alias_name(name: &str) -> bool {
+    if name == "@" {
+        return true;
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    let rest = name.strip_prefix('@').unwrap_or(name);
+    rest.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Finds the inner token slice of a named table field (`key = { ... }` or `["key"] = { ... }`)
+/// at the top level of a Luau table body `body` (tokens strictly inside `{` and `}`).
+fn find_luau_table_field_body<'a>(body: &'a [ScanTok<'a>], field_name: &str) -> Option<&'a [ScanTok<'a>]> {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].text == "," || body[i].text == ";" {
+            i += 1;
+            continue;
+        }
+        // Match `ident = ...` or `["str"] = ...`
+        let (key_opt, eq_idx) = if body[i].text == "[" {
+            let close = skip_balanced(body, i, "[", "]");
+            let key = if close == i + 3 && body[i + 1].tok == Tok::Str {
+                unquote_string(body[i + 1].text)
+            } else {
+                None
+            };
+            (key, close)
+        } else if body.get(i + 1).is_some_and(|t| t.text == "=") {
+            (Some(body[i].text), i + 1)
+        } else {
+            // Positional entry: skip balanced brackets/braces/parens until `,` or `;`.
+            i = skip_luau_table_value(body, i);
+            continue;
+        };
+
+        if body.get(eq_idx).is_some_and(|t| t.text == "=") {
+            let val_idx = eq_idx + 1;
+            if val_idx < body.len() && body[val_idx].text == "{" {
+                let after_brace = skip_balanced(body, val_idx, "{", "}");
+                if key_opt == Some(field_name) && after_brace > val_idx + 1 {
+                    return Some(&body[val_idx + 1..after_brace - 1]);
+                }
+                i = after_brace;
+            } else {
+                i = skip_luau_table_value(body, val_idx);
+            }
+        } else {
+            i = eq_idx.max(i + 1);
+        }
+    }
+    None
+}
+
+fn skip_luau_table_value(body: &[ScanTok<'_>], mut i: usize) -> usize {
+    while i < body.len() {
+        match body[i].text {
+            "," | ";" => return i + 1,
+            "{" => i = skip_balanced(body, i, "{", "}"),
+            "(" => i = skip_balanced(body, i, "(", ")"),
+            "[" => i = skip_balanced(body, i, "[", "]"),
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Statically parses Luau `.config` / `.config.luau` aliases from a table literal
+/// (`return { luau = { aliases = { pkg = "@game/ReplicatedStorage/Packages" } } }`).
+fn parse_luau_config_aliases(source: &str) -> Vec<(String, String)> {
+    let tokens = scan_significant(source);
+    // Find a top-level table literal `{ ... }` containing `luau = { ... }` (usually
+    // right after `return`, or assigned to a local and returned).
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].text == "{" {
+            let after = skip_balanced(&tokens, i, "{", "}");
+            if after > i + 1 {
+                let root_body = &tokens[i + 1..after - 1];
+                if let Some(luau_body) = find_luau_table_field_body(root_body, "luau") {
+                    if let Some(aliases_body) = find_luau_table_field_body(luau_body, "aliases") {
+                        return parse_luau_alias_entries(aliases_body);
+                    }
+                    return Vec::new();
+                }
+            }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    Vec::new()
+}
+
+fn parse_luau_alias_entries(body: &[ScanTok<'_>]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].text == "," || body[i].text == ";" {
+            i += 1;
+            continue;
+        }
+        let (key_opt, eq_idx) = if body[i].text == "[" {
+            let close = skip_balanced(body, i, "[", "]");
+            let key = if close == i + 3 && body[i + 1].tok == Tok::Str {
+                unquote_string(body[i + 1].text)
+            } else {
+                None
+            };
+            (key, close)
+        } else if body.get(i + 1).is_some_and(|t| t.text == "=") {
+            (Some(body[i].text), i + 1)
+        } else {
+            i = skip_luau_table_value(body, i);
+            continue;
+        };
+
+        if body.get(eq_idx).is_some_and(|t| t.text == "=") {
+            let val_idx = eq_idx + 1;
+            if let (Some(key), Some(val_tok)) = (key_opt, body.get(val_idx)) {
+                if val_tok.tok == Tok::Str {
+                    if let Some(val) = unquote_string(val_tok.text) {
+                        if is_valid_require_alias_name(key) {
+                            out.push((key.to_string(), val.to_string()));
+                        }
+                    }
+                    i = val_idx + 1;
+                    continue;
+                }
+            }
+            i = skip_luau_table_value(body, val_idx);
+        } else {
+            i = eq_idx.max(i + 1);
+        }
+    }
+    out
+}
+
+/// Statically parses JSON `.luaurc` aliases (`{ "aliases": { "pkg": "./Packages" } }`).
+fn parse_luaurc_aliases(source: &str) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(source) else {
+        return Vec::new();
+    };
+    let Some(serde_json::Value::Object(aliases)) = root.get("aliases") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in aliases {
+        if let Some(target) = v.as_str() {
+            if is_valid_require_alias_name(k) {
+                out.push((k.clone(), target.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn dom_config_aliases_in_dir(dom: &WeakDom, dir: Ref) -> Option<(Ref, Vec<(String, String)>)> {
+    let children = dom.get_by_ref(dir)?.children();
+    if let Some(&child) = children
+        .iter()
+        .find(|&&c| dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))
+    {
+        let inst = dom.get_by_ref(child)?;
+        if inst.class.as_str() == "ModuleScript" {
+            let src = match inst.properties.get(&ustr("Source")) {
+                Some(Variant::String(s)) => s.as_str(),
+                _ => "",
+            };
+            return Some((child, parse_luau_config_aliases(src)));
+        }
         return None;
     }
+    if let Some(&child) = children.iter().find(|&&c| {
+        dom.get_by_ref(c)
+            .is_some_and(|i| i.name == ".config.luau" && i.class.as_str() == "ModuleScript")
+    }) {
+        let inst = dom.get_by_ref(child)?;
+        let src = match inst.properties.get(&ustr("Source")) {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => "",
+        };
+        return Some((child, parse_luau_config_aliases(src)));
+    }
+    if let Some(&child) = children.iter().find(|&&c| {
+        dom.get_by_ref(c)
+            .is_some_and(|i| i.name == ".luaurc" && matches!(i.class.as_str(), "ModuleScript" | "StringValue"))
+    }) {
+        let inst = dom.get_by_ref(child)?;
+        let prop_key = if inst.class.as_str() == "StringValue" {
+            ustr("Value")
+        } else {
+            ustr("Source")
+        };
+        let src = match inst.properties.get(&prop_key) {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => "",
+        };
+        return Some((child, parse_luaurc_aliases(src)));
+    }
+    None
+}
 
+/// Collects all aliases visible to `script_ref` from ancestor `.config` / `.config.luau` / `.luaurc`
+/// scripts (closest ancestor wins on case-insensitive collision).
+fn collect_visible_require_aliases(dom: &WeakDom, script_ref: Ref) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut dir = dom.get_by_ref(script_ref).map(|i| i.parent()).unwrap_or(Ref::none());
+    while dir.is_some() {
+        if let Some((_, entries)) = dom_config_aliases_in_dir(dom, dir) {
+            for (name, target) in entries {
+                let lower = name.to_ascii_lowercase();
+                if seen_lower.insert(lower) {
+                    out.push((name, target));
+                }
+            }
+        }
+        dir = dom.get_by_ref(dir).map(|i| i.parent()).unwrap_or(Ref::none());
+    }
+    out
+}
+
+fn find_require_child(dom: &WeakDom, parent: Ref, seg: &str) -> Option<Ref> {
+    if let Some((r, _)) = find_dom_child_by_name(dom, parent, seg) {
+        return Some(r);
+    }
+    if parent == dom.root_ref() {
+        if let Some((r, _)) = find_dom_child_by_class(dom, parent, seg) {
+            return Some(r);
+        }
+        if let Some(svc_class) = rustudio_core::mech::service_class_for_name(seg) {
+            if let Some((r, _)) = find_dom_child_by_class(dom, parent, svc_class) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+fn walk_require_segments(dom: &WeakDom, mut cur: Ref, rest: &str) -> Option<Ref> {
     for seg in rest.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
@@ -1314,11 +1543,131 @@ fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Opt
             }
             cur = parent;
         } else {
-            let (child_ref, _) = find_dom_child_by_name(dom, cur, seg)?;
-            cur = child_ref;
+            cur = find_require_child(dom, cur, seg)?;
         }
     }
     Some(cur)
+}
+
+fn find_dom_alias_in_ancestors(
+    dom: &WeakDom,
+    mut dir: Ref,
+    lower_name: &str,
+) -> Option<(String, Ref, Vec<(String, String)>)> {
+    while dir.is_some() {
+        if let Some((cfg_ref, entries)) = dom_config_aliases_in_dir(dom, dir) {
+            if let Some((_, val)) = entries
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == lower_name)
+            {
+                return Some((val.clone(), cfg_ref, entries));
+            }
+        }
+        dir = dom.get_by_ref(dir).map(|i| i.parent()).unwrap_or(Ref::none());
+    }
+    None
+}
+
+fn resolve_dom_alias_value(
+    dom: &WeakDom,
+    value: &str,
+    config_ref: Ref,
+    config_entries: &[(String, String)],
+    current_lower: &str,
+    cycle: &mut Vec<String>,
+) -> Option<Ref> {
+    let norm = value.replace('\\', "/");
+    let config_dir = dom.get_by_ref(config_ref)?.parent();
+    if let Some(rest) = norm.strip_prefix("./") {
+        if config_dir.is_none() {
+            return None;
+        }
+        return walk_require_segments(dom, config_dir, rest);
+    }
+    if norm.starts_with("../") {
+        if config_dir.is_none() {
+            return None;
+        }
+        return walk_require_segments(dom, config_dir, &norm);
+    }
+    let after_at = norm.strip_prefix('@')?;
+    let (raw_next, rest) = match after_at.find('/') {
+        Some(at) => (&after_at[..at], &after_at[at + 1..]),
+        None => (after_at, ""),
+    };
+    let lower_next = raw_next.to_ascii_lowercase();
+    let start = match lower_next.as_str() {
+        "game" => dom.root_ref(),
+        "rbx" | "roblox" | "std" => return None,
+        _ => {
+            if cycle.iter().any(|s| s == &lower_next) || lower_next == current_lower {
+                return None;
+            }
+            cycle.push(current_lower.to_string());
+            let resolved = if let Some((_, same_val)) = config_entries
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == lower_next)
+            {
+                resolve_dom_alias_value(dom, same_val, config_ref, config_entries, &lower_next, cycle)
+            } else {
+                let parent_dir = dom.get_by_ref(config_dir).map(|i| i.parent()).unwrap_or(Ref::none());
+                let (v, parent_cfg, parent_entries) =
+                    find_dom_alias_in_ancestors(dom, parent_dir, &lower_next)?;
+                let mut next_cycle = Vec::new();
+                resolve_dom_alias_value(dom, &v, parent_cfg, &parent_entries, &lower_next, &mut next_cycle)
+            };
+            cycle.pop();
+            resolved?
+        }
+    };
+    walk_require_segments(dom, start, rest)
+}
+
+/// Resolves a Luau string-based `require` path (`./Mod`, `../Shared/Mod`, `@self/Sub`,
+/// `@game/ReplicatedStorage/Mod`, or `@alias/Mod` from `.config` / `.config.luau` / `.luaurc`)
+/// relative to `script_ref` in `dom`.
+pub(crate) fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Option<Ref> {
+    let norm = path.replace('\\', "/");
+    let path = norm.as_str();
+    let (cur, rest) = if let Some(after_at) = path.strip_prefix('@') {
+        let (raw_alias, rest) = match after_at.find('/') {
+            Some(at) => (&after_at[..at], &after_at[at + 1..]),
+            None => (after_at, ""),
+        };
+        let lower = raw_alias.to_ascii_lowercase();
+        let start = match lower.as_str() {
+            "self" => script_ref,
+            "game" => dom.root_ref(),
+            "rbx" => {
+                let pl = find_require_child(dom, dom.root_ref(), "PlatformLibraries")?;
+                find_require_child(dom, pl, "rbx")?
+            }
+            "roblox" | "std" => return None,
+            _ => {
+                let start_dir = dom.get_by_ref(script_ref)?.parent();
+                let (val, cfg_ref, entries) = find_dom_alias_in_ancestors(dom, start_dir, &lower)?;
+                let mut cycle = Vec::new();
+                resolve_dom_alias_value(dom, &val, cfg_ref, &entries, &lower, &mut cycle)?
+            }
+        };
+        (start, rest)
+    } else if let Some(after) = path.strip_prefix("./") {
+        let parent = dom.get_by_ref(script_ref)?.parent();
+        if parent.is_none() {
+            return None;
+        }
+        (parent, after)
+    } else if path.starts_with("../") || path == ".." {
+        let parent = dom.get_by_ref(script_ref)?.parent();
+        if parent.is_none() {
+            return None;
+        }
+        (parent, path)
+    } else {
+        return None;
+    };
+
+    walk_require_segments(dom, cur, rest)
 }
 
 /// Maps an API dump `(Category, Name)` pair into an `InferredType`.
@@ -4180,6 +4529,9 @@ fn gather_require_path_candidates(
                     continue;
                 }
                 if let Some(child) = dom.get_by_ref(cr) {
+                    if is_config_script_name(&child.name) {
+                        continue;
+                    }
                     let is_mod = child.class.as_str() == "ModuleScript";
                     let has_children = !child.children().is_empty();
                     if is_mod || has_children || child.class.as_str() == "Folder" {
@@ -4200,16 +4552,29 @@ fn gather_require_path_candidates(
             self_item.sort_boost = 32;
             out.push(self_item);
         }
+        let mut game_item = Item::new("@game/", ItemKind::Instance, "DataModel root (services)");
+        game_item.sort_boost = 33;
+        out.push(game_item);
+
+        for (alias_name, target) in collect_visible_require_aliases(dom, sref) {
+            let label = if alias_name.starts_with('@') {
+                format!("{alias_name}/")
+            } else {
+                format!("@{alias_name}/")
+            };
+            let mut item = Item::new(label, ItemKind::Instance, format!("Alias · {target}"));
+            item.sort_boost = 34;
+            out.push(item);
+        }
         return;
     }
 
-    // Resolve `dir_prefix` (e.g. `./`, `../`, `./Modules/`, `@self/`) to a container Ref.
-    let container_ref = if dir_prefix == "./" {
+    // Resolve `dir_prefix` (e.g. `./`, `../`, `./Modules/`, `@self/`, `@game/`, `@pkg/`) to a container Ref.
+    let norm_prefix = dir_prefix.replace('\\', "/");
+    let container_ref = if norm_prefix == "./" {
         script_inst.parent()
-    } else if dir_prefix == "@self/" {
-        sref
     } else {
-        let trimmed = dir_prefix.trim_end_matches('/');
+        let trimmed = norm_prefix.trim_end_matches('/');
         let Some(r) = resolve_string_require_ref(dom, sref, trimmed) else {
             return;
         };
@@ -4219,25 +4584,33 @@ fn gather_require_path_candidates(
     let Some(container) = dom.get_by_ref(container_ref) else {
         return;
     };
-    if !container.parent().is_none() && (dir_prefix == "./" || dir_prefix.starts_with("../")) {
+    if !container.parent().is_none() && (norm_prefix == "./" || norm_prefix.starts_with("../")) {
         let mut up = Item::new("../", ItemKind::Instance, "Parent directory");
         up.sort_boost = 10;
         out.push(up);
     }
+    let at_root = container_ref == dom.root_ref();
     for &cr in container.children() {
         if cr == sref {
             continue;
         }
         if let Some(child) = dom.get_by_ref(cr) {
+            if is_config_script_name(&child.name) {
+                continue;
+            }
+            if at_root && matches!(child.class.as_str(), "CoreGui" | "CorePackages") {
+                continue;
+            }
             let is_mod = child.class.as_str() == "ModuleScript";
             let has_children = !child.children().is_empty();
-            if is_mod || has_children || child.class.as_str() == "Folder" {
+            let is_service = at_root && rustudio_core::doc::is_service(child.class.as_str());
+            if is_mod || has_children || child.class.as_str() == "Folder" || is_service {
                 let mut item = Item::new(
                     child.name.clone(),
                     ItemKind::Instance,
                     format!("Require · {}", child.class),
                 );
-                item.sort_boost = if is_mod { 40 } else { 25 };
+                item.sort_boost = if is_mod { 40 } else if is_service { 30 } else { 25 };
                 out.push(item);
             }
         }
@@ -6865,5 +7238,184 @@ mod tests {
             false,
         );
         assert_eq!(labels(&tk).first().copied(), Some("Speed"));
+    }
+
+    #[test]
+    fn require_string_aliases_game_self_and_config_autocomplete() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(
+            root,
+            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
+        );
+        let ss = dom.insert(
+            root,
+            InstanceBuilder::new("ServerStorage").with_name("RenamedStorage"),
+        );
+        let sss = dom.insert(
+            root,
+            InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"),
+        );
+
+        let pkgs = dom.insert(rs, InstanceBuilder::new("Folder").with_name("Packages"));
+        let trove = dom.insert(
+            pkgs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Trove")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "local Trove = {}\nfunction Trove.new() return {} end\nfunction Trove:Clean() end\nreturn Trove\n"
+                            .into(),
+                    ),
+                ),
+        );
+        let secret = dom.insert(
+            ss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Secret")
+                .with_property(
+                    "Source",
+                    Variant::String("local S = {}\nS.SecretKey = 42\nreturn S\n".into()),
+                ),
+        );
+        let shared = dom.insert(sss, InstanceBuilder::new("Folder").with_name("Shared"));
+        let util = dom.insert(
+            shared,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Util")
+                .with_property(
+                    "Source",
+                    Variant::String("local U = {}\nfunction U.clamp01(x) return x end\nreturn U\n".into()),
+                ),
+        );
+
+        // `.config` ModuleScript (Roblox DataModel representation of `.config.luau`)
+        dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "return {\n\
+                            luau = {\n\
+                                languagemode = \"strict\",\n\
+                                aliases = {\n\
+                                    Packages = \"@game/ReplicatedStorage/Packages\",\n\
+                                    TroveAlias = \"@Packages/Trove\",\n\
+                                    [\"my-shared\"] = \"./Shared\",\n\
+                                    LoopA = \"@LoopB\",\n\
+                                    LoopB = \"@LoopA\",\n\
+                                },\n\
+                            },\n\
+                        }\n"
+                        .into(),
+                    ),
+                ),
+        );
+
+        let script = dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Main"),
+        );
+        let child = dom.insert(
+            script,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Child")
+                .with_property(
+                    "Source",
+                    Variant::String("local C = {}\nC.ChildFlag = true\nreturn C\n".into()),
+                ),
+        );
+
+        // Direct resolution checks: `@game/...`, `@self`, `@self/...`, aliases, renamed service, cycles.
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@game/ReplicatedStorage/Packages/Trove"),
+            Some(trove)
+        );
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@GAME\\ReplicatedStorage\\Packages\\Trove"),
+            Some(trove)
+        );
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@game/ServerStorage/Secret"),
+            Some(secret)
+        );
+        assert_eq!(resolve_string_require_ref(&dom, script, "@self"), Some(script));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@self/Child"), Some(child));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@Packages/Trove"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@packages/Trove"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@TroveAlias"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@my-shared/Util"), Some(util));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@LoopA"), None);
+        assert_eq!(resolve_string_require_ref(&dom, script, "@Unknown/Foo"), None);
+
+        // Member completions through `@game/...`, `@self/...`, and `.config` aliases.
+        let m_game = complete_at(
+            "local Trove = require(\"@game/ReplicatedStorage/Packages/Trove\")\nTrove.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_game).contains(&"new"), "{:?}", labels(&m_game));
+
+        let m_alias = complete_at(
+            "local Trove = require(\"@Packages/Trove\")\nTrove.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_alias).contains(&"new"), "{:?}", labels(&m_alias));
+
+        let m_self = complete_at(
+            "local C = require(\"@self/Child\")\nC.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_self).contains(&"ChildFlag"), "{:?}", labels(&m_self));
+
+        let m_rel_alias = complete_at(
+            "local U = require(\"@my-shared/Util\")\nU.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_rel_alias).contains(&"clamp01"), "{:?}", labels(&m_rel_alias));
+
+        // Require path string completions: root prefixes include `@game/`, `@self/`, and config aliases,
+        // while excluding `.config` from sibling suggestions.
+        let p_root = complete_at("local x = require(\"|\")", Some(&dom), Some(script), &CFG, false);
+        let root_labels = labels(&p_root);
+        assert!(root_labels.contains(&"@game/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@self/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@Packages/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@my-shared/"), "{root_labels:?}");
+        assert!(!root_labels.contains(&"./.config"), "{root_labels:?}");
+
+        let p_game = complete_at("local x = require(\"@game/|\")", Some(&dom), Some(script), &CFG, false);
+        assert!(labels(&p_game).contains(&"ReplicatedStorage"), "{:?}", labels(&p_game));
+
+        let p_pkg = complete_at("local x = require(\"@Packages/|\")", Some(&dom), Some(script), &CFG, false);
+        assert!(labels(&p_pkg).contains(&"Trove"), "{:?}", labels(&p_pkg));
+
+        // `.luaurc` JSON config and `.config.luau` ModuleScript in subfolders.
+        let rc_folder = dom.insert(sss, InstanceBuilder::new("Folder").with_name("RcSub"));
+        dom.insert(
+            rc_folder,
+            InstanceBuilder::new("StringValue")
+                .with_name(".luaurc")
+                .with_property("Value", Variant::String(r#"{ "aliases": { "rcpkg": "@game/ReplicatedStorage/Packages" } }"#.into())),
+        );
+        let rc_script = dom.insert(rc_folder, InstanceBuilder::new("Script").with_name("RcMain"));
+        assert_eq!(
+            resolve_string_require_ref(&dom, rc_script, "@rcpkg/Trove"),
+            Some(trove)
+        );
     }
 }

@@ -12610,6 +12610,10 @@ local function require_path(path, ctx)
             end
         elseif comp ~= "." then
             local c = node:FindFirstChild(comp)
+            if not c and node == game then
+                local ok_s, svc = pcall(game.FindService, game, comp)
+                if ok_s and svc then c = svc end
+            end
             if not c then fail('could not resolve child component "' .. comp .. '"') end
             node = c
         end
@@ -12671,7 +12675,7 @@ local function require_impl(m, script)
         end
         error("Attempted to call require with invalid argument(s).", 0)
     end
-    if m.Name == ".config" then
+    if m.Name == ".config" or m.Name == ".config.luau" then
         local label = if raw_path ~= nil then raw_path else m:GetFullName()
         error("cannot require '" .. label .. "': .config modules are configuration scripts and cannot be required directly", 0)
     end
@@ -15063,9 +15067,18 @@ impl Runtime {
 
 // ------------------------------------------ require-by-string .config aliases
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AliasConfigKind {
+    Luau,
+    Json,
+}
+
 #[derive(Default)]
 struct AliasConfigCache {
-    by_source: HashMap<String, Option<std::rc::Rc<std::collections::BTreeMap<String, String>>>>,
+    by_source: HashMap<
+        (AliasConfigKind, String),
+        Option<std::rc::Rc<std::collections::BTreeMap<String, String>>>,
+    >,
 }
 
 const CONFIG_LINT_RULES: &[&str] = &[
@@ -15117,7 +15130,11 @@ fn alias_parse_table(v: Value) -> Option<std::collections::BTreeMap<String, Stri
             return None;
         }
     }
-    let Value::Table(luau) = root.raw_get::<Value>("luau").ok()? else {
+    let luau_val = root.raw_get::<Value>("luau").ok()?;
+    if matches!(luau_val, Value::Nil) {
+        return Some(std::collections::BTreeMap::new());
+    }
+    let Value::Table(luau) = luau_val else {
         return None;
     };
     let mut names = std::collections::BTreeMap::new();
@@ -15152,6 +15169,11 @@ fn alias_parse_table(v: Value) -> Option<std::collections::BTreeMap<String, Stri
                 Value::String(m) if matches!(&*m.as_bytes(), b"strict" | b"nonstrict" | b"nocheck") => {}
                 _ => return None,
             },
+            b"linterrors" | b"typeerrors" => {
+                if !matches!(val, Value::Boolean(_)) {
+                    return None;
+                }
+            }
             b"lint" => {
                 let Value::Table(lt) = val else { return None };
                 for lp in lt.pairs::<Value, Value>() {
@@ -15182,6 +15204,35 @@ fn alias_parse_table(v: Value) -> Option<std::collections::BTreeMap<String, Stri
             }
             _ => {}
         }
+    }
+    Some(names)
+}
+
+fn alias_parse_json(source: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    let root: serde_json::Value = serde_json::from_str(source).ok()?;
+    let obj = root.as_object()?;
+    let mut names = std::collections::BTreeMap::new();
+    let Some(aliases_val) = obj.get("aliases") else {
+        return Some(names);
+    };
+    let aliases_obj = aliases_val.as_object()?;
+    let mut entries: Vec<(Vec<u8>, String)> = Vec::new();
+    for (k, v) in aliases_obj {
+        let path = v.as_str()?;
+        let nm = alias_c_str(k.as_bytes()).to_vec();
+        if !alias_valid_name(&nm) {
+            return None;
+        }
+        entries.push((
+            nm,
+            String::from_utf8_lossy(alias_c_str(path.as_bytes())).into_owned(),
+        ));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (nm, path) in entries {
+        names
+            .entry(String::from_utf8_lossy(&nm).to_ascii_lowercase())
+            .or_insert(path);
     }
     Some(names)
 }
@@ -15226,68 +15277,108 @@ fn alias_config_env(lua: &Lua) -> mlua::Result<Table> {
     Ok(env)
 }
 
-fn eval_alias_config(lua: &Lua, source: &str) -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
+fn eval_alias_config(
+    lua: &Lua,
+    kind: AliasConfigKind,
+    source: &str,
+) -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
     if lua.app_data_ref::<AliasConfigCache>().is_none() {
         lua.set_app_data(AliasConfigCache::default());
     }
+    let key = (kind, source.to_string());
     if let Some(hit) = lua
         .app_data_ref::<AliasConfigCache>()
-        .and_then(|c| c.by_source.get(source).cloned())
+        .and_then(|c| c.by_source.get(&key).cloned())
     {
         return hit;
     }
-    let parsed = (|| -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
-        let env = alias_config_env(lua).ok()?;
-        let bytecode = mlua::chunk::Compiler::new().compile(source).ok()?;
-        let chunk = lua
-            .load(&bytecode[..])
-            .set_mode(mlua::chunk::ChunkMode::Binary)
-            // (REE require_alias_configs "chunk name ... \"config\"", "a global
-            // write ... \"falseconfig:1: attempt to modify a readonly table\"")
-            .set_name("=config")
-            .set_environment(env)
-            .into_function()
-            .ok()?;
-        let th = lua.create_thread(chunk).ok()?;
-        let mut ret = th.resume::<MultiValue>(()).ok()?;
-        if th.status() != ThreadStatus::Finished || ret.len() != 1 {
-            return None;
-        }
-        alias_parse_table(ret.pop_front()?).map(std::rc::Rc::new)
-    })();
+    let parsed = match kind {
+        AliasConfigKind::Json => alias_parse_json(source).map(std::rc::Rc::new),
+        AliasConfigKind::Luau => (|| -> Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> {
+            let env = alias_config_env(lua).ok()?;
+            let bytecode = mlua::chunk::Compiler::new().compile(source).ok()?;
+            let chunk = lua
+                .load(&bytecode[..])
+                .set_mode(mlua::chunk::ChunkMode::Binary)
+                // (REE require_alias_configs "chunk name ... \"config\"", "a global
+                // write ... \"falseconfig:1: attempt to modify a readonly table\"")
+                .set_name("=config")
+                .set_environment(env)
+                .into_function()
+                .ok()?;
+            let th = lua.create_thread(chunk).ok()?;
+            let mut ret = th.resume::<MultiValue>(()).ok()?;
+            if th.status() != ThreadStatus::Finished || ret.len() != 1 {
+                return None;
+            }
+            alias_parse_table(ret.pop_front()?).map(std::rc::Rc::new)
+        })(),
+    };
     if let Some(mut c) = lua.app_data_mut::<AliasConfigCache>() {
-        c.by_source.insert(source.to_string(), parsed.clone());
+        c.by_source.insert(key, parsed.clone());
     }
     parsed
 }
 
-fn alias_config_of(lua: &Lua, dir: Ref) -> Option<(Ref, String)> {
+fn alias_config_of(lua: &Lua, dir: Ref) -> Option<(Ref, AliasConfigKind, String)> {
     let w = world(lua).ok()?;
     let d = w.d();
-    let child = d
-        .dom
-        .get_by_ref(dir)?
-        .children()
+    let children = d.dom.get_by_ref(dir)?.children();
+    // Roblox DataModel config ModuleScript is named ".config" (synced from
+    // `.config.luau` on disk). Fall back to a ModuleScript literally named
+    // ".config.luau" or a ".luaurc" JSON StringValue/ModuleScript if present.
+    if let Some(&child) = children
         .iter()
-        .copied()
-        .find(|&c| d.dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))?;
-    let inst = d.dom.get_by_ref(child)?;
-    if inst.class != "ModuleScript" {
+        .find(|&&c| d.dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))
+    {
+        let inst = d.dom.get_by_ref(child)?;
+        if inst.class == "ModuleScript" {
+            let src = match d.prop(child, "Source") {
+                Some(Variant::String(s)) => s,
+                _ => String::new(),
+            };
+            return Some((child, AliasConfigKind::Luau, src));
+        }
         return None;
     }
-    let src = match d.prop(child, "Source") {
-        Some(Variant::String(s)) => s,
-        _ => String::new(),
-    };
-    Some((child, src))
+    if let Some(&child) = children.iter().find(|&&c| {
+        d.dom
+            .get_by_ref(c)
+            .is_some_and(|i| i.name == ".config.luau" && i.class == "ModuleScript")
+    }) {
+        let src = match d.prop(child, "Source") {
+            Some(Variant::String(s)) => s,
+            _ => String::new(),
+        };
+        return Some((child, AliasConfigKind::Luau, src));
+    }
+    if let Some(&child) = children.iter().find(|&&c| {
+        d.dom
+            .get_by_ref(c)
+            .is_some_and(|i| i.name == ".luaurc" && matches!(i.class.as_str(), "ModuleScript" | "StringValue"))
+    }) {
+        let inst = d.dom.get_by_ref(child)?;
+        let prop_name = if inst.class == "StringValue" { "Value" } else { "Source" };
+        let src = match d.prop(child, prop_name) {
+            Some(Variant::String(s)) => s,
+            _ => String::new(),
+        };
+        return Some((child, AliasConfigKind::Json, src));
+    }
+    None
 }
 
 fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, String> {
     let fail = |why: String| format!("error requiring \"{full_path}\": {why}");
+    let rel_norm: std::borrow::Cow<'_, str> = if rel.contains('\\') {
+        rel.replace('\\', "/").into()
+    } else {
+        std::borrow::Cow::Borrowed(rel)
+    };
     let mut node = start;
-    let rest = if let Some(r) = rel.strip_prefix("./") {
-        r
-    } else if let Some(r) = rel.strip_prefix("../") {
+    let (rest, mut first) = if let Some(r) = rel_norm.strip_prefix("./") {
+        (r, false)
+    } else if let Some(r) = rel_norm.strip_prefix("../") {
         let w = world(lua).map_err(|_| fail("could not get parent of requiring context".into()))?;
         let p = w.d().dom.get_by_ref(node).map(|i| i.parent()).unwrap_or(Ref::none());
         if p.is_none() {
@@ -15296,17 +15387,16 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
             return Err(fail("could not get parent of requiring context".into()));
         }
         node = p;
-        r
+        (r, false)
     } else {
-        rel
+        // (a path whose very first step leaves the root names the requiring
+        // context: REE require_alias_values "@game/..": "could not get parent of
+        // requiring context", "@game/ReplicatedStorage/../..": "could not get
+        // parent of component \"..\"")
+        (rel_norm.as_ref(), true)
     };
     let w = world(lua).map_err(|_| fail("could not get requiring context".into()))?;
     let d = w.d();
-    // (a path whose very first step leaves the root names the requiring
-    // context: REE require_alias_values "@game/..": "could not get parent of
-    // requiring context", "@game/ReplicatedStorage/../..": "could not get
-    // parent of component \"..\"")
-    let mut first = std::ptr::eq(rest, rel);
     for comp in rest.split('/') {
         if comp.is_empty() || comp == "." {
             continue;
@@ -15324,14 +15414,34 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
             first = false;
         } else {
             // As the direct path's FindFirstChild: no hidden core service for game scripts.
-            let hide_core = d.dom.root_ref() == node && security::hides_core_services(lua);
-            let c = d.dom.get_by_ref(node).and_then(|i| {
+            let is_root = d.dom.root_ref() == node;
+            let hide_core = is_root && security::hides_core_services(lua);
+            let mut c = d.dom.get_by_ref(node).and_then(|i| {
                 i.children().iter().copied().find(|&ch| {
                     d.dom.get_by_ref(ch).is_some_and(|ci| {
                         ci.name == comp && !(hide_core && security::is_hidden_service_class(&ci.class))
                     })
                 })
             });
+            // Top-level DataModel service lookup fallback (matching FindService / GetService
+            // for renamed services or services with spaced names like "Run Service").
+            if c.is_none()
+                && is_root
+                && !security::service_hidden(lua, comp)
+                && !service_studio_only(lua, comp)
+            {
+                let svc_class = mech::service_class_for_name(comp).unwrap_or(comp);
+                if !security::service_hidden(lua, svc_class) && !service_studio_only(lua, svc_class) {
+                    c = d.dom.get_by_ref(node).and_then(|i| {
+                        i.children().iter().copied().find(|&ch| {
+                            d.dom.get_by_ref(ch).is_some_and(|ci| {
+                                ci.class == svc_class
+                                    && !(hide_core && security::is_hidden_service_class(&ci.class))
+                            })
+                        })
+                    });
+                }
+            }
             let Some(c) = c else {
                 return Err(fail(format!("could not resolve child component \"{comp}\"")));
             };
@@ -15342,14 +15452,18 @@ fn alias_walk(lua: &Lua, start: Ref, rel: &str, full_path: &str) -> Result<Ref, 
     Ok(node)
 }
 
-fn alias_find(lua: &Lua, start_dir: Ref, lower_name: &str) -> (Option<(String, Ref)>, bool) {
+type AliasTable = std::rc::Rc<std::collections::BTreeMap<String, String>>;
+
+fn alias_find(lua: &Lua, start_dir: Ref, lower_name: &str) -> (Option<(String, Ref, AliasTable)>, bool) {
     let mut any_config = false;
     let mut dir = start_dir;
     while dir.is_some() {
-        if let Some((cfg, src)) = alias_config_of(lua, dir) {
+        if let Some((cfg, kind, src)) = alias_config_of(lua, dir) {
             any_config = true;
-            if let Some(val) = eval_alias_config(lua, &src).and_then(|t| t.get(lower_name).cloned()) {
-                return (Some((val, cfg)), any_config);
+            if let Some(tbl) = eval_alias_config(lua, kind, &src) {
+                if let Some(val) = tbl.get(lower_name).cloned() {
+                    return (Some((val, cfg, tbl)), any_config);
+                }
             }
         }
         dir = world(lua)
@@ -15360,11 +15474,28 @@ fn alias_find(lua: &Lua, start_dir: Ref, lower_name: &str) -> (Option<(String, R
     (None, any_config)
 }
 
+fn alias_format_cycle(chain: &[String], repeated: &str) -> String {
+    let start = chain.iter().position(|s| s == repeated).unwrap_or(0);
+    let mut out = String::new();
+    for item in &chain[start..] {
+        if !out.is_empty() {
+            out.push_str(" -> ");
+        }
+        out.push('@');
+        out.push_str(item);
+    }
+    out.push_str(" -> @");
+    out.push_str(repeated);
+    out
+}
+
 fn alias_resolve_value(
     lua: &Lua,
     value: &str,
     config: Ref,
+    config_aliases: &std::collections::BTreeMap<String, String>,
     current: &str,
+    cycle_chain: &mut Vec<String>,
     full_path: &str,
 ) -> Result<Ref, String> {
     let fail = |why: String| format!("error requiring \"{full_path}\": {why}");
@@ -15372,43 +15503,75 @@ fn alias_resolve_value(
         .ok()
         .and_then(|w| w.d().dom.get_by_ref(config).map(|i| i.parent()))
         .unwrap_or(Ref::none());
-    if value.starts_with("./") || value.starts_with("../") {
+    let norm: std::borrow::Cow<'_, str> = if value.contains('\\') {
+        value.replace('\\', "/").into()
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    };
+    if norm.starts_with("./") || norm.starts_with("../") {
         if dir.is_none() {
             return Err(fail("could not get parent of requiring context".into()));
         }
-        return alias_walk(lua, dir, value, full_path);
+        return alias_walk(lua, dir, &norm, full_path);
     }
-    let Some(alias) = value.strip_prefix('@') else {
+    let Some(alias) = norm.strip_prefix('@') else {
         return Err(fail(format!("could not jump to alias \"{value}\"")));
     };
-    let (name, rest) = match alias.find('/') {
+    let (raw_name, rest) = match alias.find('/') {
         Some(at) => (&alias[..at], &alias[at + 1..]),
         None => (alias, ""),
     };
-    match name {
+    let name = raw_name.to_ascii_lowercase();
+    match name.as_str() {
         "game" => {
             let root = world(lua).map_err(|_| fail("could not get requiring context".into()))?.d().dom.root_ref();
             alias_walk(lua, root, rest, full_path)
         }
         "rbx" | "roblox" | "std" => Err(fail(format!("@{name} is not a valid alias (ambiguous)"))),
-        _ if name == current => Err(fail(format!("detected alias cycle (@{current} -> @{current})"))),
         _ => {
-            let parent_dir = world(lua)
-                .ok()
-                .and_then(|w| w.d().dom.get_by_ref(dir).map(|i| i.parent()))
-                .unwrap_or(Ref::none());
-            let (found, any_cfg) = alias_find(lua, parent_dir, name);
-            match found {
-                Some((v, cfg)) => {
-                    let start = alias_resolve_value(lua, &v, cfg, name, full_path)?;
-                    alias_walk(lua, start, rest, full_path)
+            cycle_chain.push(current.to_string());
+            let res = if cycle_chain.iter().any(|s| s == &name) {
+                Err(fail(format!("detected alias cycle ({})", alias_format_cycle(cycle_chain, &name))))
+            } else if let Some(same_val) = config_aliases.get(&name) {
+                let start = alias_resolve_value(
+                    lua,
+                    same_val,
+                    config,
+                    config_aliases,
+                    &name,
+                    cycle_chain,
+                    full_path,
+                )?;
+                alias_walk(lua, start, rest, full_path)
+            } else {
+                let parent_dir = world(lua)
+                    .ok()
+                    .and_then(|w| w.d().dom.get_by_ref(dir).map(|i| i.parent()))
+                    .unwrap_or(Ref::none());
+                let (found, any_cfg) = alias_find(lua, parent_dir, &name);
+                match found {
+                    Some((v, cfg, parent_aliases)) => {
+                        let mut next_chain = Vec::new();
+                        let start = alias_resolve_value(
+                            lua,
+                            &v,
+                            cfg,
+                            &parent_aliases,
+                            &name,
+                            &mut next_chain,
+                            full_path,
+                        )?;
+                        alias_walk(lua, start, rest, full_path)
+                    }
+                    None => Err(fail(if any_cfg {
+                        format!("could not resolve alias \"{name}\"")
+                    } else {
+                        format!("@{name} is not a valid alias")
+                    })),
                 }
-                None => Err(fail(if any_cfg {
-                    format!("could not resolve alias \"{name}\"")
-                } else {
-                    format!("@{name} is not a valid alias")
-                })),
-            }
+            };
+            cycle_chain.pop();
+            res
         }
     }
 }
@@ -15435,7 +15598,10 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         .unwrap_or(Ref::none());
     let (found, any_cfg) = alias_find(lua, start_dir, &lower);
     match found {
-        Some((val, cfg)) => alias_resolve_value(lua, &val, cfg, &lower, full_path),
+        Some((val, cfg, tbl)) => {
+            let mut chain = Vec::new();
+            alias_resolve_value(lua, &val, cfg, &tbl, &lower, &mut chain, full_path)
+        }
         None => Err(fail(if any_cfg {
             format!("could not resolve alias \"{lower}\"")
         } else {
@@ -22818,6 +22984,215 @@ mod legacy_tests {
             text.iter().any(|t| t.starts_with("miss") && t.contains("Unsupported rbx library 'DoesNotExist'")),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn require_game_self_and_config_luau_aliases() {
+        let module = |name: &str, src: &str| {
+            InstanceBuilder::new("ModuleScript")
+                .with_name(name)
+                .with_property("Source", src.to_string())
+        };
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let rs = d.find_child(root, "ReplicatedStorage").unwrap();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let ss = d.find_child(root, "ServerStorage").unwrap();
+        // Rename ServerStorage so we also test DataModel service lookup by ClassName.
+        d.dom.get_by_ref_mut(ss).unwrap().name = "CustomServerStorage".to_string();
+
+        let pkgs = d.dom.insert(rs, InstanceBuilder::new("Folder").with_name("Packages"));
+        d.dom.insert(pkgs, module("Trove", "return { tag = 'trove-ok' }"));
+        d.dom.insert(ss, module("Secret", "return { tag = 'secret-ok' }"));
+        let shared_dir = d.dom.insert(sss, InstanceBuilder::new("Folder").with_name("Shared"));
+        d.dom.insert(shared_dir, module("Util", "return { tag = 'util-ok' }"));
+
+        // Root-level `.config` ModuleScript with chained same-config aliases,
+        // mixed-case `@Game/...`, backslash separators, and `linterrors`/`typeerrors`.
+        d.dom.insert(
+            sss,
+            module(
+                ".config",
+                "return {\n\
+                    luau = {\n\
+                        languagemode = 'strict',\n\
+                        linterrors = false,\n\
+                        typeerrors = true,\n\
+                        aliases = {\n\
+                            Packages = '@Game/ReplicatedStorage/Packages',\n\
+                            TroveDirect = '@Packages/Trove',\n\
+                            Svc = '@game\\\\ServerStorage',\n\
+                            Shared = './Shared',\n\
+                            CycleA = '@CycleB',\n\
+                            CycleB = '@CycleA',\n\
+                            SelfLoop = '@SelfLoop',\n\
+                        },\n\
+                    },\n\
+                }",
+            ),
+        );
+
+        let src = "\
+            local t1 = require('@game/ReplicatedStorage/Packages/Trove')\n\
+            local t2 = require('@GAME\\\\ReplicatedStorage\\\\Packages\\\\Trove')\n\
+            local sec = require('@game/ServerStorage/Secret')\n\
+            local sec_name = require('@game/CustomServerStorage/Secret')\n\
+            local a_pkg = require('@packages/Trove')\n\
+            local a_chain = require('@trovedirect')\n\
+            local a_svc = require('@svc/Secret')\n\
+            local a_rel = require('@shared/Util')\n\
+            local c_mod = require('@self/Child')\n\
+            local c_self_after = c_mod.getSelf()\n\
+            print('ok', t1.tag, t2 == t1, sec.tag, sec_name == sec, a_pkg == t1, a_chain == t1, a_svc == sec, a_rel.tag, c_mod.sub, c_self_after == c_mod)\n\
+            print('self_script', select(2, pcall(function() return require('@self') end)))\n\
+            print('self_rec', select(2, pcall(function() return require('@self/SelfRec') end)))\n\
+            print('game_nonmod', select(2, pcall(function() return require('@game/ReplicatedStorage') end)))\n\
+            print('game_miss', select(2, pcall(function() return require('@game/ReplicatedStorage/NoSuch') end)))\n\
+            print('game_up', select(2, pcall(function() return require('@game/..') end)))\n\
+            print('game_up2', select(2, pcall(function() return require('@game/ReplicatedStorage/../..') end)))\n\
+            print('cycle2', select(2, pcall(function() return require('@CycleA') end)))\n\
+            print('cycle1', select(2, pcall(function() return require('@SelfLoop') end)))\n\
+            print('missing_alias', select(2, pcall(function() return require('@Nope/Foo') end)))\n\
+            print('direct_cfg', select(2, pcall(function() return require('./.config') end)))\n";
+
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("Main")
+                .with_property("Source", src.to_string())
+                .with_child(
+                    module(
+                        "Child",
+                        "local M = { sub = require('@self/Sub') }\n\
+                         function M.getSelf() return require('@self') end\n\
+                         return M",
+                    )
+                    .with_child(module("Sub", "return 'sub-ok'")),
+                )
+                .with_child(module("SelfRec", "return require('@self')")),
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            text.iter().any(|t| t.starts_with("ok trove-ok true secret-ok true true true true util-ok sub-ok true")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("self_script") && t.contains("Unable to require module from given path '@self'")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("self_rec") && t.contains("Requested module experienced an error while loading")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("Requested module was required recursively")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("game_nonmod") && t.contains("Unable to require module from given path '@game/ReplicatedStorage'")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("game_miss") && t.contains("could not resolve child component \"NoSuch\"")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("game_up ") && t.contains("could not get parent of requiring context")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("game_up2 ") && t.contains("could not get parent of component \"..\"")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("cycle2") && t.contains("detected alias cycle (@cyclea -> @cycleb -> @cyclea)")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("cycle1") && t.contains("detected alias cycle (@selfloop -> @selfloop)")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("missing_alias") && t.contains("could not resolve alias \"nope\"")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t.starts_with("direct_cfg") && t.contains(".config modules are configuration scripts and cannot be required directly")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn require_config_luau_named_module_and_luaurc_aliases() {
+        let module = |name: &str, src: &str| {
+            InstanceBuilder::new("ModuleScript")
+                .with_name(name)
+                .with_property("Source", src.to_string())
+        };
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let rs = d.find_child(root, "ReplicatedStorage").unwrap();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        d.dom.insert(rs, module("SharedMod", "return 'from-rs'"));
+
+        // Subfolder with a literal `.config.luau` ModuleScript
+        let f_luau = d.dom.insert(sss, InstanceBuilder::new("Folder").with_name("WithConfigLuau"));
+        d.dom.insert(
+            f_luau,
+            module(
+                ".config.luau",
+                "return { luau = { aliases = { rs = '@game/ReplicatedStorage', localmod = './Local' } } }",
+            ),
+        );
+        d.dom.insert(f_luau, module("Local", "return 'from-local'"));
+        let s_luau = d.dom.insert(
+            f_luau,
+            InstanceBuilder::new("Script").with_name("RunLuauCfg").with_property(
+                "Source",
+                "print('luau_cfg', require('@rs/SharedMod'), require('@localmod'))\n\
+                 print('direct_luau_cfg', select(2, pcall(function() return require('./.config.luau') end)))"
+                    .to_string(),
+            ),
+        );
+
+        // Subfolder with a `.luaurc` JSON StringValue
+        let f_rc = d.dom.insert(sss, InstanceBuilder::new("Folder").with_name("WithLuaurc"));
+        d.dom.insert(
+            f_rc,
+            InstanceBuilder::new("StringValue")
+                .with_name(".luaurc")
+                .with_property("Value", r#"{ "aliases": { "rs": "@game/ReplicatedStorage", "rel": "./LocalRc" } }"#.to_string()),
+        );
+        d.dom.insert(f_rc, module("LocalRc", "return 'from-rc'"));
+        let s_rc = d.dom.insert(
+            f_rc,
+            InstanceBuilder::new("Script").with_name("RunRcCfg").with_property(
+                "Source",
+                "print('rc_cfg', require('@rs/SharedMod'), require('@rel'))".to_string(),
+            ),
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s_luau);
+        rt.run_script(s_rc);
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        let text: Vec<&str> = out.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(text.iter().any(|t| t.starts_with("luau_cfg from-rs from-local")), "{text:?}");
+        assert!(
+            text.iter().any(|t| t.starts_with("direct_luau_cfg") && t.contains(".config modules are configuration scripts and cannot be required directly")),
+            "{text:?}"
+        );
+        assert!(text.iter().any(|t| t.starts_with("rc_cfg from-rs from-rc")), "{text:?}");
     }
 
     /// Scripts under an Actor run in a VM of their own: its `_G` and

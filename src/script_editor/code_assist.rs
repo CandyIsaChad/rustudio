@@ -534,18 +534,41 @@ fn find_required_modules(dom: &WeakDom, script_ref: Ref, source: &str) -> Vec<Re
             }
         }
         let rest = source[search_from..].trim_start();
-        if !rest.starts_with('(') {
-            continue;
-        }
-        let inner = &rest[1..];
-        let Some(end_paren) = find_matching_paren(inner) else {
+        let target = if let Some(inner) = rest.strip_prefix('(') {
+            let Some(end_paren) = find_matching_paren(inner) else {
+                continue;
+            };
+            let expr = inner[..end_paren].trim();
+            resolve_module_expr(dom, script_ref, expr)
+        } else if rest.starts_with('"') || rest.starts_with('\'') {
+            let quote = rest.as_bytes()[0];
+            let mut end = None;
+            let bytes = rest.as_bytes();
+            let mut i = 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    end = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let Some(end) = end else {
+                continue;
+            };
+            super::autocomplete::resolve_string_require_ref(dom, script_ref, &rest[1..end])
+        } else {
             continue;
         };
-        let expr = inner[..end_paren].trim();
-        if let Some(target) = resolve_module_expr(dom, script_ref, expr) {
+        if let Some(target) = target {
             if seen.insert(target) {
                 if let Some(inst) = dom.get_by_ref(target) {
-                    if inst.class.as_str() == "ModuleScript" {
+                    if inst.class.as_str() == "ModuleScript"
+                        && !matches!(inst.name.as_str(), ".config" | ".config.luau" | ".luaurc")
+                    {
                         out.push(target);
                         if out.len() >= DEFAULT_REQUIRED_FILES {
                             break;
@@ -590,6 +613,9 @@ fn find_matching_paren(s: &str) -> Option<usize> {
 
 fn resolve_module_expr(dom: &WeakDom, script_ref: Ref, expr: &str) -> Option<Ref> {
     let mut cur = expr.trim();
+    if let Some(path) = unquote_first_arg(cur) {
+        return super::autocomplete::resolve_string_require_ref(dom, script_ref, path);
+    }
     let mut current_ref = if cur.starts_with("script") {
         cur = &cur["script".len()..];
         script_ref
@@ -1938,5 +1964,56 @@ mod tests {
             req.meta.get("RequiredScript_*_ReplicatedStorage.MathUtil_*_source").map(String::as_str),
             Some(util_src)
         );
+    }
+
+    #[test]
+    fn find_required_modules_resolves_string_require_aliases() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(root, InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"));
+        let pkgs = dom.insert(rs, InstanceBuilder::new("Folder").with_name("Packages"));
+        let trove = dom.insert(
+            pkgs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Trove")
+                .with_property("Source", Variant::String("return {}".into())),
+        );
+        let sss = dom.insert(root, InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"));
+        dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property(
+                    "Source",
+                    Variant::String("return { luau = { aliases = { pkgs = '@game/ReplicatedStorage/Packages' } } }".into()),
+                ),
+        );
+        let sib = dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Sibling")
+                .with_property("Source", Variant::String("return {}".into())),
+        );
+        let main = dom.insert(sss, InstanceBuilder::new("Script").with_name("Main"));
+        let child = dom.insert(
+            main,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Child")
+                .with_property("Source", Variant::String("return {}".into())),
+        );
+
+        let src = "\
+            local T = require('@game/ReplicatedStorage/Packages/Trove')\n\
+            local C = require('@self/Child')\n\
+            local S = require './Sibling'\n\
+            local P = require('@pkgs/Trove')\n\
+            local Cfg = require('./.config')\n";
+        let found = find_required_modules(&dom, main, src);
+        assert!(found.contains(&trove), "{found:?}");
+        assert!(found.contains(&child), "{found:?}");
+        assert!(found.contains(&sib), "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
     }
 }
