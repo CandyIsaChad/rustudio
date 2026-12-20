@@ -2479,6 +2479,60 @@ impl Editor {
         any_edit
     }
 
+    /// Applies a remote or rebased Live Scripting text update to an open script buffer
+    /// and shifts its `TextEdit` caret/selection cleanly using `cursor_atoms` so typing
+    /// never scrambles or jumps around concurrent remote edits.
+    pub(crate) fn apply_live_script_text(
+        &mut self,
+        ctx: &egui::Context,
+        script_ref: Ref,
+        new_text: &str,
+        cursor_atoms: &[rustudio_net::jupiter::Atom],
+    ) {
+        let mut text_changed = false;
+        if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+            if buf.text != new_text {
+                buf.text = new_text.to_string();
+                buf.checked = None;
+                buf.autocomplete.dismiss();
+                buf.code_assist.clear_all();
+                buf.active_snippet = None;
+                buf.color_picker = None;
+                text_changed = true;
+            }
+        }
+        if !text_changed && cursor_atoms.is_empty() {
+            return;
+        }
+        let ed_id = egui::Id::new(("script_text", script_ref));
+        if let Some(mut st) = egui::TextEdit::load_state(ctx, ed_id) {
+            if let Some(cr) = st.cursor.char_range() {
+                let max_ch = new_text.chars().count();
+                let p = rustudio_net::jupiter::transform_char_offset(
+                    cr.primary.index.0,
+                    cursor_atoms,
+                )
+                .min(max_ch);
+                let s = rustudio_net::jupiter::transform_char_offset(
+                    cr.secondary.index.0,
+                    cursor_atoms,
+                )
+                .min(max_ch);
+                st.cursor.set_char_range(Some(
+                    egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    ),
+                ));
+                st.store(ctx, ed_id);
+                if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+                    let pa = crate::plugin_host::script_docs::pos_of(&buf.text, p);
+                    buf.last_cursor = (pa.0.max(1) as usize, pa.1.max(1) as usize);
+                }
+            }
+        }
+    }
+
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
         self.live_script_opened(r);
         self.live_draft_toolbar(ui,r);
@@ -2586,14 +2640,32 @@ impl Editor {
             matches!(ev, egui::Event::Key { pressed: true, .. })
         }));
         let dom_focused = web_dom_mode && web_dom::is_focused();
-        // Undo/redo or a script change elsewhere: follow the document.
+        // Undo/redo or a script change elsewhere: follow the document, transforming
+        // the caret/selection across the diff so remote updates never scramble typing.
         if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
+            let atoms = rustudio_net::jupiter::diff_to_atoms(&buf.text, &source);
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
             buf.code_assist.clear_all();
             buf.active_snippet = None;
             buf.color_picker = None;
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                if let Some(cr) = st.cursor.char_range() {
+                    let max_ch = buf.text.chars().count();
+                    let p = rustudio_net::jupiter::transform_char_offset(cr.primary.index.0, &atoms)
+                        .min(max_ch);
+                    let s = rustudio_net::jupiter::transform_char_offset(cr.secondary.index.0, &atoms)
+                        .min(max_ch);
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    )));
+                    st.store(ui.ctx(), editor_id);
+                    let pa = crate::plugin_host::script_docs::pos_of(&buf.text, p);
+                    buf.last_cursor = (pa.0.max(1) as usize, pa.1.max(1) as usize);
+                }
+            }
         }
         // Custom `Tab::Script` replacement editor provider (addon seam).
         if let Some((_addon_id, _provider_id, provider_title)) =
@@ -6943,5 +7015,66 @@ mod tests {
             out2.platform_output.ime.is_none(),
             "disabling Text Select mode when keyboard was hidden must not pop up IME"
         );
+    }
+
+    #[test]
+    fn apply_live_script_text_shifts_caret_without_scrambling_subsequent_typing() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let initial = "local embeds = {}\nif #embeds > 0 then";
+        let script = app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("NPC System")
+                .with_property("Source", initial),
+        );
+        let editor_id = egui::Id::new(("script_text", script));
+
+        // Open script once to initialize its buffer and place caret at the end of line 2.
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.ed.script_tab_ui(ui, script);
+            });
+        });
+        out.textures_delta.clear();
+
+        let caret_before = initial.chars().count();
+        let mut st = egui::TextEdit::load_state(&ctx, editor_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(caret_before),
+        )));
+        st.store(&ctx, editor_id);
+
+        // Remote collaborator inserts a header line at offset 0.
+        let header = "-- remote peer edit\n";
+        let merged = format!("{header}{initial}");
+        let atoms = vec![rustudio_net::jupiter::Atom::insert(0, header)];
+        app.ed.apply_live_script_text(&ctx, script, &merged, &atoms);
+
+        assert_eq!(app.ed.scripts.bufs.get(&script).unwrap().text, merged);
+        let cr = egui::TextEdit::load_state(&ctx, editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("cursor preserved");
+        assert_eq!(
+            cr.primary.index.0,
+            merged.chars().count(),
+            "caret must shift by remote insert length so subsequent typing stays at end of line"
+        );
+        assert_eq!(cr.secondary.index.0, merged.chars().count());
     }
 }
