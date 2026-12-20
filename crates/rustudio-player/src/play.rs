@@ -7693,7 +7693,7 @@ impl Game {
             let by_weld = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dynamic.seat_by_weld);
             let held = if by_weld { self.seat_is_valid(seat) } else { self.seat_is_usable(seat) };
             let gone = !held
-                || self.seat_weld_holding(root) != Some(seat)
+                || self.seat_weld_holding(root).map(|(s, _)| s) != Some(seat)
                 || client_stood
                 || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
             if !(jump || gone || dead) {
@@ -7736,7 +7736,7 @@ impl Game {
         // Disabled nor Occupant [verified: matches Roblox]. Seats disabled for
         // touch and filled by the server's Sit had the character standing
         // in its car, and a VehicleSeat never got its Throttle and Steer.
-        if let Some(seat) = self.seat_weld_holding(root) {
+        if let Some((seat, _)) = self.seat_weld_holding(root) {
             self.with_side(Side::Server, |rt, _, _| {
                 rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
                 rt.dispatch();
@@ -7750,10 +7750,6 @@ impl Game {
                 seat: Some(seat),
             });
         }
-        let empty = |doc: &Document, r: Ref| match doc.prop(r, "Occupant") {
-            Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
-            _ => true,
-        };
         // Only a touch that began (Studio: standing on a seat after jumping
         // off it doesn't sit again; round 22 movement_probe seat).
         // The seat just left doesn't seat again for a while; another one
@@ -7765,7 +7761,7 @@ impl Game {
             .copied()
             .filter(|r| !seen.contains(r))
             .filter(|r| cooldown <= 0.0 || Some(*r) != left)
-            .find(|r| self.seat_is_usable(*r) && empty(&self.doc, *r));
+            .find(|r| self.seat_is_usable(*r) && self.seat_is_vacant(*r));
         // With the dynamic Humanoid a touch seats `SEAT_TOUCH_FRAMES` later
         // (the server's SeatWeld on its way back: play_humanoid.rs).
         let touched = {
@@ -7786,13 +7782,13 @@ impl Game {
                     (None, None) => None,
                 }
             });
-            seat_wait.flatten().filter(|&r| self.seat_is_usable(r) && empty(&self.doc, r))
+            seat_wait.flatten().filter(|&r| self.seat_is_usable(r) && self.seat_is_vacant(r))
         };
         // Seat:Sit takes a Disabled seat too: it checks the humanoid (alive,
         // with a torso, in Workspace), the seat's Occupant and SeatWeld,
         // never Disabled [verified: matches Roblox]; a game that disables its car
         // seats for touch seats its driver with Sit from a prompt.
-        let asked = asked.filter(|r| self.seat_is_valid(*r));
+        let asked = asked.filter(|r| self.seat_is_valid(*r) && self.seat_is_vacant(*r));
         let by_sit = asked.is_some_and(|r| !self.seat_is_usable(r));
         let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
@@ -7852,21 +7848,34 @@ impl Game {
         self.seat_is_valid(r) && !matches!(self.doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
     }
 
-    /// The Seat / VehicleSeat holding `root` by a Weld named SeatWeld under
-    /// it whose Part1 is `root` (as Roblox matches it: the name, then IsA
-    /// Weld).
-    pub(super) fn seat_weld_holding(&self, root: Ref) -> Option<Ref> {
+    /// A script can add the weld before the humanoid step sets Occupant.
+    /// Never create a second weld in that window, even for an explicit Sit.
+    fn seat_is_vacant(&self, seat: Ref) -> bool {
+        if matches!(self.doc.prop(seat, "Occupant"), Some(Variant::Ref(h)) if h.is_some() && self.doc.exists(h)) {
+            return false;
+        }
+        self.doc.dom.get_by_ref(seat).is_some_and(|s| {
+            !s.children().iter().any(|&child| self.is_seat_weld(child))
+        })
+    }
+
+    fn is_seat_weld(&self, r: Ref) -> bool {
+        self.doc.dom.get_by_ref(r).is_some_and(|i| i.name == "SeatWeld" && doc::is_a(&i.class, "Weld"))
+    }
+
+    /// Return (seat, weld) together so the pose uses the joint holding this
+    /// root, not an unrelated child with the same name.
+    fn seat_weld_holding(&self, root: Ref) -> Option<(Ref, Ref)> {
         let joints = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.joints_of(root));
         joints.into_iter().find_map(|j| {
-            let inst = self.doc.dom.get_by_ref(j)?;
-            if inst.name != "SeatWeld" || !doc::is_a(&inst.class, "Weld") {
+            if !self.is_seat_weld(j) {
                 return None;
             }
             if !matches!(self.doc.prop(j, "Part1"), Some(Variant::Ref(p)) if p == root) {
                 return None;
             }
-            let seat = inst.parent();
-            self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some(seat)
+            let seat = self.doc.dom.get_by_ref(j)?.parent();
+            self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some((seat, j))
         })
     }
 

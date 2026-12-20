@@ -433,11 +433,7 @@ impl Game {
             ) {
                 continue;
             }
-            let occ_empty = match self.doc.prop(seat, "Occupant") {
-                Some(Variant::Ref(o)) => o.is_none() || o == humanoid || !self.doc.exists(o),
-                _ => true,
-            };
-            if !occ_empty || self.doc.find_named(seat, "SeatWeld").is_some() {
+            if !self.seat_is_vacant(seat) {
                 continue;
             }
             let by_sit = !self.seat_is_usable(seat);
@@ -448,7 +444,9 @@ impl Game {
                 );
                 rt.dispatch();
             });
-            let seat_root = self.seat_root_xform_for(seat);
+            let seat_root = self.seat_weld_holding(root)
+                .filter(|&(s, _)| s == seat)
+                .and_then(|hold| self.seat_root_xform_for(hold));
             if let Some(s) = self.play.as_mut() {
                 if let Some(n) = s.npcs.by_model.get_mut(&model) {
                     n.seat = Some(seat);
@@ -473,7 +471,7 @@ impl Game {
         root: Ref,
         jump: bool,
         seat_off: bool,
-    ) -> (Option<Ref>, bool) {
+    ) -> (Option<(Ref, Ref)>, bool) {
         let (seat, by_weld) = {
             let Some(s) = self.play.as_ref() else { return (None, false) };
             let Some(n) = s.npcs.by_model.get(&model) else { return (None, false) };
@@ -483,11 +481,10 @@ impl Game {
         if let Some(seat) = seat {
             let in_ws = ws.is_some_and(|w| self.doc.is_ancestor(w, seat));
             let held = in_ws && if by_weld { self.seat_is_valid(seat) } else { self.seat_is_usable(seat) };
-            let gone = !held
-                || self.seat_weld_holding(root) != Some(seat)
-                || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
-            if !(jump || gone) {
-                return (Some(seat), false);
+            if held && !jump && !matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false))) {
+                if let Some(hold) = self.seat_weld_holding(root).filter(|&(s, _)| s == seat) {
+                    return (Some(hold), false);
+                }
             }
             self.unseat_humanoid(humanoid, seat, root);
             if let Some(s) = self.play.as_mut() {
@@ -502,7 +499,7 @@ impl Game {
         if seat_off {
             return (None, false);
         }
-        if let Some(seat) = self.seat_weld_holding(root) {
+        if let Some((seat, weld)) = self.seat_weld_holding(root) {
             self.with_side(Side::Server, |rt, _, _| {
                 rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
                 rt.dispatch();
@@ -511,7 +508,7 @@ impl Game {
                 n.seat = Some(seat);
                 n.seat_by_weld = true;
             }
-            return (Some(seat), true);
+            return (Some((seat, weld)), true);
         }
         (None, false)
     }
@@ -954,8 +951,9 @@ impl Game {
                 let want_jump = s.npcs.by_model.get(&model).is_some_and(|n| n.jump) || jump_prop;
                 (is_off_seated, want_jump && jump_ok && seated)
             };
-            let (active_seat, just_seated) = self.update_npc_seat(model, humanoid, root, seat_jump, is_off_seated);
-            let seat_root = active_seat.and_then(|seat| self.seat_root_xform_for(seat));
+            let (hold, just_seated) = self.update_npc_seat(model, humanoid, root, seat_jump, is_off_seated);
+            let active_seat = hold.map(|(seat, _)| seat);
+            let seat_root = hold.and_then(|pair| self.seat_root_xform_for(pair));
             let sit = matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(true)));
             let s = self.play.as_mut().expect("playing");
             let Some(n) = s.npcs.by_model.get_mut(&model) else { continue };
@@ -2598,6 +2596,89 @@ mod tests {
                 "client Seated must fire (false, nil) on exit")
             assert(_G.cliSeated[2].on == true and _G.cliSeated[2].part == seat,
                 "client Seated must fire (true, clientSeat), got " .. tostring(_G.cliSeated[2].part))
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_rejects_later_player_request() {
+        let mut game = seated_npc();
+        run(&mut game, Side::Server, r#"
+            local player = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            _G.originalWeld = workspace.NpcTestSeat.SeatWeld
+            workspace.NpcTestSeat:Sit(player)
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local player = game.Players:GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+            local npc = workspace.Npc1:FindFirstChildOfClass("Humanoid")
+            local seat = workspace.NpcTestSeat
+            assert(not player.Sit and player.SeatPart == nil, "player stole occupied seat")
+            assert(seat.Occupant == npc and npc.SeatPart == seat and npc.Sit)
+            assert(_G.originalWeld.Parent == seat and _G.originalWeld.Part1 == npc.Parent.HumanoidRootPart)
+            for _, child in seat:GetChildren() do
+                if child.Name == "SeatWeld" and child:IsA("Weld") then
+                    assert(child == _G.originalWeld, "unexpected second weld")
+                end
+            end
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_request_respects_pending_script_weld_but_not_folder() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            Instance.new("Folder", seat).Name = "SeatWeld"
+            local w = Instance.new("Weld")
+            w.Name = "SeatWeld"
+            w.Part0 = seat
+            w.Part1 = workspace.Npc1.HumanoidRootPart
+            w.Parent = seat
+            assert(seat.Occupant == nil)
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+            assert(workspace.Npc2:FindFirstChildOfClass("Humanoid").SeatPart == nil)
+            seat.Occupant.Sit = false
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            assert(seat.SeatWeld:IsA("Folder"))
+            seat:Sit(workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            assert(workspace.NpcTestSeat.Occupant == workspace.Npc2:FindFirstChildOfClass("Humanoid"))
+        "#);
+    }
+
+    #[test]
+    fn npc_seat_pose_uses_the_weld_not_a_namesake_folder() {
+        let mut game = empty_seat();
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            Instance.new("Folder", seat).Name = "SeatWeld"
+            local w = Instance.new("Weld")
+            w.Name = "SeatWeld"
+            w.Part0 = seat
+            w.Part1 = workspace.Npc1.HumanoidRootPart
+            w.C0 = CFrame.new(0, 6, 0)
+            w.C1 = CFrame.new(0, 1, 0)
+            w.Parent = seat
+            _G.hold = w
+        "#);
+        step(&mut game, 5);
+        run(&mut game, Side::Server, r#"
+            local seat = workspace.NpcTestSeat
+            local w = _G.hold
+            assert(seat.Occupant == workspace.Npc1:FindFirstChildOfClass("Humanoid"))
+            local expected = seat.CFrame * w.C0 * w.C1:Inverse()
+            local distance = (w.Part1.Position - expected.Position).Magnitude
+            assert(distance < 0.01, "root off by " .. distance .. " studs")
         "#);
     }
 
