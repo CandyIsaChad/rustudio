@@ -360,7 +360,7 @@ impl FileSync {
     }
 }
 
-/// Changes a script's file would make, for its kind.
+/// Only real script sources, not generated modules or containing model files.
 fn script_file(o: &Origin) -> Option<PathBuf> {
     let script = |k: FileKind| matches!(k, FileKind::Server | FileKind::Client | FileKind::Module);
     match o {

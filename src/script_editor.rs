@@ -21,9 +21,11 @@ pub mod edit_ops;
 mod indent;
 mod pairs;
 pub mod snippets;
+mod vim_command;
 pub mod web_dom;
 use rustudio_engine::runtime;
 use rustudio_engine::theme;
+use vim_command::{Command as VimCommand, Prompt as VimPrompt};
 
 /// Frame-keyed temp flag in `egui::Context::data` set whenever Rustudio renders
 /// its own script-editor bottom toolbar above the soft keyboard (so iOS/iPadOS
@@ -1757,6 +1759,8 @@ pub struct ScriptBuf {
     active_snippet: Option<snippets::SnippetSession>,
     pub find: edit_ops::FindState,
     pub goto_line: edit_ops::GotoLineState,
+    vim_prompt: Option<VimPrompt>,
+    vim_applied: Option<(Instant, &'static str)>,
     fn_spans: Vec<decor::FnSpan>,
     fn_spans_for: Option<String>,
     color_swatches: Vec<color_swatches::ColorSwatch>,
@@ -2072,6 +2076,8 @@ impl Editor {
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
+            vim_prompt: None,
+            vim_applied: None,
             fn_spans: Vec::new(),
             fn_spans_for: None,
             color_swatches: Vec::new(),
@@ -2560,6 +2566,8 @@ impl Editor {
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
+            vim_prompt: None,
+            vim_applied: None,
             fn_spans: Vec::new(),
             fn_spans_for: None,
             color_swatches: Vec::new(),
@@ -2837,6 +2845,7 @@ impl Editor {
                 let mut consumed_indices: Vec<usize> = Vec::new();
                 let mut suppress_printable_keys = false;
                 let mut suppress_text_events = false;
+                let mut prompt_start = None;
 
                 for (ev_idx, ev) in &raw_events {
                     let (is_text, key_name, text_str, ctrl, shift, alt, cmd) = match ev {
@@ -2937,6 +2946,13 @@ impl Editor {
                             suppress_text_events = true;
                         }
                     }
+                    if outcome.open_vim_command {
+                        if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                            buf.vim_prompt = Some(VimPrompt::open(ui.ctx(), editor_id));
+                        }
+                        prompt_start = Some(*ev_idx);
+                        break;
+                    }
                     if outcome.open_find {
                         addon_open_find = true;
                     }
@@ -2993,6 +3009,10 @@ impl Editor {
                         inp.events.retain(|ev| {
                             let cur = idx;
                             idx += 1;
+                            // A fast `:w` + Enter can arrive together. Leave the tail for the prompt.
+                            if prompt_start.is_some_and(|start| cur > start) {
+                                return true;
+                            }
                             if consumed_indices.contains(&cur) {
                                 return false;
                             }
@@ -3019,6 +3039,7 @@ impl Editor {
                 }
             }
         }
+        let focused = focused && ui.memory(|m| m.has_focus(editor_id));
         let cursor_style = self.ui.addon_host.editor_cursor_style();
         let mut addon_status_badge = self.ui.addon_host.editor_status_badge();
         if focused {
@@ -3317,7 +3338,7 @@ impl Editor {
             None
         };
         let compact_mobile = (mobile || show_desktop_touch_bar) && full_avail.height() < 180.0;
-        let footer_h = if compact_mobile { 0.0 } else { 22.0 };
+        let footer_h = buf.vim_prompt.as_ref().map_or(if compact_mobile { 0.0 } else { 22.0 }, VimPrompt::height);
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
             140.0_f32.min((full_avail.height() - footer_h - 60.0).max(0.0))
         } else {
@@ -4767,6 +4788,7 @@ impl Editor {
                 });
         }
 
+        let mut vim_command = None;
         // Sleek bottom status footer (`Ln X, Col Y` · `Outline` · `Tabs: 4` · `N lines` · `Luau`)
         if footer_rect.height() >= 16.0 {
             ui.painter().rect_filled(footer_rect, 0.0, theme::panel_dark());
@@ -4777,7 +4799,37 @@ impl Editor {
             let mut footer_ui = ui.new_child(
                 egui::UiBuilder::new().max_rect(footer_rect.shrink2(egui::vec2(10.0, 0.0))),
             );
+            let showing_prompt = buf.vim_prompt.is_some();
+            if showing_prompt {
+                vim_command = VimPrompt::show(&mut footer_ui, editor_id, &mut buf.vim_prompt);
+                match vim_command {
+                    Some(VimCommand::Line(n)) => {
+                        let line = n.clamp(1, total_lines);
+                        goto = Some(line);
+                        buf.pending_scroll_y = Some(center_y_for(line));
+                    }
+                    Some(VimCommand::Find | VimCommand::Replace) => {
+                        buf.find.open = true;
+                        buf.find.focus_query = true;
+                        buf.find.show_replace = vim_command == Some(VimCommand::Replace);
+                    }
+                    Some(VimCommand::NoHighlight) => buf.find.open = false,
+                    Some(VimCommand::Format) => req_format_document = true,
+                    Some(VimCommand::Write { all, close }) => {
+                        // Other tabs already apply edits as they type. Never replay a stale inactive buffer.
+                        changed |= buf.text != source;
+                        if !close {
+                            let message = if all { "All scripts applied to open place" } else { "Script applied to open place" };
+                            buf.vim_applied = Some((Instant::now(), message));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             footer_ui.horizontal_centered(|ui| {
+                if showing_prompt {
+                    return;
+                }
                 // Phase 2B addon mode/status badge (e.g. Vim `-- NORMAL --` / `-- INSERT --`).
                 if let Some(badge) = &addon_status_badge {
                     let tint = badge.color.unwrap_or_else(theme::select);
@@ -4801,6 +4853,15 @@ impl Editor {
                     ui.painter()
                         .text(br.center(), egui::Align2::CENTER_CENTER, &badge.text, badge_font, tint);
                     ui.add_space(4.0);
+                }
+                if let Some((at, message)) = buf.vim_applied {
+                    let left = Duration::from_secs(2).saturating_sub(at.elapsed());
+                    if !left.is_zero() && !changed {
+                        ui.label(RichText::new(message).size(11.0).color(theme::select()));
+                        ui.ctx().request_repaint_after(left);
+                        return;
+                    }
+                    buf.vim_applied = None;
                 }
                 let ln_btn = ui
                     .add(
@@ -5253,6 +5314,8 @@ impl Editor {
                             changed = true;
                         }
                     }
+                } else if vim_command == Some(VimCommand::Format) {
+                    self.warn("Could not format this script. Check that a script formatter addon is enabled.");
                 }
             }
         }
@@ -5302,6 +5365,30 @@ impl Editor {
         // Apply deferred cross-tab / global actions safely outside `buf` borrow
         if let Some((al, ac, pl, pc)) = live_cursor_span {
             self.live_script_cursor_moved(r, al, ac, pl, pc);
+        }
+        match vim_command {
+            Some(VimCommand::SaveAs) => self.export_script_as(r),
+            Some(VimCommand::Write { all, close: true } | VimCommand::Close { all }) => {
+                if all {
+                    self.close_script.extend(crate::plugin_host::script_docs::docs().into_iter().map(|d| d.script));
+                } else {
+                    self.close_script.push(r);
+                }
+            }
+            Some(VimCommand::Next | VimCommand::Previous) => {
+                let tabs = crate::plugin_host::script_docs::docs();
+                if let Some(index) = tabs.iter().position(|d| d.script == r) {
+                    let offset = if vim_command == Some(VimCommand::Next) { 1 } else { tabs.len() - 1 };
+                    let target = tabs[(index + offset) % tabs.len()].script;
+                    self.open_script.push(target);
+                    ui.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", target))));
+                }
+            }
+            Some(VimCommand::Undo | VimCommand::Redo) => {
+                let action = if vim_command == Some(VimCommand::Undo) { ScriptMobileAction::Undo } else { ScriptMobileAction::Redo };
+                self.script_mobile_action(ui.ctx(), r, action);
+            }
+            _ => {}
         }
         if open_global_find {
             self.scripts.global_find.open = true;
@@ -6752,7 +6839,7 @@ mod tests {
         assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
         frame(&mut app, vec![text("u")]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "new longer last");
-        frame(&mut app, vec![redo]);
+        frame(&mut app, vec![redo.clone()]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
 
         for key in ["0", "3", "i", "X"] {
@@ -6768,6 +6855,106 @@ mod tests {
         assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname longer last");
         frame(&mut app, vec![text("u")]);
         assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+
+        for key in ["0", "\"", "a", "y", "i", "w", "A", "pri"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![redo.clone()]);
+        frame(&mut app, vec![text("a")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer lastpriname");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+        frame(&mut app, vec![redo.clone()]);
+        for key in ["0", "g", "i", "!"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer lastpriname!");
+        for key in ["0", "g", "I", "name "] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        for key in ["0", "*", "N", "c", "g", "n", "fox"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!");
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!");
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![redo]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("z")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!z");
+
+        // A command is a separate text field, even when all its keys land in one frame.
+        let command = |app: &mut crate::app::RustudioApp, cmd: &str| {
+            frame(app, vec![text(":"), text(cmd), press(egui::Key::Enter)]);
+        };
+        let original = app.ed.scripts.bufs[&script].text.clone();
+        frame(&mut app, vec![text(":")]);
+        frame(&mut app, vec![text("q")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert!(app.ed.close_script.is_empty());
+        assert_eq!(app.ed.scripts.bufs[&script].text, original);
+        command(&mut app, "q invalid");
+        assert!(app.ed.close_script.is_empty());
+        assert!(app.ed.scripts.bufs[&script].vim_prompt.is_some());
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "help");
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", script)))));
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text(":method")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, format!("{original}:method"));
+        command(&mut app, "undo");
+        assert_eq!(app.ed.scripts.bufs[&script].text, original);
+        command(&mut app, "redo");
+        assert_eq!(app.ed.scripts.bufs[&script].text, format!("{original}:method"));
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![egui::Event::Paste("\nsecond\nthird".into())]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "2");
+        let second = original.len() + ":method\n".len();
+        assert_eq!(selection(&app), (second, second));
+        command(&mut app, "$");
+        let third = second + "second\n".len();
+        assert_eq!(selection(&app), (third, third));
+        let place = std::env::temp_dir().join(format!("rustudio-vim-write-{}.rbxl", std::process::id()));
+        std::fs::write(&place, b"unchanged place").unwrap();
+        app.ed.game.doc.path = Some(place.clone());
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text("!")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "w");
+        assert!(app.ed.close_script.is_empty());
+        assert!(!app.ed.dialogs.busy());
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!"))));
+        assert_eq!(std::fs::read(&place).unwrap(), b"unchanged place");
+        assert!(app.ed.game.doc.dirty());
+        let undo_len = app.ed.game.doc.undo_len();
+        command(&mut app, "write");
+        command(&mut app, "wa");
+        assert_eq!(app.ed.game.doc.undo_len(), undo_len);
+        assert!(!app.ed.dialogs.busy());
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text("!")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "wq");
+        assert!(!app.ed.dialogs.busy());
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!!"))));
+        assert_eq!(std::fs::read(&place).unwrap(), b"unchanged place");
+        std::fs::remove_file(place).unwrap();
+        assert_eq!(std::mem::take(&mut app.ed.close_script), [script]);
+        frame(&mut app, vec![text("x")]);
+        command(&mut app, "q!");
+        assert_eq!(app.ed.close_script, [script]);
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!"))));
+        assert!(app.ed.game.doc.dirty());
     }
 
     #[test]

@@ -347,7 +347,7 @@ pub struct Editor {
     pub save_to_roblox: Option<crate::save_to_roblox::SaveToRobloxDialog>,
     /// Scripts to open (or focus) as editor tabs at the end of the frame.
     pub open_script: Vec<Ref>,
-    /// Script tabs a plugin closed (ScriptDocument:CloseAsync).
+    /// Script tabs to close at the end of the frame.
     pub close_script: Vec<Ref>,
     document_tabs_reset: bool,
     pub scripts: crate::script_editor::ScriptTabs,
@@ -2120,6 +2120,14 @@ impl Editor {
                     target = PathBuf::from(os);
                 }
                 self.save_to(target);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Purpose::SaveScript { document, script } => {
+                if self.game.doc.id == document {
+                    self.export_script_to(script, path);
+                } else {
+                    self.warn("The place changed; script export canceled.");
+                }
             }
             Purpose::InsertModel => self.insert_model_file(path),
             Purpose::SaveSelection { selection, document } => {
@@ -4232,20 +4240,29 @@ impl Editor {
 
     /// Opens requested scripts as tabs next to the viewport (or focuses
     /// them, in a panel window too).
-    fn open_script_tabs(&mut self, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
+    fn open_script_tabs(&mut self, ctx: &egui::Context, dock: &mut DockState<Tab>, panels: &mut crate::panels::Panels) {
         // Open In Editor: File Sync's scripts go to the OS editor instead.
         self.file_sync_open_external();
         if let Some(r) = self.scripts.close_requested.take() {
             self.close_script.push(r);
         }
-        // Tabs plugins closed, then the open script tabs as
+        // Close requested tabs, then sync open script tabs as
         // ScriptEditorService documents (a tab the person closed closes its
         // document; the front one is StudioService.ActiveScript).
         for r in std::mem::take(&mut self.close_script) {
             self.live_script_closed(r);
             let tab = Tab::Script(r);
             if let Some(at) = dock.find_tab(&tab) {
+                // The dock's focused leaf can still be Explorer, even while the script owns the keyboard.
+                let transfer_focus = dock[at.surface][at.node].tabs_count() > 1
+                    && ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", r))));
                 dock.remove_tab(at);
+                if transfer_focus {
+                    let leaf = dock[at.surface][at.node].get_leaf_mut().unwrap();
+                    if let Some((_, Tab::Script(next))) = leaf.active_focused() {
+                        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", *next))));
+                    }
+                }
             }
             for w in panels.popped.iter_mut() {
                 if let Some(at) = w.dock.find_tab(&tab) {
@@ -7148,7 +7165,7 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         let ed = &mut self.ed;
-        ed.open_script_tabs(&mut self.dock, &mut self.panels);
+        ed.open_script_tabs(&ctx, &mut self.dock, &mut self.panels);
         crate::panels::record_homes(&self.dock, &mut self.panels.homes);
         self.ed.ui.popped = self.panels.popped.iter().map(|w| (w.key.clone(), w.tabs())).collect();
         // A script tab in front of the 3D view (plugin toolbar buttons
@@ -8269,6 +8286,52 @@ mod insert_gui_tests {
         );
         assert!(!ed.live_session_open(), "must not start Team Create join before confirmation");
         assert!(ed.game.doc.dom.get_by_ref(part).is_some(), "unsaved edit must remain intact");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn vim_saveas_exports_only_script_text_and_keeps_the_place_dirty() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.find_child(ed.game.doc.dom.root_ref(), "Workspace").unwrap();
+        let script = ed.game.doc.insert(ws, InstanceBuilder::new("Script").with_property("Source", "print(42)"));
+        let tmp = std::env::temp_dir().join(format!("rustudio-vim-{}.lua", std::process::id()));
+        let purpose = crate::file_dialog::Purpose::SaveScript { document: ed.game.doc.id, script };
+        for answer in [None, Some(tmp.with_extension("rbxl")), Some(tmp.join("missing/script.lua"))] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            ed.dialogs.inject_pending_for_test(purpose.clone(), rx);
+            tx.send(answer).unwrap();
+            ed.poll_file_dialogs();
+            assert!(ed.close_script.is_empty());
+            assert!(ed.game.doc.dirty());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        ed.dialogs.inject_pending_for_test(purpose, rx);
+        tx.send(Some(tmp.clone())).unwrap();
+        ed.poll_file_dialogs();
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "print(42)");
+        assert!(ed.game.doc.path.is_none() && ed.game.doc.dirty());
+        assert!(ed.close_script.is_empty());
+        std::fs::remove_file(tmp).unwrap();
+    }
+
+    #[test]
+    fn closing_focused_script_transfers_keyboard_focus_to_adjacent_script() {
+        let ctx = egui::Context::default();
+        let mut app = super::RustudioApp::new_in(&ctx, None, None, None, super::Harness::test_empty(), false);
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let script = ed.game.doc.insert(ws, InstanceBuilder::new("Script"));
+        let other = ed.game.doc.insert(ws, InstanceBuilder::new("Script").with_name("Other"));
+        ed.close_script.push(script);
+        let mut dock = egui_dock::DockState::new(vec![super::Tab::Script(other), super::Tab::Script(script)]);
+        let at = dock.find_tab(&super::Tab::Script(script)).unwrap();
+        dock.set_active_tab(at).unwrap();
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        ed.open_script_tabs(&ctx, &mut dock, &mut app.panels);
+        assert!(dock.find_tab(&super::Tab::Script(script)).is_none());
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", other)))));
     }
 
     #[test]
