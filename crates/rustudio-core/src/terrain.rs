@@ -45,9 +45,9 @@ const COORD_LIMIT: i64 = 1 << 29;
 pub const MATERIAL_SLOTS: usize = 31;
 
 /// SmoothGrid material slots, in index order (a subset of Enum.Material).
-/// Slots 23 to 30 are an estimate: saved places do use index 23 (Momentum
-/// Mile, place 130598483015959, 2,652 voxels), but Studio's terrain tables
-/// stop at Pavement, so their order here follows the Enum's values.
+/// Slots 23 to 30 are an estimate: saved places do use index 23, but
+/// Studio's terrain tables stop at Pavement, so their order here follows
+/// the Enum's values.
 const MATERIALS: [&str; MATERIAL_SLOTS] = [
     "Air",
     "Water",
@@ -4478,7 +4478,7 @@ mod tests {
     /// (1,0,0), each with Water at local (0,0,0) and Pavement at (1,0,0)).
     const RBXDOM_VECTOR: &str = "AQUAAAAAAAAAAAAAAAABFoD/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP0AAAAAAAAAAAABAAABFoD/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP+A/4D/gP0=";
 
-    /// A newer material slot (index 23, which Momentum Mile's terrain uses)
+    /// A newer material slot (index 23, which saved places do use)
     /// decodes, names a real Enum.Material and saves back byte for byte.
     /// Before, one such voxel failed the whole grid and the place opened with
     /// no terrain at all.
