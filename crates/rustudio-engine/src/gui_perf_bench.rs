@@ -348,20 +348,32 @@ fn bench_parenting_1000_styled_rows() {
         )
         .exec()
         .expect("destroy 1000 rows");
+    let destroy_lua_ms = t3.elapsed().as_secs_f64() * 1e3;
+    let t3b = Instant::now();
     gui_input::restyle(&rt.lua);
     gui_input::flush_style_signals(&rt.lua);
+    let destroy_restyle_ms = t3b.elapsed().as_secs_f64() * 1e3;
+    let t3c = Instant::now();
     {
         let mut w = rt.world_mut().expect("world");
         let delta = snap_src.capture(w.dm(), &cam);
         let mut cam_m = Camera::default();
         let _ = delta.apply(&mut snap_rx, &mut mirror, &mut cam_m).expect("destroy delta apply");
     }
+    let destroy_snap_ms = t3c.elapsed().as_secs_f64() * 1e3;
     let destroy_ms = t3.elapsed().as_secs_f64() * 1e3;
     let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
 
     eprintln!(
-        "[bench] bench_parenting_1000_styled_rows: parent={parent_ms:.2}ms restyle={restyle_ms:.2}ms snapshot={snapshot_ms:.2}ms destroy+restyle+snap={destroy_ms:.2}ms total={total_ms:.2}ms"
+        "[bench] bench_parenting_1000_styled_rows: parent={parent_ms:.2}ms restyle={restyle_ms:.2}ms snapshot={snapshot_ms:.2}ms destroy+restyle+snap={destroy_ms:.2}ms (lua={destroy_lua_ms:.2}ms restyle={destroy_restyle_ms:.2}ms snap={destroy_snap_ms:.2}ms) total={total_ms:.2}ms"
     );
+    if std::env::var_os("RUSTUDIO_BENCH_BREAKDOWN").is_some() {
+        let mut totals = rustudio_core::bench::totals();
+        totals.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, ms) in totals.into_iter().take(20) {
+            eprintln!("  [section] {name}: {ms:.2}ms");
+        }
+    }
 }
 
 #[test]

@@ -1391,51 +1391,130 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
-/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
-/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
-/// `false` for `root` itself, descendants of `root`, and removed/limbo
-/// instances that are no longer in `d.dom`.
-fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+
+/// Single upward walk classifying `r` relative to the DataModel root:
+/// `(in_unsaved_service, is_orphan_in_dom, in_plugin_tree)`.
+/// Replaces pairs of separate upward walks (`in_unsaved_service` +
+/// `is_orphan_in_dom` / `in_plugin_tree`) on every `mark_prop` / `mark_tree`.
+#[inline]
+fn classify_tree_pos(d: &Document, r: Ref) -> (bool, bool, bool) {
     let root = d.dom.root_ref();
     if r == root {
-        return false;
+        return (false, false, false);
     }
-    let Some(mut inst) = d.dom.get_by_ref(r) else {
-        return false;
+    let Some(first) = d.dom.get_by_ref(r) else {
+        return (false, false, false);
     };
+    let mut cur = r;
+    let mut inst = first;
     loop {
         let p = inst.parent();
         if p == root {
-            return false;
+            let unsaved = UNSAVED_SERVICES.contains(&inst.class.as_str())
+                || (cur == r && is_service(inst.class.as_str()));
+            return (unsaved, false, false);
         }
         if p.is_none() {
-            return true;
+            return (false, true, inst.class.as_str() == "Plugin");
         }
         match d.dom.get_by_ref(p) {
-            Some(parent_inst) => inst = parent_inst,
-            None => return true,
+            Some(pi) => {
+                cur = p;
+                inst = pi;
+            }
+            None => return (false, true, false),
         }
     }
 }
 
-/// True when `r` is a `Plugin` orphan root or a descendant of one.
-fn in_plugin_tree(d: &Document, r: Ref) -> bool {
-    let root = d.dom.root_ref();
-    if r == root {
+/// True for pure 2D GUI / Style classes that never contain or act as 3D parts,
+/// joints, humanoids, animations, sounds, videos, highlights, forcefields, or
+/// players/teams/chat services.
+#[inline]
+pub fn is_pure_gui_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Frame"
+            | "TextLabel"
+            | "TextButton"
+            | "TextBox"
+            | "ImageLabel"
+            | "ImageButton"
+            | "ScrollingFrame"
+            | "CanvasGroup"
+            | "ScreenGui"
+            | "UICorner"
+            | "UIStroke"
+            | "UIShadow"
+            | "UIGradient"
+            | "UIPadding"
+            | "UIScale"
+            | "UIListLayout"
+            | "UIGridLayout"
+            | "UITableLayout"
+            | "UIPageLayout"
+            | "UISizeConstraint"
+            | "UIAspectRatioConstraint"
+            | "UITextSizeConstraint"
+            | "UIFlexItem"
+            | "UIDragDetector"
+            | "UIBlur"
+            | "Path2D"
+            | "ParticleEmitter2D"
+            | "StyleSheet"
+            | "StyleRule"
+            | "StyleLink"
+            | "StyleQuery"
+            | "StyleDerive"
+    )
+}
+
+/// Bounded check (<= 32 nodes) for whether `r` and all its descendants are
+/// pure 2D GUI / Style classes so `Mark::Tree(r)` can skip 3D-only filtered
+/// journal slots (`Query`, `ModelParts`, `Anim`, `Media`, `Highlights`,
+/// `ForceFields`, `AnimatorBindings`, `ClientSim`, `PlayersChat`, `TouchInterest`).
+fn is_pure_gui_subtree(d: &Document, r: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    if !is_pure_gui_class(inst.class.as_str()) {
         return false;
     }
-    let mut cur = r;
-    while let Some(inst) = d.dom.get_by_ref(cur) {
-        let p = inst.parent();
-        if p == root {
+    if inst.children().is_empty() {
+        return true;
+    }
+    let mut stack = [Ref::none(); 32];
+    let mut top = 0usize;
+    let mut visited = 1usize;
+    for &c in inst.children() {
+        if top >= stack.len() {
             return false;
         }
-        if p.is_none() {
-            return inst.class.as_str() == "Plugin";
-        }
-        cur = p;
+        stack[top] = c;
+        top += 1;
     }
-    false
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        visited += 1;
+        if visited > 32 {
+            return false;
+        }
+        let Some(ci) = d.dom.get_by_ref(cur) else {
+            return false;
+        };
+        if !is_pure_gui_class(ci.class.as_str()) {
+            return false;
+        }
+        for &ch in ci.children() {
+            if top >= stack.len() {
+                return false;
+            }
+            stack[top] = ch;
+            top += 1;
+        }
+    }
+    true
 }
 
 // ------------------------------------------- property readers (shared)
@@ -2019,19 +2098,47 @@ impl Document {
 
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
+        let (in_unsaved, is_orphan, _) = classify_tree_pos(self, r);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    /// Batch-friendly `mark_prop` sharing `(parent, in_unsaved, is_orphan, in_plugin)`
+    /// across sibling instances in `Delta::apply`.
+    pub fn mark_prop_cached(&mut self, r: Ref, name: Ustr, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, is_orphan, _) = self.classify_cached(r, cache);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    #[inline]
+    fn classify_cached(&self, r: Ref, cache: &mut (Ref, bool, bool, bool)) -> (bool, bool, bool) {
+        let root = self.dom.root_ref();
+        if let Some(inst) = self.dom.get_by_ref(r) {
+            let p = inst.parent();
+            if p.is_some() && p != root && p == cache.0 {
+                return (cache.1, cache.2, cache.3);
+            }
+            let res = classify_tree_pos(self, r);
+            if p.is_some() && p != root {
+                *cache = (p, res.0, res.1, res.2);
+            }
+            res
+        } else {
+            (false, false, false)
+        }
+    }
+
+    #[inline]
+    fn mark_prop_classified(&mut self, r: Ref, name: Ustr, in_unsaved: bool, is_orphan: bool) {
         self.revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let s = name.as_str();
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        let pure_gui = class.is_some_and(is_pure_gui_class);
         let is_local_only = in_unsaved
-            || is_orphan_in_dom(self, r)
-            || self.dom.get_by_ref(r).is_some_and(|i| {
-                i.class.as_str() == "Camera"
-                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
-                    || (s == "Transform"
-                        && matches!(
-                            i.class.as_str(),
-                            "Motor6D" | "AnimationConstraint" | "Bone"
-                        ))
+            || is_orphan
+            || class.is_some_and(|c| {
+                c == "Camera"
+                    || (c == "Workspace" && s == "CurrentCamera")
+                    || (s == "Transform" && matches!(c, "Motor6D" | "AnimationConstraint" | "Bone"))
             });
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -2053,7 +2160,7 @@ impl Document {
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
             self.push_style_mark(mark);
         }
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
     }
 
     /// Fast-path `mark_prop(r, "CFrame")` for a non-service `BasePart` (used by
@@ -2254,13 +2361,33 @@ impl Document {
 
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
+        let (in_unsaved, _, in_plugin) = classify_tree_pos(self, r);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Batch-friendly `mark_tree` sharing parent classification across siblings
+    /// in `Delta::apply`.
+    pub fn mark_tree_cached(&mut self, r: Ref, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, _, in_plugin) = self.classify_cached(r, cache);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Fast `mark_tree` for a node already detached to `Parent = nil` during
+    /// `detach_descendants` (zero ancestor walks; pure-GUI leaves skip 3D filtered slots).
+    pub fn mark_tree_orphan(&mut self, r: Ref, pure_gui: bool) {
+        self.mark_tree_classified(r, false, false, pure_gui);
+    }
+
+    #[inline]
+    fn mark_tree_classified(&mut self, r: Ref, in_unsaved: bool, in_plugin: bool, pure_gui: bool) {
         self.revision += 1;
         self.tree_revision += 1;
         self.selector_revision += 1;
         self.structure_revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let is_local_only = in_unsaved
-            || in_plugin_tree(self, r)
+            || in_plugin
             || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -2271,7 +2398,7 @@ impl Document {
         }
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
     }
 
     /// Notes a tree move that stayed entirely outside the DataModel (unparented
@@ -2341,7 +2468,7 @@ impl Document {
         self.journal.styles.replace(Vec::new()).map_or(Marks::All, Marks::Some)
     }
 
-    fn push_mark(&mut self, m: Mark) {
+    fn push_mark_ex(&mut self, m: Mark, pure_gui: bool) {
         let j = &mut self.journal;
         let push_slot = |slot: &mut Option<Vec<Mark>>| {
             if let Some(marks) = slot.as_mut() {
@@ -2354,13 +2481,21 @@ impl Document {
         };
         match m {
             Mark::Tree(_) => {
-                for slot in &mut j.filtered {
-                    push_slot(slot);
+                if pure_gui {
+                    // Pure 2D GUI / Style subtrees only affect `Reader::Tags`
+                    // among the filtered slots (never 3D Query, ModelParts,
+                    // Anim, Media, Highlights, ForceFields, ClientSim, etc.).
+                    push_slot(&mut j.filtered[1]);
+                } else {
+                    for slot in &mut j.filtered {
+                        push_slot(slot);
+                    }
                 }
             }
             Mark::Prop(_, name) => {
                 let s = name.as_str();
-                if j.filtered[0].is_some()
+                if !pure_gui
+                    && j.filtered[0].is_some()
                     && matches!(
                         s,
                         "CFrame"

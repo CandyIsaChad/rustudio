@@ -7150,6 +7150,19 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
 /// Records the last laid-out relative placement `[rel_x, rel_y, anchor_x, anchor_y]` for
 /// every `GuiObject` in `r` (through `Folder`s) leaving a `LayerCollector` tree (`gui_detached`).
 pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: Ref) {
+    // O(1) fast path for bulk unparent/Destroy from a UIListLayout / UIGridLayout
+    // container within the same frame: the first sibling that left already recorded
+    // every sibling's pre-removal slot in `w.layout_left`, so subsequent removals
+    // skip `abs_now(holder)` and sibling child-list scans completely.
+    let stamp = w.time.to_bits();
+    if w.layout_left.0 == stamp {
+        if let Some((saved_holder, p)) = w.layout_left.1.remove(&r) {
+            if saved_holder == old_parent {
+                w.kept_gui_pos.insert(r, p);
+                return;
+            }
+        }
+    }
     let holder = {
         let d = w.d();
         let mut cur = old_parent;
@@ -7168,16 +7181,42 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
         found
     };
     let Some(holder) = holder else { return };
+    // Check `layout_left` again using resolved `holder` (handles items under a Folder).
+    if w.layout_left.0 == stamp {
+        if let Some((saved_holder, p)) = w.layout_left.1.remove(&r) {
+            if saved_holder == holder {
+                w.kept_gui_pos.insert(r, p);
+                return;
+            }
+        }
+    }
     let hb = abs_now(w, holder);
-    let (cpos, parent_scale, holder_grid) = {
+    let (cpos, parent_scale, holder_grid, scroll_xy) = {
         let d = w.d();
         let mut sc = 1.0f32;
+        let mut is_grid = false;
+        let mut is_list = false;
+        let mut pads: Vec<Ref> = Vec::new();
         let mut cur = holder;
         for _ in 0..64 {
             let Some(i) = d.dom.get_by_ref(cur) else { break };
-            for &ch in i.children() {
-                if d.class_of(ch).as_deref() == Some("UIScale") {
-                    sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+            if cur == holder {
+                for &ch in i.children() {
+                    match d.class_of(ch).as_deref() {
+                        Some("UIScale") => {
+                            sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+                        }
+                        Some("UIPadding") => pads.push(ch),
+                        Some("UIGridLayout") => is_grid = true,
+                        Some("UIListLayout") => is_list = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                for &ch in i.children() {
+                    if d.class_of(ch).as_deref() == Some("UIScale") {
+                        sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+                    }
                 }
             }
             if doc::is_a(&i.class, "LayerCollector") {
@@ -7186,38 +7225,39 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
             cur = i.parent();
         }
         let mut cpos = hb.pos;
-        let mut is_grid = false;
-        let mut is_list = false;
-        if let Some(hi) = d.dom.get_by_ref(holder) {
-            for &ch in hi.children() {
-                match d.class_of(ch).as_deref() {
-                    Some("UIPadding") => {
-                        let u = |name: &str| match crate::gui::eff_prop(d, ch, name) {
-                            Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
-                            _ => [0.0, 0.0],
-                        };
-                        let (l, t) = (u("PaddingLeft"), u("PaddingTop"));
-                        cpos[0] += l[0] * hb.size[0] + l[1] * sc;
-                        cpos[1] += t[0] * hb.size[1] + t[1] * sc;
-                    }
-                    Some("UIGridLayout") => is_grid = true,
-                    Some("UIListLayout") => is_list = true,
-                    _ => {}
-                }
-            }
+        for ch in pads {
+            let u = |name: &str| match crate::gui::eff_prop(d, ch, name) {
+                Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                _ => [0.0, 0.0],
+            };
+            let (l, t) = (u("PaddingLeft"), u("PaddingTop"));
+            cpos[0] += l[0] * hb.size[0] + l[1] * sc;
+            cpos[1] += t[0] * hb.size[1] + t[1] * sc;
         }
-        (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list))
+        let scroll_xy = if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
+            match d.prop(holder, "CanvasPosition") {
+                Some(Variant::Vector2(p)) => (p.x, p.y),
+                _ => (0.0, 0.0),
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list), scroll_xy)
+    };
+    let (scroll_x, scroll_y) = scroll_xy;
+    let rot_sc = if hb.rot != 0.0 {
+        let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
+        Some((sn as f32, cs as f32, [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5]))
+    } else {
+        None
     };
     let place = |w: &mut World, node: Ref| -> [f32; 4] {
         let mut b = abs_now(w, node);
-        if hb.rot != 0.0 {
+        if let Some((sn, cs, hc)) = rot_sc {
             // (in the parent's terms: before its rotation, REE
             // tools/parity/expected/server/gui_detached.txt "rotated
             // frame | 5 1 @ 341 6 | detached 5 1 @ 4 6")
-            let hc = [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5];
             let (dx, dy) = (b.pos[0] + b.size[0] * 0.5 - hc[0], b.pos[1] + b.size[1] * 0.5 - hc[1]);
-            let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
-            let (sn, cs) = (sn as f32, cs as f32);
             b.pos = [hc[0] + cs * dx - sn * dy - b.size[0] * 0.5, hc[1] + sn * dx + cs * dy - b.size[1] * 0.5];
         }
         let (ax, ay) = if holder_grid.0 {
@@ -7228,17 +7268,6 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
             let a = crate::gui::anchor_point(w.d(), node);
             (a[0], a[1])
         };
-        let (scroll_x, scroll_y) = {
-            let d = w.d();
-            if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
-                match d.prop(holder, "CanvasPosition") {
-                    Some(Variant::Vector2(p)) => (p.x, p.y),
-                    _ => (0.0, 0.0),
-                }
-            } else {
-                (0.0, 0.0)
-            }
-        };
         let rel_x = (b.pos[0] + scroll_x + ax * b.size[0] - cpos[0]) / parent_scale;
         let rel_y = (b.pos[1] + scroll_y + ay * b.size[1] - cpos[1]) / parent_scale;
         [rel_x, rel_y, ax, ay]
@@ -7248,7 +7277,6 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
     // tools/parity/expected/server/gui_detached.txt "grid, detached 10 10 @
     // 25 15 | 10 10 @ 90 15"), so the first to leave notes them all.
     let laid_out = holder_grid.0 || holder_grid.1;
-    let stamp = w.time.to_bits();
     if laid_out && w.layout_left.0 != stamp {
         w.layout_left = (stamp, Default::default());
     }
@@ -7258,25 +7286,77 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
         if cls.as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")) {
             let kept = if laid_out {
                 if !w.layout_left.1.contains_key(&node) {
+                    // Place `node` first so `w.read_layout[&holder].slots` is populated once.
+                    let node_p = place(w, node);
+                    w.layout_left.1.insert(node, (holder, node_p));
                     let items: Vec<Ref> = {
                         let d = w.d();
                         d.dom.get_by_ref(holder).map_or_else(Vec::new, |i| {
                             i.children()
                                 .iter()
                                 .copied()
-                                .filter(|&k| d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
+                                .filter(|&k| k != node && d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
                                 .collect()
                         })
                     };
-                    for k in items {
-                        if !w.layout_left.1.contains_key(&k) {
-                            let p = place(w, k);
-                            w.layout_left.1.insert(k, p);
+                    w.layout_left.1.reserve(items.len());
+                    // Fast batch placement for unrotated UIListLayout siblings directly
+                    // from the already-resolved `read_layout[&holder].slots` (O(1)/sibling,
+                    // avoiding N redundant `abs_now` walks & `abs_memo` insertions).
+                    let slots_batch = if rot_sc.is_none()
+                        && !holder_grid.0
+                        && (w.input.gui_layout.is_empty()
+                            || w.abs_all
+                            || w.abs_dirty.contains(&holder)
+                            || w.layout_dirty.contains(&holder))
+                    {
+                        w.read_layout.get(&holder).and_then(|hl| {
+                            let s0 = hl.slots.get(&node)?;
+                            let off_x = node_p[0] * parent_scale - s0.left();
+                            let off_y = node_p[1] * parent_scale - s0.top();
+                            Some((off_x, off_y))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((off_x, off_y)) = slots_batch {
+                        let mut fallback = Vec::new();
+                        {
+                            let World { read_layout, layout_left, .. } = w;
+                            if let Some(hl) = read_layout.get(&holder) {
+                                for k in items {
+                                    if layout_left.1.contains_key(&k) {
+                                        continue;
+                                    }
+                                    if let Some(slot) = hl.slots.get(&k) {
+                                        let rel_x = (off_x + slot.left()) / parent_scale;
+                                        let rel_y = (off_y + slot.top()) / parent_scale;
+                                        layout_left.1.insert(k, (holder, [rel_x, rel_y, 0.0, 0.0]));
+                                    } else {
+                                        fallback.push(k);
+                                    }
+                                }
+                            } else {
+                                fallback = items;
+                            }
+                        }
+                        for k in fallback {
+                            if !w.layout_left.1.contains_key(&k) {
+                                let p = place(w, k);
+                                w.layout_left.1.insert(k, (holder, p));
+                            }
+                        }
+                    } else {
+                        for k in items {
+                            if !w.layout_left.1.contains_key(&k) {
+                                let p = place(w, k);
+                                w.layout_left.1.insert(k, (holder, p));
+                            }
                         }
                     }
                 }
                 match w.layout_left.1.remove(&node) {
-                    Some(p) => p,
+                    Some((_, p)) => p,
                     None => place(w, node),
                 }
             } else {
@@ -8159,15 +8239,30 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     if marks.is_empty() {
         return;
     }
+    let props = layout_props();
+    let has_layout = marks.iter().any(|m| match *m {
+        doc::Mark::Tree(_) => true,
+        doc::Mark::Prop(_, name) => name.as_str() == "Name" || props.contains(&name),
+    });
+    if !has_layout {
+        return;
+    }
     w.abs_fast_cache = None;
     w.abs_epoch += 1;
-    w.styled_layout_marks.extend(marks.iter().cloned());
+    for m in marks {
+        let is_layout = match *m {
+            doc::Mark::Tree(_) => true,
+            doc::Mark::Prop(_, name) => name.as_str() == "Name" || props.contains(&name),
+        };
+        if is_layout {
+            w.styled_layout_marks.push(*m);
+        }
+    }
     if !w.abs_memo.is_empty() || !w.text_memo.is_empty() {
         w.abs_clock += 1;
         let World { doc, abs_stamps, abs_child_stamps, abs_clock, .. } = w;
         if let Some(d) = doc.as_ref() {
             let clock = *abs_clock;
-            let props = layout_props();
             for mark in marks {
                 let (r, is_layout) = match *mark {
                     doc::Mark::Prop(r, name) => (r, props.contains(&name)),
@@ -8190,7 +8285,7 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     mark_layout_roots(d, marks, abs_dirty);
     for mark in marks {
         let r = match *mark {
-            doc::Mark::Prop(r, name) if layout_props().contains(&name) => r,
+            doc::Mark::Prop(r, name) if props.contains(&name) => r,
             doc::Mark::Tree(r) => r,
             _ => continue,
         };

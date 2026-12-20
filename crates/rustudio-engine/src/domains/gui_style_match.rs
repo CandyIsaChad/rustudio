@@ -79,12 +79,16 @@ impl<'a> RootIndex<'a> {
         let mut by_tag: FxHashMap<Ustr, Vec<usize>> = FxHashMap::default();
         let mut by_class: FxHashMap<Ustr, Vec<usize>> = FxHashMap::default();
         let mut isa_cache: FxHashMap<(Ustr, Ustr), bool> = FxHashMap::default();
-        let k_tags = ustr("Tags");
-        let k_gui = ustr("GuiBase2d");
-        let k_ui = ustr("UIBase");
+        let k_tags = rustudio_core::ukey!("Tags");
+        let k_gui = rustudio_core::ukey!("GuiBase2d");
+        let k_ui = rustudio_core::ukey!("UIBase");
+        let mut visited: FxHashSet<Ref> = FxHashSet::with_capacity_and_hasher(tops.len() * 2, Default::default());
 
         let mut stack: Vec<Ref> = tops.iter().rev().copied().collect();
         while let Some(r) = stack.pop() {
+            if !visited.insert(r) {
+                continue;
+            }
             let Some(inst) = d.dom.get_by_ref(r) else { continue };
             let cls = inst.class;
             if skip_non_ui_class(cls.as_str()) {
@@ -164,12 +168,13 @@ impl<'a> RootIndex<'a> {
         // Idle=0, Hover=1, Press=2, NonInteractable=3; NonInteractable while
         // it or a GuiObject above it is not Interactable (REE style_reach
         // "OffKid NonInteractable bsp=8", gui_input.luau compute_gui_state)
+        let k_interactable = rustudio_core::ukey!("Interactable");
         let mut cur = r;
         while let Some(i) = self.d.dom.get_by_ref(cur) {
             if !doc::is_a(&i.class, "GuiObject") {
                 break;
             }
-            if matches!(self.d.prop(cur, "Interactable"), Some(Variant::Bool(false))) {
+            if matches!(i.properties.get(&k_interactable), Some(Variant::Bool(false))) {
                 return 1 << 3;
             }
             cur = i.parent();
@@ -234,7 +239,14 @@ impl<'a> RootIndex<'a> {
             }
         }
         if seg.states != 0 {
-            let k_gui_obj = ustr("GuiObject");
+            // Fast reject `:hover` and `:press` before walking ancestors for `Interactable`.
+            if seg.states == (1 << 1) && !self.hovered.contains(&r) {
+                return false;
+            }
+            if seg.states == (1 << 2) && self.pressed != Some(r) {
+                return false;
+            }
+            let k_gui_obj = rustudio_core::ukey!("GuiObject");
             if !self.is_a(cls, k_gui_obj) {
                 return false;
             }
@@ -337,13 +349,13 @@ impl<'a> RootIndex<'a> {
     }
 }
 
-struct RuleSpec {
-    composed: ParsedSelector,
-    active: bool,
-    emit: bool,
+pub(crate) struct RuleSpec {
+    pub(crate) composed: ParsedSelector,
+    pub(crate) active: bool,
+    pub(crate) emit: bool,
 }
 
-fn read_specs(rules_tbl: &Table) -> mlua::Result<Vec<RuleSpec>> {
+pub(crate) fn read_specs(rules_tbl: &Table) -> mlua::Result<Vec<RuleSpec>> {
     let rule_count = rules_tbl.raw_len();
     let mut specs: Vec<RuleSpec> = Vec::with_capacity(rule_count);
     for i in 1..=rule_count {
@@ -471,8 +483,14 @@ fn match_into(
     }
 }
 
-fn within_root(d: &Document, root: Ref, r: Ref, memo: &mut FxHashMap<Ref, bool>) -> bool {
-    let mut path = Vec::new();
+fn within_root(
+    d: &Document,
+    root: Ref,
+    r: Ref,
+    memo: &mut FxHashMap<Ref, bool>,
+    path: &mut Vec<Ref>,
+) -> bool {
+    path.clear();
     let mut cur = r;
     let found = loop {
         if cur == root {
@@ -488,7 +506,7 @@ fn within_root(d: &Document, root: Ref, r: Ref, memo: &mut FxHashMap<Ref, bool>)
             break false;
         }
     };
-    for p in path {
+    for &p in path.iter() {
         memo.insert(p, found);
     }
     found
@@ -518,7 +536,7 @@ pub(crate) fn new_link_match(lua: &Lua) -> mlua::Result<mlua::AnyUserData> {
     lua.create_userdata(LinkMatch::default())
 }
 
-fn read_active_queries(val: &Value) -> FxHashMap<Ref, Vec<Ustr>> {
+pub(crate) fn read_active_queries(val: &Value) -> FxHashMap<Ref, Vec<Ustr>> {
     let mut map: FxHashMap<Ref, Vec<Ustr>> = FxHashMap::default();
     let Value::Table(tbl) = val else { return map };
     for pair in tbl.pairs::<Value, Value>().flatten() {
@@ -540,6 +558,238 @@ fn read_active_queries(val: &Value) -> FxHashMap<Ref, Vec<Ustr>> {
         }
     }
     map
+}
+
+/// Pure-Rust diff produced by `LinkMatch::update_native` without allocating any
+/// Lua userdata or tables.
+pub(crate) struct NativeMatchDiff {
+    pub(crate) changed_nodes: Vec<Ref>,
+    pub(crate) changed_pseudos: Vec<(Ref, Ustr)>,
+    pub(crate) need_hover: bool,
+}
+
+impl LinkMatch {
+    /// Updates selector matches for `root` directly in Rust and returns only the
+    /// `Ref`s / `(host, pseudo_key)`s whose emitted rule list changed.
+    pub(crate) fn update_native(
+        &mut self,
+        d: &Document,
+        root: Ref,
+        specs_fn: impl FnOnce() -> mlua::Result<Vec<RuleSpec>>,
+        mut tops: Vec<Ref>,
+        hovered: &FxHashSet<Ref>,
+        pressed: Option<Ref>,
+        active_queries: &FxHashMap<Ref, Vec<Ustr>>,
+    ) -> mlua::Result<NativeMatchDiff> {
+        let queries_changed = self.need_queries && &self.active_queries != active_queries;
+        let full = self.root != Some(root) || queries_changed;
+        if !full && self.need_hover {
+            tops.extend(self.hovered.symmetric_difference(hovered).copied());
+            if self.pressed != pressed {
+                tops.extend(self.pressed.into_iter().chain(pressed));
+            }
+        }
+        if !full && tops.is_empty() {
+            self.hovered.clone_from(hovered);
+            self.pressed = pressed;
+            self.active_queries.clone_from(active_queries);
+            return Ok(NativeMatchDiff {
+                changed_nodes: Vec::new(),
+                changed_pseudos: Vec::new(),
+                need_hover: self.need_hover,
+            });
+        }
+        let _scope = rustudio_core::bench::scope("input_style_match_native");
+        if self.root != Some(root) {
+            self.specs = specs_fn()?;
+            self.need_hover = self.specs.iter().any(|s| {
+                s.active
+                    && s.composed.valid
+                    && s.composed.groups.iter().any(|g| g.segments.iter().any(|seg| seg.states != 0))
+            });
+            self.need_queries = self.specs.iter().any(|s| {
+                s.active
+                    && s.composed.valid
+                    && s.composed.groups.iter().any(|g| g.segments.iter().any(|seg| !seg.queries.is_empty()))
+            });
+        }
+        let mut old_nodes: FxHashMap<Ref, Vec<u32>> = FxHashMap::default();
+        let mut old_pseudo: Pseudos = FxHashMap::default();
+        let structure_changed = self.last_doc_id != d.id || self.last_structure_rev != d.structure_revision;
+        self.last_doc_id = d.id;
+        self.last_structure_rev = d.structure_revision;
+        if full {
+            old_nodes = std::mem::take(&mut self.nodes);
+            old_pseudo = std::mem::take(&mut self.pseudo);
+            let mut idx = RootIndex::build(d, root, &[root], hovered.clone(), pressed, active_queries.clone());
+            match_into(&mut idx, &self.specs, &mut self.nodes, &mut self.pseudo);
+        } else {
+            let LinkMatch { nodes, pseudo, specs, .. } = self;
+            let mut memo: FxHashMap<Ref, bool> = FxHashMap::default();
+            let mut path_buf: Vec<Ref> = Vec::with_capacity(16);
+            fn drop_node(
+                r: Ref,
+                nodes: &mut FxHashMap<Ref, Vec<u32>>,
+                pseudo: &mut Pseudos,
+                old_nodes: &mut FxHashMap<Ref, Vec<u32>>,
+                old_pseudo: &mut Pseudos,
+            ) {
+                let rules = nodes.remove(&r).unwrap_or_default();
+                old_nodes.entry(r).or_insert(rules);
+                let was = pseudo.remove(&r).unwrap_or_default();
+                old_pseudo.entry(r).or_insert(was);
+            }
+            if structure_changed {
+                let mut maybe_gone_subtrees: Vec<Ref> = Vec::new();
+                for &t in &tops {
+                    if !within_root(d, root, t, &mut memo, &mut path_buf) {
+                        maybe_gone_subtrees.push(t);
+                    }
+                }
+                let mut dropped_any_orphan = false;
+                for t in maybe_gone_subtrees {
+                    if d.dom.get_by_ref(t).is_some() {
+                        let mut stack = vec![t];
+                        while let Some(x) = stack.pop() {
+                            if nodes.contains_key(&x) || pseudo.contains_key(&x) {
+                                drop_node(x, nodes, pseudo, &mut old_nodes, &mut old_pseudo);
+                            }
+                            if let Some(inst) = d.dom.get_by_ref(x) {
+                                stack.extend_from_slice(inst.children());
+                            }
+                        }
+                    } else {
+                        dropped_any_orphan = true;
+                        if nodes.contains_key(&t) || pseudo.contains_key(&t) {
+                            drop_node(t, nodes, pseudo, &mut old_nodes, &mut old_pseudo);
+                        }
+                    }
+                }
+                if dropped_any_orphan || tops.is_empty() {
+                    let gone: Vec<Ref> = nodes
+                        .keys()
+                        .chain(pseudo.keys())
+                        .copied()
+                        .filter(|&r| !within_root(d, root, r, &mut memo, &mut path_buf))
+                        .collect();
+                    for r in gone {
+                        drop_node(r, nodes, pseudo, &mut old_nodes, &mut old_pseudo);
+                    }
+                }
+            }
+            tops.retain(|&t| within_root(d, root, t, &mut memo, &mut path_buf));
+            let mut set: FxHashSet<Ref> = FxHashSet::default();
+            tops.retain(|&t| set.insert(t));
+            tops.retain(|&t| {
+                let mut p = t;
+                while p != root {
+                    p = d.dom.get_by_ref(p).map_or(Ref::none(), |i| i.parent());
+                    if p.is_none() {
+                        break;
+                    }
+                    if set.contains(&p) {
+                        return false;
+                    }
+                }
+                true
+            });
+            if !tops.is_empty() {
+                let mut idx = RootIndex::build(d, root, &tops, hovered.clone(), pressed, active_queries.clone());
+                for n in &idx.nodes {
+                    drop_node(n.r, nodes, pseudo, &mut old_nodes, &mut old_pseudo);
+                }
+                match_into(&mut idx, specs, nodes, pseudo);
+            }
+        }
+        self.root = Some(root);
+        self.hovered.clone_from(hovered);
+        self.pressed = pressed;
+        self.active_queries.clone_from(active_queries);
+
+        let specs = &self.specs;
+        let same_emitted = |a: Option<&Vec<u32>>, b: Option<&Vec<u32>>| -> bool {
+            let mut ia = a.into_iter().flatten().copied().filter(|&ri| specs[ri as usize].emit);
+            let mut ib = b.into_iter().flatten().copied().filter(|&ri| specs[ri as usize].emit);
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return true,
+                    (Some(x), Some(y)) if x == y => {}
+                    _ => return false,
+                }
+            }
+        };
+        let mut changed_nodes: Vec<Ref> = Vec::new();
+        for (&r, old_r) in &old_nodes {
+            if !same_emitted(Some(old_r), self.nodes.get(&r)) {
+                changed_nodes.push(r);
+            }
+        }
+        if full {
+            for (&r, now_r) in &self.nodes {
+                if !old_nodes.contains_key(&r) && now_r.iter().any(|&ri| specs[ri as usize].emit) {
+                    changed_nodes.push(r);
+                }
+            }
+        }
+        let mut changed_pseudos: Vec<(Ref, Ustr)> = Vec::new();
+        let none: Vec<(Ustr, Vec<u32>)> = Vec::new();
+        for (&host, was) in &old_pseudo {
+            let now = self.pseudo.get(&host).unwrap_or(&none);
+            for (key, a) in was {
+                let b = now.iter().find(|e| e.0 == *key).map(|e| &e.1);
+                if b != Some(a) {
+                    changed_pseudos.push((host, *key));
+                }
+            }
+            for (key, _) in now {
+                if !was.iter().any(|e| e.0 == *key) {
+                    changed_pseudos.push((host, *key));
+                }
+            }
+        }
+        if full {
+            for (&host, now) in &self.pseudo {
+                if !old_pseudo.contains_key(&host) {
+                    for (key, _) in now {
+                        changed_pseudos.push((host, *key));
+                    }
+                }
+            }
+        }
+        Ok(NativeMatchDiff {
+            changed_nodes,
+            changed_pseudos,
+            need_hover: self.need_hover,
+        })
+    }
+
+    pub(crate) fn node_emitted_rules(&self, r: Ref) -> Option<Vec<u32>> {
+        let list = self.nodes.get(&r)?;
+        let out: Vec<u32> = list
+            .iter()
+            .copied()
+            .filter(|&ri| self.specs.get(ri as usize).is_some_and(|s| s.emit))
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub(crate) fn pseudo_rules(&self, host: Ref, key: Ustr) -> Option<&[u32]> {
+        self.pseudo
+            .get(&host)?
+            .iter()
+            .find(|e| e.0 == key)
+            .map(|e| e.1.as_slice())
+    }
+
+    pub(crate) fn matched_nodes(&self) -> impl Iterator<Item = Ref> + '_ {
+        self.nodes.keys().copied()
+    }
+
+    pub(crate) fn matched_pseudos(&self) -> impl Iterator<Item = (Ref, Ustr)> + '_ {
+        self.pseudo
+            .iter()
+            .flat_map(|(&host, list)| list.iter().map(move |(k, _)| (host, *k)))
+    }
 }
 
 pub(crate) fn match_update(
@@ -614,6 +864,7 @@ pub(crate) fn match_update(
         } else {
             let LinkMatch { nodes, pseudo, specs, .. } = &mut *st;
             let mut memo: FxHashMap<Ref, bool> = FxHashMap::default();
+            let mut path_buf: Vec<Ref> = Vec::with_capacity(16);
             fn drop_node(
                 r: Ref,
                 nodes: &mut FxHashMap<Ref, Vec<u32>>,
@@ -631,7 +882,7 @@ pub(crate) fn match_update(
                 // live descendants if reparented out as a subtree).
                 let mut maybe_gone_subtrees: Vec<Ref> = Vec::new();
                 for &t in &tops {
-                    if !within_root(d, root, t, &mut memo) {
+                    if !within_root(d, root, t, &mut memo, &mut path_buf) {
                         maybe_gone_subtrees.push(t);
                     }
                 }
@@ -662,14 +913,14 @@ pub(crate) fn match_update(
                         .keys()
                         .chain(pseudo.keys())
                         .copied()
-                        .filter(|&r| !within_root(d, root, r, &mut memo))
+                        .filter(|&r| !within_root(d, root, r, &mut memo, &mut path_buf))
                         .collect();
                     for r in gone {
                         drop_node(r, nodes, pseudo, &mut old_nodes, &mut old_pseudo);
                     }
                 }
             }
-            tops.retain(|&t| within_root(d, root, t, &mut memo));
+            tops.retain(|&t| within_root(d, root, t, &mut memo, &mut path_buf));
             let mut set: FxHashSet<Ref> = FxHashSet::default();
             tops.retain(|&t| set.insert(t));
             tops.retain(|&t| {
@@ -769,7 +1020,11 @@ pub(crate) fn match_update(
 /// parented under the same container.
 fn post_order_sort<T>(lua: &Lua, items: &mut Vec<(Ref, T)>) -> mlua::Result<()> {
     let w = world(lua)?;
-    let d = w.d();
+    post_order_sort_doc(w.d(), items);
+    Ok(())
+}
+
+pub(crate) fn post_order_sort_doc<T>(d: &Document, items: &mut Vec<(Ref, T)>) {
     let dom = &d.dom;
 
     // Collect the minimal induced ancestor forest containing every item.
@@ -831,7 +1086,6 @@ fn post_order_sort<T>(lua: &Lua, items: &mut Vec<(Ref, T)>) -> mlua::Result<()> 
     }
 
     items.sort_by_key(|(r, _)| rank.get(r).copied().unwrap_or(u32::MAX));
-    Ok(())
 }
 
 /// Checks if a parsed selector has any root-anchored first segment (`>`).

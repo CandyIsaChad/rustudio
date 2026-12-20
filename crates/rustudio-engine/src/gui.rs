@@ -484,7 +484,9 @@ pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
 
 #[derive(Clone, Default)]
 pub struct StyledNode {
-    values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
+    /// Small flat `(prop, Variant)` list — 99% of styled nodes have 1-3 styled
+    /// properties, so a `Vec` avoids a `FxHashMap` heap allocation per node.
+    values: Vec<(rbx_dom_weak::Ustr, Variant)>,
     // Detached UI components participate in layout and paint, not in the
     // script-visible hierarchy. Real components are considered first.
     modifiers: Vec<Ref>,
@@ -498,6 +500,27 @@ pub struct StyledNode {
 impl StyledNode {
     fn is_empty(&self) -> bool {
         self.values.is_empty() && self.modifiers.is_empty() && self.detached.is_none()
+    }
+
+    #[inline]
+    fn get_val(&self, key: rbx_dom_weak::Ustr) -> Option<&Variant> {
+        self.values.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn set_val(&mut self, key: rbx_dom_weak::Ustr, val: Variant) {
+        if let Some((_, existing)) = self.values.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.values.push((key, val));
+        }
+    }
+
+    #[inline]
+    fn remove_val(&mut self, key: rbx_dom_weak::Ustr) {
+        if let Some(pos) = self.values.iter().position(|(k, _)| *k == key) {
+            self.values.swap_remove(pos);
+        }
     }
 }
 
@@ -685,25 +708,47 @@ pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
-    modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
+    modifiers: Vec<(Ref, Vec<(Ref, Arc<rbx_dom_weak::Instance>)>)>,
 ) {
     use std::sync::atomic::Ordering;
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    // Drop this thread's cached snapshot for `doc_id` before `Arc::make_mut`
+    // so in-place mutation avoids cloning the whole `StyledPropMap` when no
+    // other thread holds a reference.
+    let had_tl = ACTIVE_STYLED.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    });
+    const STYLED_DIRTY_CAP: usize = 4096;
+    const STYLED_DIRTY_HALF: usize = STYLED_DIRTY_CAP / 2;
     let mut sh = share();
+    let mut dirty_overflow = sets.len() + dels.len() + modifiers.len() > STYLED_DIRTY_HALF;
     let mut dirty_refs: rustc_hash::FxHashSet<Ref> = Default::default();
     let entry = sh.styled_by_doc.entry(doc_id).or_default();
     let map = Arc::make_mut(entry);
+    if sets.len() > 16 {
+        map.reserve(sets.len());
+    }
     for &(r, key) in dels {
-        dirty_refs.insert(r);
+        if !dirty_overflow {
+            dirty_refs.insert(r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
         if let Some(m) = map.get_mut(&r) {
             // (all its values, or one; its components stay with their host)
             match key {
-                Some(k) => {
-                    m.values.remove(&k);
-                }
+                Some(k) => m.remove_val(k),
                 None => m.values.clear(),
             }
             if m.is_empty() {
@@ -712,16 +757,26 @@ pub(crate) fn update_styled_props(
         }
     }
     for (r, k, v) in sets {
-        dirty_refs.insert(*r);
-        map.entry(*r).or_default().values.insert(*k, v.clone());
+        if !dirty_overflow {
+            dirty_refs.insert(*r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
+        map.entry(*r).or_default().set_val(*k, v.clone());
     }
     for (host, components) in modifiers {
-        dirty_refs.insert(host);
+        if !dirty_overflow {
+            dirty_refs.insert(host);
+        }
         let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
         let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
         // (a component the host no longer has is forgotten)
         for gone in old.into_iter().filter(|c| !refs.contains(c)) {
-            dirty_refs.insert(gone);
+            if !dirty_overflow {
+                dirty_refs.insert(gone);
+            }
             if let Some(m) = map.get_mut(&gone) {
                 m.detached = None;
                 if m.is_empty() {
@@ -730,8 +785,10 @@ pub(crate) fn update_styled_props(
             }
         }
         for (c, inst) in components {
-            dirty_refs.insert(c);
-            map.entry(c).or_default().detached = Some(Arc::new(inst));
+            if !dirty_overflow {
+                dirty_refs.insert(c);
+            }
+            map.entry(c).or_default().detached = Some(inst);
         }
         if refs.is_empty() {
             if map.get(&host).is_some_and(StyledNode::is_empty) {
@@ -739,6 +796,10 @@ pub(crate) fn update_styled_props(
             }
         } else {
             map.entry(host).or_default().modifiers = refs;
+        }
+        if !dirty_overflow && dirty_refs.len() > STYLED_DIRTY_HALF {
+            dirty_overflow = true;
+            dirty_refs.clear();
         }
     }
     let doc_has = !map.is_empty();
@@ -749,8 +810,7 @@ pub(crate) fn update_styled_props(
         None
     };
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
-    const STYLED_DIRTY_CAP: usize = 4096;
-    if dirty_refs.len() > STYLED_DIRTY_CAP / 2 {
+    if dirty_overflow || dirty_refs.len() > STYLED_DIRTY_HALF {
         push_styled_dirty(&mut sh, doc_id, Ref::none());
     } else {
         for r in dirty_refs {
@@ -762,13 +822,12 @@ pub(crate) fn update_styled_props(
     HAS_STYLED[ch].store(has, Ordering::Release);
     STYLED_REV[ch].store(rev, Ordering::Release);
     // Refresh any active thread-local snapshot for this document immediately.
-    let next = doc_snap.map(|m| (doc_id, rev, m));
-    ACTIVE_STYLED.with(|c| {
-        let mut slot = c.borrow_mut();
-        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
-            *slot = next;
-        }
-    });
+    if had_tl {
+        let next = doc_snap.map(|m| (doc_id, rev, m));
+        ACTIVE_STYLED.with(|c| {
+            *c.borrow_mut() = next;
+        });
+    }
 }
 
 fn variant_matches_default(own: &Variant, def: &Variant) -> bool {
@@ -865,10 +924,10 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
         let Some((doc_id, _, map)) = borrow.as_ref() else { return Styled::Doc };
         let Some(node) = map.get(&r).filter(|_| *doc_id == d.id) else { return Styled::Doc };
         let key = rbx_dom_weak::Ustr::from_existing(name);
-        let styled_v = key.and_then(|k| node.values.get(&k)).or_else(|| {
+        let styled_v = key.and_then(|k| node.get_val(k)).or_else(|| {
             styled_content_twin(name)
                 .and_then(rbx_dom_weak::Ustr::from_existing)
-                .and_then(|k| node.values.get(&k))
+                .and_then(|k| node.get_val(k))
         });
         let (inst, own) = match d.dom.get_by_ref(r) {
             Some(inst) => (inst, false),
@@ -899,10 +958,10 @@ pub(super) fn with_eff_prop<R>(
             if *doc_id == d.id {
                 if let Some(node) = map.get(&r) {
                     let name = key.as_str();
-                    let styled_v = node.values.get(&key).or_else(|| {
+                    let styled_v = node.get_val(key).or_else(|| {
                         styled_content_twin(name)
                             .and_then(rbx_dom_weak::Ustr::from_existing)
-                            .and_then(|k| node.values.get(&k))
+                            .and_then(|k| node.get_val(k))
                     });
                     let (inst, own) = match d.dom.get_by_ref(r) {
                         Some(inst) => (Some(inst), false),
@@ -4202,7 +4261,7 @@ impl Gui {
                 .and_then(|(_, _, map)| map.get(&r));
             let get = |key: rbx_dom_weak::Ustr| -> Option<&Variant> {
                 if let Some(sn) = snode {
-                    if let Some(sv) = sn.values.get(&key) {
+                    if let Some(sv) = sn.get_val(key) {
                         if !own_prop_overrides(inst, key.as_str()) {
                             return Some(sv);
                         }

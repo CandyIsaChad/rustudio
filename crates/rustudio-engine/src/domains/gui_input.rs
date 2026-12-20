@@ -24,6 +24,8 @@ use crate::runtime::*;
 
 #[path = "gui_input_path2d.rs"]
 pub(crate) mod path2d;
+#[path = "gui_style_engine.rs"]
+mod style_engine;
 #[path = "gui_style_match.rs"]
 mod style_match;
 
@@ -350,7 +352,7 @@ const STORED: &[(&str, &str, VariantType, &str, &str)] = &[
     ("ParticleEmitter2D", "ZIndex", VariantType::Int32, "", "1"),
 ];
 
-fn stored(class: &str, key: &str) -> Option<&'static (&'static str, &'static str, VariantType, &'static str, &'static str)> {
+pub(super) fn stored(class: &str, key: &str) -> Option<&'static (&'static str, &'static str, VariantType, &'static str, &'static str)> {
     STORED.iter().find(|s| s.1 == key && rustudio_core::doc::is_a(class, s.0))
 }
 
@@ -1447,6 +1449,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_selector_anchored",
         lua.create_function(|_, s: String| Ok(style_match::is_anchored(&s)))?,
     )?;
+    let dirty_stash: style_engine::DirtyRootsStash = std::rc::Rc::new(std::cell::RefCell::new(Default::default()));
+    style_engine::install(lua, &g, dirty_stash.clone())?;
     g.set(
         "style_pseudo_target",
         lua.create_function(|lua, (inst, active, text): (Value, bool, String)| {
@@ -2000,7 +2004,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                                     // mirror holds no detached instance)
                                     if let Some(component) = opt_inst(&v) {
                                         if let Some(inst) = d.dom.get_by_ref(component) {
-                                            components.push((component, inst.clone()));
+                                            components.push((component, std::sync::Arc::new(inst.clone())));
                                         }
                                     }
                                 }
@@ -2113,12 +2117,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     }
     let watch = std::rc::Rc::new(std::cell::RefCell::new(StyleWatch::default()));
     let reader = watch.clone();
+    let dirty_stash_w = dirty_stash.clone();
+    let dirty_stash_m = dirty_stash;
     let read_roots = |roots: Vec<Value>| roots.iter().filter_map(opt_inst).collect::<rustc_hash::FxHashSet<_>>();
     // Returns (any_changed, sheets_changed, dirty): `dirty` maps each tree
     // root whose matches may have changed to the instances under it whose
     // subtrees changed (built, moved, destroyed, renamed, retagged), or is
-    // `true` for all. Instances added under a watched root become members
-    // here, so a later move or Destroy finds the root they were under.
+    // `true` for all, or `"native"` when stashed in `dirty_stash` for zero-Lua
+    // handoff to `style_engine_step`. Instances added under a watched root
+    // become members here, so a later move or Destroy finds the root they were under.
     g.set(
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
@@ -2128,10 +2135,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let d = w.dm();
                 let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
+                    dirty_stash_w.borrow_mut().clear();
                     return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 }
                 let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
                     rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
+                    dirty_stash_w.borrow_mut().clear();
                     return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 };
                 let mut any_changed = false;
@@ -2139,7 +2148,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 let mut links_changed = false;
                 let mut sel_rules_all = false;
                 let mut sel_rules_dirty: Vec<Ref> = Vec::new();
-                let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
+                let mut dirty: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
                 if watch.tree_roots.is_empty() && watch.sheet_roots.is_empty() {
                     for &mark in &marks {
                         match mark {
@@ -2175,6 +2184,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 } else {
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
+                let mut departed: Vec<Ref> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
                 // instance: a React commit marks hundreds of siblings under
                 // the same parents.
@@ -2286,12 +2296,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     // to live (`member`), so reparenting out or `:Destroy()`
                     // (which leaves the instance in `d.dom` as an orphan)
                     // invalidates the old root's match_cache too.
+                    let mut still_under_root = false;
                     if live {
                         let roots = roots_above(r);
                         if let Some(&near) = roots.last() {
+                            still_under_root = true;
                             any_changed = true;
                             for &root in roots.iter() {
-                                dirty.entry(root).or_default().push(r);
+                                dirty.entry(root).or_default().insert(r);
                             }
                             if matches!(mark, rustudio_core::doc::Mark::Tree(_)) {
                                 joined.push((r, near));
@@ -2299,14 +2311,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                     }
                     if let Some(near) = member {
+                        if !still_under_root {
+                            departed.push(r);
+                        }
                         let roots = roots_above(near);
                         if !roots.is_empty() {
                             any_changed = true;
                             for &root in roots.iter() {
-                                dirty.entry(root).or_default().push(r);
+                                dirty.entry(root).or_default().insert(r);
                             }
                         }
                     }
+                }
+                for r in departed {
+                    watch.tree_members.remove(&r);
                 }
                 // (each joined subtree's members → the nearest root above
                 // them, as style_watch_reset records them)
@@ -2326,21 +2344,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 }
-                (any_changed, sheets_changed, links_changed, dirty, sel_rules_all, sel_rules_dirty)
+                let dirty_vecs: rustc_hash::FxHashMap<Ref, Vec<Ref>> = dirty
+                    .into_iter()
+                    .map(|(root, set)| (root, set.into_iter().collect()))
+                    .collect();
+                (any_changed, sheets_changed, links_changed, dirty_vecs, sel_rules_all, sel_rules_dirty)
             };
             let dirty_val = if dirty.is_empty() {
+                dirty_stash_w.borrow_mut().clear();
                 Value::Nil
             } else {
-                let t = lua.create_table_with_capacity(0, dirty.len())?;
-                for (root, tops) in dirty {
-                    t.raw_set(
-                        inst_value(lua, root)?,
-                        lua.create_sequence_from(
-                            tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
-                        )?,
-                    )?;
-                }
-                Value::Table(t)
+                *dirty_stash_w.borrow_mut() = dirty;
+                Value::String(lua.create_string("native")?)
             };
             let sel_dirty_val = if sel_rules_all || sel_rules_dirty.is_empty() {
                 Value::Nil
@@ -2352,6 +2367,24 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 Value::Table(s)
             };
             Ok((any_changed, sheets_changed, links_changed, dirty_val, sel_rules_all, sel_dirty_val))
+        })?,
+    )?;
+    // Materializes the stashed native dirty_roots map into a Lua table only when
+    // the Lua StyleTransition fallback path needs it.
+    g.set(
+        "style_watch_materialize_dirty",
+        lua.create_function(move |lua, ()| {
+            let dirty = std::mem::take(&mut *dirty_stash_m.borrow_mut());
+            let t = lua.create_table_with_capacity(0, dirty.len())?;
+            for (root, tops) in dirty {
+                t.raw_set(
+                    inst_value(lua, root)?,
+                    lua.create_sequence_from(
+                        tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
+                    )?,
+                )?;
+            }
+            Ok(t)
         })?,
     )?;
     // Tracks which Ref instances existed under a StyleLink root at its most recent
@@ -3583,7 +3616,7 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
 
 /// Per-class Roblox styleable property map, adapted from
 /// roblox-engine-emulator (data/styled-properties.txt & styles/cast.rs).
-fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
+pub(super) fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
     use std::sync::OnceLock;
     const RAW: &str = "\
 AdGui AutoLocalize,SelectionGroup
@@ -3722,7 +3755,7 @@ fn style_value_type_name(val: &Value) -> &'static str {
     }
 }
 
-fn style_text_number(text: &str) -> Option<f64> {
+pub(super) fn style_text_number(text: &str) -> Option<f64> {
     let text = text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
     let (neg, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -3743,7 +3776,7 @@ fn style_text_number(text: &str) -> Option<f64> {
     Some(if neg { -num } else { num })
 }
 
-fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
+pub(super) fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
     use rustudio_core::doc::is_a;
     match prop {
         "ImageTransparency"
@@ -3783,7 +3816,7 @@ fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
     }
 }
 
-fn style_format_g6(v: f64) -> String {
+pub(super) fn style_format_g6(v: f64) -> String {
     if !v.is_finite() {
         return format!("{v}");
     }

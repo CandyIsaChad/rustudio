@@ -1376,6 +1376,7 @@ pub fn mesh_part_source(c: &Content) -> Option<mlua::Result<MeshPartSource>> {
 /// (mesh, generated id). Keyed by part so a MeshContent read is one
 /// lookup; a part leaves it when destroyed (`forget_parts`).
 static LINKS: Mutex<Option<HashMap<Ref, (Ref, String)>>> = Mutex::new(None);
+static LINKS_HAS_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Remembers that `part` shows the EditableMesh behind `c` through the
 /// generated mesh `id` (its CreateMeshPartAsync snapshot), which from now
@@ -1383,29 +1384,45 @@ static LINKS: Mutex<Option<HashMap<Ref, (Ref, String)>>> = Mutex::new(None);
 pub fn link(c: &Content, part: Ref, id: &str) {
     let Some(em) = c.as_object() else { return };
     LINKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(part, (em, id.to_string()));
+    LINKS_HAS_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// ApplyMesh: `to` now shows what `from` shows.
 pub fn link_like(from: Ref, to: Ref) {
+    if !LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = g.as_mut() else { return };
     match map.get(&from).cloned() {
         Some(l) => map.insert(to, l),
         None => map.remove(&to),
     };
+    if map.is_empty() {
+        LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Destroyed parts (and their descendants) leave the link table.
 pub fn forget_parts(parts: impl IntoIterator<Item = Ref>) {
-    let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    let has_links = LINKS_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
+    let has_cages = CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire);
+    if !has_links && !has_cages {
+        return;
+    }
     let parts: Vec<Ref> = parts.into_iter().collect();
-    if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
-        for &p in &parts {
-            map.remove(&p);
+    if has_links {
+        let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = g.as_mut().filter(|m| !m.is_empty()) {
+            for &p in &parts {
+                map.remove(&p);
+            }
+            if map.is_empty() {
+                LINKS_HAS_ANY.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
-    drop(g);
-    if CAGE_HAS_ANY.load(std::sync::atomic::Ordering::Acquire) {
+    if has_cages {
         for p in parts {
             unbind_deformer_all_docs(p);
         }

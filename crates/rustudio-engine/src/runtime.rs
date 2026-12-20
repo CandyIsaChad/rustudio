@@ -561,7 +561,7 @@ side {
     /// UIGridLayout / UIListLayout's items when the first of them left the
     /// GUI then: the layout isn't run again before the frame
     /// (`ext::record_detached_gui_placements`).
-    pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
+    pub layout_left: (u64, rustc_hash::FxHashMap<Ref, (Ref, [f32; 4])>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
     /// A Play client's own grips for its server, by the scheduler step each
@@ -6668,6 +6668,7 @@ struct SubtreeFlags {
     has_humanoid: bool,
     has_script: bool,
     has_tags: bool,
+    has_non_pure_gui: bool,
     is_team_or_player: bool,
     is_tool_root: bool,
 }
@@ -6708,7 +6709,7 @@ fn set_parent_opts(
         return moved;
     }
     enum Desc {
-        Small([Ref; 4], u8),
+        Small([Ref; 8], u8),
         Tree(Vec<Ref>),
     }
     impl Desc {
@@ -6887,37 +6888,43 @@ fn set_parent_opts(
         // Collect subtree into stack buffer (<= 4 nodes, e.g. MeshPart + SurfaceAppearance)
         // and compute class/tag flags in one pass so non-matching hooks skip in O(1).
         let tags_key = rustudio_core::ukey!("Tags");
+        let root_pure_gui = doc::is_pure_gui_class(class_str);
         let mut flags = SubtreeFlags {
-            is_team_or_player: matches!(class_str, "Team" | "Teams" | "Players" | "Player"),
-            is_tool_root: doc::is_a(class_str, "Tool"),
+            is_team_or_player: !root_pure_gui && matches!(class_str, "Team" | "Teams" | "Players" | "Player"),
+            is_tool_root: !root_pure_gui && doc::is_a(class_str, "Tool"),
             ..SubtreeFlags::default()
         };
         let note_inst = |i: &rbx_dom_weak::Instance, flags: &mut SubtreeFlags| {
             let c = i.class.as_str();
-            if doc::is_a(c, "BasePart") {
-                flags.has_part = true;
-            } else if c == "SurfaceAppearance" {
-                // Common leaf child on streamed MeshParts: none of the flags apply.
+            if doc::is_pure_gui_class(c) {
+                // Pure-GUI classes are never BasePart/Joint/Constraint/Tool/Sound/Explosion/Humanoid/Script.
             } else {
-                if c == "WeldConstraint" {
-                    flags.has_weld_constraint = true;
-                    flags.has_joint = true;
-                } else if (doc::is_a(c, "JointInstance") && c != "VelocityMotor")
-                    || (doc::is_a(c, "Constraint") && c != "NoCollisionConstraint")
-                {
-                    flags.has_joint = true;
-                }
-                if doc::is_a(c, "Tool") {
-                    flags.has_tool = true;
-                }
-                if c == "Sound" {
-                    flags.has_sound = true;
-                } else if c == "Explosion" {
-                    flags.has_explosion = true;
-                } else if c == "Humanoid" {
-                    flags.has_humanoid = true;
-                } else if c == "Script" || c == "LocalScript" {
-                    flags.has_script = true;
+                flags.has_non_pure_gui = true;
+                if doc::is_a(c, "BasePart") {
+                    flags.has_part = true;
+                } else if c == "SurfaceAppearance" {
+                    // Common leaf child on streamed MeshParts: none of the flags apply.
+                } else {
+                    if c == "WeldConstraint" {
+                        flags.has_weld_constraint = true;
+                        flags.has_joint = true;
+                    } else if (doc::is_a(c, "JointInstance") && c != "VelocityMotor")
+                        || (doc::is_a(c, "Constraint") && c != "NoCollisionConstraint")
+                    {
+                        flags.has_joint = true;
+                    }
+                    if doc::is_a(c, "Tool") {
+                        flags.has_tool = true;
+                    }
+                    if c == "Sound" {
+                        flags.has_sound = true;
+                    } else if c == "Explosion" {
+                        flags.has_explosion = true;
+                    } else if c == "Humanoid" {
+                        flags.has_humanoid = true;
+                    } else if c == "Script" || c == "LocalScript" {
+                        flags.has_script = true;
+                    }
                 }
             }
             if !flags.has_tags
@@ -6929,14 +6936,14 @@ fn set_parent_opts(
         let descendants = {
             let d = w.d();
             let simple_small = d.dom.get_by_ref(r).filter(|inst| {
-                inst.children().len() <= 3
+                inst.children().len() <= 7
                     && inst
                         .children()
                         .iter()
                         .all(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.children().is_empty()))
             });
             if let Some(inst) = simple_small {
-                let mut buf = [Ref::none(); 4];
+                let mut buf = [Ref::none(); 8];
                 buf[0] = r;
                 note_inst(inst, &mut flags);
                 let mut n = 1u8;
@@ -7009,6 +7016,8 @@ fn set_parent_opts(
             && !matches!(class_str, "Camera" | "Plugin")
         {
             w.dm().mark_tree_detached();
+        } else if new_parent.is_none() && !matches!(class_str, "Camera" | "Plugin") {
+            w.dm().mark_tree_orphan(r, !flags.has_non_pure_gui);
         } else {
             w.dm().mark_tree(r);
         }
@@ -7739,7 +7748,15 @@ fn fire_parent_signals_fast(
     now_in: bool,
     flags: SubtreeFlags,
 ) -> mlua::Result<()> {
-    let tagged_moved: Vec<(Ref, Vec<String>)> = if flags.has_tags && was_in != now_in {
+    // Only scan/fire CollectionService TagAdded/TagRemoved signals when
+    // something is actually listening on CollectionService.
+    let cs = if flags.has_tags && was_in != now_in {
+        get_service(lua, "CollectionService", false)?
+            .filter(|c| world(lua).is_ok_and(|w| w.listening.contains(c)))
+    } else {
+        None
+    };
+    let tagged_moved: Vec<(Ref, Vec<String>)> = if cs.is_some() {
         let w = world(lua)?;
         let key = rustudio_core::ukey!("Tags");
         descendants
@@ -7753,11 +7770,6 @@ fn fire_parent_signals_fast(
             .collect()
     } else {
         Vec::new()
-    };
-    let cs = if tagged_moved.is_empty() {
-        None
-    } else {
-        get_service(lua, "CollectionService", false)?
     };
     // Stack-backed ancestor listener list (most trees have <= 8 listening ancestors).
     struct ListenList {
@@ -7908,17 +7920,27 @@ fn fire_parent_signals_fast(
     if watched && (was_in || now_in) {
         let mut small_hits = [0usize; 16];
         let mut overflow_hits = Vec::new();
-        for &d in descendants {
-            let n = class_watch_hits_into(&mut *world(lua)?, d, &mut small_hits, &mut overflow_hits);
-            if n > 0 {
-                let v = value_of(d)?;
-                for &i in small_hits[..n].iter().chain(overflow_hits.iter()) {
-                    if was_in {
-                        watch_out.push((root, format!("ClassRemoving:{i}"), v.clone()));
-                    }
-                    if now_in {
-                        watch_in.push((root, format!("ClassAdded:{i}"), v.clone()));
-                    }
+        let mut matched: Vec<(Ref, Vec<usize>)> = Vec::new();
+        {
+            let mut w = world(lua)?;
+            for &d in descendants {
+                let n = class_watch_hits_into(&mut w, d, &mut small_hits, &mut overflow_hits);
+                if n > 0 {
+                    let mut idxs = Vec::with_capacity(n + overflow_hits.len());
+                    idxs.extend_from_slice(&small_hits[..n]);
+                    idxs.extend_from_slice(&overflow_hits);
+                    matched.push((d, idxs));
+                }
+            }
+        }
+        for (d, idxs) in matched {
+            let v = value_of(d)?;
+            for i in idxs {
+                if was_in {
+                    watch_out.push((root, format!("ClassRemoving:{i}"), v.clone()));
+                }
+                if now_in {
+                    watch_in.push((root, format!("ClassAdded:{i}"), v.clone()));
                 }
             }
         }
@@ -11158,7 +11180,9 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     {
         let mut w = world(lua)?;
-        w.fire(r, "Destroying", vec![]);
+        if w.listening.contains(&r) {
+            w.fire(r, "Destroying", vec![]);
+        }
         // One replicated op for the subtree: Studio's server sends one
         // DestroyInstance item and the client runs Destroy on its copy
         // (DeserializedDestroyInstanceItem),
@@ -11198,6 +11222,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             w.dm().note_script_destroyed(r);
         }
         w.signal_mode == signal_timing::SignalMode::Immediate
+            && !w.listening.is_empty()
             && w.d().dom.descendants_of(r).any(|i| {
                 let d = i.referent();
                 w.listening.contains(&d) && hears(lua, d, "AncestryChanged")
@@ -11259,7 +11284,8 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         let key = rustudio_core::ukey!("PrimaryPart");
         for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
             let holds = w.d().dom.get_by_ref(x).is_some_and(|i| {
-                doc::is_a(&i.class, "Model") && matches!(i.properties.get(&key), Some(Variant::Ref(p)) if p.is_some())
+                matches!(i.properties.get(&key), Some(Variant::Ref(p)) if p.is_some())
+                    && doc::is_a(&i.class, "Model")
             });
             if holds {
                 if let Some(i) = w.dm().dom.get_by_ref_mut(x) {
@@ -11278,14 +11304,22 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 !remove
             });
         }
-        let stopped_scripts = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
-            .filter(|x| w.started.contains(x))
-            .collect();
-        let listened: Vec<_> = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
-            .filter(|x| w.listening.contains(x))
-            .collect();
+        let stopped_scripts: HashSet<Ref> = if w.started.is_empty() {
+            HashSet::new()
+        } else {
+            std::iter::once(r)
+                .chain(order.iter().map(|x| x.0))
+                .filter(|x| w.started.contains(x))
+                .collect()
+        };
+        let listened: Vec<_> = if w.listening.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(r)
+                .chain(order.iter().map(|x| x.0))
+                .filter(|x| w.listening.contains(x))
+                .collect()
+        };
         for &x in &listened {
             w.forget_layout_listener(x);
             w.abs_seen.remove(&x);
@@ -11342,8 +11376,12 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     if let Ok(mut c) = cache(lua) {
         if !c.callbacks.is_empty() {
-            let gone: rustc_hash::FxHashSet<Ref> = std::iter::once(r).chain(order.iter().map(|x| x.0)).collect();
-            c.callbacks.retain(|(inst, _), _| !gone.contains(inst));
+            if order.len() < 16 {
+                c.callbacks.retain(|(inst, _), _| *inst != r && !order.iter().any(|(d, _)| d == inst));
+            } else {
+                let gone: rustc_hash::FxHashSet<Ref> = std::iter::once(r).chain(order.iter().map(|x| x.0)).collect();
+                c.callbacks.retain(|(inst, _), _| !gone.contains(inst));
+            }
         }
     }
     // A running Script destroyed with its model also loses its connections
@@ -11396,24 +11434,29 @@ fn detach_quiet_leaf_prefix(lua: &Lua, w: &mut World, parent: Ref, first: Ref) -
 /// made only where someone listens (or, for Changed, game.ItemChanged
 /// does). Returns the descendants in pre-order with their old parents.
 fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
-    let (order, listens, item_changed) = {
+    let (order, any_listens, item_changed) = {
         let mut w = world(lua)?;
         let order = w.dm().dom.detach_descendants(r);
-        for (d, _) in &order {
-            w.orphans.insert(*d);
-            // Each one is a root of its own now: readers (scene, physics,
-            // GUI) see it leave through its own mark.
-            w.dm().mark_tree(*d);
+        for &(d, _) in &order {
+            w.orphans.insert(d);
+            // Each one is a detached root now (parent = nil, no children left):
+            // mark directly without walking up to DataModel root or flooding 3D slots.
+            let pure_gui = w
+                .d()
+                .dom
+                .get_by_ref(d)
+                .is_some_and(|i| doc::is_pure_gui_class(i.class.as_str()));
+            w.dm().mark_tree_orphan(d, pure_gui);
         }
         if !order.is_empty() {
             w.structure_changed = true;
         }
-        let listens: Vec<bool> = order
-            .iter()
-            .map(|(d, p)| w.listening.contains(d) || w.listening.contains(p))
-            .collect();
+        let any_listens = !w.listening.is_empty()
+            && order
+                .iter()
+                .any(|(d, p)| w.listening.contains(d) || w.listening.contains(p));
         let item_changed = w.item_changed;
-        (order, listens, item_changed)
+        (order, any_listens, item_changed)
     };
     // (a Tool leaving the LocalPlayer's Character with it: cas_tool_event)
     let cas_candidates: Vec<(usize, Ref, Ref)> = {
@@ -11444,9 +11487,16 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         }
     }
     let any_cas = !cas.is_empty() && cas.iter().any(Option::is_some);
-    if !item_changed && !any_cas && !listens.iter().any(|x| *x) {
+    if !item_changed && !any_cas && !any_listens {
         return Ok(order);
     }
+    let listens: Vec<bool> = {
+        let w = world(lua)?;
+        order
+            .iter()
+            .map(|(d, p)| w.listening.contains(d) || w.listening.contains(p))
+            .collect()
+    };
     // Pre-order: each subtree is a contiguous run order[i..end[i]].
     let n = order.len();
     let mut end = vec![n; n];

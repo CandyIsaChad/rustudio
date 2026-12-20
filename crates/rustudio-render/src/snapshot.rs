@@ -415,10 +415,11 @@ impl Delta {
                 }
             }
         }
+        let mut tree_cache = (Ref::none(), false, false, false);
         for mark in self.marks {
             match mark {
-                Mark::Tree(r) => doc.mark_tree(r),
-                Mark::Prop(r, key) => doc.mark_prop(r, key),
+                Mark::Tree(r) => doc.mark_tree_cached(r, &mut tree_cache),
+                Mark::Prop(r, key) => doc.mark_prop_cached(r, key, &mut tree_cache),
             }
         }
     }
