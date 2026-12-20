@@ -1909,7 +1909,7 @@ impl Editor {
             (true, Some(p)) => {
                 self.save_to(p);
                 if let Some(st) = self.project.as_mut() {
-                    st.place_dirty = false;
+                    st.place_dirty = self.game.doc.dirty();
                 }
             }
             (true, None) => self.save_as(),
@@ -2091,6 +2091,9 @@ impl Editor {
             return;
         };
         let Some(path) = path else {
+            if purpose == Purpose::SaveAs && self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
+                self.confirm_saving = None;
+            }
             return;
         };
         match purpose {
@@ -2440,6 +2443,9 @@ impl Editor {
                 );
             }
             Err(e) => {
+                if self.confirm_saving.as_ref().is_some_and(|p| p.kind == WaitSaveKind::SaveAsDialog) {
+                    self.confirm_saving = None;
+                }
                 self.error(format!("Save failed: {e}"));
                 self.show_mobile_toast(
                     "alert-triangle",
@@ -4303,6 +4309,24 @@ impl Editor {
         }
     }
 
+    fn save_then(&mut self, action: PendingAction) {
+        let doc_id = self.game.doc.id;
+        let was_uploading = self.cloud_upload_pending();
+        let was_save_as = self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs);
+        self.save();
+        let kind = if !was_uploading && self.cloud_upload_pending() {
+            WaitSaveKind::CloudUpload
+        } else if !was_save_as && self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs) {
+            WaitSaveKind::SaveAsDialog
+        } else {
+            if !self.game.doc.dirty() {
+                self.perform(action);
+            }
+            return;
+        };
+        self.confirm_saving = Some(PendingAfterSave { doc_id, action, kind });
+    }
+
     fn confirm_ui(&mut self, ctx: &egui::Context) {
         if let Some(pending) = self.confirm_saving.clone() {
             let still_waiting = match pending.kind {
@@ -4450,26 +4474,7 @@ impl Editor {
             if self.game.play.is_some() {
                 self.stop_play();
             }
-            let doc_id = self.game.doc.id;
-            let was_uploading = self.cloud_upload_pending();
-            let was_save_as = self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs);
-            self.save();
-            if !self.game.doc.dirty() {
-                self.perform(action);
-            } else if !was_uploading && self.cloud_upload_pending() {
-                self.confirm_saving = Some(PendingAfterSave {
-                    doc_id,
-                    action,
-                    kind: WaitSaveKind::CloudUpload,
-                });
-            } else if !was_save_as && self.dialogs.pending_is(&crate::file_dialog::Purpose::SaveAs)
-            {
-                self.confirm_saving = Some(PendingAfterSave {
-                    doc_id,
-                    action,
-                    kind: WaitSaveKind::SaveAsDialog,
-                });
-            }
+            self.save_then(action);
         } else if let Some(go) = decided {
             self.confirm_discard = None;
             if go {
