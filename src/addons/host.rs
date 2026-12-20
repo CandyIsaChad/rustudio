@@ -232,6 +232,7 @@ pub struct ScriptKeyOutcome {
     pub cursor: Option<(usize, usize)>,
     pub scroll_to_cursor: bool,
     pub open_find: bool,
+    pub(crate) open_vim_command: bool,
     pub copy_text: Option<String>,
     /// Negative steps undo, positive steps redo in this script only.
     pub history: i32,
@@ -1534,7 +1535,7 @@ impl AddonHost {
                     tbl.set("anchor", ev.anchor_byte)?;
                     tbl.set("line", ev.line)?;
                     tbl.set("col", ev.col)?;
-                    if inst.builtin_vim && matches!(ev.text, "p" | "P") {
+                    if inst.builtin_vim && matches!(ev.text, "p" | "P" | "+") {
                         if let Some(read) = ev.read_clipboard {
                             tbl.set("read_clipboard", inst.lua.create_function(move |_, ()| Ok(read()))?)?;
                         }
@@ -1635,6 +1636,7 @@ impl AddonHost {
                                 cursor,
                                 scroll_to_cursor,
                                 open_find,
+                                open_vim_command: inst.builtin_vim && res_tbl.get::<bool>("open_vim_command")?,
                                 copy_text: if inst.builtin_vim { res_tbl.get("copy_text")? } else { None },
                                 history: res_tbl.get::<Option<i32>>("history")?.unwrap_or(0).clamp(-500, 500),
                             }))
@@ -7164,6 +7166,9 @@ mod tests {
         let ext = make_addon(
             "test.ed_ext",
             r##"
+            rustudio.editor.on_key(function()
+                return { consumed = true, open_vim_command = true }
+            end)
             rustudio.editor.on_change(function(doc)
                 local diags = {}
                 local decor = {}
@@ -7196,6 +7201,7 @@ mod tests {
             cap_set(&[Capability::ScriptEditorRead, Capability::ScriptEditorEdit]),
         )
         .expect("script editor addon should activate");
+        assert!(!host.dispatch_script_key(&ScriptKeyEvent { is_text: true, text: ":", ..Default::default() }).open_vim_command);
 
         let (diags, decor) =
             host.collect_script_analysis("ref:1", "Main", "Script", "-- TODO: clean up\nlocal MagicConst = 7");
@@ -7448,6 +7454,44 @@ mod tests {
             ("foo bar baz", "dw.", "baz", 0),
             ("foo bar", "vld.", "bar", 0),
             ("a\nb\nc\nd", "dd.", "c\nd", 0),
+            ("one two three", "\"ayiww\"Ayiw$\"ap", "one two threeonetwo", 18),
+            ("a\nb\nc", "\"ayyj\"AyyG\"ap", "a\nb\nc\na\nb", 6),
+            ("abc def", "\"ayiwwe\"ap.", "abc defabcabc", 12),
+            ("éx test", "\"aylw\"ap", "éx téest", 5),
+            ("one two three", "yiwwdiw\"0P", "one one three", 6),
+            ("one two", "yiww\"_diw\"\"p", "one one", 6),
+            ("a\nb\nc", "dddd\"2P", "a\nc", 0),
+            ("a\nb\nc", "ddyy\"1P", "a\nb\nc", 0),
+            ("abc", "x\"-p", "bac", 1),
+            ("ab cd", "yiwwvep\"\"P", "ab acdb", 5),
+            ("ab cd", "yiwwveP\"\"P", "ab aabb", 5),
+            ("one two", "yiwwgp", "one tonewo", 8),
+            ("one two", "yiwwgP", "one onetwo", 7),
+            ("a\nb\nc", "yygp", "a\na\nb\nc", 4),
+            ("a\nbc", "Gyygp", "a\nbc\nbc", 5),
+            ("a\nb\nc", "yygP", "a\na\nb\nc", 2),
+            ("foo bar", "viwywgvU", "FOO bar", 0),
+            ("ab cd", "yiwwvepgvU", "ab AB", 3),
+            ("one\ntwo\nthree", "VjyGgvU", "ONE\nTWO\nthree", 0),
+            ("a\nb\nc", "Vj>gv>", "\t\ta\n\t\tb\nc", 2),
+            ("abc def", "viwvwvlgvU", "ABC def", 0),
+            ("foo foobar foo end foo", "*gnU", "foo foobar FOO end foo", 11),
+            ("foo foobar foo end foo", "*2gnU", "foo foobar foo end FOO", 19),
+            ("foo foobar foo end foo", "*wgNd", "foo foobar  end foo", 11),
+            ("foo foobar foo end foo", "*gngnU", "foo foobar FOO END FOO", 11),
+            ("foo foobar foo end foo", "*dgn.", "foo foobar  end ", 15),
+            ("foo foobar", "*dgn.", " foobar", 0),
+            ("ab cd abbb", "g*gnU", "ab cd ABbb", 6),
+            ("ab cd abbb", "g#gnU", "ab cd ABbb", 6),
+            ("one\n\nthree", "dip", "\nthree", 0),
+            ("one\n\nthree", "jdip", "one\nthree", 4),
+            ("one\n\nthree", "Gdap", "one", 0),
+            ("one\n   \nthree", "vapd", "three", 0),
+            ("one\n\nthree", "d4ip", "one\n\nthree", 0),
+            ("one\ntwo\n\n  three\n\nfour", "d2ap", "four", 0),
+            ("a\nb\nc\nd", "50%", "a\nb\nc\nd", 2),
+            ("a\nb\nc\nd", "d50%", "c\nd", 0),
+            ("a\nb\nc", "101%", "a\nb\nc", 0),
         ] {
             let mut text = before.to_owned();
             let (mut pos, mut mark) = (0, 0);
@@ -7477,6 +7521,16 @@ mod tests {
         assert_eq!(host.dispatch_script_key(&key("l")).copy_text.as_deref(), Some("b"));
         assert_eq!(host.dispatch_script_key(&key("D")).copy_text.as_deref(), Some("bc"));
         assert!(host.dispatch_script_key(&key("x")).copy_text.is_none());
+        for name in ["_", "a"] {
+            for ch in ["\"", name, "d"] {
+                host.dispatch_script_key(&key(ch));
+            }
+            assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        }
+        for ch in ["\"", "a"] {
+            host.dispatch_script_key(&key(ch));
+        }
+        assert_eq!(host.dispatch_script_key(&key("p")).edits[0].text, "\nabc");
         host.dispatch_script_key(&key("V"));
         let deleted = host.dispatch_script_key(&key("d"));
         assert_eq!(deleted.copy_text.as_deref(), Some("abc"));

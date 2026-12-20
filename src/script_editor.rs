@@ -2805,9 +2805,12 @@ impl Editor {
                 .get(&r)
                 .is_some_and(|b| b.active_snippet.is_some());
             let popup_active = ac_open || snippet_active;
+            let vim_inserting = self.ui.addon_host.vim_inserting();
             let modal_shortcut = |ev: &egui::Event| match ev {
                 egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => true,
                 egui::Event::Key { key: egui::Key::OpenBracket, pressed: true, modifiers: m, .. } => m.ctrl,
+                egui::Event::Key { key: egui::Key::R, pressed: true, modifiers: m, .. } =>
+                    m.ctrl && !m.shift && !m.alt && vim_inserting,
                 egui::Event::Key { key: egui::Key::A, pressed: true, modifiers: m, .. } =>
                     (m.ctrl || m.command) && !m.shift && !m.alt,
                 _ => false,
