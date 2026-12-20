@@ -4350,8 +4350,10 @@ impl Game {
         for doc in std::iter::once(&self.doc)
             .chain(s.other_doc.as_ref())
             .chain(s.client_slots.iter().flatten().filter_map(|slot| slot.doc.as_ref()))
+            .chain(s.client_windows.iter().map(|win| &win.doc))
         {
             rustudio_physics::physics::live::retire_document(doc.id);
+            rustudio_engine::gui::clear_styled_doc(doc.id);
         }
         let saved_doc = s.saved_doc.take();
         let spilled_saved_blobs = s.spilled_saved_blobs.take();
@@ -8345,10 +8347,15 @@ impl Game {
                         &cam,
                         Some((server_doc_id, &lookup as &dyn Fn(Ref) -> Option<Ref>)),
                     );
-                    let src_doc_id = snap.source_document_id();
-                    let _ = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam);
+                    let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
+                    if let Ok(Some((old_win_doc, _))) = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam) {
+                        if old_win_doc.id != win.doc.id {
+                            rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                        }
+                        egui_wgpu::prewarm::drop_later(old_win_doc);
+                    }
                     let _ = win.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
-                    rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                    rustudio_engine::gui::apply_styled_snapshot(win.doc.id, styled);
                     win.mouse_behavior = mb;
                     win.mouse_icon = mi;
                     win.cursor_image = ci;

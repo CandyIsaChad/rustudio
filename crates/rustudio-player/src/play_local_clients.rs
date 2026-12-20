@@ -252,6 +252,7 @@ pub(super) struct ClientPublishedFrame {
     pub client_id: u64,
     pub name: String,
     pub snapshot: Option<RenderSnapshot>,
+    pub styled: rustudio_engine::gui::StyledSnapshot,
     pub view: PlayView,
     pub mouse_behavior: u32,
     pub mouse_icon: bool,
@@ -668,15 +669,18 @@ fn capture_client_frame(
             .as_ref()
             .and_then(|c| c.world.as_ref())
             .is_some_and(|w| w.shutdown_requested);
-    let snapshot = if capture_snapshot {
-        Some(source.capture(&mut game.doc, &game.cam))
+    let (snapshot, styled) = if capture_snapshot {
+        let snap = source.capture(&mut game.doc, &game.cam);
+        let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
+        (Some(snap), styled)
     } else {
-        None
+        (None, rustudio_engine::gui::StyledSnapshot::default())
     };
     Some(ClientPublishedFrame {
         client_id,
         name: name.to_string(),
         snapshot,
+        styled,
         view,
         mouse_behavior,
         mouse_icon,
@@ -1403,6 +1407,7 @@ mod tests {
             client_id,
             name: "Client".to_string(),
             snapshot: None,
+            styled: Default::default(),
             view: PlayView {
                 has_character: true,
                 skip: Default::default(),

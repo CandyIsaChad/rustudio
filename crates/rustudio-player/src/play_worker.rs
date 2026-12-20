@@ -802,6 +802,131 @@ sg:WaitForChild("Btn"):AddTag("StyledBtn")
         );
     }
 
+    #[test]
+    fn styled_snapshot_isolates_mirror_from_later_source_mutations_and_cleans_up() {
+        use rbx_dom_weak::types::{UDim, UDim2, Variant};
+        use rustudio_engine::runtime::{Runtime, World};
+        let mut src_doc = Document::new_place();
+        let src_id = src_doc.id;
+        let players = src_doc
+            .find_child(src_doc.dom.root_ref(), "Players")
+            .unwrap_or_else(|| {
+                src_doc
+                    .dom
+                    .insert(src_doc.dom.root_ref(), InstanceBuilder::new("Players").with_name("Players"))
+            });
+        let player = src_doc
+            .dom
+            .insert(players, InstanceBuilder::new("Player").with_name("Player"));
+        src_doc
+            .dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("LocalPlayer"), Variant::Ref(player));
+        let sg_parent = src_doc
+            .dom
+            .insert(player, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let sg = src_doc.dom.insert(sg_parent, InstanceBuilder::new("ScreenGui").with_name("SnapGui"));
+        let sheet = src_doc.dom.insert(sg, InstanceBuilder::new("StyleSheet").with_name("Sheet"));
+        let _rule = src_doc.dom.insert(
+            sheet,
+            InstanceBuilder::new("StyleRule").with_name("Rule").with_property("Selector", ".SnapBtn"),
+        );
+        let _link = src_doc.dom.insert(
+            sg,
+            InstanceBuilder::new("StyleLink").with_property("StyleSheet", sheet),
+        );
+        let frame = src_doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("Btn")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
+        );
+        let mirror_doc = Document::from_play_dom(src_doc.dom.clone(), "mirror".into());
+        let mirror_id = mirror_doc.id;
+
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(src_doc, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local sg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui"):WaitForChild("SnapGui")
+                _G.rule = sg:WaitForChild("Sheet"):WaitForChild("Rule")
+                _G.rule:SetProperties({ Size = UDim2.fromOffset(120, 40) })
+                sg:WaitForChild("Btn"):AddTag("SnapBtn")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        rt.step(1.0 / 60.0);
+        rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+
+        // Capture tick-1 StyleSheet snapshot on the simulation side.
+        let snap1 = rustudio_engine::gui::capture_styled_snapshot(src_id);
+
+        // Advance simulation to tick 2, mutating the StyleSheet rule on src_id.
+        rt.lua
+            .load("_G.rule:SetProperties({ Size = UDim2.fromOffset(320, 90) })")
+            .exec()
+            .unwrap();
+        rt.step(1.0 / 60.0);
+        rustudio_engine::runtime::domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+        let src_doc = rt.leave().doc.unwrap();
+
+        // Applying snap1 onto mirror_doc must lay out tick-1's 120x40 without tearing to 320x90.
+        rustudio_engine::gui::apply_styled_snapshot(mirror_id, snap1);
+        let draw_size = |doc: &Document| -> [f32; 2] {
+            let ctx = egui::Context::default();
+            let mut gui = rustudio_engine::gui::Gui::default();
+            let mut store = rustudio_core::assets::AssetStore::default();
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let cam = rustudio_render::camera::Camera::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter();
+                gui.draw(
+                    ui.ctx(),
+                    painter,
+                    rustudio_engine::gui::DrawIn {
+                        render_state: None,
+                        doc,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: rustudio_engine::gui::Roots::View,
+                    },
+                );
+            });
+            out.textures_delta.clear();
+            gui.layout.get(&frame).expect("styled frame must lay out").size
+        };
+        let mirror_sz = draw_size(&mirror_doc);
+        assert!(
+            (mirror_sz[0] - 120.0).abs() < 1.0 && (mirror_sz[1] - 40.0).abs() < 1.0,
+            "mirror doc must retain tick-1 snapshot 120x40 after source mutation, got {mirror_sz:?}"
+        );
+        let src_sz = draw_size(&src_doc);
+        assert!(
+            (src_sz[0] - 320.0).abs() < 1.0 && (src_sz[1] - 90.0).abs() < 1.0,
+            "source doc must lay out tick-2 320x90, got {src_sz:?}"
+        );
+        let _ = Variant::Bool(true);
+
+        // Cleanup must remove styled_by_doc entries for finished/dropped documents.
+        rustudio_engine::gui::clear_styled_doc(mirror_id);
+        rustudio_engine::gui::clear_styled_doc(src_id);
+        let sh = rustudio_engine::gui::share();
+        assert!(!sh.styled_by_doc.contains_key(&mirror_id));
+        assert!(!sh.styled_by_doc.contains_key(&src_id));
+        assert!(!sh.styled_doc_alias.contains_key(&mirror_id));
+    }
+
     /// A StyleSheet's `::UIListLayout` is a detached component the worker
     /// creates; the presentation mirror `Gui::draw` lays out has no such
     /// instance. Its host must still lay its children out in a row there
@@ -1325,6 +1450,7 @@ struct ClientWindowFrame {
     client_id: u64,
     name: String,
     snapshot: Option<RenderSnapshot>,
+    styled: rustudio_engine::gui::StyledSnapshot,
     mouse_behavior: u32,
     mouse_icon: bool,
     cursor_image: Option<String>,
@@ -1351,6 +1477,7 @@ struct SnapshotSources {
 
 struct Presentation {
     snapshot: Option<RenderSnapshot>,
+    styled: rustudio_engine::gui::StyledSnapshot,
     skip_client_frames: bool,
     view: PlayView,
     time: f64,
@@ -2376,6 +2503,7 @@ impl Publication {
                 tb_ack_seq,
                 view,
                 snapshot,
+                styled,
             ) = {
                 let s = game.play.as_ref().expect("live Play publication");
                 let skip = s.physics_skip();
@@ -2398,8 +2526,8 @@ impl Publication {
                 let server_id = (s.showing == Side::Client).then(|| s.other_doc_id()).flatten();
                 let map = |r| s.map.s2c.get(&r).copied();
                 let server = server_id.map(|id| (id, &map as &dyn Fn(Ref) -> Option<Ref>));
-                let snapshot = if skip_main_snapshot {
-                    None
+                let (snapshot, styled) = if skip_main_snapshot {
+                    (None, rustudio_engine::gui::StyledSnapshot::default())
                 } else {
                     let mut snapshot = sources.main.capture_with_server(&mut game.doc, &game.cam, server);
                     if snapshot.replaces_document() {
@@ -2436,7 +2564,8 @@ impl Publication {
                         }
                     }
                     sources.last_main = Some((s.showing, s.viewed_client));
-                    Some(snapshot)
+                    let styled = rustudio_engine::gui::capture_styled_snapshot(snapshot.source_document_id());
+                    (Some(snapshot), styled)
                 };
                 (
                     s.showing,
@@ -2460,6 +2589,7 @@ impl Publication {
                     s.game.tb_ack_seq,
                     view,
                     snapshot,
+                    styled,
                 )
             };
             let mut client_frames = Vec::new();
@@ -2498,20 +2628,25 @@ impl Publication {
                             let map_ref = &s.map.s2c;
                             let lookup = |r: Ref| map_ref.get(&r).copied();
                             if let Some(cd) = s.other_doc.as_mut() {
-                                let snap = if needs_snapshot {
+                                let (snap, styled) = if needs_snapshot {
                                     let cam = Game::camera_from_doc(cd).unwrap_or_else(|| fallback_cam.clone());
-                                    Some(src.capture_with_server(
+                                    let snap = src.capture_with_server(
                                         cd,
                                         &cam,
                                         Some((server_doc_id, &lookup as &dyn Fn(Ref) -> Option<Ref>)),
-                                    ))
+                                    );
+                                    let styled = rustudio_engine::gui::capture_styled_snapshot(
+                                        snap.source_document_id(),
+                                    );
+                                    (Some(snap), styled)
                                 } else {
-                                    None
+                                    (None, rustudio_engine::gui::StyledSnapshot::default())
                                 };
                                 client_frames.push(ClientWindowFrame {
                                     client_id,
                                     name,
                                     snapshot: snap,
+                                    styled,
                                     mouse_behavior: mb,
                                     mouse_icon: mi,
                                     cursor_image: ci,
@@ -2533,6 +2668,7 @@ impl Publication {
             }
             PublishedFrame::Updated(Presentation {
                 snapshot,
+                styled,
                 skip_client_frames,
                 view,
                 time,
@@ -2596,12 +2732,16 @@ impl Publication {
             }
         };
         let replaced_doc = if let Some(snapshot) = frame.snapshot {
-            let src_doc_id = snapshot.source_document_id();
             let editor_camera = (frame.showing == Side::Server).then(|| game.cam.clone());
             let replaced = snapshot
                 .apply(receiver, &mut game.doc, &mut game.cam)
                 .expect("Play publications arrive in order");
-            rustudio_engine::gui::alias_styled_doc(game.doc.id, src_doc_id);
+            if let Some((old_doc, _)) = &replaced {
+                if old_doc.id != game.doc.id {
+                    rustudio_engine::gui::clear_styled_doc(old_doc.id);
+                }
+            }
+            rustudio_engine::gui::apply_styled_snapshot(game.doc.id, frame.styled);
             if let Some(camera) = editor_camera {
                 game.cam = camera;
             }
@@ -2649,12 +2789,14 @@ impl Publication {
                     }
                     win.name = cf.name;
                     if let Some(snap) = cf.snapshot {
-                        let src_doc_id = snap.source_document_id();
                         if let Ok(Some((old_win_doc, _))) = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam) {
+                            if old_win_doc.id != win.doc.id {
+                                rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                            }
                             egui_wgpu::prewarm::drop_later(old_win_doc);
                         }
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
-                        rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                        rustudio_engine::gui::apply_styled_snapshot(win.doc.id, cf.styled);
                         win.gui.ack_textbox_edit(cf.tb_ack_seq, &win.doc);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
@@ -2745,6 +2887,9 @@ impl Publication {
             }
         }
         if !dropped_wins.is_empty() {
+            for win in &dropped_wins {
+                rustudio_engine::gui::clear_styled_doc(win.doc.id);
+            }
             if let (Some(r), Some(rs)) = (game.renderer.as_mut(), game.render_state.as_ref()) {
                 for mut win in dropped_wins {
                     win.draw_cache.forget_skin_slots(r);
@@ -3698,16 +3843,18 @@ enum Receive {
 impl ThreadedPlay {
     fn apply_main_client_frame(&mut self, main: &mut Game, frame: ClientPublishedFrame) {
         if let Some(snap) = frame.snapshot {
-            let src_doc_id = snap.source_document_id();
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
                 .expect("client publications arrive in order");
-            rustudio_engine::gui::alias_styled_doc(main.doc.id, src_doc_id);
-            let _ = main.doc.marks_for(Reader::RenderSnapshot);
-            main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
             if let Some((old_doc, _)) = replaced {
+                if old_doc.id != main.doc.id {
+                    rustudio_engine::gui::clear_styled_doc(old_doc.id);
+                }
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
+            rustudio_engine::gui::apply_styled_snapshot(main.doc.id, frame.styled);
+            let _ = main.doc.marks_for(Reader::RenderSnapshot);
+            main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
             self.main_showing_local_client = true;
         }
         if let Some(s) = main.play.as_mut() {
@@ -3816,14 +3963,16 @@ impl ThreadedPlay {
                         };
                         win.name = frame.name;
                         if let Some(snap) = frame.snapshot {
-                            let src_doc_id = snap.source_document_id();
                             if let Ok(Some((old_win_doc, _))) =
                                 snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
                             {
+                                if old_win_doc.id != win.doc.id {
+                                    rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                                }
                                 egui_wgpu::prewarm::drop_later(old_win_doc);
                             }
                             let _ = win.doc.marks_for(Reader::RenderSnapshot);
-                            rustudio_engine::gui::alias_styled_doc(win.doc.id, src_doc_id);
+                            rustudio_engine::gui::apply_styled_snapshot(win.doc.id, frame.styled);
                             win.gui.ack_textbox_edit(frame.tb_ack_seq, &win.doc);
                         }
                         win.mouse_behavior = frame.mouse_behavior;
@@ -4715,6 +4864,7 @@ mod server_mailbox_tests {
         Publication {
             frame: PublishedFrame::Updated(Presentation {
                 snapshot: None,
+                styled: Default::default(),
                 skip_client_frames: false,
                 view: PlayView {
                     has_character: false,
