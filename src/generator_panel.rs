@@ -31,6 +31,8 @@ use rustudio_account::generation::{
     ModelGenOutput, ModelGenRequest, SuggestedSize, TextureGenOutput, TextureGenRequest,
 };
 use rustudio_core::doc;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use rustudio_core::ios_dialog as rfd;
 use rustudio_engine::{theme, ti};
 
 use crate::app::Editor;
