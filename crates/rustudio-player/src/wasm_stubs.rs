@@ -593,6 +593,7 @@ pub mod play_worker {
         pub(crate) hotbar: Vec<(String, String, bool)>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+        pub(crate) sim_steps: Option<u64>,
     }
 
     impl Game {
@@ -676,6 +677,9 @@ pub mod play_worker {
         }
         pub(crate) fn threaded_status(&self) -> Option<String> {
             self.play.as_ref()?.presentation.as_ref().map(|view| view.status.clone())
+        }
+        pub(crate) fn threaded_sim_steps(&self) -> Option<u64> {
+            self.play.as_ref()?.presentation.as_ref()?.sim_steps
         }
         pub(crate) fn play_worker_step(
             &mut self,

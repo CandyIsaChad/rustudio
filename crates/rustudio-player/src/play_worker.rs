@@ -1221,6 +1221,8 @@ pub struct PlayView {
     /// The client's UserGameSettings (the in-game menu's Settings page
     /// shows them; the main thread has no client to ask).
     pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+    /// Completed physics steps of the session's world, `None` while in flight.
+    pub(crate) sim_steps: Option<u64>,
 }
 
 struct ClientWindowFrame {
@@ -2246,6 +2248,7 @@ impl Publication {
                     hotbar: game.play_hotbar(),
                     status,
                     settings,
+                    sim_steps: s.physics.sim_steps(),
                 };
                 let server_id = (s.showing == Side::Client).then(|| s.other_doc_id()).flatten();
                 let map = |r| s.map.s2c.get(&r).copied();
@@ -3485,6 +3488,10 @@ impl Game {
     pub(crate) fn threaded_status(&self) -> Option<String> {
         self.play.as_ref()?.presentation.as_ref().map(|view| view.status.clone())
     }
+
+    pub(crate) fn threaded_sim_steps(&self) -> Option<u64> {
+        self.play.as_ref()?.presentation.as_ref()?.sim_steps
+    }
 }
 
 /// How long `ThreadedPlay::receive` waits for the step in flight.
@@ -4505,6 +4512,7 @@ mod server_mailbox_tests {
                     hotbar: Default::default(),
                     status: Default::default(),
                     settings: None,
+                    sim_steps: None,
                 },
                 time: 0.0,
                 showing: Side::Server,

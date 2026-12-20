@@ -415,6 +415,8 @@ pub struct Editor {
     pub last_frame: Instant,
     pub fps: f32,
     pub fps_counter: FpsCounter,
+    pub sim_rate: f32,
+    pub sim_rate_counter: SimRateCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
@@ -934,6 +936,8 @@ impl RustudioApp {
             last_frame: Instant::now(),
             fps: 0.0,
             fps_counter: FpsCounter::default(),
+            sim_rate: 0.0,
+            sim_rate_counter: SimRateCounter::default(),
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
@@ -4209,6 +4213,13 @@ impl Editor {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+                if self.game.is_playing() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()),
+                    )
+                    .on_hover_text("Physics steps per second in the running play session");
+                }
                 if let Some(badge) = self.autosave.status_badge() {
                     ui.separator();
                     let (icon, col) = if self.autosave.is_saving() {
@@ -5920,6 +5931,51 @@ const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// MCP calls still running (yielding Luau, Play, waits) while the window gets no redraws.
 const HIDDEN_MCP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// Sliding-window physics-step-rate tracker: `Δsteps / Δt` over the last 0.5 s.
+/// Samples of `None` (physics not available yet) are skipped rather than
+/// counted as zero, so a session starting up does not show a false dip.
+#[derive(Default)]
+pub struct SimRateCounter {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+    rate: f32,
+}
+
+impl SimRateCounter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.rate = 0.0;
+    }
+
+    /// Records the session's cumulative physics step count at `now`. A count
+    /// that moves backwards means a new session began, so the window restarts.
+    pub fn record(&mut self, now: Instant, steps: Option<u64>) -> f32 {
+        let Some(steps) = steps else {
+            return self.rate;
+        };
+        if self.samples.back().is_some_and(|&(_, prev)| steps < prev) {
+            self.reset();
+        }
+        self.samples.push_back((now, steps));
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        if let (Some(&(t0, s0)), Some(&(t1, s1))) = (self.samples.front(), self.samples.back()) {
+            let span = t1.saturating_duration_since(t0).as_secs_f32();
+            if span > 0.0 {
+                self.rate = (s1 - s0) as f32 / span;
+            }
+        }
+        self.rate
+    }
+}
+
 /// Sliding-window frame-rate tracker using true wall-time harmonic mean
 /// (`frames / elapsed`) over the last 0.5 s rather than an arithmetic EMA of
 /// `1 / dt` (which over-reports FPS under frame-time jitter and lags behind
@@ -6059,6 +6115,7 @@ impl RustudioApp {
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
+        self.ed.sim_rate_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
         self.ed
@@ -6462,6 +6519,7 @@ impl RustudioApp {
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
             ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());
+            ed.sim_rate = ed.sim_rate_counter.record(now, ed.game.play_sim_steps());
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
@@ -10173,6 +10231,32 @@ mod mobile_max_texture_side_tests {
             fps = c.record(t, 180.0, true);
         }
         assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
+    }
+
+    #[test]
+    fn sim_rate_counter_measures_step_delta_skips_absent_and_restarts_on_new_session() {
+        use super::{Instant, SimRateCounter};
+        use std::time::Duration;
+        let mut c = SimRateCounter::default();
+        let mut t = Instant::now();
+        let mut steps: u64 = 1_000;
+        let mut rate: f32 = 0.0;
+        // Steady 240 Hz physics -> ~240 steps/s.
+        for _ in 0..60 {
+            rate = c.record(t, Some(steps));
+            t += Duration::from_micros(4_167);
+            steps += 1;
+        }
+        assert!((rate - 240.0).abs() < 5.0, "expected ~240 Hz, got {rate}");
+
+        // Absent samples keep the last rate instead of reporting a dip.
+        let held = c.record(t, None);
+        assert_eq!(held, rate, "None must not change the reported rate");
+
+        // A restarted session (step count moves backwards) starts a fresh window.
+        t += Duration::from_millis(16);
+        rate = c.record(t, Some(0));
+        assert_eq!(rate, 0.0, "a single sample after restart has no span yet");
     }
 
     #[test]

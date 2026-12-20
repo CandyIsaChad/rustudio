@@ -292,6 +292,13 @@ impl SideState {
 /// the editor and player viewport use the last published documents instead.
 pub struct PlayPhysics(Option<Box<Physics>>);
 
+impl PlayPhysics {
+    /// Completed world steps of the live physics, or `None` while it is in flight.
+    pub fn sim_steps(&self) -> Option<u64> {
+        self.0.as_deref().map(|p| p.steps)
+    }
+}
+
 impl std::ops::Deref for PlayPhysics {
     type Target = Physics;
     fn deref(&self) -> &Physics {
@@ -10748,6 +10755,15 @@ impl Game {
     /// The other side's DataModel while playing (the one not shown).
     pub fn play_other_doc(&self) -> Option<&Document> {
         self.play.as_ref()?.other_doc.as_ref()
+    }
+
+    /// Completed physics world steps of the local Play session, or `None` when
+    /// there is no session or its physics is in flight on another thread.
+    pub fn play_sim_steps(&self) -> Option<u64> {
+        if self.play_thread.is_some() {
+            return self.threaded_sim_steps();
+        }
+        self.play.as_ref()?.physics.sim_steps()
     }
 
     /// Status text for the toolbar / status bar.

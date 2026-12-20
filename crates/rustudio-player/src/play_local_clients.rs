@@ -520,6 +520,7 @@ fn capture_client_frame(
         hotbar,
         status,
         settings,
+        sim_steps: s.physics.sim_steps(),
     };
     let mouse_behavior = s.mouse_behavior;
     let mouse_icon = s.mouse_icon;
@@ -1274,6 +1275,7 @@ mod tests {
                 hotbar: Default::default(),
                 status: Default::default(),
                 settings: None,
+                sim_steps: None,
             },
             mouse_behavior: 0,
             mouse_icon: true,
