@@ -87,8 +87,6 @@ pub enum Tab {
     /// View > MicroProfiler (Ctrl+F6): the profiler window
     /// (crates/rustudio-profiler-ui), its own OS window by default.
     Profiler,
-    /// Help > Send Debug Report… (src/debug_report.rs): dockable/poppable tab.
-    DebugReport,
     /// A script open in the code editor.
     Script(Ref),
     /// A live Client viewport tab in "Server & Clients" mode, keyed by its
@@ -122,7 +120,6 @@ impl Tab {
             Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
-            Tab::DebugReport => "Debug Report",
             Tab::Script(_) => "Script",
             Tab::PlayClient(_) => "Play Client",
             Tab::Plugin(_) => "Plugin",
@@ -4830,7 +4827,6 @@ impl TabViewer for Viewer<'_> {
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
             Tab::Generator => self.ed.generator_panel_ui(ui),
-            Tab::DebugReport => self.ed.debug_report_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
                 let rect = ui.available_rect_before_wrap();
@@ -6690,7 +6686,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode | Tab::DebugReport)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -7217,7 +7213,6 @@ impl RustudioApp {
             (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
-            (Tab::DebugReport, "Debug Report"),
         ]
         .into_iter()
         .filter(|(t, _)| self.panels.locate(&self.dock, t).is_some())
@@ -7288,7 +7283,7 @@ impl RustudioApp {
         ed.script_global_find_ui(&ctx);
         ed.about_ui(&ctx);
         ed.avatar_settings_window(&ctx);
-        ed.debug_report_background_ui(&ctx);
+        ed.debug_report_ui(&ctx);
         ed.plugins_ui(&ctx);
         ed.studio_settings_ui(&ctx);
         ed.manage_addons_ui(&ctx);

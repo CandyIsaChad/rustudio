@@ -440,7 +440,8 @@ impl DebugReportDialog {
         }
     }
 
-    pub fn prepare_open(&mut self, include_crash_by_default: bool) {
+    pub fn open_dialog(&mut self, include_crash_by_default: bool) {
+        self.open = true;
         self.preview_dirty = true;
         #[cfg(target_arch = "wasm32")]
         {
@@ -456,11 +457,6 @@ impl DebugReportDialog {
             self.include_crash = self.latest_crash.is_some()
                 && (include_crash_by_default || !self.unseen_crashes.is_empty());
         }
-    }
-
-    pub fn open_dialog(&mut self, include_crash_by_default: bool) {
-        self.open = true;
-        self.prepare_open(include_crash_by_default);
     }
 
     pub fn is_sending(&self) -> bool {
@@ -516,49 +512,16 @@ impl DebugReportDialog {
         }
     }
 
-    /// Polls background send/save tasks and draws the non-intrusive Desktop
-    /// crash notice banner. Returns `true` if the user clicked "Send Debug
-    /// Report…" on the crash notice banner.
-    pub fn poll_and_crash_notice(&mut self, ctx: &egui::Context) -> bool {
+    /// Shows the non-intrusive Desktop crash notice banner (if unseen crashes exist)
+    /// and the floating Send Debug Report dialog (if open).
+    pub fn show(&mut self, ctx: &egui::Context, output: &[LogLine]) {
         self.poll_background();
         if self.is_sending() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.show_crash_notice(ctx)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            false
-        }
-    }
-
-    /// Renders the Debug Report UI inside a standard dockable/poppable Studio tab.
-    pub fn panel_ui(&mut self, ui: &mut egui::Ui, output: &[LogLine]) {
-        let ctx = ui.ctx().clone();
-        egui::Frame::new()
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let _ = output;
-                    self.web_body(ui, &ctx);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.desktop_body(ui, &ctx, output);
-                }
-            });
-    }
-
-    /// Shows the non-intrusive Desktop crash notice banner (if unseen crashes exist)
-    /// and the Send Debug Report modal (used on Start Page / Mobile UI where
-    /// there is no desktop `DockArea`).
-    pub fn show(&mut self, ctx: &egui::Context, output: &[LogLine]) {
-        if self.poll_and_crash_notice(ctx) {
-            self.open_dialog(true);
-        }
+        self.show_crash_notice(ctx);
 
         if !self.open {
             return;
@@ -579,6 +542,7 @@ impl DebugReportDialog {
             "Send Debug Report"
         })
         .id(egui::Id::new("rustudio_debug_report_modal"))
+        .order(egui::Order::Foreground)
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
@@ -611,11 +575,10 @@ impl DebugReportDialog {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn show_crash_notice(&mut self, ctx: &egui::Context) -> bool {
+    fn show_crash_notice(&mut self, ctx: &egui::Context) {
         if self.unseen_crashes.is_empty() || self.crash_banner_dismissed || self.open {
-            return false;
+            return;
         }
-        let mut clicked_report = false;
         let count = self.unseen_crashes.len();
         let label = if count == 1 {
             "Rustudio crashed in the previous session."
@@ -637,7 +600,7 @@ impl DebugReportDialog {
                             ui.add_space(6.0);
                             if ui.button("Send Debug Report…").clicked() {
                                 self.crash_banner_dismissed = true;
-                                clicked_report = true;
+                                self.open_dialog(true);
                             }
                             if ui
                                 .add(egui::Button::new(RichText::new("×").size(13.0)).frame(false))
@@ -649,7 +612,6 @@ impl DebugReportDialog {
                         });
                     });
             });
-        clicked_report
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1248,36 +1210,5 @@ mod tests {
             (after.min.x - before.min.x) > 100.0 && (after.min.y - before.min.y) > 50.0,
             "expected Send Debug Report modal to move when dragged: before={before:?} after={after:?}"
         );
-    }
-
-    #[test]
-    fn debug_report_action_opens_dock_tab_in_desktop_editor() {
-        let _desktop = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(false));
-        let ctx = egui::Context::default();
-        let mut harness = crate::app::Harness::test_empty();
-        harness.no_plugins = true;
-        harness.no_addons = true;
-        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
-        app.ed.start.visible = false;
-
-        app.ed.ui_action(&ctx, "debug_report");
-        assert!(
-            !app.ed.ui.debug_report.open,
-            "desktop editor should open Tab::DebugReport, not the legacy modal"
-        );
-        assert!(
-            app.ed
-                .ui
-                .panel_requests
-                .iter()
-                .any(|(tab, open)| *tab == crate::app::Tab::DebugReport && *open == Some(true)),
-            "expected Tab::DebugReport in panel_requests, got {:?}",
-            app.ed.ui.panel_requests
-        );
-
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.ed.debug_report_panel_ui(ui);
-        });
-        out.textures_delta.clear();
     }
 }

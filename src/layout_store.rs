@@ -70,12 +70,8 @@ impl SavedTab {
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
             // (the Controller Emulator starts closed: the controller is off;
-            // PlayClient and DebugReport tabs are ephemeral)
-            Tab::Script(_)
-            | Tab::PlayClient(_)
-            | Tab::Plugin(_)
-            | Tab::ControllerEmulator
-            | Tab::DebugReport => return None,
+            // PlayClient tabs are ephemeral to an active Server & Clients session)
+            Tab::Script(_) | Tab::PlayClient(_) | Tab::Plugin(_) | Tab::ControllerEmulator => return None,
         })
     }
     /// Converts a saved tab back to a live `Tab`, dropping legacy variants

@@ -128,7 +128,6 @@ pub const PLACEMENTS: &[Placement] = &[
     // Bottom, under the 3D view (tool groups; Output first).
     row("output", "Output", Bottom, &[], 0.24),
     row("drafts", "Drafts", Bottom, &[TabWith("output")], 0.24),
-    row("debug_report", "Debug Report", Bottom, &[TabWith("output")], 0.30),
     // Shipped default Bottom (the survey's own Studio had moved it left).
     row("asset_manager", "Asset Manager", Bottom, &[TabWith("output")], 0.24),
     row("script_analysis", "Script Analysis", Bottom, &[TabWith("output")], 0.22),
@@ -219,7 +218,6 @@ impl Tab {
             Tab::Generator => "material_generator",
             Tab::ControllerEmulator => "controller_emulator",
             Tab::Profiler => "microprofiler",
-            Tab::DebugReport => "debug_report",
             Tab::Script(_) => "script",
             Tab::PlayClient(_) => "play_client",
             Tab::Plugin(n) => crate::plugin_host::widgets_ui::slot_key(*n),
