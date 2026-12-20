@@ -2894,8 +2894,29 @@ impl Editor {
                                     Vec2::splat(10.0),
                                 );
                                 ti::paint(ui.painter(), pcr, "chevron-down", text_muted());
+                                let frame_nr = ui.ctx().cumulative_frame_nr();
+                                let screen = ui.ctx().content_rect();
+                                let ime_h = crate::android_bridge::ime_height_for(ui.ctx());
+                                let insets = crate::android_bridge::safe_insets_for(ui.ctx());
+                                let ime_changed =
+                                    (ime_h - self.assistant.model_picker_last_ime_h).abs() > 1.0;
+                                let screen_changed = self
+                                    .assistant
+                                    .model_picker_last_screen
+                                    .is_some_and(|prev| {
+                                        (prev.width() - screen.width()).abs() > 1.0
+                                            || (prev.height() - screen.height()).abs() > 1.0
+                                    });
+                                self.assistant.model_picker_last_ime_h = ime_h;
+                                self.assistant.model_picker_last_screen = Some(screen);
+
                                 if presp.clicked() {
-                                    self.assistant.refresh_all_configured_models(false);
+                                    self.assistant.model_picker_open =
+                                        !self.assistant.model_picker_open;
+                                    if self.assistant.model_picker_open {
+                                        self.assistant.model_picker_open_frame = frame_nr;
+                                        self.assistant.refresh_all_configured_models(false);
+                                    }
                                 }
 
                                 let mut pick_selection: Option<(Option<ProviderKey>, String)> = None;
@@ -2906,23 +2927,64 @@ impl Editor {
                                 let signed_in_rbx = self.game.account.active_id().is_some();
                                 let all_keys = self.assistant.byok.all_byok_keys();
 
-                                egui::Popup::menu(&presp)
-                                    .width(292.0)
-                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                let popup_id = egui::Id::new("assistant_model_picker_popup");
+                                let filter_id = egui::Id::new("assistant_model_filter");
+                                let popup_w = 292.0_f32.min((screen.width() - 16.0).max(200.0));
+                                let content_w = (popup_w - 16.0).max(180.0);
+                                let scroll_max_h = (screen.max.y
+                                    - ime_h
+                                    - (screen.min.y + insets[1])
+                                    - 120.0)
+                                    .clamp(96.0, 300.0);
+                                let mut picker_open = self.assistant.model_picker_open;
+                                let mut close_menu = false;
+                                let mut filter_has_focus = false;
+                                let mut filter_gained_or_clicked = false;
+
+                                let popup_out = egui::Popup::from_response(&presp)
+                                    .id(popup_id)
+                                    .open_bool(&mut picker_open)
+                                    .align(egui::RectAlign::TOP_START)
+                                    .width(popup_w)
+                                    .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
                                     .show(|ui| {
-                                        const W: f32 = 276.0;
-                                        ui.set_width(W);
+                                        ui.set_width(content_w);
 
                                         // Search filter + refresh button
                                         ui.horizontal(|ui| {
-                                            ui.add_sized(
-                                                Vec2::new(W - 30.0, 24.0),
+                                            let filter_resp = ui.add_sized(
+                                                Vec2::new((content_w - 30.0).max(120.0), 24.0),
                                                 egui::TextEdit::singleline(
                                                     &mut self.assistant.model_filter,
                                                 )
-                                                .id(egui::Id::new("assistant_model_filter"))
+                                                .id(filter_id)
                                                 .hint_text("Filter models…"),
                                             );
+                                            if (ime_changed || screen_changed)
+                                                && self.assistant.model_picker_filter_was_focused
+                                                && !filter_resp.has_focus()
+                                            {
+                                                filter_resp.request_focus();
+                                            }
+                                            if filter_resp.clicked() || filter_resp.gained_focus() {
+                                                filter_gained_or_clicked = true;
+                                                crate::android_bridge::show_keyboard_now();
+                                            }
+                                            filter_has_focus = filter_resp.has_focus()
+                                                || filter_gained_or_clicked;
+                                            if filter_has_focus {
+                                                let r = filter_resp.rect;
+                                                ui.ctx().output_mut(|o| {
+                                                    if o.ime.is_none() {
+                                                        o.ime = Some(egui::output::IMEOutput {
+                                                            rect: r,
+                                                            cursor_rect: r,
+                                                            should_interrupt_composition: false,
+                                                            purpose: egui::IMEPurpose::Normal,
+                                                        });
+                                                    }
+                                                });
+                                            }
                                             if icon_btn(
                                                 ui,
                                                 "refresh",
@@ -2940,14 +3002,13 @@ impl Editor {
 
                                         let filter_lc =
                                             self.assistant.model_filter.trim().to_ascii_lowercase();
-                                        let mut close_menu = false;
 
                                         egui::ScrollArea::vertical()
-                                            .max_height(300.0)
+                                            .max_height(scroll_max_h)
                                             .auto_shrink([false, true])
                                             .show(ui, |ui| {
-                                                const ROW_W: f32 = W - 12.0;
-                                                ui.set_width(ROW_W);
+                                                let row_w = (content_w - 12.0).max(160.0);
+                                                ui.set_width(row_w);
 
                                                 // Official Roblox Assistant option
                                                 if signed_in_rbx
@@ -2958,7 +3019,7 @@ impl Editor {
                                                     let sel = cur_key.is_none();
                                                     if model_picker_row(
                                                         ui,
-                                                        ROW_W,
+                                                        row_w,
                                                         "Roblox Assistant",
                                                         Some("auto"),
                                                         sel,
@@ -3028,7 +3089,7 @@ impl Editor {
                                                             && cur_model == manual_model;
                                                         if model_picker_row(
                                                             ui,
-                                                            ROW_W,
+                                                            row_w,
                                                             manual_model,
                                                             Some("configured"),
                                                             sel,
@@ -3090,7 +3151,7 @@ impl Editor {
                                                                 None
                                                             };
                                                             if model_picker_row(
-                                                                ui, ROW_W, primary, sub, sel,
+                                                                ui, row_w, primary, sub, sel,
                                                             ) {
                                                                 pick_selection = Some((
                                                                     Some(key.clone()),
@@ -3129,7 +3190,7 @@ impl Editor {
                                         ui.separator();
                                         if menu_row_btn(
                                             ui,
-                                            W,
+                                            content_w,
                                             "adjustments-horizontal",
                                             "Providers & API keys…",
                                             false,
@@ -3137,10 +3198,61 @@ impl Editor {
                                             open_cfg = true;
                                             close_menu = true;
                                         }
-                                        if close_menu {
-                                            ui.close();
-                                        }
                                     });
+
+                                if picker_open && !close_menu {
+                                    let (any_press, press_pos) = ui.ctx().input(|i| {
+                                        (
+                                            i.pointer.primary_pressed(),
+                                            i.pointer
+                                                .interact_pos()
+                                                .or_else(|| i.pointer.press_origin()),
+                                        )
+                                    });
+                                    let just_opened =
+                                        frame_nr <= self.assistant.model_picker_open_frame + 1;
+                                    if any_press
+                                        && !just_opened
+                                        && !ime_changed
+                                        && !screen_changed
+                                        && !filter_gained_or_clicked
+                                    {
+                                        if let Some(pos) = press_pos {
+                                            let pill_global = ui
+                                                .ctx()
+                                                .layer_transform_to_global(ui.layer_id())
+                                                .unwrap_or_default()
+                                                * pr;
+                                            let in_popup = popup_out.as_ref().is_some_and(|r| {
+                                                let ptg = ui
+                                                    .ctx()
+                                                    .layer_transform_to_global(
+                                                        r.response.layer_id,
+                                                    )
+                                                    .unwrap_or_default();
+                                                (ptg * r.response.rect).contains(pos)
+                                            });
+                                            let in_touch_overlay =
+                                                crate::touch_text_menu::overlay_owns_pointer(
+                                                    ui.ctx(),
+                                                    filter_id,
+                                                    Some(pos),
+                                                );
+                                            if !in_popup
+                                                && !pill_global.contains(pos)
+                                                && !in_touch_overlay
+                                            {
+                                                close_menu = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if close_menu {
+                                    picker_open = false;
+                                }
+                                self.assistant.model_picker_open = picker_open;
+                                self.assistant.model_picker_filter_was_focused =
+                                    picker_open && filter_has_focus;
 
                                 if let Some((key_opt, model_id)) = pick_selection {
                                     let model_opt = key_opt.is_some().then_some(model_id);
@@ -6717,5 +6829,96 @@ fn roblox_footer_caption(state: &ConnState) -> Option<String> {
         ConnState::Disconnected => Some("Reconnecting to Roblox Assistant…".to_string()),
         ConnState::Error(_) => Some("Connection issue — check ⋯ menu".to_string()),
         ConnState::Connected | ConnState::SignedOut => None,
+    }
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    use super::AssistantProvider;
+
+    #[test]
+    fn model_picker_stays_open_when_filter_focused_and_viewport_resizes_for_ime() {
+        let _mobile = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+
+        // Configure a BYOK provider so assistant_ui renders the composer and model picker.
+        ed.assistant.byok.provider = AssistantProvider::OpenAI;
+        ed.assistant.byok.openai_api_key = "sk-test".into();
+        ed.assistant.byok.openai_model = "gpt-4o".into();
+
+        // Open the model picker popup as if the user tapped the model pill.
+        ed.assistant.model_picker_open = true;
+        ed.assistant.model_picker_open_frame = 0;
+        let filter_id = egui::Id::new("assistant_model_filter");
+
+        let run_panel = |ed: &mut crate::app::Editor, screen_h: f32, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(390.0, screen_h),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ed.assistant_ui(ui);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 0: popup renders at full mobile screen height (844dp).
+        run_panel(ed, 844.0, vec![]);
+        assert!(ed.assistant.model_picker_open, "model picker should remain open on initial render");
+
+        // Focus the "Filter models…" TextEdit inside the popup.
+        ctx.memory_mut(|m| m.request_focus(filter_id));
+        run_panel(ed, 844.0, vec![]);
+        assert!(ed.assistant.model_picker_open, "model picker must stay open when filter is focused");
+        assert!(ctx.memory(|m| m.has_focus(filter_id)), "filter TextEdit should hold focus");
+
+        // Simulate Android soft keyboard opening (viewport height shrinks from 844 -> 500dp)
+        // along with typing a query character.
+        run_panel(ed, 500.0, vec![egui::Event::Text("gpt".into())]);
+        assert!(
+            ed.assistant.model_picker_open,
+            "model picker must NOT close when soft keyboard resizes the viewport"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(filter_id)),
+            "filter TextEdit must keep focus across soft keyboard resize"
+        );
+        assert_eq!(ed.assistant.model_filter, "gpt");
+
+        // Subsequent settled frame still keeps popup open.
+        run_panel(ed, 500.0, vec![]);
+        assert!(ed.assistant.model_picker_open, "model picker should remain open after keyboard settles");
+
+        // Explicit tap far outside the popup and pill dismisses it cleanly.
+        let outside = egui::pos2(10.0, 10.0);
+        run_panel(
+            ed,
+            500.0,
+            vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            !ed.assistant.model_picker_open,
+            "explicit tap outside the popup should dismiss the model picker"
+        );
     }
 }

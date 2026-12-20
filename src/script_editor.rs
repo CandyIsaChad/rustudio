@@ -4550,20 +4550,48 @@ impl Editor {
             // transition a shorter area would invert the clamp bounds.
             && clipboard_bar_fits(code_rect);
         if show_touch_clipboard {
+            let screen = ui.ctx().content_rect();
+            let insets = crate::android_bridge::safe_insets_for(ui.ctx());
+            let lift = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(egui::Id::new("ios_keyboard_lift")))
+                .unwrap_or(0.0);
+            let safe_left = screen.min.x + insets[0].max(8.0);
+            let safe_right = (screen.max.x - insets[2].max(8.0)).max(safe_left + 1.0);
+            let safe_top = screen.min.y + insets[1].max(6.0);
+            let usable_bottom = (screen.max.y - ime_h.max(insets[3].max(8.0)) - 8.0)
+                .max(safe_top + 44.0);
+            let half_bar_w = 104.0_f32.min((safe_right - safe_left) * 0.5);
+            let min_cx = (code_rect.min.x.max(safe_left) + half_bar_w).min(safe_right - half_bar_w);
+            let max_cx = (code_rect.max.x.min(safe_right) - half_bar_w).max(min_cx);
             let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
-                let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
-                if sb.min.y - 38.0 >= code_rect.min.y + 34.0 {
-                    (egui::pos2(cx, (sb.min.y - 8.0).min(code_rect.max.y - 10.0)), egui::Align2::CENTER_BOTTOM)
+                let to_global = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                let sb_global = to_global * sb;
+                let cx = sb_global.center().x.clamp(min_cx, max_cx);
+                let above_bottom = sb_global.min.y - 22.0;
+                let below_top = sb_global.max.y + 22.0;
+                let bar_h = 34.0;
+                if above_bottom - bar_h >= safe_top && above_bottom <= usable_bottom {
+                    (egui::pos2(cx, above_bottom + lift), egui::Align2::CENTER_BOTTOM)
+                } else if below_top >= safe_top && below_top + bar_h <= usable_bottom {
+                    (egui::pos2(cx, below_top + lift), egui::Align2::CENTER_TOP)
                 } else {
-                    (egui::pos2(cx, (sb.max.y + 8.0).clamp(code_rect.min.y + 38.0, code_rect.max.y - 38.0)), egui::Align2::CENTER_TOP)
+                    let y = (above_bottom.clamp(safe_top + bar_h, usable_bottom)) + lift;
+                    (egui::pos2(cx, y), egui::Align2::CENTER_BOTTOM)
                 }
             } else {
-                (egui::pos2(code_rect.center().x, code_rect.max.y - 10.0), egui::Align2::CENTER_BOTTOM)
+                let cx = code_rect.center().x.clamp(min_cx, max_cx);
+                let y = (code_rect.max.y.min(usable_bottom) - 10.0).max(safe_top + 38.0) + lift;
+                (egui::pos2(cx, y), egui::Align2::CENTER_BOTTOM)
             };
             let bar_out = egui::Area::new(egui::Id::new(("script_touch_clipboard_bar", r)))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Tooltip)
                 .pivot(bar_pivot)
                 .fixed_pos(bar_pos)
+                .constrain(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(

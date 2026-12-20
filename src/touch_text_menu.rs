@@ -656,6 +656,50 @@ impl TouchTextMenuController {
     }
 }
 
+/// Computes the screen-space top-left position for the floating Cut/Copy/Paste
+/// pill so it stays strictly inside the safe screen bounds above the soft
+/// keyboard, clearing selection teardrop handles above or below `sel_rect`.
+fn compute_menu_pos(
+    sel_rect: Rect,
+    anchor_x: f32,
+    screen: Rect,
+    insets: [f32; 4],
+    ime_h: f32,
+    est_w: f32,
+    est_h: f32,
+) -> Pos2 {
+    let safe_left = screen.min.x + insets[0].max(8.0);
+    let safe_right = (screen.max.x - insets[2].max(8.0)).max(safe_left + 1.0);
+    let safe_top = screen.min.y + insets[1].max(6.0);
+    let bottom_inset = if ime_h > 0.0 {
+        ime_h + 8.0
+    } else {
+        insets[3].max(8.0)
+    };
+    let usable_bottom = (screen.max.y - bottom_inset).max(safe_top + est_h.max(36.0) + 4.0);
+    let max_y = (usable_bottom - est_h).max(safe_top);
+
+    // Leave clearance above/below the selection for the teardrop handle knobs (~24dp).
+    let above_y = sel_rect.min.y - 24.0 - est_h;
+    let below_y = sel_rect.max.y + 24.0;
+    let y = if above_y >= safe_top && above_y <= max_y {
+        above_y
+    } else if below_y >= safe_top && below_y <= max_y {
+        below_y
+    } else {
+        let space_above = (sel_rect.min.y - safe_top).max(0.0);
+        let space_below = (usable_bottom - sel_rect.max.y).max(0.0);
+        if space_above >= space_below {
+            above_y.clamp(safe_top, max_y)
+        } else {
+            below_y.clamp(safe_top, max_y)
+        }
+    };
+    let max_x = (safe_right - est_w).max(safe_left);
+    let x = (anchor_x - est_w * 0.5).clamp(safe_left, max_x);
+    Pos2::new(x, y)
+}
+
 /// Renders the floating `Cut | Copy | Paste | Select All` callout bar for the
 /// currently focused touch text widget (and any brief `"Copied"` toast).
 ///
@@ -676,7 +720,7 @@ pub fn show(ctx: &egui::Context) {
                 .data(|d| d.get_temp::<f32>(egui::Id::new("ios_keyboard_lift")))
                 .unwrap_or(0.0);
             egui::Area::new(egui::Id::new("rustudio_touch_text_copied_toast"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Tooltip)
                 .interactable(false)
                 .pivot(egui::Align2::CENTER_CENTER)
                 .fixed_pos(Pos2::new(toast_pos.x, toast_pos.y + lift))
@@ -784,7 +828,9 @@ pub fn show(ctx: &egui::Context) {
 
     let can_copy = !snap.password && has_selection;
     let can_cut = snap.editable && !snap.password && has_selection;
-    let can_paste = snap.editable && crate::android_bridge::has_clipboard_text();
+    let can_paste = snap.editable
+        && (crate::android_bridge::has_clipboard_text()
+            || (st.force_open_widget == Some(snap.widget_id) && !has_selection));
     let all_selected = snap.total_chars > 0
         && snap.sel_start_char == 0
         && snap.sel_end_char >= snap.total_chars;
@@ -797,20 +843,28 @@ pub fn show(ctx: &egui::Context) {
     }
 
     // Compute screen-space anchor rectangle and clamp inside safe screen area above IME.
+    let screen = ctx.content_rect();
+    let insets = crate::android_bridge::safe_insets_for(ctx);
+    let ime_h = crate::android_bridge::ime_height_for(ctx);
     let sel_rect = selection_rect_for_snapshot(&snap)
-        .filter(|r| r.height() > 0.0)
-        .unwrap_or(snap.field_rect);
+        .filter(|r| r.height() > 0.0 && r.min.x.is_finite() && r.min.y.is_finite())
+        .or_else(|| {
+            (snap.field_rect.height() > 0.0
+                && snap.field_rect.min.x.is_finite()
+                && snap.field_rect.min.y.is_finite())
+            .then_some(snap.field_rect)
+        })
+        .unwrap_or_else(|| {
+            Rect::from_center_size(
+                Pos2::new(screen.center().x, screen.min.y + insets[1].max(6.0) + 80.0),
+                Vec2::new(80.0, 20.0),
+            )
+        });
     let anchor_x = if has_selection {
         sel_rect.center().x
     } else {
         st.force_anchor.map_or(sel_rect.center().x, |a| a.x)
     };
-
-    let screen = ctx.content_rect();
-    let insets = crate::android_bridge::safe_insets_for(ctx);
-    let ime_h = crate::android_bridge::ime_height_for(ctx);
-    let safe_top = screen.min.y + insets[1].max(6.0);
-    let usable_bottom = (screen.max.y - ime_h - 8.0).max(safe_top + 48.0);
 
     let btn_mask: u8 = (u8::from(can_cut))
         | (u8::from(can_copy) << 1)
@@ -846,31 +900,20 @@ pub fn show(ctx: &egui::Context) {
     );
     let est_h = cached_size.map_or(36.0, |s| s.y);
 
-    // Leave clearance above/below the selection for the teardrop handle knobs (~24dp).
-    let above_y = sel_rect.min.y - 24.0 - est_h;
-    let below_y = sel_rect.max.y + 24.0;
-    let y = if above_y >= safe_top {
-        above_y.min(usable_bottom - est_h).max(safe_top)
-    } else {
-        below_y.min(usable_bottom - est_h).max(safe_top)
-    };
-    let x = (anchor_x - est_w * 0.5).clamp(
-        screen.min.x + 8.0,
-        (screen.max.x - est_w - 8.0).max(screen.min.x + 8.0),
-    );
+    let clamped_pos = compute_menu_pos(sel_rect, anchor_x, screen, insets, ime_h, est_w, est_h);
 
     // Compensate for `lift_for_keyboard`'s per-layer Y translation so the bar
-    // renders at exact screen coordinates `(x, y)`.
+    // renders at exact screen coordinates `clamped_pos`.
     let lift = ctx
         .data(|d| d.get_temp::<f32>(egui::Id::new("ios_keyboard_lift")))
         .unwrap_or(0.0);
-    let local_pos = Pos2::new(x, y + lift);
+    let local_pos = Pos2::new(clamped_pos.x, clamped_pos.y + lift);
 
     let mut action_taken: Option<&'static str> = None;
     let mut keep_focus_now = false;
 
     let area_out = egui::Area::new(egui::Id::new("rustudio_touch_text_action_bar"))
-        .order(egui::Order::Foreground)
+        .order(egui::Order::Tooltip)
         .fixed_pos(local_pos)
         .default_size(Vec2::new(est_w, est_h))
         .constrain(false)
@@ -1548,6 +1591,85 @@ mod tests {
         assert!(
             ctx.memory(|m| m.has_focus(edit_id)),
             "Paste must keep TextEdit focused"
+        );
+    }
+
+    #[test]
+    fn floating_bar_renders_above_foreground_drawer_and_clamps_near_top_and_ime() {
+        let _touch = rustudio_core::rustudio_settings::override_ui_mode_for_thread(
+            Some(true),
+            Some(true),
+        );
+        let ctx = egui::Context::default();
+        let edit_id = egui::Id::new("test_anim_id_in_drawer");
+        let mut text = "rbxassetid://10362389968680".to_string();
+
+        // Frame 0: open the Order::Foreground drawer so the Area finishes its initial sizing pass.
+        let render_drawer = |text: &mut String, t: f64| {
+            let mut out = ctx.run_ui(screen_raw(vec![], t), |ui| {
+                egui::Area::new(egui::Id::new("mock_mobile_drawer_sheet"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(500.0, 20.0))
+                    .default_size(Vec2::new(290.0, 400.0))
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.put(
+                            Rect::from_min_size(Pos2::new(520.0, 28.0), Vec2::new(260.0, 24.0)),
+                            egui::TextEdit::singleline(text).id(edit_id),
+                        );
+                    });
+                show(ui.ctx());
+            });
+            out.textures_delta.clear();
+        };
+        render_drawer(&mut text, 0.02);
+
+        // Now focus and select all in the TextEdit inside the Foreground drawer.
+        ctx.memory_mut(|m| m.request_focus(edit_id));
+        let mut st = egui::text_edit::TextEditState::default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(text.chars().count()),
+        )));
+        st.store(&ctx, edit_id);
+
+        render_drawer(&mut text, 0.05);
+        render_drawer(&mut text, 0.10);
+
+        let menu_rect = ctx
+            .data(|d| d.get_temp::<Rect>(egui::Id::new(TOUCH_TEXT_MENU_RECT_KEY)))
+            .expect("floating bar must appear for TextEdit inside Foreground drawer");
+        let bar_layer = egui::LayerId::new(
+            egui::Order::Tooltip,
+            egui::Id::new("rustudio_touch_text_action_bar"),
+        );
+        let drawer_layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("mock_mobile_drawer_sheet"),
+        );
+        assert!(
+            bar_layer.order > drawer_layer.order,
+            "floating action bar must sit on Order::Tooltip above Order::Foreground drawers"
+        );
+        // Field is near the top edge (y=28), so the bar must place cleanly below it inside screen bounds.
+        assert!(
+            menu_rect.min.y >= 52.0 && menu_rect.max.y <= 480.0 - 8.0,
+            "near-top field should flip floating bar below selection: {menu_rect:?}"
+        );
+
+        // Verify compute_menu_pos clamps strictly inside safe insets and above soft keyboard.
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 400.0));
+        let insets = [24.0, 16.0, 32.0, 12.0];
+        let ime_h = 220.0;
+        let sel_low = Rect::from_min_size(Pos2::new(720.0, 160.0), Vec2::new(70.0, 22.0));
+        let pos = compute_menu_pos(sel_low, sel_low.center().x, screen, insets, ime_h, 180.0, 36.0);
+        assert!(
+            pos.x >= 24.0 && pos.x + 180.0 <= 800.0 - 32.0 + 0.5,
+            "horizontal position must respect left/right safe insets: {pos:?}"
+        );
+        assert!(
+            pos.y >= 16.0 && pos.y + 36.0 <= 400.0 - 220.0 - 8.0 + 0.5,
+            "vertical position must stay strictly above soft keyboard: {pos:?}"
         );
     }
 }

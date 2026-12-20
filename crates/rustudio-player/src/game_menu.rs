@@ -420,19 +420,37 @@ hub:ToggleVisibility()"#,
         let page = self.play.as_ref().map(|s| s.game.menu.page).unwrap_or_default();
         let confirm = matches!(page, MenuPage::ConfirmReset | MenuPage::ConfirmLeave);
         // SettingsHub's sizes: the page view is as tall as the screen allows
-        // (5% margins, the bars), at most 600 and at least 150.
-        let pad_x = PAD_X.min((rect.width() * 0.05).max(8.0));
+        // (margins + bars), adapting cleanly to compact mobile viewports.
+        let compact_h = rect.height() < 420.0;
+        let bar_h = if compact_h { 46.0 } else { BAR_H };
+        let bottom_h = if compact_h { 56.0 } else { BOTTOM_H };
+        let pad_bottom = if compact_h { 8.0 } else { PAD_BOTTOM };
+        let pad_x = PAD_X.min((rect.width() * 0.04).max(8.0));
         let hub_w = HUB_W.min((rect.width() - 2.0 * pad_x - 16.0).max(160.0));
-        let buffer = 0.05 * rect.height();
-        let page_h = (rect.height() - 2.0 * buffer - BAR_H - BOTTOM_H).clamp(120.0, 600.0);
+        let buffer = (0.05 * rect.height()).min(if compact_h { 8.0 } else { 28.0 });
+        let page_h = (rect.height() - 2.0 * buffer - bar_h - bottom_h - pad_bottom).clamp(80.0, 600.0);
         let size = if confirm {
             // The confirmation page: its question (200 tall) and two 200×50 buttons.
-            Vec2::new(hub_w + 2.0 * pad_x, 250.0 + PAD_BOTTOM + 20.0)
+            let confirm_h = (250.0 + pad_bottom + 20.0).min((rect.height() - 16.0).max(160.0));
+            Vec2::new(hub_w + 2.0 * pad_x, confirm_h)
         } else {
-            Vec2::new(hub_w + 2.0 * pad_x, BAR_H + page_h + BOTTOM_H + PAD_BOTTOM)
+            Vec2::new(hub_w + 2.0 * pad_x, bar_h + page_h + bottom_h + pad_bottom)
         };
-        // Centred, 10 px low (Theme.MenuContainerPosition).
-        let container = Rect::from_center_size(rect.center() + Vec2::new(0.0, 10.0 + dy), size);
+        // Centred, 10 px low on roomy screens (Theme.MenuContainerPosition),
+        // clamped inside `rect` when settled so mobile viewports never clip it.
+        let y_nudge = if compact_h { 0.0 } else { 10.0 };
+        let mut center_y = rect.center().y + y_nudge + dy;
+        if dy <= 0.5 {
+            let half_h = size.y * 0.5;
+            let min_cy = rect.min.y + half_h + 4.0;
+            let max_cy = rect.max.y - half_h - 4.0;
+            if min_cy <= max_cy {
+                center_y = center_y.clamp(min_cy, max_cy);
+            } else {
+                center_y = rect.center().y;
+            }
+        }
+        let container = Rect::from_center_size(Pos2::new(rect.center().x, center_y), size);
         painter.rect_filled(
             container,
             CornerRadius::same(CONTAINER_RADIUS as u8),
@@ -444,7 +462,7 @@ hub:ToggleVisibility()"#,
         let _ = shield;
         let inner = Rect::from_min_max(
             container.min + Vec2::new(pad_x, 0.0),
-            container.max - Vec2::new(pad_x, PAD_BOTTOM),
+            container.max - Vec2::new(pad_x, pad_bottom),
         );
         let mut asked = Asked::default();
         let mut rects: HashMap<&'static str, Rect> = HashMap::new();
@@ -455,17 +473,17 @@ hub:ToggleVisibility()"#,
             self.menu_confirm(ui, &painter, inner, page, interactive, &mut asked, &mut rects);
         } else {
             // HubBar: five tabs, 1/5 wide each, a divider underneath.
-            let bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), BAR_H));
+            let bar = Rect::from_min_size(inner.min, Vec2::new(inner.width(), bar_h));
             self.menu_tabs(ui, &painter, bar, page, interactive, &mut asked);
             let view = Rect::from_min_size(
                 Pos2::new(inner.min.x, bar.max.y + 1.0),
-                Vec2::new(inner.width(), page_h - 1.0),
+                Vec2::new(inner.width(), (page_h - 1.0).max(1.0)),
             );
             rects.insert("page", view);
             self.menu_page(ui, &painter, view, page, interactive, &mut asked, &mut rects);
             let bottom = Rect::from_min_size(
                 Pos2::new(inner.min.x, view.max.y),
-                Vec2::new(inner.width(), BOTTOM_H),
+                Vec2::new(inner.width(), bottom_h),
             );
             self.menu_bottom(ui, &painter, bottom, interactive, &mut asked, &mut rects);
         }
@@ -617,7 +635,8 @@ hub:ToggleVisibility()"#,
             text_rect.min.x = ir.max.x;
             text_rect.max.x -= pad;
         }
-        painter.text(
+        let text_painter = painter.with_clip_rect(text_rect.shrink2(Vec2::new(4.0, 0.0)));
+        text_painter.text(
             text_rect.center(),
             egui::Align2::CENTER_CENTER,
             label,
@@ -638,7 +657,27 @@ hub:ToggleVisibility()"#,
     ) {
         let ctx = ui.ctx().clone();
         let w = bar.width() / TABS.len() as f32;
-        let title = font(&ctx, 24.0 * NOMINAL, Weight::Medium);
+        let stacked = w < 110.0 && bar.height() >= 44.0;
+        let compact = w < 130.0 || bar.height() < 52.0;
+        let title = font(
+            &ctx,
+            if stacked {
+                12.0
+            } else if compact {
+                15.0 * NOMINAL
+            } else {
+                24.0 * NOMINAL
+            },
+            Weight::Medium,
+        );
+        let icon_s = if stacked {
+            16.0
+        } else if compact {
+            18.0
+        } else {
+            24.0
+        };
+        let gap = if compact { 6.0 } else { 10.0 };
         for (n, (p, name, icon)) in TABS.iter().enumerate() {
             let r = Rect::from_min_size(bar.min + Vec2::new(w * n as f32, 0.0), Vec2::new(w, bar.height()));
             let resp = ui.interact(r, ui.id().with(("game_menu_tab", n)), Sense::click());
@@ -649,27 +688,42 @@ hub:ToggleVisibility()"#,
             // Unselected tabs are at half transparency; the open one has a
             // 2 px white bar along the bottom (TabSelection).
             let c = white(if on { 1.0 } else { 0.5 });
-            let galley = painter.layout_no_wrap(name.to_string(), title.clone(), c);
-            // Icon 36 × 2/3 = 24, 10 px, the title; centred together.
-            let icon_s = 24.0;
-            let total = icon_s + 10.0 + galley.size().x;
-            let x0 = r.center().x - total / 2.0;
-            rustudio_engine::ti::paint(
-                painter,
-                Rect::from_min_size(Pos2::new(x0, r.center().y - icon_s / 2.0), Vec2::splat(icon_s)),
-                icon,
-                c,
-            );
-            painter.galley(
-                Pos2::new(x0 + icon_s + 10.0, r.center().y - galley.size().y / 2.0 - 2.0),
-                galley,
-                c,
-            );
+            let tp = painter.with_clip_rect(r.shrink2(Vec2::new(2.0, 0.0)));
+            let galley = tp.layout_no_wrap(name.to_string(), title.clone(), c);
+            if stacked {
+                let total_h = icon_s + 2.0 + galley.size().y;
+                let y0 = r.center().y - total_h * 0.5;
+                rustudio_engine::ti::paint(
+                    &tp,
+                    Rect::from_min_size(Pos2::new(r.center().x - icon_s * 0.5, y0), Vec2::splat(icon_s)),
+                    icon,
+                    c,
+                );
+                tp.galley(
+                    Pos2::new(r.center().x - galley.size().x * 0.5, y0 + icon_s + 2.0),
+                    galley,
+                    c,
+                );
+            } else {
+                let total = icon_s + gap + galley.size().x;
+                let x0 = (r.center().x - total / 2.0).max(r.min.x + 4.0);
+                rustudio_engine::ti::paint(
+                    &tp,
+                    Rect::from_min_size(Pos2::new(x0, r.center().y - icon_s / 2.0), Vec2::splat(icon_s)),
+                    icon,
+                    c,
+                );
+                tp.galley(
+                    Pos2::new(x0 + icon_s + gap, r.center().y - galley.size().y / 2.0 - 1.0),
+                    galley,
+                    c,
+                );
+            }
             if on {
                 painter.rect_filled(
                     Rect::from_min_size(
                         Pos2::new(r.min.x + 3.0, r.max.y - 2.0),
-                        Vec2::new(r.width() - 2.0, 2.0),
+                        Vec2::new((r.width() - 6.0).max(0.0), 2.0),
                     ),
                     0.0,
                     Color32::WHITE,
@@ -693,27 +747,31 @@ hub:ToggleVisibility()"#,
         asked: &mut Asked,
         rects: &mut HashMap<&'static str, Rect>,
     ) {
-        let bw = BUTTON.x.min((bottom.width() - 2.0 * BUTTON_GAP) / 3.0);
-        let total = 3.0 * bw + 2.0 * BUTTON_GAP;
+        let gap = if bottom.width() < 420.0 { 8.0 } else { BUTTON_GAP };
+        let bw = BUTTON.x.min((bottom.width() - 2.0 * gap) / 3.0);
+        let bh = BUTTON.y.min((bottom.height() - 12.0).max(34.0));
+        let total = 3.0 * bw + 2.0 * gap;
         let mut x = bottom.center().x - total / 2.0;
-        let y = bottom.center().y - BUTTON.y / 2.0;
+        let y = bottom.center().y - bh / 2.0;
+        let show_hints = bw >= 170.0 && !rustudio_core::rustudio_settings::touch_device();
         // (addBottomBarButtonOld's text is Size24 under a Button-font
         // UITextSizeConstraint: 22 × 0.794.)
-        let px = 22.0 * NOMINAL;
+        let px = if bw < 140.0 { 14.0 } else { 22.0 * NOMINAL };
         for (id, label, icon) in [
-            ("reset", "Reset Character", RESET_ICON),
+            ("reset", if bw < 130.0 { "Reset" } else { "Reset Character" }, RESET_ICON),
             ("leave", "Leave", LEAVE_ICON),
             ("resume", "Resume", ESC_ICON),
         ] {
-            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, BUTTON.y));
-            if self.menu_button(ui, painter, r, id, label, Some(icon), px, interactive, rects) {
+            let r = Rect::from_min_size(Pos2::new(x, y), Vec2::new(bw, bh));
+            let hint = show_hints.then_some(icon);
+            if self.menu_button(ui, painter, r, id, label, hint, px, interactive, rects) {
                 match id {
                     "reset" => asked.page = Some(MenuPage::ConfirmReset),
                     "leave" => asked.page = Some(MenuPage::ConfirmLeave),
                     _ => asked.close = true,
                 }
             }
-            x += bw + BUTTON_GAP;
+            x += bw + gap;
         }
     }
 
@@ -806,10 +864,10 @@ hub:ToggleVisibility()"#,
                 240.0
             }
             MenuPage::Report => self.menu_report(ui, &p, view, top, interactive, rects),
-            MenuPage::Help => self.menu_help(&ctx, &p, top, view.width()),
+            MenuPage::Help => self.menu_help(&ctx, &p, view, top, rects),
             _ => 0.0,
         };
-        // The wheel scrolls the page view (PageView, a ScrollingFrame).
+        // Wheel and touch-drag scroll the page view (PageView, a ScrollingFrame).
         if interactive {
             let over = ctx.input(|i| i.pointer.latest_pos()).is_some_and(|q| view.contains(q));
             let wheel: f32 = if over {
@@ -830,10 +888,16 @@ hub:ToggleVisibility()"#,
             } else {
                 0.0
             };
+            let drag_y = if page != MenuPage::Settings {
+                let drag_resp = ui.interact(view, ui.id().with(("game_menu_scroll", tab)), Sense::drag());
+                if drag_resp.dragged() { drag_resp.drag_delta().y } else { 0.0 }
+            } else {
+                0.0
+            };
             let max = (height + 10.0 - view.height()).max(0.0);
             if let Some(s) = self.play.as_mut() {
                 let v = &mut s.game.menu.scroll[tab];
-                *v = (*v - wheel).clamp(0.0, max);
+                *v = (*v - wheel - drag_y).clamp(0.0, max);
             }
             if max > 0.0 {
                 // DefaultScrollBarThickness 1.
@@ -1217,9 +1281,22 @@ hub:ToggleVisibility()"#,
         y + 48.0 - top.y
     }
 
-    /// Help.lua (keyboard): groups of action / key rows, 42 tall, 2 apart,
-    /// on BackgroundUIDefault with 3 px corners, three columns.
-    fn menu_help(&self, ctx: &egui::Context, p: &egui::Painter, top: Pos2, w: f32) -> f32 {
+    /// Help.lua: responsive touch controls cards on touch devices (`Zoom in/out`,
+    /// `Rotate camera`, `Use tool`, `Move`, `Jump`, `Equip/Unequip Tools`), or
+    /// keyboard action/key columns (1–3 columns depending on available width),
+    /// with every icon and label strictly clipped inside its row and `view`.
+    fn menu_help(
+        &self,
+        ctx: &egui::Context,
+        p: &egui::Painter,
+        view: Rect,
+        top: Pos2,
+        rects: &mut HashMap<&'static str, Rect>,
+    ) -> f32 {
+        let w = view.width().max(1.0);
+        if rustudio_core::rustudio_settings::touch_device() {
+            return self.menu_help_touch(ctx, p, view, top, w, rects);
+        }
         let groups: [(&str, &[(&str, &str)]); 5] = [
             (
                 "Character Movement",
@@ -1264,48 +1341,295 @@ hub:ToggleVisibility()"#,
             ),
             ("Menu Items", &[("Roblox Menu", "Esc"), ("Backpack", "~"), ("Playerlist", "Tab"), ("Chat", "/")]),
         ];
+        let cols: usize = if w >= 620.0 {
+            3
+        } else if w >= 380.0 {
+            2
+        } else {
+            1
+        };
         let gap = 10.0; // PC_TABLE_SPACING
-        let col_w = (w - 2.0 * gap) / 3.0;
+        let col_w = ((w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
         let title_f = font(ctx, 14.0, Weight::Medium);
         let text_f = font(ctx, 14.0, Weight::Regular);
         let mut bottom: f32 = 0.0;
         let mut col_y = [0.0f32; 3];
         for (n, (title, rows)) in groups.iter().enumerate() {
-            // Character Movement, Accessories, Misc across; Camera Movement
-            // under the first, Menu Items under the second (rowOffset 50).
-            let col = n % 3;
-            let y = if n < 3 { 0.0 } else { col_y[col] + 50.0 };
+            let col = if cols == 3 {
+                n % 3
+            } else {
+                (0..cols)
+                    .min_by(|&a, &b| col_y[a].partial_cmp(&col_y[b]).unwrap_or(std::cmp::Ordering::Equal))
+                    .unwrap_or(0)
+            };
+            let y = if col_y[col] <= 0.0 {
+                0.0
+            } else if cols == 3 {
+                col_y[col] + 50.0
+            } else {
+                col_y[col] + 20.0
+            };
             let x = top.x + col as f32 * (col_w + gap);
-            p.text(
-                Pos2::new(x + 10.0, top.y + y + 15.0),
-                egui::Align2::LEFT_CENTER,
-                *title,
-                title_f.clone(),
-                Color32::WHITE,
-            );
-            let mut ry = top.y + y + 30.0;
-            for (action, keys) in rows.iter() {
-                let r = Rect::from_min_size(Pos2::new(x, ry), Vec2::new(col_w, 42.0));
-                p.rect_filled(r, CornerRadius::same(3), FLINT);
-                p.text(
-                    Pos2::new(r.min.x + 10.0, r.center().y),
+            let hdr_clip = view.intersect(Rect::from_min_size(Pos2::new(x, top.y + y), Vec2::new(col_w, 30.0)));
+            if hdr_clip.is_positive() {
+                p.with_clip_rect(hdr_clip).text(
+                    Pos2::new(x + 10.0, top.y + y + 15.0),
                     egui::Align2::LEFT_CENTER,
-                    *action,
+                    *title,
                     title_f.clone(),
                     Color32::WHITE,
                 );
-                p.text(
-                    Pos2::new(r.min.x + col_w * 0.5 - 4.0, r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    *keys,
-                    text_f.clone(),
-                    Color32::WHITE,
-                );
+            }
+            let mut ry = top.y + y + 30.0;
+            for (action, keys) in rows.iter() {
+                let r = Rect::from_min_size(Pos2::new(x, ry), Vec2::new(col_w, 42.0));
+                if r.max.y >= view.min.y && r.min.y <= view.max.y {
+                    p.rect_filled(r, CornerRadius::same(3), FLINT);
+                    let mid = r.min.x + col_w * 0.5;
+                    let left_clip = view.intersect(Rect::from_min_max(
+                        Pos2::new(r.min.x + 8.0, r.min.y),
+                        Pos2::new((mid - 6.0).max(r.min.x + 8.0), r.max.y),
+                    ));
+                    if left_clip.is_positive() {
+                        p.with_clip_rect(left_clip).text(
+                            Pos2::new(r.min.x + 10.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *action,
+                            title_f.clone(),
+                            Color32::WHITE,
+                        );
+                    }
+                    let right_clip = view.intersect(Rect::from_min_max(
+                        Pos2::new(mid - 4.0, r.min.y),
+                        Pos2::new((r.max.x - 6.0).max(mid - 4.0), r.max.y),
+                    ));
+                    if right_clip.is_positive() {
+                        p.with_clip_rect(right_clip).text(
+                            Pos2::new(mid - 2.0, r.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            *keys,
+                            text_f.clone(),
+                            Color32::WHITE,
+                        );
+                    }
+                }
                 ry += 44.0;
             }
             col_y[col] = ry - top.y;
             bottom = bottom.max(ry - top.y);
         }
         bottom
+    }
+
+    fn menu_help_touch(
+        &self,
+        ctx: &egui::Context,
+        p: &egui::Painter,
+        view: Rect,
+        top: Pos2,
+        w: f32,
+        rects: &mut HashMap<&'static str, Rect>,
+    ) -> f32 {
+        const ITEMS: [(&str, &str, &str, &str); 6] = [
+            ("help.zoom", "zoom-in", "Zoom in/out", "Pinch with two fingers"),
+            ("help.rotate", "rotate", "Rotate camera", "Drag on screen"),
+            ("help.tool", "hand-click", "Use tool", "Tap screen"),
+            ("help.move", "arrows-move", "Move", "Drag thumbstick"),
+            ("help.jump", "arrow-up", "Jump", "Tap jump button"),
+            ("help.equip", "backpack", "Equip/Unequip Tools", "Tap hotbar slot"),
+        ];
+        let cols: usize = if w >= 420.0 { 2 } else { 1 };
+        let gap = 10.0;
+        let card_w = ((w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(120.0);
+        let card_h = 62.0;
+        let title_f = font(ctx, 15.0, Weight::Medium);
+        let sub_f = font(ctx, 12.5, Weight::Regular);
+        let mut bottom: f32 = 0.0;
+
+        for (i, (key, icon, title, desc)) in ITEMS.iter().enumerate() {
+            let col = i % cols;
+            let row = i / cols;
+            let x = top.x + col as f32 * (card_w + gap);
+            let y = top.y + 4.0 + row as f32 * (card_h + gap);
+            let card = Rect::from_min_size(Pos2::new(x, y), Vec2::new(card_w, card_h));
+            rects.insert(*key, card);
+            let card_clip = view.intersect(card);
+            if card_clip.is_positive() {
+                let cp = p.with_clip_rect(card_clip);
+                cp.rect_filled(card, CornerRadius::same(6), FLINT);
+                let badge = Rect::from_min_size(
+                    Pos2::new(card.min.x + 11.0, card.center().y - 19.0),
+                    Vec2::splat(38.0),
+                );
+                cp.rect_filled(badge, CornerRadius::same(8), SLATE);
+                rustudio_engine::ti::paint(
+                    &cp,
+                    Rect::from_center_size(badge.center(), Vec2::splat(22.0)),
+                    icon,
+                    Color32::WHITE,
+                );
+                let text_left = badge.max.x + 12.0;
+                let text_clip = card_clip.intersect(Rect::from_min_max(
+                    Pos2::new(text_left, card.min.y),
+                    Pos2::new((card.max.x - 10.0).max(text_left), card.max.y),
+                ));
+                if text_clip.is_positive() {
+                    let tp = p.with_clip_rect(text_clip);
+                    tp.text(
+                        Pos2::new(text_left, card.center().y - 9.0),
+                        egui::Align2::LEFT_CENTER,
+                        *title,
+                        title_f.clone(),
+                        Color32::WHITE,
+                    );
+                    tp.text(
+                        Pos2::new(text_left, card.center().y + 10.0),
+                        egui::Align2::LEFT_CENTER,
+                        *desc,
+                        sub_f.clone(),
+                        white(SECONDARY_A),
+                    );
+                }
+            }
+            bottom = bottom.max(card.max.y - top.y + 4.0);
+        }
+        bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_menu_on_help(game: &mut Game) {
+        game.start_play(RunMode::Play, &mut (), false, None);
+        if let Some(s) = game.play.as_mut() {
+            s.game.core_scripts_active = false;
+            s.game.menu_open = true;
+            s.game.menu.page = MenuPage::Help;
+            s.game.menu.changed_at = Some(-10.0);
+        }
+    }
+
+    #[test]
+    fn help_tab_touch_layout_stays_within_bounds_and_scrolls_cleanly() {
+        let _touch = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(true), Some(true));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::build_font_definitions(&Default::default()));
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+
+        for (w, h) in [(390.0_f32, 720.0_f32), (720.0_f32, 340.0_f32)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    game.game_menu(ui, rect);
+                },
+            );
+            out.textures_delta.clear();
+
+            let rects = &game.play.as_ref().unwrap().game.menu.rects;
+            let container = *rects.get("container").expect("container rect recorded");
+            let page = *rects.get("page").expect("page rect recorded");
+            assert!(
+                container.min.x >= rect.min.x - 0.5
+                    && container.max.x <= rect.max.x + 0.5
+                    && container.min.y >= rect.min.y - 0.5
+                    && container.max.y <= rect.max.y + 0.5,
+                "menu container {container:?} must fit inside viewport {rect:?}"
+            );
+
+            let card_keys = [
+                "help.zoom",
+                "help.rotate",
+                "help.tool",
+                "help.move",
+                "help.jump",
+                "help.equip",
+            ];
+            let cards: Vec<(&str, Rect)> = card_keys
+                .iter()
+                .map(|k| (*k, *rects.get(k).unwrap_or_else(|| panic!("missing {k}"))))
+                .collect();
+            for (k, r) in &cards {
+                assert!(
+                    r.min.x >= page.min.x - 0.5 && r.max.x <= page.max.x + 0.5,
+                    "touch help card {k} ({r:?}) must stay horizontally within page bounds ({page:?})"
+                );
+                assert!(r.width() >= 100.0 && r.height() >= 48.0, "card {k} too small: {r:?}");
+            }
+            for i in 0..cards.len() {
+                for j in (i + 1)..cards.len() {
+                    let inter = cards[i].1.intersect(cards[j].1);
+                    assert!(
+                        !inter.is_positive(),
+                        "touch help cards {} and {} must not overlap ({:?} vs {:?})",
+                        cards[i].0,
+                        cards[j].0,
+                        cards[i].1,
+                        cards[j].1
+                    );
+                }
+            }
+        }
+
+        // Scroll in compact landscape and verify cards shift upward while staying horizontally bounded.
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 340.0));
+        let y_before = game.play.as_ref().unwrap().game.menu.rects["help.zoom"].min.y;
+        game.play.as_mut().unwrap().game.menu.scroll[4] = 40.0;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                game.game_menu(ui, rect);
+            },
+        );
+        out.textures_delta.clear();
+        let rects = &game.play.as_ref().unwrap().game.menu.rects;
+        let page = rects["page"];
+        let zoom_after = rects["help.zoom"];
+        assert!(
+            (zoom_after.min.y - (y_before - 40.0)).abs() < 1.0,
+            "scrolled Help card should move up by scroll offset ({y_before} -> {})",
+            zoom_after.min.y
+        );
+        assert!(zoom_after.min.x >= page.min.x - 0.5 && zoom_after.max.x <= page.max.x + 0.5);
+    }
+
+    #[test]
+    fn help_tab_keyboard_layout_fits_narrow_and_wide_viewports() {
+        let _desktop = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(false));
+        let ctx = egui::Context::default();
+        ctx.set_fonts(rustudio_engine::ti::build_font_definitions(&Default::default()));
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+
+        for (w, h) in [(340.0_f32, 600.0_f32), (900.0_f32, 700.0_f32)] {
+            let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    game.game_menu(ui, rect);
+                },
+            );
+            out.textures_delta.clear();
+            let container = game.play.as_ref().unwrap().game.menu.rects["container"];
+            assert!(
+                container.min.x >= rect.min.x - 0.5
+                    && container.max.x <= rect.max.x + 0.5
+                    && container.min.y >= rect.min.y - 0.5
+                    && container.max.y <= rect.max.y + 0.5,
+                "keyboard Help container {container:?} must fit inside {rect:?}"
+            );
+        }
     }
 }
