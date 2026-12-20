@@ -1373,6 +1373,36 @@ pub(super) struct ScrollLayoutCache {
     global_z: bool,
 }
 
+/// Exact float32 placement recipe for a `Memo`'s own `GuiBox.pos` so shifted
+/// replays (`delta != ZERO`) reproduce the cold walk's exact IEEE-754 rounding
+/// (including the centre round-trip `((abs_min + size/2) - size/2) + abs_offset`).
+#[derive(Clone, Copy)]
+enum OwnBoxPos {
+    /// `laid.is_some()`: `abs_min = live_origin`.
+    Laid,
+    /// `laid.is_none() && local.is_some()`: `abs_min = (live_origin + rel_at) - anchor_off`.
+    Local { rel_at: [f32; 2], anchor_off: [f32; 2] },
+    /// `laid.is_none() && local.is_none()`: `abs_min = ((live_origin + p_scale) + p_off) - anchor_off`.
+    Parent { p_scale: [f32; 2], p_off: [f32; 2], anchor_off: [f32; 2] },
+}
+
+impl OwnBoxPos {
+    #[inline]
+    fn abs_min(self, live_origin: Pos2) -> Pos2 {
+        match self {
+            Self::Laid => live_origin,
+            Self::Local { rel_at, anchor_off } => Pos2::new(
+                (live_origin.x + rel_at[0]) - anchor_off[0],
+                (live_origin.y + rel_at[1]) - anchor_off[1],
+            ),
+            Self::Parent { p_scale, p_off, anchor_off } => Pos2::new(
+                ((live_origin.x + p_scale[0]) + p_off[0]) - anchor_off[0],
+                ((live_origin.y + p_scale[1]) + p_off[1]) - anchor_off[1],
+            ),
+        }
+    }
+}
+
 /// A drawn GuiObject's output from its last walk, in order: runs of its own
 /// pieces (shapes, hit boxes, layout boxes, what it read) and its children,
 /// each kept in its own `Memo`. Valid while the walk would reach it with the
@@ -1382,6 +1412,8 @@ pub(super) struct Memo {
     key: [u32; 22],
     /// Anchor origin (`laid.min` if laid, else `parent.min`) when recorded.
     origin: Pos2,
+    /// Exact float32 placement recipe for this node's own `GuiBox`.
+    own_box_pos: Option<OwnBoxPos>,
     /// Clip rect when recorded (used to check whether any recorded items were
     /// culled by the clip or whether a shifted replay can reuse them directly).
     recorded_clip: Rect,
@@ -1419,6 +1451,7 @@ pub(super) struct Rec {
     has_rot_clip: bool,
     had_cull: bool,
     needs_exact_origin: bool,
+    own_box_pos: Option<OwnBoxPos>,
     visual_bounds: Rect,
     cull_bounds: Rect,
 }
@@ -4309,6 +4342,8 @@ impl Walk<'_, '_> {
     /// `live_clip` and skipping shapes/hits when the whole subtree is outside `live_clip`.
     fn replay_memo_shifted(
         &mut self,
+        k: Ref,
+        live_origin: Pos2,
         delta: egui::Vec2,
         live_clip: Rect,
         m: &Memo,
@@ -4417,8 +4452,23 @@ impl Walk<'_, '_> {
                         } else {
                             for (r, b) in boxes {
                                 let mut b = *b;
-                                b.pos[0] += delta.x;
-                                b.pos[1] += delta.y;
+                                if *r == k {
+                                    if let Some(bp) = m.own_box_pos {
+                                        let abs_min = bp.abs_min(live_origin);
+                                        let hx = b.size[0] * 0.5;
+                                        let hy = b.size[1] * 0.5;
+                                        b.pos = [
+                                            (abs_min.x + hx) - hx + self.abs_offset[0],
+                                            (abs_min.y + hy) - hy + self.abs_offset[1],
+                                        ];
+                                    } else {
+                                        b.pos[0] += delta.x;
+                                        b.pos[1] += delta.y;
+                                    }
+                                } else {
+                                    b.pos[0] += delta.x;
+                                    b.pos[1] += delta.y;
+                                }
                                 self.gui.layout.insert(*r, b);
                                 self.boxes.push((*r, b));
                             }
@@ -4505,7 +4555,7 @@ impl Walk<'_, '_> {
             .cloned();
         if let Some(m) = hit_memo {
             let delta = origin - m.origin;
-            self.replay_memo_shifted(delta, dn.clip, &m);
+            self.replay_memo_shifted(k, origin, delta, dn.clip, &m);
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();
@@ -4516,6 +4566,7 @@ impl Walk<'_, '_> {
                 has_rot_clip: false,
                 had_cull: false,
                 needs_exact_origin: !dn.aff.is_id(),
+                own_box_pos: None,
                 visual_bounds: Rect::NOTHING,
                 cull_bounds: Rect::NOTHING,
             });
@@ -4557,6 +4608,7 @@ impl Walk<'_, '_> {
                     Arc::new(Memo {
                         key,
                         origin,
+                        own_box_pos: rec.own_box_pos,
                         recorded_clip: dn.clip,
                         had_cull: rec.had_cull,
                         local_visual_bounds,
@@ -4618,10 +4670,10 @@ impl Walk<'_, '_> {
         // Normalize negative Size axes for painting and hit-testing (e.g.
         // Load Character Lite's Exit button uses Size = UDim2.new(0, -30, 0, 30))
         // while preserving signed `AbsoluteSize` / `AbsolutePosition` below.
-        let (rect, abs_min, abs_size) = match laid {
+        let (rect, abs_min, abs_size, own_box_pos) = match laid {
             // Layouts own both position and size (UIGridLayout overrides Size);
             // skip `own_size_signed` so we don't re-record stale unflexed `auto_bases`.
-            Some(l) => (l, l.min, self.gui.laid_sizes.remove(&r).unwrap_or(l.size())),
+            Some(l) => (l, l.min, self.gui.laid_sizes.remove(&r).unwrap_or(l.size()), OwnBoxPos::Laid),
             None => {
                 let mut signed = local_size.map_or_else(|| self.own_size_signed(r, parent, dn.scale, 0), |size| size * total_scale);
                 // (a text child its AutomaticSize X parent measured keeps the height
@@ -4631,24 +4683,37 @@ impl Walk<'_, '_> {
                 }
                 let p = node.pos;
                 let anchor = node.anchor;
-                let at = if let Some(basis) = local {
-                    parent.min + egui::vec2(p[0] * basis.x + p[1], p[2] * basis.y + p[3]) * dn.scale
-                } else {
-                    Pos2::new(
-                        parent.left() + p[0] * parent.width() + p[1] * dn.scale,
-                        parent.top() + p[2] * parent.height() + p[3] * dn.scale,
-                    )
-                };
                 let anchor_size = |a: f32, size: f32, local: Option<f32>| {
                     local.map_or(a * size, |s| (a * s) * total_scale)
                 };
-                let origin = Pos2::new(
-                    at.x - anchor_size(anchor[0], signed.x, local_size.map(|s| s.x)),
-                    at.y - anchor_size(anchor[1], signed.y, local_size.map(|s| s.y)),
-                );
-                (Rect::from_two_pos(origin, origin + signed), origin, signed)
+                let anchor_off = [
+                    anchor_size(anchor[0], signed.x, local_size.map(|s| s.x)),
+                    anchor_size(anchor[1], signed.y, local_size.map(|s| s.y)),
+                ];
+                let (at, bp) = if let Some(basis) = local {
+                    let rel_at = egui::vec2(p[0] * basis.x + p[1], p[2] * basis.y + p[3]) * dn.scale;
+                    (
+                        parent.min + rel_at,
+                        OwnBoxPos::Local { rel_at: [rel_at.x, rel_at.y], anchor_off },
+                    )
+                } else {
+                    let p_scale = [p[0] * parent.width(), p[2] * parent.height()];
+                    let p_off = [p[1] * dn.scale, p[3] * dn.scale];
+                    (
+                        Pos2::new(
+                            parent.left() + p_scale[0] + p_off[0],
+                            parent.top() + p_scale[1] + p_off[1],
+                        ),
+                        OwnBoxPos::Parent { p_scale, p_off, anchor_off },
+                    )
+                };
+                let origin = Pos2::new(at.x - anchor_off[0], at.y - anchor_off[1]);
+                (Rect::from_two_pos(origin, origin + signed), origin, signed, bp)
             }
         };
+        if let Some(top) = self.rec.last_mut() {
+            top.own_box_pos = Some(own_box_pos);
+        }
         // An object a UIListLayout / UIGridLayout places doesn't turn
         // [verified: Studio, AbsoluteRotation 0 for a Rotation 45 child of a
         // list or grid, 45 for its unlaid sibling; a game's overhead
