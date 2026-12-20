@@ -2418,12 +2418,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_state",
         lua.create_function(|lua, ()| {
             use std::hash::{Hash, Hasher};
-            let (tree_rev, style_rev, destroy_sig, vw, vh) = {
+            let (tree_rev, style_rev, sel_rev, destroy_sig, vw, vh) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let dsig = (d.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ d.destroy_revision())
                     & 0x001f_ffff_ffff_ffff;
-                (d.tree_revision, d.style_revision, dsig as i64, w.input.view_size[0], w.input.view_size[1])
+                (
+                    d.tree_revision,
+                    d.style_revision,
+                    d.selector_revision,
+                    dsig as i64,
+                    w.input.view_size[0],
+                    w.input.view_size[1],
+                )
             };
             let hover_sig = {
                 let sh = crate::gui::share();
@@ -2441,7 +2448,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 x.hash(&mut h);
                 (h.finish() & 0x001f_ffff_ffff_ffff) as i64
             };
-            Ok((tree_rev as i64, style_rev as i64, vw as f64, vh as f64, hover_sig, destroy_sig))
+            Ok((
+                tree_rev as i64,
+                style_rev as i64,
+                vw as f64,
+                vh as f64,
+                hover_sig,
+                destroy_sig,
+                sel_rev as i64,
+            ))
         })?,
     )?;
     // Whether an instance was destroyed and not restored. A destroyed context

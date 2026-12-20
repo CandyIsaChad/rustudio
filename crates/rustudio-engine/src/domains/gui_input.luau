@@ -3864,14 +3864,17 @@ function M.restyle(dt)
     if dt and dt > 0 then
         step_style_transitions(dt)
     end
-    local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
-    -- The draw-time catch-up exists for newly mounted rows. A rule edit
-    -- from a render callback alone belongs to the next PreRender pass.
-    if dt == 0 and SQ.defer and SQ.tree_rev == tree_rev then
+    local _, style_rev, vw, vh, hover_sig, _, sel_rev = G.style_state()
+    -- The draw-time catch-up applies newly mounted elements and per-instance
+    -- selector/link/hover changes (`sel_rev`, `hover_sig`) in the same frame so
+    -- they never flash unstyled for a frame, while a StyleRule edit alone from
+    -- a render callback still belongs to the next PreRender pass.
+    if dt == 0 and SQ.defer and SQ.sel_rev == sel_rev and SQ.hover_sig == hover_sig then
         SQ.defer = false
         return
     end
-    SQ.tree_rev = tree_rev
+    SQ.sel_rev = sel_rev
+    SQ.hover_sig = hover_sig
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     SQ.defer = false
 end

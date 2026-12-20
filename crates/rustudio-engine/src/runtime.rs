@@ -22088,6 +22088,89 @@ mod tests {
     }
 
     #[test]
+    fn draw_time_restyle_catchup_applies_tag_changes_without_one_frame_flicker() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local CS = game:GetService("CollectionService")
+                local pg = game:GetService("Players").LocalPlayer or Instance.new("Folder", workspace)
+                local sg = Instance.new("ScreenGui", workspace)
+                local sheet = Instance.new("StyleSheet", sg)
+                local base_rule = Instance.new("StyleRule", sheet)
+                base_rule.Selector = "Frame"
+                base_rule:SetProperty("BackgroundTransparency", 0.0)
+                local active_rule = Instance.new("StyleRule", sheet)
+                active_rule.Selector = ".Active"
+                active_rule:SetProperty("BackgroundTransparency", 0.5)
+                local link = Instance.new("StyleLink", sg)
+                link.StyleSheet = sheet
+                local frame = Instance.new("Frame", sg)
+                _G._frame = frame
+                _G._active_rule = active_rule
+                "#,
+            )
+            .exec()
+            .unwrap();
+        // PreRender style pass resolves base style.
+        domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+        domains::gui_input::flush_style_signals(&rt.lua);
+        rt.lua
+            .load(r#"assert(math.abs(_G._frame:GetStyled("BackgroundTransparency") - 0.0) < 1e-4)"#)
+            .exec()
+            .unwrap();
+
+        // Simulate a RenderStepped callback adding a CollectionService tag:
+        // draw-time catch-up `restyle(0)` must apply the `.Active` style on the same frame.
+        rt.lua
+            .load(r#"game:GetService("CollectionService"):AddTag(_G._frame, "Active")"#)
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle(&rt.lua);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.5) < 1e-4, "tag style must apply in draw-time catch-up, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Conversely, a StyleRule property edit alone in RenderStepped still defers to next PreRender.
+        rt.lua
+            .load(r#"_G._active_rule:SetProperty("BackgroundTransparency", 0.8)"#)
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle(&rt.lua);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.5) < 1e-4, "rule edit alone must stay deferred until next PreRender, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.8) < 1e-4, "next PreRender must apply rule edit, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
     fn json_decode_keeps_subnormal_numbers() {
         // (REE float_flush "json 0000000000000001 000012688B70E62B")
         let out = run(r#"

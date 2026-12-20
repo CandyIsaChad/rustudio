@@ -282,6 +282,10 @@ pub struct Document {
     /// Bumped when tree structure or style-relevant properties (Name, Tags,
     /// Attributes, Selector, Priority, StyleSheet) change.
     pub style_revision: u64,
+    /// Bumped when tree structure or per-instance selector/link properties
+    /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
+    /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
+    pub selector_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -1985,6 +1989,7 @@ impl Document {
             place_tree_revision: 0,
             place_attributes_revision: 0,
             style_revision: 0,
+            selector_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2042,6 +2047,9 @@ impl Document {
             self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
+        if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
+            self.selector_revision += 1;
+        }
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
             self.push_style_mark(mark);
         }
@@ -2248,6 +2256,7 @@ impl Document {
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
         let in_unsaved = in_unsaved_service(self, r);
         let is_local_only = in_unsaved
@@ -2280,6 +2289,7 @@ impl Document {
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
         self.reset_general_marks();
     }
