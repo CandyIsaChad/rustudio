@@ -417,6 +417,11 @@ impl TextFitCache {
         self.drawn.clear();
     }
 
+    fn has_drawn(&self, ctx: &egui::Context, r: Ref) -> bool {
+        let ppp = ctx.pixels_per_point();
+        self.drawn.get(&r).is_some_and(|g| g.pixels_per_point == ppp)
+    }
+
     /// `galley` as `r`'s text this frame, or (None: deferred) the text it
     /// last drew, so a label being resized never goes blank.
     fn drawn(&mut self, ctx: &egui::Context, r: Ref, galley: Option<Arc<egui::Galley>>) -> Option<Arc<egui::Galley>> {
@@ -5501,7 +5506,8 @@ impl Walk<'_, '_> {
             size = safe_font_size(size);
             // (TruncateAtEnd's cut: the width it shows, `at_end_galley`)
             let mut at_end_width = None;
-            let galley = if fitted.is_none() {
+            let had_drawn = self.gui.text_fit.has_drawn(ctx, r);
+            let mut galley = if fitted.is_none() {
                 None
             } else {
                 let _p = rustudio_core::bench::scope("gui_text_layout");
@@ -5522,7 +5528,24 @@ impl Walk<'_, '_> {
                     self.gui.text_fit.layout(ctx, build(size, wrapped || scaled))
                 }
             };
-            let fresh_galley = galley.is_some();
+            let mut fresh_galley = galley.is_some();
+            // A newly mounted ScreenGui label has no previous galley to hold
+            // over; falling back to `None` would flash it blank for 1+ frames.
+            // Lay it out immediately (marking `no_cache` if TextScaled fit is
+            // still pending so next frame refines to the exact fitted size).
+            if galley.is_none() && self.screen.is_some() && !had_drawn {
+                let fallback_size = if fitted.is_none() {
+                    let h = rect.height().floor().max(1.0);
+                    safe_font_size(device_text_size(size.min(h), 1.0, ppp))
+                } else {
+                    size
+                };
+                let _p = rustudio_core::bench::scope("gui_text_layout");
+                galley = Some(self.gui.text_fit.layout_now(ctx, build(fallback_size, wrapped || scaled)));
+                if fitted.is_some() {
+                    fresh_galley = true;
+                }
+            }
             if !fresh_galley {
                 self.gui.no_cache = Some("text deferred");
             }
@@ -9702,6 +9725,63 @@ mod layout_tests {
         let (t3, w3) = draw_vf_tex(&mut gui, &mut doc).expect("frame 3 must draw new_tex");
         assert_eq!(t3, new_tex);
         assert!((w3 - 150.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn newly_added_screen_text_label_does_not_flash_blank_when_text_budget_exhausted() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let label = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 40)))
+                .with_property("TextSize", 20.0f32)
+                .with_property("Text", "NEW ITEM"),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: true,
+            fixed_step: false,
+            roots: Roots::View,
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            // Exhaust the 2 ms screen text budget before walking the newly added label.
+            gui.text_fit.begin_frame(ui.ctx(), true);
+            gui.text_fit.set_screen(true);
+            gui.text_fit.spent[1] = Duration::from_millis(10);
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: Some(Pos2::ZERO),
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let has_text = walk.items.iter().any(|it| it.by == label && matches!(it.shape, Shape::Text(_)));
+            assert!(has_text, "newly added ScreenGui TextLabel must not flash blank when text budget is exhausted");
+        });
+        out.textures_delta.clear();
     }
 
 }
