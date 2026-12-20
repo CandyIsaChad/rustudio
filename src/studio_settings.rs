@@ -123,8 +123,11 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Auto Clean Empty Line"),
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
+    ("RenderSettings", "EditQualityLevel"),
+    ("RenderSettings", "AutoFRMLevel"),
     ("RenderSettings", "ShowBoundingBoxes"),
     ("RenderSettings", "GraphicsMode"),
+    ("RenderSettings", "FrameRateManager"),
 ];
 
 pub fn has_effect(d: &Def) -> bool {
@@ -262,6 +265,14 @@ pub fn install_hooks() {
     // through rustudio_settings (core): this is that reader.
     rustudio_core::rustudio_settings::install_studio_flag(|class, prop| match get(class, prop) {
         Some(Val::Bool(b)) => Some(b),
+        _ => None,
+    });
+    rustudio_core::rustudio_settings::install_studio_enum(|class, prop| match get(class, prop) {
+        Some(Val::Enum(v)) => Some(v),
+        _ => None,
+    });
+    rustudio_core::rustudio_settings::install_studio_num(|class, prop| match get(class, prop) {
+        Some(Val::Num(n)) if n.is_finite() => Some(n),
         _ => None,
     });
 }
@@ -2323,8 +2334,11 @@ mod tests {
     /// command bar, RobloxScript ones refused, writes reaching the store and
     /// firing Changed, read-only and QFont members refused, game scripts
     /// kept out of settings() altogether.
+    static STORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn luau_settings_reads_and_writes_the_store() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use rustudio_engine::runtime::security::{with_main_identity, COMMAND, GAME};
         let rt = crate::studio_hooks::new_runtime().unwrap();
         let mut w = rustudio_engine::runtime::World::new(rustudio_core::doc::Document::new_place(), rustudio_engine::runtime::RunMode::Run);
@@ -2478,5 +2492,31 @@ mod tests {
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "windows"), Some(Backends::DX12));
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "android"), None);
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "linux"), None);
+    }
+
+    #[test]
+    fn render_quality_settings_have_effect_and_bridge_to_core() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_hooks();
+        for prop in ["EditQualityLevel", "FrameRateManager", "AutoFRMLevel"] {
+            let d = &DEFS[index("RenderSettings", prop).unwrap()];
+            assert!(has_effect(d), "RenderSettings.{prop} should have effect");
+        }
+        let prev_eq = get("RenderSettings", "EditQualityLevel").unwrap();
+        let prev_frm = get("RenderSettings", "FrameRateManager").unwrap();
+        let prev_auto = get("RenderSettings", "AutoFRMLevel").unwrap();
+
+        set("RenderSettings", "EditQualityLevel", Val::Enum(1));
+        set("RenderSettings", "FrameRateManager", Val::Enum(2));
+        set("RenderSettings", "AutoFRMLevel", Val::Num(4.0));
+
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "EditQualityLevel", 21), 1);
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "FrameRateManager", 0), 2);
+        assert_eq!(rustudio_core::rustudio_settings::studio_num("RenderSettings", "AutoFRMLevel", 21.0), 4.0);
+
+        // Restore previous values so parallel tests see defaults.
+        set("RenderSettings", "EditQualityLevel", prev_eq);
+        set("RenderSettings", "FrameRateManager", prev_frm);
+        set("RenderSettings", "AutoFRMLevel", prev_auto);
     }
 }

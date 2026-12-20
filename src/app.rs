@@ -1369,7 +1369,38 @@ impl Editor {
         for cmd in cmds {
             use crate::plugin_store::runtime::{host_source, RtCmd};
             match cmd {
-                RtCmd::Load(src) | RtCmd::Reload(src) => {
+                RtCmd::Load(src) => {
+                    let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
+                    let host_path = |h: &crate::plugin_host::PluginHost, pid| {
+                        h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
+                    };
+                    let r = match known {
+                        // Already loaded from the same path and not pending unload: keep running.
+                        Some(pid)
+                            if self.plugins.has_live_spec(pid)
+                                && host_path(&self.plugins, pid).as_deref() == Some(src.path.as_path()) =>
+                        {
+                            Ok(pid)
+                        }
+                        Some(pid) => {
+                            self.plugins.unload(pid);
+                            host_source(&src).and_then(|h| self.plugins.load(h))
+                        }
+                        None => host_source(&src).and_then(|h| self.plugins.load(h)),
+                    };
+                    let b = self.plugin_store.runtime.bridge().unwrap();
+                    match r {
+                        Ok(pid) => {
+                            b.ids.insert(src.id.clone(), pid);
+                        }
+                        Err(e) => {
+                            b.ids.remove(&src.id);
+                            b.loaded.retain(|l| *l != src.id);
+                            self.push_log(Level::Error, format!("Plugin {} failed to load: {e}", src.id));
+                        }
+                    }
+                }
+                RtCmd::Reload(src) => {
                     let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
                     let host_path = |h: &crate::plugin_host::PluginHost, pid| {
                         h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
@@ -7676,6 +7707,7 @@ impl RustudioApp {
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
+        ed.game.quality_frame_cpu_ms = Some(work_ms);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);

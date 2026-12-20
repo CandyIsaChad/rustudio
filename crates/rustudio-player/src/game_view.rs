@@ -3290,26 +3290,43 @@ impl Game {
         }
     }
 
-    fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
-        let prof = if self.is_playing() {
-            if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                Some(match level {
-                    0 => self.automatic_quality.profile(),
-                    1..=9 => rustudio_render::quality::Profile::at(level * 2),
-                    _ => rustudio_render::quality::Profile::at(21),
-                })
-            } else {
-                (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                    .then(|| self.automatic_quality.profile())
-            }
+    fn quality_selection(&self) -> rustudio_render::quality::QualitySelection {
+        use rustudio_core::rustudio_settings as rs;
+        let frm = rs::studio_enum("RenderSettings", "FrameRateManager", rustudio_render::quality::FRM_AUTOMATIC);
+        let auto_frm = rs::studio_num("RenderSettings", "AutoFRMLevel", 21.0)
+            .round()
+            .clamp(1.0, 21.0) as u8;
+        let rustudio_auto = rs::performance_value("quality") == "automatic";
+        let auto_level = self.automatic_quality.profile().level();
+        let platform_cap = rustudio_render::quality::max_auto_level();
+        if self.is_playing() {
+            rustudio_render::quality::resolve_play_quality(
+                rustudio_engine::gui::share().saved_quality,
+                frm,
+                auto_frm,
+                rustudio_auto,
+                auto_level,
+                platform_cap,
+            )
         } else {
-            (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                .then(|| self.automatic_quality.profile())
-        };
-        // Only cap Automatic / Play-slider profiles (`Some`); preserve `None`
-        // (explicit Manual mode) so user-selected Shading detail / High preset
-        // enables Realistic lighting on iOS, Android, and Web.
-        rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level())
+            let edit_q = rs::studio_enum(
+                "RenderSettings",
+                "EditQualityLevel",
+                rustudio_render::quality::QUALITY_LEVEL_MAX,
+            );
+            rustudio_render::quality::resolve_editor_quality(
+                edit_q,
+                frm,
+                auto_frm,
+                rustudio_auto,
+                auto_level,
+                platform_cap,
+            )
+        }
+    }
+
+    pub(crate) fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+        self.quality_selection().profile
     }
 
     pub fn preparing_editor_viewport(&mut self) -> bool {
@@ -3373,22 +3390,30 @@ impl Game {
         } else if let Some(s) = self.play.as_mut() {
             s.bg_server_accum_s = 0.0;
         }
-        let quality_start = (!bg_server)
-            .then(|| self.quality_profile().map(|_| rustudio_core::time::Instant::now()))
-            .flatten();
+        let quality_sel = self.quality_selection();
+        let observe_auto = !bg_server && quality_sel.observe_auto;
+        rustudio_render::gpu_timing::set_automatic(observe_auto);
+        let quality_start = observe_auto.then(rustudio_core::time::Instant::now);
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                    let sample_ms = if playing { ms.min(500.0) } else { ms };
+                    let render_ms = rustudio_render::quality::effective_render_ms(
+                        sample_ms,
+                        gpu_ms,
+                        self.quality_cpu_ms,
+                        self.quality_frame_cpu_ms,
+                        cfg!(any(target_os = "ios", target_os = "android")),
+                    );
                     let doc = &self.doc;
                     self.automatic_quality.enter_place(doc.id, || match &doc.cloud {
                         Some(cloud) if cloud.place_id != 0 => Some(format!("place:{}", cloud.place_id)),
                         // (canonical: the same file opened from another folder is the same place)
                         _ => doc.path.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()),
                     });
-                    self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
+                    self.automatic_quality.observe_with_cap(sample_ms, render_ms, quality_sel.auto_cap);
                 }
             }
         } else if !bg_server {

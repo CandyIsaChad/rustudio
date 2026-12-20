@@ -9675,6 +9675,7 @@ fn stop_script_callbacks(lua: &Lua, set: &HashSet<Ref>, include_retired: bool, l
         prune_listener(lua, r);
     }
     retain_scheduled_states(lua, |co| !thread_runs_any_state(lua, co, set));
+    domains::geometry::nav::retain_parked(lua, |th| !thread_runs_any(lua, th, set));
     if let Some(mut a) = lua.app_data_mut::<actor_vm::Local>() {
         a.retain(|th| !thread_runs_any(lua, th, set));
     }
@@ -9749,7 +9750,7 @@ fn release_sched_slots(lua: &Lua, slots: &[i32]) {
 }
 
 fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_State) -> bool) {
-    let (mut timer_map, mut ready, mut deferred) = match lua.app_data_mut::<Sched>() {
+    let (mut timer_map, mut ready, mut deferred, mut wfc_threads) = match lua.app_data_mut::<Sched>() {
         Some(mut s) => {
             s.timer_heap.clear();
             s.thread_states.clear();
@@ -9759,11 +9760,14 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
                 std::mem::take(&mut s.timer_map),
                 std::mem::take(&mut s.ready),
                 std::mem::take(&mut s.deferred),
+                std::mem::take(&mut s.wfc_threads),
             )
         }
         None => return,
     };
     let mut freed_slots = Vec::new();
+    let mut dropped_cw_conns = Vec::new();
+    let mut dropped_wfc = HashSet::new();
     timer_map.retain(|_, t| {
         if keep(t.thread.state()) {
             true
@@ -9771,15 +9775,23 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
             if let Some(slot) = t.thread.slot() {
                 freed_slots.push(slot);
             }
+            if let Some(cw) = t.child_wait.take() {
+                dropped_wfc.insert(cw.id);
+                dropped_cw_conns.push(cw.conn);
+            }
             false
         }
     });
-    ready.retain(|(_, t)| {
+    ready.retain_mut(|(_, t)| {
         if keep(t.thread.state()) {
             true
         } else {
             if let Some(slot) = t.thread.slot() {
                 freed_slots.push(slot);
+            }
+            if let Some(cw) = t.child_wait.take() {
+                dropped_wfc.insert(cw.id);
+                dropped_cw_conns.push(cw.conn);
             }
             false
         }
@@ -9794,6 +9806,14 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
             false
         }
     });
+    wfc_threads.retain(|&id, th| {
+        if keep(th.state()) {
+            true
+        } else {
+            dropped_wfc.insert(id);
+            false
+        }
+    });
     clear_sched_slots(lua, &freed_slots);
     if let Some(mut s) = lua.app_data_mut::<Sched>() {
         for slot in freed_slots {
@@ -9802,12 +9822,22 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
         let mut new_timers = std::mem::take(&mut s.timer_map);
         let mut new_ready = std::mem::take(&mut s.ready);
         let mut new_deferred = std::mem::take(&mut s.deferred);
+        let mut new_wfc_threads = std::mem::take(&mut s.wfc_threads);
         s.timer_heap.clear();
         s.thread_states.clear();
         s.legacy_count = 0;
         timer_map.extend(new_timers.drain());
         ready.append(&mut new_ready);
         deferred.append(&mut new_deferred);
+        wfc_threads.extend(new_wfc_threads.drain());
+        if !dropped_wfc.is_empty() {
+            for id in &dropped_wfc {
+                s.child_waits.remove(id);
+                s.wfc_ended_ids.remove(id);
+                s.wfc_targets.remove(id);
+            }
+            s.wfc_ended.retain(|(id, _)| !dropped_wfc.contains(id));
+        }
         for (&id, t) in &timer_map {
             s.timer_heap.push(TimerHeapKey { at: t.at, id });
             if t.legacy {
@@ -9831,6 +9861,14 @@ fn retain_scheduled_states(lua: &Lua, mut keep: impl FnMut(*mut mlua::ffi::lua_S
         s.timer_map = timer_map;
         s.ready = ready;
         s.deferred = deferred;
+        s.wfc_threads = wfc_threads;
+    }
+    for conn in dropped_cw_conns {
+        let _ = match &conn {
+            Value::UserData(u) => mlua::ObjectLike::call_method::<()>(u, "Disconnect", ()),
+            Value::Table(t) => mlua::ObjectLike::call_method::<()>(t, "Disconnect", ()),
+            _ => Ok(()),
+        };
     }
 }
 

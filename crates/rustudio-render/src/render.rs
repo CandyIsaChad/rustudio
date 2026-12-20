@@ -10605,7 +10605,6 @@ impl Renderer {
         self.material_uploads = 0;
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
-        crate::gpu_timing::set_automatic(frame.quality.is_some());
         // (bench: the Automatic level averaged over the run, and the share of
         // frames per shading tier, as "ms per frame")
         if let Some(q) = frame.quality {

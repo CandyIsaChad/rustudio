@@ -1254,6 +1254,8 @@ pub fn client_link() -> bool {
 /// importing src/studio_settings.rs. The studio crate installs the reader at
 /// start-up (`studio_settings::init`); with none installed, `or` stands.
 static STUDIO_FLAG: std::sync::OnceLock<fn(&str, &str) -> Option<bool>> = std::sync::OnceLock::new();
+static STUDIO_ENUM: std::sync::OnceLock<fn(&str, &str) -> Option<u32>> = std::sync::OnceLock::new();
+static STUDIO_NUM: std::sync::OnceLock<fn(&str, &str) -> Option<f64>> = std::sync::OnceLock::new();
 
 pub fn studio_flag(class: &str, prop: &str, or: bool) -> bool {
     match STUDIO_FLAG.get().and_then(|read| read(class, prop)) {
@@ -1265,6 +1267,30 @@ pub fn studio_flag(class: &str, prop: &str, or: bool) -> bool {
 /// Installs `studio_flag`'s reader, once (studio_settings::init).
 pub fn install_studio_flag(read: fn(&str, &str) -> Option<bool>) {
     let _ = STUDIO_FLAG.set(read);
+}
+
+pub fn studio_enum(class: &str, prop: &str, or: u32) -> u32 {
+    match STUDIO_ENUM.get().and_then(|read| read(class, prop)) {
+        Some(v) => v,
+        None => or,
+    }
+}
+
+/// Installs `studio_enum`'s reader, once (studio_settings::init).
+pub fn install_studio_enum(read: fn(&str, &str) -> Option<u32>) {
+    let _ = STUDIO_ENUM.set(read);
+}
+
+pub fn studio_num(class: &str, prop: &str, or: f64) -> f64 {
+    match STUDIO_NUM.get().and_then(|read| read(class, prop)) {
+        Some(n) if n.is_finite() => n,
+        _ => or,
+    }
+}
+
+/// Installs `studio_num`'s reader, once (studio_settings::init).
+pub fn install_studio_num(read: fn(&str, &str) -> Option<f64>) {
+    let _ = STUDIO_NUM.set(read);
 }
 
 /// Play start, before the physics is built: re-reads the options the

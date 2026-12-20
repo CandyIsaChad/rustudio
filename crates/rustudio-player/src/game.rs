@@ -144,6 +144,7 @@ pub struct Game {
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
+    pub quality_frame_cpu_ms: Option<f32>,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
     /// The document's ForceFields, kept from its change journal (game_view.rs).
@@ -532,6 +533,7 @@ impl Game {
             automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
+            quality_frame_cpu_ms: None,
             highlight_index: None,
             forcefield_index: None,
             forcefield_clock: 0.0,
@@ -1080,7 +1082,10 @@ impl Game {
         let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
         let (col_q, col_n) = rustudio_physics::collision::stats();
         let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.automatic_quality.profile().level();
+        let q_label = match self.quality_profile() {
+            Some(p) => format!("L{}", p.level()),
+            None => "manual".to_string(),
+        };
         let cpu_ms = self.quality_cpu_ms;
         let (lua_s, lua_c) = self
             .play
@@ -1091,8 +1096,8 @@ impl Game {
             .as_ref()
             .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
         format!(
-            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
-            q_lvl,
+            "q={} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
+            q_label,
             cpu_ms,
             self.assets.memory_bytes() >> 20,
             self.textures.pixels_bytes() >> 20,
