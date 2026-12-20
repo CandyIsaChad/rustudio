@@ -1036,6 +1036,12 @@ pub struct Glyph {
     /// Which is our first vertex in [`RowVisuals::mesh`].
     pub first_vertex: u32,
 
+    /// rustudio: an extra glyph of a cluster that shapes to more glyphs than it has
+    /// chars (Thai SARA AM becomes two). It is drawn but is not a char of its own,
+    /// so char/cursor counts skip it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra: bool,
+
     /// rustudio: UAX #9 bidi embedding level (0 = LTR, odd = RTL).
     #[cfg_attr(feature = "serde", serde(default))]
     pub(crate) bidi_level: u8,
@@ -1068,19 +1074,29 @@ impl Glyph {
 impl Row {
     /// The text on this row, excluding the implicit `\n` if any.
     pub fn text(&self) -> String {
-        self.glyphs.iter().map(|g| g.chr).collect()
+        self.glyphs.iter().filter(|g| !g.extra).map(|g| g.chr).collect()
     }
 
     /// Excludes the implicit `\n` after the [`Row`], if any.
     #[inline]
     pub fn char_count_excluding_newline(&self) -> CharIndex {
-        CharIndex(self.glyphs.len())
+        CharIndex(self.glyphs.iter().filter(|g| !g.extra).count())
+    }
+
+    /// rustudio: index in `glyphs` of the `column`-th char (`glyphs.len()` if past the end).
+    pub fn glyph_index(&self, column: usize) -> usize {
+        self.glyphs
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.extra)
+            .nth(column)
+            .map_or(self.glyphs.len(), |(i, _)| i)
     }
 
     /// Closest char at the desired x coordinate in row-relative coordinates.
     /// Returns something in the range `[0, char_count_excluding_newline()]`.
     pub fn char_at(&self, desired_x: f32) -> CharIndex {
-        for (i, glyph) in self.glyphs.iter().enumerate() {
+        for (i, glyph) in self.glyphs.iter().filter(|g| !g.extra).enumerate() {
             if desired_x < glyph.logical_rect().center().x {
                 return CharIndex(i);
             }
@@ -1089,7 +1105,7 @@ impl Row {
     }
 
     pub fn x_offset(&self, column: CharIndex) -> f32 {
-        if let Some(glyph) = self.glyphs.get(column.0) {
+        if let Some(glyph) = self.glyphs.get(self.glyph_index(column.0)) {
             glyph.pos.x
         } else {
             self.size.x
@@ -1116,7 +1132,7 @@ impl PlacedRow {
     /// Includes the implicit `\n` after the [`PlacedRow`], if any.
     #[inline]
     pub fn char_count_including_newline(&self) -> CharIndex {
-        CharIndex(self.row.glyphs.len() + (self.ends_with_newline as usize))
+        CharIndex(self.row.char_count_excluding_newline().0 + (self.ends_with_newline as usize))
     }
 }
 

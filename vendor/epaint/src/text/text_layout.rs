@@ -331,6 +331,7 @@ impl ShapingContext {
             uv_rect,
             section_index: self.section_index,
             first_vertex: 0,
+            extra: false,
             bidi_level: self.bidi_level,
             bidi_run: self.bidi_run,
         }
@@ -608,7 +609,15 @@ fn emit_continuation_glyphs(
         return;
     };
     let char_count = cluster_text.chars().count();
-    if char_count <= cluster_glyph_count {
+    if char_count < cluster_glyph_count {
+        // More glyphs than chars (Thai SARA AM): the surplus glyphs are not chars.
+        let n = paragraph.glyphs.len();
+        for g in &mut paragraph.glyphs[n - (cluster_glyph_count - char_count)..] {
+            g.extra = true;
+        }
+        return;
+    }
+    if char_count == cluster_glyph_count {
         return;
     }
 
@@ -1290,6 +1299,7 @@ fn replace_last_glyph_with_overflow_character(
                 uv_rect: replacement_glyph_alloc.uv_rect,
                 section_index,
                 first_vertex: 0, // filled in later
+                extra: false,
                 bidi_level: 0,
                 bidi_run: 0,
             });

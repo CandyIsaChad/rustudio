@@ -71,7 +71,7 @@ pub fn update_accesskit_for_text_widget(
         // implicit word start from AccessKit, so they don't need this.
         let mut was_at_word_end = !prev_row_ended_with_newline;
 
-        for glyph in &row.glyphs {
+        for glyph in row.glyphs.iter().filter(|g| !g.extra) {
             let is_word_char = is_word_char(glyph.chr);
             if is_word_char && was_at_word_end {
                 word_starts.push(character_lengths.len());
