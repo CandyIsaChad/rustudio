@@ -670,6 +670,7 @@ impl Walk<'_, '_> {
             let outset = 1.5 * blur;
             let outer_rect = base.expand(outset);
             if me.aff.is_id() && !outer_rect.intersects(me.clip) {
+                self.note_cull(outer_rect);
                 continue;
             }
             let a_eff = a_prop * shadow_attenuation(base.width(), base.height(), blur);
@@ -736,6 +737,7 @@ impl Walk<'_, '_> {
             return;
         }
         if me.aff.is_id() && !rect.intersects(me.clip) {
+            self.note_cull(rect);
             return;
         }
         let Some(inst) = d.dom.get_by_ref(host) else { return };

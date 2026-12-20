@@ -4165,6 +4165,25 @@ impl Walk<'_, '_> {
         ]
     }
 
+    /// Notes that the current memo skipped painting geometry in `bounds` due to
+    /// the active clip rect so shifting `bounds` into view invalidates the memo.
+    #[inline]
+    pub(super) fn note_cull(&mut self, bounds: Rect) {
+        if let Some(top) = self.rec.last_mut() {
+            top.had_cull = true;
+            top.cull_bounds = top.cull_bounds.union(bounds);
+        }
+    }
+
+    /// Notes that the current memo baked an ancestor clip edge into an inner
+    /// clip rect and therefore cannot be replayed at a shifted origin or clip.
+    #[inline]
+    fn note_exact_origin(&mut self) {
+        if let Some(top) = self.rec.last_mut() {
+            top.needs_exact_origin = true;
+        }
+    }
+
     /// Ends the innermost memo's current run of own pieces.
     fn close_own(&mut self) {
         let lens = self.lens();
@@ -5141,6 +5160,9 @@ impl Walk<'_, '_> {
                 }
             }
             if child_me.aff.is_id() {
+                if child_me.clip != Rect::EVERYTHING && !child_me.clip.contains_rect(clip_box) {
+                    self.note_exact_origin();
+                }
                 child_me.clip = child_me.clip.intersect(clip_box);
             } else {
                 let prev_len = self.gui.rot_clips.len();
@@ -6496,6 +6518,9 @@ impl Walk<'_, '_> {
                 self.gui.tb_scroll.remove(&r);
             }
             if me.aff.is_id() && (focused || scroll_x > 0.0 || content_w > view_w || boolp(d, r, "ClipsDescendants", false)) {
+                if me.clip != Rect::EVERYTHING && !me.clip.contains_rect(rect) {
+                    self.note_exact_origin();
+                }
                 text_down.clip = me.clip.intersect(rect);
             }
         }
@@ -6520,6 +6545,9 @@ impl Walk<'_, '_> {
                 self.gui.tb_scroll_y.remove(&r);
             }
             if me.aff.is_id() && (focused || scroll_y > 0.0 || content_h > view_h || boolp(d, r, "ClipsDescendants", false)) {
+                if me.clip != Rect::EVERYTHING && !me.clip.contains_rect(rect) {
+                    self.note_exact_origin();
+                }
                 text_down.clip = me.clip.intersect(rect);
             }
         }
@@ -6966,6 +6994,9 @@ impl Walk<'_, '_> {
             None => shape,
         };
         let mut inside = *me;
+        if me.clip != Rect::EVERYTHING && !me.clip.contains_rect(rect) {
+            self.note_exact_origin();
+        }
         inside.clip = me.clip.intersect(rect);
         self.push(Shape::Mesh(m.into()), &inside);
     }
