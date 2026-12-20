@@ -673,7 +673,7 @@ impl Editor {
             a if a.starts_with("device") => self.run_action(a),
             a if a.starts_with("toolbox:") => self.toolbox_action(a),
             "about" => self.ui.about = true,
-            "debug_report" => self.ui.debug_report.open_dialog(false),
+            "debug_report" => self.open_debug_report(false),
             "check_updates" => self.ui.check_updates_requested = true,
             "setup_screen" => self.ui.setup_open = true,
             "debug_logging" => {
@@ -1742,7 +1742,7 @@ impl Editor {
             self.ui.beta_features = None;
         }
         if std::mem::take(&mut self.ui.studio_settings.open_debug_report_requested) {
-            self.ui.debug_report.open_dialog(false);
+            self.open_debug_report(false);
         }
         if std::mem::take(&mut self.ui.studio_settings.open_manage_addons_requested) {
             self.ui.manage_addons.open = true;
@@ -1977,7 +1977,33 @@ impl Editor {
         crate::addons::host::show_toasts_overlay(ctx, toasts);
     }
 
-    /// Help > Send Debug Report… modal and Desktop unseen-crash notice banner.
+    /// Opens Help > Send Debug Report… as a real dockable/poppable tab in the
+    /// editor, or as a modal fallback on the Start Page / Mobile UI.
+    pub fn open_debug_report(&mut self, include_crash: bool) {
+        if !self.start.visible && !rustudio_core::rustudio_settings::mobile_ui() {
+            self.ui.debug_report.prepare_open(include_crash);
+            self.ui.debug_report.open = false;
+            self.ui.panel_requests.push((Tab::DebugReport, Some(true)));
+        } else {
+            self.ui.debug_report.open_dialog(include_crash);
+        }
+    }
+
+    /// Renders `Tab::DebugReport` inside a standard Studio dock / OS panel window.
+    pub fn debug_report_panel_ui(&mut self, ui: &mut egui::Ui) {
+        self.ui.debug_report.panel_ui(ui, &self.game.log);
+    }
+
+    /// Background polling & crash notice banner in the desktop/web editor
+    /// (clicking "Send Debug Report…" on the banner opens `Tab::DebugReport`).
+    pub fn debug_report_background_ui(&mut self, ctx: &egui::Context) {
+        if self.ui.debug_report.poll_and_crash_notice(ctx) {
+            self.open_debug_report(true);
+        }
+    }
+
+    /// Help > Send Debug Report… modal and Desktop unseen-crash notice banner
+    /// (used on Start Page and Mobile UI where no desktop `DockArea` exists).
     pub fn debug_report_ui(&mut self, ctx: &egui::Context) {
         self.ui.debug_report.show(ctx, &self.game.log);
     }

@@ -45,6 +45,7 @@ fn glyph(tab: Tab) -> &'static str {
         Tab::AvatarSettings => "user-cog",
         Tab::ControllerEmulator => "device-gamepad-2",
         Tab::Profiler => "chart-bar",
+        Tab::DebugReport => "bug",
         _ => "puzzle",
     }
 }
