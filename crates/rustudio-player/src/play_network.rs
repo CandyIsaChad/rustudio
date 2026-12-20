@@ -113,6 +113,7 @@ pub(crate) enum PeerLink {
         tx: std::sync::mpsc::Sender<HostMsg>,
         rx: std::sync::mpsc::Receiver<ToHost>,
         wake: Arc<LocalWake>,
+        host_wake: Arc<LocalWake>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
@@ -123,6 +124,7 @@ pub(crate) enum GuestLink {
         tx: std::sync::mpsc::Sender<ToHost>,
         rx: std::sync::mpsc::Receiver<HostMsg>,
         wake: Arc<LocalWake>,
+        host_wake: Arc<LocalWake>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
     },
 }
@@ -133,21 +135,30 @@ pub(crate) fn local_pair() -> (PeerLink, GuestLink) {
     let (h2g_tx, h2g_rx) = std::sync::mpsc::channel();
     let (g2h_tx, g2h_rx) = std::sync::mpsc::channel();
     let wake = LocalWake::new();
+    let host_wake = LocalWake::new();
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     (
         PeerLink::Local {
             tx: h2g_tx,
             rx: g2h_rx,
             wake: Arc::clone(&wake),
+            host_wake: Arc::clone(&host_wake),
             in_flight: Arc::clone(&in_flight),
         },
-        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake, in_flight },
+        GuestLink::Local { tx: g2h_tx, rx: h2g_rx, wake, host_wake, in_flight },
     )
 }
 
 impl PeerLink {
     fn is_local(&self) -> bool {
         matches!(self, Self::Local { .. })
+    }
+
+    pub(crate) fn host_wake_handle(&self) -> Option<Arc<LocalWake>> {
+        match self {
+            Self::Local { host_wake, .. } => Some(Arc::clone(host_wake)),
+            Self::Quic(_) => None,
+        }
     }
 
     fn in_flight(&self) -> usize {
@@ -259,11 +270,24 @@ impl GuestLink {
     }
 
     pub(super) fn send(&self, msg: ToHost, unreliable: bool) -> Result<(), String> {
+        self.send_with_host_wake(msg, unreliable, false)
+    }
+
+    pub(super) fn send_with_host_wake(
+        &self,
+        msg: ToHost,
+        unreliable: bool,
+        wake_host: bool,
+    ) -> Result<(), String> {
         match self {
             Self::Quic(link) => link.send(encode(&msg)?, unreliable),
-            Self::Local { tx, .. } => tx
-                .send(msg)
-                .map_err(|_| "Play host disconnected".to_string()),
+            Self::Local { tx, host_wake, .. } => {
+                tx.send(msg).map_err(|_| "Play host disconnected".to_string())?;
+                if wake_host {
+                    host_wake.notify();
+                }
+                Ok(())
+            }
         }
     }
 
@@ -418,6 +442,10 @@ impl Peer {
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
+
+    pub(crate) fn host_wake_handle(&self) -> Option<Arc<LocalWake>> {
+        self.link.host_wake_handle()
+    }
 }
 
 /// Maps local monotonic time onto the host's simulation timeline using a
@@ -544,8 +572,116 @@ impl Default for PoseSample {
     }
 }
 
+/// Zero-backward-lag local character root smoother: applies authoritative host
+/// poses immediately with 0 ms playout buffer delay (at <=65 Hz and on every
+/// host arrival), and uses short clamped forward velocity projection between
+/// 60 Hz host ticks on high-refresh (>65 Hz) displays.
+#[derive(Clone, Copy)]
+struct LocalRootExtrap {
+    root_cr: Ref,
+    auth_xf: Xform,
+    auth_host_time: f64,
+    auth_received_at: Instant,
+    vel: Vec3,
+    visual_offset: Vec3,
+    last_written: Xform,
+    fresh_arrival: bool,
+}
+
+impl LocalRootExtrap {
+    /// Display dt threshold (~65 Hz): below this (high-refresh >65 Hz displays),
+    /// project forward smoothly between 60 Hz host updates.
+    const HIGH_REFRESH_DT_S: f32 = 1.0 / 65.0;
+    /// Maximum forward extrapolation horizon between host ticks (1 host tick).
+    const MAX_EXTRAP_S: f32 = 1.0 / 60.0;
+    /// Exponential convergence time constant for small residual offsets (s).
+    const OFFSET_DECAY_TAU_S: f32 = 0.025;
+    /// Maximum residual offset magnitude squared (studs^2) blended smoothly;
+    /// larger corrections snap immediately.
+    const MAX_BLEND_OFFSET_SQ: f32 = 4.0;
+
+    fn update_from_host(
+        existing: Option<Self>,
+        root_cr: Ref,
+        prev_xf: Xform,
+        new_xf: Xform,
+        host_time: f64,
+        recv_now: Instant,
+        sim_vel: Option<Vec3>,
+        high_refresh: bool,
+    ) -> Self {
+        let moved_sq = (new_xf.pos - prev_xf.pos).length_squared();
+        let teleported = moved_sq > PoseInterpEntry::TELEPORT_DIST_SQ;
+        let derived_vel = if let Some(v) = sim_vel.filter(|v| v.is_finite()) {
+            v
+        } else if !teleported {
+            let dt = existing
+                .filter(|e| e.root_cr == root_cr && host_time > e.auth_host_time + 1e-4)
+                .map(|e| (host_time - e.auth_host_time) as f32)
+                .filter(|&d| (1.0 / 240.0..=0.12).contains(&d))
+                .unwrap_or(1.0 / 60.0);
+            let base = existing
+                .filter(|e| e.root_cr == root_cr)
+                .map(|e| e.auth_xf.pos)
+                .unwrap_or(prev_xf.pos);
+            (new_xf.pos - base) / dt
+        } else {
+            Vec3::ZERO
+        };
+        let visual_offset = match existing {
+            Some(prev)
+                if prev.root_cr == root_cr
+                    && high_refresh
+                    && !teleported
+                    && prev.vel.length_squared() > 0.01 =>
+            {
+                let err = prev.last_written.pos - new_xf.pos;
+                if err.length_squared() <= Self::MAX_BLEND_OFFSET_SQ {
+                    err
+                } else {
+                    Vec3::ZERO
+                }
+            }
+            _ => Vec3::ZERO,
+        };
+        Self {
+            root_cr,
+            auth_xf: new_xf,
+            auth_host_time: host_time,
+            auth_received_at: recv_now,
+            vel: derived_vel,
+            visual_offset,
+            last_written: new_xf,
+            fresh_arrival: true,
+        }
+    }
+}
+
+/// Returns true when a `CharacterControl` packet carries an urgent input edge
+/// (jump/impulse or a movement-direction transition) that should wake a
+/// sleeping local host worker promptly instead of waiting for its next 60 Hz timer.
+fn character_control_is_urgent(
+    prev: Option<&wire::CharacterState>,
+    next: &wire::CharacterState,
+    impulse: &wire::CharacterImpulse,
+) -> bool {
+    if !impulse.is_empty() {
+        return true;
+    }
+    let prev_dir = prev
+        .and_then(|s| s.humanoid.as_ref())
+        .map(|h| Vec3::from_array(h.move_direction))
+        .unwrap_or(Vec3::ZERO);
+    let next_dir = next
+        .humanoid
+        .as_ref()
+        .map(|h| Vec3::from_array(h.move_direction))
+        .unwrap_or(Vec3::ZERO);
+    (next_dir - prev_dir).length_squared() > 0.0025
+}
+
 /// Host-timestamped playout-buffer pose interpolation state for one replicated
-/// unanchored root (local/remote character root or dynamic server body), so
+/// unanchored root (remote character root or dynamic server body), so
 /// >60 Hz displays render smooth motion without receipt-jitter stalls or surges.
 #[derive(Clone, Copy)]
 struct PoseInterpEntry {
@@ -734,8 +870,14 @@ pub(crate) struct Guest {
     clock_synced: bool,
     /// Host-clock offset & playout delay tracker for sub-tick pose interpolation.
     host_clock: HostClockSync,
-    /// Sub-tick interpolation state for replicated moving unanchored roots.
+    /// Sub-tick interpolation state for replicated moving unanchored roots
+    /// (remote characters, ragdolls, and dynamic server bodies).
     pose_interp: rustc_hash::FxHashMap<Ref, PoseInterpEntry>,
+    /// Zero-backward-lag smoother for the local player's own `HumanoidRootPart`.
+    local_root_extrap: Option<LocalRootExtrap>,
+    /// Exponential moving average of client display `dt` (seconds) used to
+    /// distinguish <=65 Hz displays from high-refresh (>65 Hz) displays.
+    display_dt_ema: f32,
     /// 60 Hz accumulator for pacing host-bound `ClientLinkSync` messages
     /// when `LocalClientWorker` runs at >60 Hz display refresh rates.
     link_sync_accum: f32,
@@ -796,6 +938,8 @@ impl Guest {
             clock_synced: false,
             host_clock: HostClockSync::new(is_local),
             pose_interp: Default::default(),
+            local_root_extrap: None,
+            display_dt_ema: 0.0,
             link_sync_accum: 0.0,
             link_sync_started: false,
             last_host_sim_time: 0.0,
@@ -1866,6 +2010,9 @@ impl Guest {
                             RepOp::Prop(sr, key) if key.as_str() == "CFrame" => {
                                 if let Some(cr) = map.s2c.get(sr) {
                                     self.pose_interp.remove(cr);
+                                    if self.local_root_extrap.as_ref().is_some_and(|e| e.root_cr == *cr) {
+                                        self.local_root_extrap = None;
+                                    }
                                 }
                             }
                             _ => {}
@@ -1894,11 +2041,52 @@ impl Guest {
                 let cframe_key = rustudio_core::ukey!("CFrame");
                 let prev_time = (sample_host_time - 1.0 / 60.0).max(0.0);
                 let incoming_states = frame.simulation.as_deref().map(|sim| sim.states());
+                let incoming_vels = frame.simulation.as_deref().map(|sim| sim.velocities());
+                let high_refresh = self.display_dt_ema > 0.0
+                    && self.display_dt_ema < LocalRootExtrap::HIGH_REFRESH_DT_S;
                 if let Some(mut w) = rt.world_mut() {
                     let world = &mut *w;
                     let client_states = &world.humanoid_states;
                     if let Some(cd) = world.doc.as_mut() {
+                        let local_root = Self::local_character_root(cd, &map.s2c, player);
                         for (cr, prev_xf) in interp_prevs {
+                            if Some(cr) == local_root
+                                && Self::is_unanchored_part(cd, cr)
+                                && !Self::is_part_articulated_ragdoll(
+                                    cd,
+                                    cr,
+                                    &map.c2s,
+                                    Some(client_states),
+                                    self.simulation.states(),
+                                    incoming_states,
+                                )
+                            {
+                                // Local player's own root: NEVER delay behind a
+                                // 20–50 ms backward playout buffer (`pose_interp`)
+                                // and NEVER restore `prev_xf` on motion start.
+                                self.pose_interp.remove(&cr);
+                                if let Some(new_curr) = rustudio_render::scene::xform_of(cd, cr) {
+                                    let sim_vel = map.c2s.get(&cr).and_then(|sr| {
+                                        incoming_vels
+                                            .and_then(|vs| vs.iter().rev().find(|(r, _)| r == sr).and_then(|(_, v)| *v))
+                                            .or_else(|| {
+                                                let v = self.simulation.velocity_of(*sr);
+                                                (v.length_squared() > 1e-8).then_some(v)
+                                            })
+                                    });
+                                    self.local_root_extrap = Some(LocalRootExtrap::update_from_host(
+                                        self.local_root_extrap,
+                                        cr,
+                                        prev_xf,
+                                        new_curr,
+                                        sample_host_time,
+                                        recv_now,
+                                        sim_vel,
+                                        high_refresh,
+                                    ));
+                                }
+                                continue;
+                            }
                             if !Self::is_interpolatable_part(
                                 cd,
                                 cr,
@@ -2235,11 +2423,13 @@ impl Guest {
         if game.play.is_none() {
             return Ok(false);
         }
-        // Smoothly interpolate 60 Hz replicated character & dynamic root poses
-        // on real-time high-refresh display ticks before shift-lock yaw,
-        // ClientJoints, CameraModule, and RenderStepped read them.
+        // Smoothly interpolate 60 Hz replicated remote character & dynamic root
+        // poses, and apply zero-backward-lag local character root smoothing,
+        // before shift-lock yaw, ClientJoints, CameraModule, and RenderStepped.
         if game.fixed_dt.is_none() && !game.play.as_ref().is_some_and(|s| s.authority.server) {
-            self.apply_pose_interpolation(game, Instant::now());
+            let now_inst = Instant::now();
+            self.apply_pose_interpolation(game, now_inst);
+            self.apply_local_root_extrap(game, now_inst, dt);
         }
         // Preserve the local shift-lock / first-person yaw across incoming
         // host movement updates (which carry the newest position but an older
@@ -2662,12 +2852,18 @@ impl Guest {
                 self.char_vel_overlay = None;
             }
             if self.last_char_state.as_ref() != Some(&state) || !impulse.is_empty() {
-                self.link.send(
+                let wake_host = character_control_is_urgent(
+                    self.last_char_state.as_ref(),
+                    &state,
+                    &impulse,
+                );
+                self.link.send_with_host_wake(
                     ToHost::CharacterControl(Box::new(wire::CharacterControl {
                         state: state.clone(),
                         impulse,
                     })),
                     false,
+                    wake_host,
                 )?;
                 self.last_char_state = Some(state);
             }
@@ -2697,6 +2893,54 @@ impl Guest {
             return false;
         }
         !matches!(inst.properties.get(&rustudio_core::ukey!("Anchored")), Some(Variant::Bool(true)))
+    }
+
+    fn local_character_root(cd: &Document, s2c: &rustudio_core::RefMap, player_sr: Ref) -> Option<Ref> {
+        let local_player = *s2c.get(&player_sr)?;
+        let Variant::Ref(model) = cd.prop(local_player, "Character")? else {
+            return None;
+        };
+        if model.is_none() || !cd.exists(model) {
+            return None;
+        }
+        cd.find_named(model, "HumanoidRootPart").or_else(|| {
+            match cd.prop(model, "PrimaryPart") {
+                Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                _ => None,
+            }
+        })
+    }
+
+    fn is_part_articulated_ragdoll(
+        cd: &Document,
+        cr: Ref,
+        c2s: &rustudio_core::RefMap,
+        client_states: Option<&HashMap<Ref, &'static str>>,
+        sim_states: &HashMap<Ref, &'static str>,
+        incoming_sim_states: Option<&[(Ref, Option<State>)]>,
+    ) -> bool {
+        let Some(inst) = cd.dom.get_by_ref(cr) else { return false };
+        let parent = inst.parent();
+        if parent.is_none() || cd.class_of(parent).as_deref() != Some("Model") {
+            return false;
+        }
+        let Some(hum) = cd.find_child(parent, "Humanoid") else { return false };
+        let state = Self::effective_humanoid_state(
+            hum,
+            c2s,
+            client_states,
+            sim_states,
+            incoming_sim_states,
+        );
+        if matches!(state, Some("Ragdoll" | "Physics")) {
+            return true;
+        }
+        if state == Some("PlatformStanding")
+            || matches!(cd.prop(hum, "PlatformStand"), Some(Variant::Bool(true)))
+        {
+            return hum_glue::has_disabled_rig_joint_in_doc(cd, parent, cr);
+        }
+        false
     }
 
     fn effective_humanoid_state(
@@ -2836,6 +3080,126 @@ impl Guest {
             }
             true
         });
+    }
+
+    /// Applies zero-backward-lag pose updates for the local player's own
+    /// `HumanoidRootPart`. At <=65 Hz, authoritative host poses stand directly
+    /// with 0 ms playout lag; on high-refresh (>65 Hz) displays, intermediate
+    /// sub-tick frames project forward along authoritative velocity (clamped to
+    /// one host tick) and re-solve character + external welded joints atomically.
+    fn apply_local_root_extrap(&mut self, game: &mut Game, now: Instant, dt: f32) {
+        if dt.is_finite() && dt > 0.0 {
+            self.display_dt_ema = if self.display_dt_ema == 0.0 {
+                dt
+            } else {
+                self.display_dt_ema * 0.85 + dt * 0.15
+            };
+        }
+        let Some(mut entry) = self.local_root_extrap else {
+            return;
+        };
+        let high_refresh = self.display_dt_ema > 0.0
+            && self.display_dt_ema < LocalRootExtrap::HIGH_REFRESH_DT_S;
+        let sim_states = self.simulation.states();
+        let char_vel_overlay = self.char_vel_overlay;
+        let sim_vel_fallback = entry.vel;
+        let mut solve_joints = false;
+        let mut keep = true;
+        {
+            let Some(s) = game.play.as_mut() else { return };
+            let client_states = s
+                .client
+                .as_ref()
+                .and_then(|c| c.world.as_ref())
+                .map(|w| &w.humanoid_states);
+            let c2s = &s.map.c2s;
+            let client_sim = &s.client_sim;
+            let Some(cd) = s.other_doc.as_mut() else { return };
+            let cr = entry.root_cr;
+            if client_sim.delegated(cr)
+                || !Self::is_unanchored_part(cd, cr)
+                || Self::is_part_articulated_ragdoll(cd, cr, c2s, client_states, sim_states, None)
+            {
+                keep = false;
+            } else if let Some(cur_xf) = rustudio_render::scene::xform_of(cd, cr) {
+                // Yield to local scripts that explicitly teleported the root away
+                // from both our last written pose and the latest host pose.
+                if !entry.fresh_arrival
+                    && (cur_xf.pos - entry.last_written.pos).length_squared() > 1e-4
+                    && (cur_xf.pos - entry.auth_xf.pos).length_squared() > 1e-4
+                {
+                    keep = false;
+                } else {
+                    let sr = c2s.get(&cr).copied();
+                    let active_vel = sr
+                        .and_then(|sr| {
+                            char_vel_overlay
+                                .filter(|(ov_sr, _)| *ov_sr == sr)
+                                .map(|(_, v)| v)
+                        })
+                        .unwrap_or_else(|| {
+                            sr.map(|sr| self.simulation.velocity_of(sr))
+                                .filter(|v| v.length_squared() > 1e-8)
+                                .unwrap_or(sim_vel_fallback)
+                        });
+                    let target = if high_refresh {
+                        let decay = (-dt.max(0.0) / LocalRootExtrap::OFFSET_DECAY_TAU_S).exp();
+                        entry.visual_offset *= decay;
+                        if entry.visual_offset.length_squared() < 1e-8 {
+                            entry.visual_offset = Vec3::ZERO;
+                        }
+                        let extrap_s = now
+                            .saturating_duration_since(entry.auth_received_at)
+                            .as_secs_f32()
+                            .min(LocalRootExtrap::MAX_EXTRAP_S);
+                        let vel = if active_vel.length_squared() > 0.01 {
+                            active_vel
+                        } else {
+                            Vec3::ZERO
+                        };
+                        Xform {
+                            pos: entry.auth_xf.pos + vel * extrap_s + entry.visual_offset,
+                            rot: entry.auth_xf.rot,
+                        }
+                    } else {
+                        entry.visual_offset = Vec3::ZERO;
+                        entry.auth_xf
+                    };
+                    let moved = (cur_xf.pos - target.pos).length_squared() > 1e-10
+                        || !cur_xf.rot.abs_diff_eq(target.rot, 1e-6);
+                    if moved {
+                        let cframe_key = rustudio_core::ukey!("CFrame");
+                        if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
+                            inst.properties.insert(cframe_key, Variant::CFrame(target.to_cframe()));
+                        }
+                        cd.mark_prop(cr, cframe_key);
+                        solve_joints = true;
+                    } else if entry.fresh_arrival {
+                        solve_joints = true;
+                    }
+                    entry.last_written = target;
+                    entry.fresh_arrival = false;
+                    if solve_joints {
+                        s.client_joints.set_own_root(Some(cr));
+                        s.client_joints.solve(cd, c2s);
+                    }
+                    if now
+                        .saturating_duration_since(entry.auth_received_at)
+                        .as_secs_f32()
+                        > PoseInterpEntry::EVICT_IDLE_S
+                        && entry.visual_offset.length_squared() < 1e-8
+                    {
+                        keep = false;
+                    }
+                }
+            } else {
+                keep = false;
+            }
+        }
+        if solve_joints {
+            game.pose_client_rejoined();
+        }
+        self.local_root_extrap = keep.then_some(entry);
     }
 
     /// Applies `CameraRelative` (shift-lock / first-person) yaw directly to
@@ -3704,6 +4068,16 @@ mod parallel_solo_parity_tests {
 
         fn host_root_look(&mut self) -> Vec3 {
             self.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.CFrame.LookVector")
+        }
+
+        fn guest_vec(&mut self, expr: &str) -> Vec3 {
+            let code = format!(
+                "(function() local v = {expr}; return string.format('%f,%f,%f', v.X, v.Y, v.Z) end)()"
+            );
+            let out = Self::eval(&mut self.guest_game, Side::Client, &code);
+            let v: Vec<f32> = out.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+            assert_eq!(v.len(), 3, "client vector {expr}: {out}");
+            Vec3::new(v[0], v[1], v[2])
         }
     }
 
@@ -6404,5 +6778,234 @@ mod parallel_solo_parity_tests {
             ),
             None
         );
+    }
+
+    /// P1: Local player's own HumanoidRootPart must reflect the very first host
+    /// movement tick immediately (0 ms backward playout delay — no `prev_xf`
+    /// restore), AND keep external client-only welded parts locked to the root.
+    #[test]
+    fn local_character_root_applies_immediately_with_zero_backward_lag_and_external_weld_sync() {
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+        let err = pair.guest_game.run_luau(
+            Side::Client,
+            r#"
+                local Players = game:GetService("Players")
+                local ch = Players.LocalPlayer.Character
+                local root = ch:WaitForChild("HumanoidRootPart")
+                local folder = Instance.new("Folder")
+                folder.Name = "ExternalAcc"
+                folder.Parent = workspace
+                local badge = Instance.new("Part")
+                badge.Name = "Badge"
+                badge.Anchored = false
+                badge.CanCollide = false
+                badge.Massless = true
+                _G.badgeOffset = CFrame.new(0, 1.2, -0.5)
+                badge.CFrame = root.CFrame * _G.badgeOffset
+                badge.Parent = folder
+                local weld = Instance.new("WeldConstraint")
+                weld.Part0 = root
+                weld.Part1 = badge
+                weld.Parent = badge
+                _G.badge = badge
+                _G.startPos = root.Position
+                _G.seenRootPos = nil
+                _G.seenBadgeErr = nil
+                game:GetService("RunService"):BindToRenderStep(
+                    "CheckLocalRootAndWeld",
+                    Enum.RenderPriority.Character.Value + 1,
+                    function()
+                        _G.seenRootPos = root.Position
+                        local expected = (root.CFrame * _G.badgeOffset).Position
+                        _G.seenBadgeErr = (badge.Position - expected).Magnitude
+                    end
+                )
+            "#,
+        );
+        assert_eq!(err, None, "setup failed: {err:?}");
+
+        let kb = PlayKeyboard::focused();
+        // Settle initial weld frame at 60 Hz, then switch guest to realtime
+        // (`fixed_dt = None`) so `deliver_msg` / `apply_local_root_extrap`
+        // actually exercise the live pose-interpolation / local-root path.
+        for _ in 0..2 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                "_G.startPos = game.Players.LocalPlayer.Character.HumanoidRootPart.Position",
+            ),
+            None
+        );
+        pair.guest_game.fixed_dt = None;
+        // Hold W on the guest, step guest -> host -> guest ONCE, and assert the
+        // client's HumanoidRootPart moves on the VERY FIRST host reply (0 ms lag).
+        pair.guest_game.phys.ingest_events(&[egui::Event::Key {
+            key: egui::Key::W,
+            physical_key: Some(egui::Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
+            .unwrap();
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.step_play(1.0 / 60.0, &mut (), &kb, false);
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+
+        let host_pos = pair.host_vec("game.Players:GetPlayers()[1].Character.HumanoidRootPart.Position");
+        // One guest tick after host publishes: local root must match host_pos immediately!
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &kb, 1.0 / 60.0, true)
+            .unwrap();
+        let guest_pos = pair.guest_vec("_G.seenRootPos");
+        let start_pos = pair.guest_vec("_G.startPos");
+        let host_moved = (host_pos - start_pos).length();
+        let guest_moved = (guest_pos - start_pos).length();
+        assert!(host_moved > 0.05, "host must move on first W step: {host_moved:.4}");
+        assert!(
+            (guest_pos - host_pos).length() < 0.05,
+            "local root must apply authoritative host pose immediately without pose_interp lag: guest={guest_pos:?}, host={host_pos:?}, moved={guest_moved:.4}"
+        );
+        // External welded part outside Character must move atomically with root at Character+1.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                assert(_G.seenBadgeErr ~= nil, "Character+1 callback did not run")
+                assert(_G.seenBadgeErr < 1e-3, "external welded part drifted from local root: " .. tostring(_G.seenBadgeErr))
+                "#,
+            ),
+            None
+        );
+    }
+
+    /// P1: High-refresh (>65 Hz) forward extrapolation advances smoothly between
+    /// 60 Hz host ticks without backward lag and converges cleanly on new host poses.
+    #[test]
+    fn local_root_extrap_high_refresh_projects_forward_and_converges() {
+        let root = Ref::new();
+        let origin = Instant::now();
+        let p0 = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let p1 = Xform { pos: Vec3::new(0.2667, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let e = LocalRootExtrap::update_from_host(
+            None,
+            root,
+            p0,
+            p1,
+            1.0 / 60.0,
+            origin,
+            Some(Vec3::new(16.0, 0.0, 0.0)),
+            true,
+        );
+        // Zero backward lag on motion start: visual_offset is zero, last_written is p1.
+        assert_eq!(e.visual_offset, Vec3::ZERO);
+        assert!((e.last_written.pos - p1.pos).length() < 1e-5);
+        // Half a host tick later (8.33 ms at 120 Hz), forward projection advances +0.133 studs.
+        let extrap_pos = e.auth_xf.pos + e.vel * (1.0 / 120.0);
+        assert!((extrap_pos.x - 0.400).abs() < 0.01, "extrap_pos={extrap_pos:?}");
+
+        // Next host sample slightly behind (wall slowdown): residual blends smoothly if < 2 studs.
+        let mut prev = e;
+        prev.last_written.pos = extrap_pos;
+        let p2 = Xform { pos: Vec3::new(0.35, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let e2 = LocalRootExtrap::update_from_host(
+            Some(prev),
+            root,
+            p1,
+            p2,
+            2.0 / 60.0,
+            origin + Duration::from_millis(16),
+            Some(Vec3::new(16.0, 0.0, 0.0)),
+            true,
+        );
+        assert!((e2.visual_offset.x - (extrap_pos.x - 0.35)).abs() < 1e-4);
+
+        // Large teleport (> 12 studs) snaps immediately with zero residual offset.
+        let tp = Xform { pos: Vec3::new(100.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+        let e3 = LocalRootExtrap::update_from_host(
+            Some(e2),
+            root,
+            p2,
+            tp,
+            3.0 / 60.0,
+            origin + Duration::from_millis(33),
+            Some(Vec3::ZERO),
+            true,
+        );
+        assert_eq!(e3.visual_offset, Vec3::ZERO);
+        assert!((e3.auth_xf.pos - tp.pos).length() < 1e-5);
+    }
+
+    /// P4: Guest -> Host wake triggers only on urgent CharacterControl edges
+    /// (movement direction transitions or jump impulses), not steady-state repeats.
+    #[test]
+    fn guest_to_host_wake_triggers_on_character_control_edge_only() {
+        let (peer_link, guest_link) = local_pair();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let host_wake = peer_link.host_wake_handle().expect("local peer link has host_wake");
+        host_wake.bind(move || {
+            wakes_cb.fetch_add(1, Ordering::AcqRel);
+        });
+
+        let mk_state = |dir: [f32; 3]| wire::CharacterState {
+            character: None,
+            workspace_gravity: None,
+            gameplay_paused: false,
+            camera_yaw: None,
+            humanoid: Some(wire::HumanoidState {
+                walk_speed: Some(16.0),
+                jump_power: Some(50.0),
+                jump_height: None,
+                use_jump_power: Some(true),
+                hip_height: None,
+                max_slope_angle: None,
+                auto_rotate: true,
+                platform_stand: false,
+                sit: false,
+                evaluate_state_machine: true,
+                health: Some(100.0),
+                move_direction: dir,
+                states_off: Vec::new(),
+            }),
+            root_anchored: Some(false),
+            in_workspace: true,
+            collision_group: None,
+            movers: Vec::new(),
+            vehicle_input: None,
+        };
+        let st_idle = mk_state([0.0, 0.0, 0.0]);
+        let st_fwd = mk_state([0.0, 0.0, 1.0]);
+        let no_imp = wire::CharacterImpulse::default();
+        let jump_imp = wire::CharacterImpulse { jump: true, ..Default::default() };
+
+        assert!(!character_control_is_urgent(Some(&st_idle), &st_idle, &no_imp));
+        assert!(character_control_is_urgent(Some(&st_idle), &st_fwd, &no_imp));
+        assert!(character_control_is_urgent(Some(&st_fwd), &st_idle, &no_imp));
+        assert!(character_control_is_urgent(Some(&st_fwd), &st_fwd, &jump_imp));
+
+        // Non-urgent send does not trigger host_wake.
+        guest_link
+            .send_with_host_wake(ToHost::MemoryPressure(false), false, false)
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 0);
+
+        // Urgent send triggers host_wake once (coalesced until cleared).
+        guest_link
+            .send_with_host_wake(ToHost::MemoryPressure(false), false, true)
+            .unwrap();
+        guest_link
+            .send_with_host_wake(ToHost::MemoryPressure(false), false, true)
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        host_wake.clear();
+        guest_link
+            .send_with_host_wake(ToHost::MemoryPressure(false), false, true)
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::Acquire), 2);
     }
 }

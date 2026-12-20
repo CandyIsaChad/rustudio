@@ -27,6 +27,10 @@ impl Frame {
     pub(super) fn states(&self) -> &[(Ref, Option<State>)] {
         &self.states
     }
+
+    pub(super) fn velocities(&self) -> &[(Ref, Option<Vec3>)] {
+        &self.velocities
+    }
 }
 
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
