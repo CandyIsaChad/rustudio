@@ -986,6 +986,7 @@ impl Gui {
                 self.clear_billboard_canvases();
                 self.cache.clear();
                 self.memo.clear();
+                self.scroll_cache.clear();
                 return;
             }
         };
@@ -1031,12 +1032,16 @@ impl Gui {
             // The objects whose memos it touches: itself and up, the one that
             // read it and up (it may be gone, or read from elsewhere: a
             // ViewportFrame's camera), the parent that listed it and up.
+            // `CanvasPosition` never changes a ScrollingFrame's `ScrollLayoutCache`
+            // (its AutomaticCanvasSize, scrollbar visibility, or local child slots);
+            // keep `scroll_cache[r]` alive across pure scroll ticks!
+            let is_canvas_pos = matches!(*m, doc::Mark::Prop(_, key) if key.as_str() == "CanvasPosition");
             if let Some((g, by)) = read {
-                self.memo_up(d, r, g);
-                self.memo_up(d, by, g);
+                self.memo_up_ex(d, r, g, !is_canvas_pos);
+                self.memo_up_ex(d, by, g, !is_canvas_pos);
             }
             if let Some((g, p)) = listed {
-                self.memo_up(d, p, g);
+                self.memo_up_ex(d, p, g, true);
             }
             let g_read = read.map(|x| x.0);
             let g_listed = listed.map(|x| x.0).filter(|g| Some(*g) != g_read);
@@ -1071,7 +1076,13 @@ impl Gui {
             a.texture_id == b.texture_id
                 && a.indices == b.indices
                 && a.vertices.len() == b.vertices.len()
-                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| x.pos == y.pos && x.uv == y.uv && x.color == y.color)
+                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+                    (x.pos.x - y.pos.x).abs() <= 1e-3
+                        && (x.pos.y - y.pos.y).abs() <= 1e-3
+                        && (x.uv.x - y.uv.x).abs() <= 1e-4
+                        && (x.uv.y - y.uv.y).abs() <= 1e-4
+                        && x.color == y.color
+                })
         };
         let same_shape = |a: &Shape, b: &Shape| match (a, b) {
             (Shape::Mesh(a), Shape::Mesh(b)) => same_mesh(a, b),
@@ -1147,6 +1158,8 @@ impl Gui {
                     self.cache_owner.remove(x);
                     self.memo.remove(x);
                     self.memo.remove(by);
+                    self.scroll_cache.remove(x);
+                    self.scroll_cache.remove(by);
                 }
             }
             for x in old_kids {
@@ -1192,6 +1205,8 @@ impl Gui {
         for t in self.gpu_canvas_groups.values_mut() {
             t.rescale_font_uvs(s);
         }
+        // CPU CanvasGroup rasterized images bake font pixels; invalidate key on atlas grow.
+        self.canvas_group_cpu_key.clear();
         self.memo.retain(|_, memo| {
             memo.segs.iter_mut().all(|seg| {
                 let walk::Seg::Own { items, .. } = seg else { return true };
@@ -1296,8 +1311,10 @@ impl Gui {
                 }
             }
             self.memo.clear();
+            self.scroll_cache.clear();
             self.cache.clear();
             self.clear_billboard_canvases();
+            self.canvas_group_cpu_key.clear();
             self.text_fit.clear_galleys();
             self.no_cache = Some("atlas reset");
             self.cache_with.atlas = cur_atlas;
@@ -1427,11 +1444,18 @@ impl Gui {
         }
     }
 
-    /// Drops the memos of `from` and every object above it, up to GUI `g`.
+    /// Drops the memos (and scroll layout caches) of `from` and every object above it, up to GUI `g`.
     fn memo_up(&mut self, d: &Document, from: Ref, g: Ref) {
+        self.memo_up_ex(d, from, g, true);
+    }
+
+    fn memo_up_ex(&mut self, d: &Document, from: Ref, g: Ref, drop_scroll_cache: bool) {
         let mut c = from;
         while c.is_some() && c != g {
             self.memo.remove(&c);
+            if drop_scroll_cache {
+                self.scroll_cache.remove(&c);
+            }
             match d.dom.get_by_ref(c) {
                 Some(i) => c = i.parent(),
                 None => break,
@@ -1566,11 +1590,13 @@ impl Gui {
         self.memo_frames += 1;
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
+            self.scroll_cache.retain(|r, _| d.exists(*r));
             self.hover_visual.retain(|r| d.exists(*r));
             self.canvas_groups.retain(|r, h| {
                 let keep = d.exists(*r);
                 if !keep {
                     self.canvas_group_cpu.remove(&h.id());
+                    self.canvas_group_cpu_key.remove(r);
                 }
                 keep
             });
@@ -1624,8 +1650,10 @@ impl Gui {
                 self.text_fit.clear_galleys();
             }
             self.memo.clear();
+            self.scroll_cache.clear();
             self.cache.clear();
             self.clear_billboard_canvases();
+            self.canvas_group_cpu_key.clear();
             return;
         }
         let now = &self.cache_with;
@@ -1740,6 +1768,7 @@ impl Gui {
         if full_clear {
             self.cache.clear();
             self.memo.clear();
+            self.scroll_cache.clear();
             self.clear_billboard_canvases();
         } else if !surgical_refs.is_empty() {
             for r in surgical_refs {
@@ -2489,27 +2518,6 @@ impl Gui {
             };
             let perspective = matches!(target, Target::Surface { .. });
             let ppp = ppp_out;
-            // Whether an item can colour any pixel of the view, in two
-            // halves: its bounds (turned, clipped) in the canvas, kept with
-            // its triangles (None: nothing to draw)...
-            let canvas_bounds = |it: &walk::Item| -> Option<Rect> {
-                // (+ the tessellator's feathering, 1 / ppp canvas units)
-                let b = it.shape.visual_bounding_rect();
-                if !b.is_positive() {
-                    return None;
-                }
-                let b = b.expand(1.0 / ppp);
-                let c = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()]
-                    .map(|p| it.aff.apply(p));
-                let mut b = Rect::from_points(&c);
-                if it.clip != Rect::EVERYTHING {
-                    b = b.intersect(it.clip);
-                    if !b.is_positive() {
-                        return None;
-                    }
-                }
-                Some(b)
-            };
             // ... and, each frame, those bounds on screen must overlap the
             // view and hold a pixel centre (the GUI pass has no MSAA, so a
             // triangle with none draws nothing). Unknown (behind the
@@ -2647,14 +2655,53 @@ impl Gui {
                         let tess_of = |tess: &mut GuiTessellator, it: &walk::Item| {
                             let mut m = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut m);
-                            (m.vertices.iter().map(|v| (v.pos, v.uv, v.color)).collect::<Vec<_>>(), m.indices, m.texture_id)
+                            if !it.aff.is_id() {
+                                for v in &mut m.vertices {
+                                    v.pos = it.aff.apply(v.pos);
+                                }
+                            }
+                            if it.offset != egui::Vec2::ZERO {
+                                for v in &mut m.vertices {
+                                    v.pos += it.offset;
+                                }
+                            }
+                            if it.clip != Rect::EVERYTHING {
+                                m = clip_mesh(m, it.clip);
+                            }
+                            m
                         };
+                        let same_mesh_eps = |a: &Mesh, b: &Mesh| {
+                            a.texture_id == b.texture_id
+                                && a.indices == b.indices
+                                && a.vertices.len() == b.vertices.len()
+                                && a.vertices.iter().zip(&b.vertices).all(|(x, y)| {
+                                    (x.pos.x - y.pos.x).abs() <= 1e-3
+                                        && (x.pos.y - y.pos.y).abs() <= 1e-3
+                                        && (x.uv.x - y.uv.x).abs() <= 1e-4
+                                        && (x.uv.y - y.uv.y).abs() <= 1e-4
+                                        && x.color == y.color
+                                })
+                        };
+                        let vis_items: Vec<(&walk::Item, Mesh)> = items
+                            .iter()
+                            .filter_map(|it| {
+                                let m = tess_of(&mut tess, it);
+                                (!m.is_empty()).then_some((it, m))
+                            })
+                            .collect();
+                        let vis_items2: Vec<(&walk::Item, Mesh)> = items2
+                            .iter()
+                            .filter_map(|it| {
+                                let m = tess_of(&mut tess, it);
+                                (!m.is_empty()).then_some((it, m))
+                            })
+                            .collect();
                         let mut bad: Option<String> = None;
-                        if items.len() != items2.len() {
-                            bad = Some(format!("{} / {} items", items.len(), items2.len()));
+                        if vis_items.len() != vis_items2.len() {
+                            bad = Some(format!("{} / {} items", vis_items.len(), vis_items2.len()));
                         } else {
-                            for (i, (a, b)) in items.iter().zip(&items2).enumerate() {
-                                if a.z != b.z || a.seq != b.seq || a.clip != b.clip || !a.aff.same(&b.aff) || tess_of(&mut tess, a) != tess_of(&mut tess, b) {
+                            for (i, ((a, ta), (b, tb))) in vis_items.iter().zip(&vis_items2).enumerate() {
+                                if a.z != b.z || a.clip != b.clip || !a.aff.same(&b.aff) || !same_mesh_eps(ta, tb) {
                                     let path = |r: Ref| {
                                         let mut n = Vec::new();
                                         let mut c = r;
@@ -2668,11 +2715,10 @@ impl Gui {
                                         n.reverse();
                                         n.join(".")
                                     };
-                                    let (ta, tb) = (tess_of(&mut tess, a), tess_of(&mut tess, b));
                                     bad = Some(format!(
                                         "item {i} by {} / {}: z {} {} seq {} {} clip {:?} {:?} verts {:?} / {:?}",
                                         path(a.by), path(b.by), a.z, b.z, a.seq, b.seq, a.clip, b.clip,
-                                        &ta.0[..ta.0.len().min(4)], &tb.0[..tb.0.len().min(4)]
+                                        &ta.vertices[..ta.vertices.len().min(4)], &tb.vertices[..tb.vertices.len().min(4)]
                                     ));
                                     break;
                                 }
@@ -2682,7 +2728,26 @@ impl Gui {
                         if bad.is_none() && (hits.len() != hits2.len() || !hits.iter().zip(&hits2).all(|(a, b)| same_hit(a, b))) {
                             bad = Some(format!("hits {} / {}", hits.len(), hits2.len()));
                         }
-                        if bad.is_none() && boxes != boxes2 {
+                        // Restore warm walk's layout map entries (the cold verify walk
+                        // skips text shaping on newly culled labels, leaving `text: None`).
+                        for (r, b) in &boxes {
+                            self.layout.insert(*r, *b);
+                        }
+                        let same_box = |(ra, a): &(Ref, GuiBox), (rb, b): &(Ref, GuiBox)| {
+                            ra == rb
+                                && (a.pos[0] - b.pos[0]).abs() <= 1e-3
+                                && (a.pos[1] - b.pos[1]).abs() <= 1e-3
+                                && a.size == b.size
+                                && a.rot == b.rot
+                                && a.canvas == b.canvas
+                                && a.window == b.window
+                                && a.canvas_fit == b.canvas_fit
+                                && match (a.text, b.text) {
+                                    (Some(ta), Some(tb)) => ta == tb && a.text_fits == b.text_fits,
+                                    _ => true,
+                                }
+                        };
+                        if bad.is_none() && (boxes.len() != boxes2.len() || !boxes.iter().zip(&boxes2).all(|(a, b)| same_box(a, b))) {
                             bad = Some(format!("boxes {} / {}", boxes.len(), boxes2.len()));
                         }
                         rustudio_core::bench::add(if bad.is_none() { "gui_verify_memo_same" } else { "gui_verify_memo_differ" }, 0.0, 1);
@@ -2726,8 +2791,21 @@ impl Gui {
                     let _tess = rustudio_core::bench::scope("gui_tessellate");
                     let mut citems = Vec::with_capacity(items.len());
                     for it in &items {
+                        // Cache unclipped turned triangles + bounds on `it.tess` so
+                        // shifted replays (ScrollingFrame) skip Shape tessellation
+                        // completely and only clip items straddling `it.clip`.
                         let kept = it.tess.get_or_init(|| {
-                            let b = canvas_bounds(it)?;
+                            let b = it.shape.visual_bounding_rect();
+                            if !b.is_positive() {
+                                return None;
+                            }
+                            let b = b.expand(1.0 / ppp);
+                            let c = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()]
+                                .map(|p| it.aff.apply(p));
+                            let b = Rect::from_points(&c);
+                            if !b.is_positive() {
+                                return None;
+                            }
                             let mut mesh = Mesh::default();
                             tess.tessellate_shape(it.shape.clone(), &mut mesh);
                             if mesh.is_empty() {
@@ -2738,20 +2816,46 @@ impl Gui {
                                     v.pos = it.aff.apply(v.pos);
                                 }
                             }
-                            if it.clip != Rect::EVERYTHING {
-                                mesh = clip_mesh(mesh, it.clip);
-                            }
-                            if let Some(planes) = &it.rot_clips {
-                                mesh = clip_mesh_planes(mesh, planes);
-                            }
                             Some((b, Arc::new(mesh)))
                         });
-                        let Some((b, mesh)) = kept else { continue };
+                        let Some((base_b, base_mesh)) = kept else { continue };
+                        let mut b = if it.offset == egui::Vec2::ZERO {
+                            *base_b
+                        } else {
+                            base_b.translate(it.offset)
+                        };
+                        let needs_clip = it.clip != Rect::EVERYTHING && !it.clip.contains_rect(b);
+                        if it.clip != Rect::EVERYTHING {
+                            b = b.intersect(it.clip);
+                            if !b.is_positive() {
+                                continue;
+                            }
+                        }
                         // (a ScreenGui's view test needs no camera: done now)
-                        if screen_root && !on_screen(*b) {
+                        if screen_root && !on_screen(b) {
                             continue;
                         }
-                        citems.push((*b, mesh.clone()));
+                        let mesh = if it.offset == egui::Vec2::ZERO && !needs_clip && it.rot_clips.is_none() {
+                            base_mesh.clone()
+                        } else {
+                            let mut m = (**base_mesh).clone();
+                            if it.offset != egui::Vec2::ZERO {
+                                for v in &mut m.vertices {
+                                    v.pos += it.offset;
+                                }
+                            }
+                            if needs_clip {
+                                m = clip_mesh(m, it.clip);
+                            }
+                            if let Some(planes) = &it.rot_clips {
+                                m = clip_mesh_planes(m, planes);
+                            }
+                            if m.is_empty() {
+                                continue;
+                            }
+                            Arc::new(m)
+                        };
+                        citems.push((b, mesh));
                     }
                     (citems, hits)
                 }

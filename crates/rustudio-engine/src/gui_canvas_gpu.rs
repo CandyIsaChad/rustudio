@@ -107,6 +107,7 @@ pub(crate) struct GpuCanvasTarget {
     pub(crate) view: wgpu::TextureView,
     pub(crate) size: [u32; 2],
     pub(crate) world: bool,
+    pub(crate) content_hash: u64,
     pub(crate) job: Arc<GpuCanvasJob>,
     renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
 }
@@ -121,6 +122,7 @@ impl Drop for GpuCanvasTarget {
 }
 
 impl GpuCanvasTarget {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         rs: &egui_wgpu::RenderState,
         size: [u32; 2],
@@ -129,6 +131,7 @@ impl GpuCanvasTarget {
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
         world: bool,
+        content_hash: u64,
     ) -> Self {
         let texture = rs.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("canvas_group_offscreen"),
@@ -169,18 +172,32 @@ impl GpuCanvasTarget {
             view,
             size,
             world,
+            content_hash,
             job,
             renderer: rs.renderer.clone(),
         }
     }
 
+    /// Updates the offscreen job only if the local-space geometry, size, radii,
+    /// or dynamic state actually changed; scrolling a `CanvasGroup` leaves its
+    /// local-space render target intact with 0 GPU render passes.
     pub(crate) fn update_job(
         &mut self,
         rect: egui::Rect,
         radii: [f32; 4],
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
+        content_hash: u64,
     ) {
+        if !dynamic
+            && !self.job.dynamic
+            && self.content_hash == content_hash
+            && self.job.rect == rect
+            && self.job.radii == radii
+        {
+            return;
+        }
+        self.content_hash = content_hash;
         self.job = Arc::new(GpuCanvasJob {
             tex_id: self.tex_id,
             view: self.view.clone(),

@@ -1130,13 +1130,16 @@ pub(super) struct Item {
     /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
     pub rot_clips: Option<Arc<[[f32; 3]]>>,
     pub aff: Aff,
+    /// Translation applied to `shape`/`tess` when replayed from a shifted
+    /// translation-invariant `Memo` (e.g., inside a scrolled `ScrollingFrame`).
+    pub offset: egui::Vec2,
     pub z: i32,
     pub seq: usize,
     /// The object that drew it.
     pub by: Ref,
-    /// Its canvas bounds and triangles (turned, clipped) once tessellated;
-    /// shared with the memo it is replayed from, so a kept item is
-    /// tessellated once (None: draws nothing).
+    /// Its unclipped canvas bounds and triangles (turned, before `clip` and
+    /// `offset`) once tessellated; shared with the memo it is replayed from, so
+    /// a scrolled or replayed item is tessellated once (None: draws nothing).
     pub tess: Arc<std::sync::OnceLock<Option<(Rect, Arc<Mesh>)>>>,
 }
 
@@ -1165,14 +1168,65 @@ pub(super) struct LocalHit {
     pub z: i32,
 }
 
+/// Cached scroll-invariant layout & `AutomaticCanvasSize` data for a
+/// `ScrollingFrame`, preserved across `CanvasPosition`-only changes so
+/// scrolling skips both `content_size_in` calls and `place_children`.
+pub(super) struct ScrollLayoutCache {
+    frame_size: [u32; 2],
+    parent_size: [u32; 2],
+    scale: u32,
+    acs: u32,
+    canvas: egui::Vec2,
+    window: egui::Vec2,
+    floor: egui::Vec2,
+    bars: egui::Vec2,
+    show_v: bool,
+    show_h: bool,
+    inset_v: f32,
+    inset_h: f32,
+    local_bar: f32,
+    sf_border: f32,
+    /// Direct GuiObject children in sorted draw order (under Sibling ZIndex).
+    sorted_kids: Vec<Ref>,
+    /// Child placements relative to `inner_canvas.min` (un-scrolled canvas origin),
+    /// paired with exact `laid_sizes` when set by `place_children`.
+    placed_local: rustc_hash::FxHashMap<Ref, (Rect, Option<egui::Vec2>)>,
+    /// Layout modifier `GuiBox` entries emitted by `place_children` (e.g. `UIListLayout.AbsoluteContentSize`).
+    layout_boxes: Vec<(Ref, GuiBox)>,
+    /// Reads and child-list dependencies recorded by `children_in` + `place_children`.
+    reads: Vec<(Ref, Ref)>,
+    kids: Vec<Ref>,
+    /// True if `r` has any `Path2D` children (those fall back to full `paths2d`).
+    has_paths2d: bool,
+    /// Inner canvas dimensions `(width, height)` that `placed_local` was computed for.
+    inner_size: [u32; 2],
+    child_basis: Option<[u32; 2]>,
+    global_z: bool,
+}
+
 /// A drawn GuiObject's output from its last walk, in order: runs of its own
 /// pieces (shapes, hit boxes, layout boxes, what it read) and its children,
 /// each kept in its own `Memo`. Valid while the walk would reach it with the
-/// same inputs (`key`) and no journal mark touched it or anything under it
-/// (gui_input.rs `memo_up` drops it and every ancestor's, like Studio's
-/// LayoutDirty / ViewportDirty bits going up the LayoutNode tree).
+/// same translation-invariant inputs (`key`) and no journal mark touched it or
+/// anything under it.
 pub(super) struct Memo {
-    key: [u32; 30],
+    key: [u32; 22],
+    /// Anchor origin (`laid.min` if laid, else `parent.min`) when recorded.
+    origin: Pos2,
+    /// Clip rect when recorded (used to check whether any recorded items were
+    /// culled by the clip or whether a shifted replay can reuse them directly).
+    recorded_clip: Rect,
+    /// True if this node or any descendant skipped painting/walking due to clip
+    /// culling when recorded; a replay whose live clip intersects `culled_bounds`
+    /// must re-walk so scrolled-in elements draw.
+    had_cull: bool,
+    /// Conservative visual bounds of this subtree relative to `origin`.
+    local_visual_bounds: Rect,
+    /// Conservative bounds of this subtree's clip-culled region relative to `origin`.
+    local_cull_bounds: Rect,
+    /// True if any item in this subtree uses `aff != Aff::ID` or rotated clips
+    /// (requires exact origin match on replay).
+    needs_exact_origin: bool,
     pub(super) segs: Vec<Seg>,
 }
 
@@ -1194,6 +1248,10 @@ pub(super) struct Rec {
     segs: Vec<Seg>,
     no_cache: Option<&'static str>,
     has_rot_clip: bool,
+    had_cull: bool,
+    needs_exact_origin: bool,
+    visual_bounds: Rect,
+    cull_bounds: Rect,
 }
 
 /// Laying out one GUI root.
@@ -1278,6 +1336,7 @@ impl Walk<'_, '_> {
             clip: dn.clip,
             rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
+            offset: egui::Vec2::ZERO,
             z: dn.z,
             seq: self.seq,
             by: self.cur,
@@ -1369,6 +1428,115 @@ impl Walk<'_, '_> {
         }
         // Path2D children of GuiBase2d containers (drawn over siblings in ZIndex order).
         self.paths2d(parent, content, &dn);
+    }
+
+    /// Variant of `children_in` for `ScrollingFrame` that captures the sorted
+    /// child order, local-space child placements (relative to `content.min`),
+    /// and layout modifier boxes so `ScrollLayoutCache` can replay them on
+    /// `CanvasPosition`-only scroll ticks without re-running `place_children`.
+    fn children_in_scroll(
+        &mut self,
+        parent: Ref,
+        content: Rect,
+        dn: Down,
+        canvas: Option<egui::Vec2>,
+    ) -> (
+        Vec<Ref>,
+        rustc_hash::FxHashMap<Ref, (Rect, Option<egui::Vec2>)>,
+        Vec<(Ref, GuiBox)>,
+        Vec<(Ref, Ref)>,
+        Vec<Ref>,
+        bool,
+    ) {
+        let reads_from = self.gui.walk_reads.len();
+        let kids_from = self.gui.walk_kids.len();
+        let boxes_from = self.boxes.len();
+        let d = self.input.doc;
+        fn folder_has_gui(d: &Document, folder: Ref, cache: &mut rustc_hash::FxHashMap<Ref, bool>) -> bool {
+            if let Some(&v) = cache.get(&folder) {
+                return v;
+            }
+            let mut has = false;
+            if let Some(inst) = d.dom.get_by_ref(folder) {
+                for &child in inst.children() {
+                    match d.class_of(child).as_deref() {
+                        Some("Folder") => {
+                            if folder_has_gui(d, child, cache) {
+                                has = true;
+                                break;
+                            }
+                        }
+                        Some(class) if doc::is_a(class, "GuiObject") => {
+                            has = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            cache.insert(folder, has);
+            has
+        }
+        fn gui_children(d: &Document, parent: Ref, out: &mut Vec<Ref>, gui: &mut Gui, by: Ref) {
+            gui.walk_kids.push(parent);
+            let Some(inst) = d.dom.get_by_ref(parent) else { return };
+            for &child in inst.children() {
+                match d.class_of(child).as_deref() {
+                    Some("Folder") => {
+                        gui.walk_reads.push((child, by));
+                        if folder_has_gui(d, child, &mut gui.folder_has_gui) {
+                            gui_children(d, child, out, gui, by);
+                        } else {
+                            gui.walk_kids.push(child);
+                        }
+                    }
+                    Some(class) if doc::is_a(class, "GuiObject") => {
+                        gui.walk_reads.push((child, by));
+                        out.push(child);
+                    }
+                    Some(class)
+                        if by.is_none()
+                            && (matches!(class, "Path2D" | "ParticleEmitter2D") || doc::is_a(class, "UIBase")) =>
+                    {
+                        gui.walk_reads.push((child, by));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let rev = (d.id, d.tree_revision);
+        if self.gui.folder_has_gui_rev != rev {
+            self.gui.folder_has_gui.clear();
+            self.gui.folder_has_gui_rev = rev;
+        }
+        let mut kids = Vec::new();
+        gui_children(d, parent, &mut kids, self.gui, self.cur);
+        let placed = self.place_children(parent, content, dn.scale, false, canvas);
+        let layout_boxes = self.boxes[boxes_from..].to_vec();
+        let header_reads = self.gui.walk_reads[reads_from..].to_vec();
+        let header_kids = self.gui.walk_kids[kids_from..].to_vec();
+        let inv_origin = -content.min.to_vec2();
+        let mut placed_local: rustc_hash::FxHashMap<Ref, (Rect, Option<egui::Vec2>)> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(placed.len(), Default::default());
+        for (&k, &rc) in &placed {
+            let laid_sz = self.gui.laid_sizes.get(&k).copied();
+            placed_local.insert(k, (rc.translate(inv_origin), laid_sz));
+        }
+        let mut sorted = kids;
+        if !self.global_z {
+            sorted.sort_by_key(|k| num(d, *k, "ZIndex", 1.0) as i32);
+        }
+        for &k in &sorted {
+            self.object_memo(k, content, placed.get(&k).copied(), dn, canvas);
+        }
+        let has_paths2d = d
+            .dom
+            .get_by_ref(parent)
+            .is_some_and(|i| i.children().iter().any(|&c| d.class_of(c).as_deref() == Some("Path2D")));
+        if has_paths2d {
+            self.paths2d(parent, content, &dn);
+        }
+        (sorted, placed_local, layout_boxes, header_reads, header_kids, has_paths2d)
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
@@ -3770,16 +3938,23 @@ impl<M: AutoText> Sizer<'_, M> {
 }
 
 impl Walk<'_, '_> {
-    /// What a memo depends on besides the document: where and how the walk
-    /// reaches the object.
-    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down, canvas: Option<egui::Vec2>) -> [u32; 30] {
+    #[inline]
+    fn memo_origin(parent: Rect, laid: Option<Rect>) -> Pos2 {
+        laid.map_or(parent.min, |l| l.min)
+    }
+
+    /// Translation-invariant memo key: depends on sizes, relative offsets,
+    /// linear transform, style/scale/z, NOT on absolute canvas origin or clip.
+    fn memo_key(&self, parent: Rect, laid: Option<Rect>, dn: &Down, canvas: Option<egui::Vec2>) -> [u32; 22] {
         let basis = canvas.unwrap_or(egui::vec2(-1.0, -1.0));
-        let l = laid.unwrap_or(Rect::NOTHING);
+        let (has_laid, lw, lh, rel_px, rel_py) = match laid {
+            Some(l) => (1.0f32, l.width(), l.height(), l.min.x - parent.min.x, l.min.y - parent.min.y),
+            None => (0.0f32, 0.0, 0.0, 0.0, 0.0),
+        };
         [
-            parent.min.x, parent.min.y, parent.max.x, parent.max.y,
-            laid.is_some() as u32 as f32, l.min.x, l.min.y, l.max.x, l.max.y,
-            dn.aff.m[0], dn.aff.m[1], dn.aff.m[2], dn.aff.m[3], dn.aff.t[0], dn.aff.t[1],
-            dn.clip.min.x, dn.clip.min.y, dn.clip.max.x, dn.clip.max.y,
+            parent.width(), parent.height(),
+            has_laid, lw, lh, rel_px, rel_py,
+            dn.aff.m[0], dn.aff.m[1], dn.aff.m[2], dn.aff.m[3],
             dn.alpha, dn.tint[0], dn.tint[1], dn.tint[2], dn.scale, dn.z as f32,
             self.global_z as u32 as f32, self.abs_offset[0], self.abs_offset[1],
             basis.x, basis.y,
@@ -3804,8 +3979,19 @@ impl Walk<'_, '_> {
         let Some(top) = self.rec.last_mut() else { return };
         if lens != top.start {
             let s = top.start;
+            let items = self.items[s[0]..].to_vec();
+            for it in &items {
+                if !it.aff.is_id() || it.rot_clips.is_some() {
+                    top.needs_exact_origin = true;
+                }
+                let b = it.shape.visual_bounding_rect();
+                if !b.is_negative() {
+                    let b = if it.offset == egui::Vec2::ZERO { b } else { b.translate(it.offset) };
+                    top.visual_bounds = top.visual_bounds.union(b.expand(2.0));
+                }
+            }
             top.segs.push(Seg::Own {
-                items: self.items[s[0]..].to_vec(),
+                items,
                 hits: self.hits[s[1]..].to_vec(),
                 boxes: self.boxes[s[2]..].to_vec(),
                 reads: self.gui.walk_reads[s[3]..].to_vec(),
@@ -3814,6 +4000,164 @@ impl Walk<'_, '_> {
             });
         }
         top.start = lens;
+    }
+
+    /// Shifts a `Memo`'s `Seg::Own` items, hits, and boxes by `delta`, applying
+    /// `live_clip` and skipping shapes/hits when the whole subtree is outside `live_clip`.
+    fn replay_memo_shifted(
+        &mut self,
+        k: Ref,
+        delta: egui::Vec2,
+        live_clip: Rect,
+        mut m: Memo,
+    ) {
+        let exact = delta == egui::Vec2::ZERO && m.recorded_clip == live_clip;
+        let visible_subtree = live_clip == Rect::EVERYTHING
+            || (!m.local_visual_bounds.is_negative()
+                && m.local_visual_bounds
+                    .translate(m.origin.to_vec2() + delta)
+                    .expand(mech::GUI_CULL_MARGIN)
+                    .intersects(live_clip));
+        let clip_unchanged = m.recorded_clip == live_clip;
+        // Propagate subtree bounds & flags into enclosing `Rec` if one is recording.
+        if let Some(top) = self.rec.last_mut() {
+            let shift = m.origin.to_vec2() + delta;
+            if !m.local_visual_bounds.is_negative() {
+                let shifted_vis = m.local_visual_bounds.translate(shift);
+                top.visual_bounds = top.visual_bounds.union(shifted_vis);
+                if !visible_subtree {
+                    top.had_cull = true;
+                    top.cull_bounds = top.cull_bounds.union(shifted_vis);
+                }
+            }
+            if m.had_cull {
+                top.had_cull = true;
+                if !m.local_cull_bounds.is_negative() {
+                    top.cull_bounds = top.cull_bounds.union(m.local_cull_bounds.translate(shift));
+                }
+            }
+            if m.needs_exact_origin {
+                top.needs_exact_origin = true;
+            }
+        }
+        self.replaying += 1;
+        for s in &m.segs {
+            match s {
+                Seg::Own { items, hits, boxes, reads, kids, vfs } => {
+                    if visible_subtree {
+                        for it in items {
+                            let new_clip = if exact {
+                                it.clip
+                            } else if it.clip == m.recorded_clip {
+                                live_clip
+                            } else {
+                                // An inner container clip (e.g., nested ClipsDescendants):
+                                // translate its recorded clip by `delta` and intersect with `live_clip`.
+                                let shifted_inner = if it.clip == Rect::EVERYTHING {
+                                    Rect::EVERYTHING
+                                } else {
+                                    it.clip.translate(delta)
+                                };
+                                shifted_inner.intersect(live_clip)
+                            };
+                            if new_clip != Rect::EVERYTHING {
+                                if !new_clip.is_positive() {
+                                    continue;
+                                }
+                                let ib = it.shape.visual_bounding_rect();
+                                if !ib.is_negative()
+                                    && !ib
+                                        .translate(it.offset + delta)
+                                        .expand(mech::GUI_CULL_MARGIN)
+                                        .intersects(new_clip)
+                                {
+                                    continue;
+                                }
+                            }
+                            self.seq += 1;
+                            let mut it = it.clone();
+                            it.seq = self.seq;
+                            it.offset += delta;
+                            it.clip = new_clip;
+                            self.items.push(it);
+                        }
+                        for h in hits {
+                            let mut h = h.clone();
+                            if delta != egui::Vec2::ZERO {
+                                h.rect = h.rect.translate(delta);
+                                if !h.aff.is_id() {
+                                    h.aff.t[0] += delta.x;
+                                    h.aff.t[1] += delta.y;
+                                }
+                            }
+                            if !exact {
+                                let new_clip = match h.clip {
+                                    Some(c) if c == m.recorded_clip => live_clip,
+                                    Some(c) => c.translate(delta).intersect(live_clip),
+                                    None => live_clip,
+                                };
+                                h.clip = (new_clip != Rect::EVERYTHING).then_some(new_clip);
+                            }
+                            if let Some(c) = h.clip {
+                                if h.aff.is_id() && !h.rect.intersects(c) {
+                                    continue;
+                                }
+                            }
+                            self.hits.push(h);
+                        }
+                    }
+                    if delta == egui::Vec2::ZERO {
+                        for (r, b) in boxes {
+                            self.gui.layout.insert(*r, *b);
+                            self.boxes.push((*r, *b));
+                        }
+                    } else {
+                        for (r, b) in boxes {
+                            let mut b = *b;
+                            b.pos[0] += delta.x;
+                            b.pos[1] += delta.y;
+                            self.gui.layout.insert(*r, b);
+                            self.boxes.push((*r, b));
+                        }
+                    }
+                    self.gui.walk_reads.extend_from_slice(reads);
+                    self.gui.walk_kids.extend_from_slice(kids);
+                    for &(r, size, id) in vfs {
+                        self.gui.walk_vfs.push(r);
+                        self.gui.walk_vf_meta.push((r, size, id));
+                        self.gui.vf_live.insert(r);
+                        self.gui.vf_size.insert(r, size);
+                        self.gui.vf_walked.insert(r, Some(id));
+                    }
+                }
+                Seg::Child { r, parent, laid, dn, canvas } => {
+                    let mut child_parent = *parent;
+                    let mut child_laid = *laid;
+                    let mut child_dn = *dn;
+                    if delta != egui::Vec2::ZERO {
+                        child_parent = child_parent.translate(delta);
+                        if let Some(l) = &mut child_laid {
+                            *l = l.translate(delta);
+                        }
+                    }
+                    if !clip_unchanged || delta != egui::Vec2::ZERO {
+                        child_dn.clip = if dn.clip == m.recorded_clip {
+                            live_clip
+                        } else if dn.clip == Rect::EVERYTHING {
+                            live_clip
+                        } else {
+                            dn.clip.translate(delta).intersect(live_clip)
+                        };
+                    }
+                    self.object_memo(*r, child_parent, child_laid, child_dn, *canvas);
+                }
+            }
+        }
+        self.replaying -= 1;
+        // Keep memo anchored at its original `origin`/`recorded_clip` so `it.tess` stays valid.
+        let _ = &mut m;
+        self.gui.memo.insert(k, m);
+        self.gui.memo_hits += 1;
     }
 
     /// A child GuiObject: from its memo when it has a valid one, else walked
@@ -3825,51 +4169,41 @@ impl Walk<'_, '_> {
                 top.segs.push(Seg::Child { r: k, parent, laid, dn, canvas });
             }
         }
+        let origin = Self::memo_origin(parent, laid);
         let key = self.memo_key(parent, laid, &dn, canvas);
         let memo_hit = !self.gui.memo_off
             && self.gui.rot_clips.is_empty()
             && self.gui.memo.get(&k).is_some_and(|m| {
-                m.key == key
-                    && m.segs.iter().all(|s| match s {
-                        Seg::Own { vfs, .. } => vfs
-                            .iter()
-                            .all(|&(r, size, id)| self.gui.vf_tex.get(&r) == Some(&(id, size))),
-                        Seg::Child { .. } => true,
-                    })
+                if m.key != key {
+                    return false;
+                }
+                let delta = origin - m.origin;
+                // Rotated items or non-identity inherited affines require exact origin match.
+                if (delta != egui::Vec2::ZERO || !dn.aff.is_id()) && (m.needs_exact_origin || !dn.aff.is_id()) {
+                    if delta != egui::Vec2::ZERO || m.recorded_clip != dn.clip {
+                        return false;
+                    }
+                }
+                // If this memo skipped painting/children due to clip culling when recorded,
+                // it can only be replayed while its culled bounds remain outside the live clip.
+            if m.had_cull && (m.recorded_clip != dn.clip || delta != egui::Vec2::ZERO) {
+                if dn.clip == Rect::EVERYTHING
+                    || m.local_cull_bounds.translate(origin.to_vec2()).intersects(dn.clip)
+                {
+                    return false;
+                }
+            }
+                m.segs.iter().all(|s| match s {
+                    Seg::Own { vfs, .. } => vfs
+                        .iter()
+                        .all(|&(r, size, id)| self.gui.vf_tex.get(&r) == Some(&(id, size))),
+                    Seg::Child { .. } => true,
+                })
             });
         if memo_hit {
             let m = self.gui.memo.remove(&k).unwrap();
-            self.replaying += 1;
-            for s in &m.segs {
-                match s {
-                    Seg::Own { items, hits, boxes, reads, kids, vfs } => {
-                        for it in items {
-                            self.seq += 1;
-                            let mut it = it.clone();
-                            it.seq = self.seq;
-                            self.items.push(it);
-                        }
-                        self.hits.extend(hits.iter().cloned());
-                        for (r, b) in boxes {
-                            self.gui.layout.insert(*r, *b);
-                            self.boxes.push((*r, *b));
-                        }
-                        self.gui.walk_reads.extend_from_slice(reads);
-                        self.gui.walk_kids.extend_from_slice(kids);
-                        for &(r, size, id) in vfs {
-                            self.gui.walk_vfs.push(r);
-                            self.gui.walk_vf_meta.push((r, size, id));
-                            self.gui.vf_live.insert(r);
-                            self.gui.vf_size.insert(r, size);
-                            self.gui.vf_walked.insert(r, Some(id));
-                        }
-                    }
-                    Seg::Child { r, parent, laid, dn, canvas } => self.object_memo(*r, *parent, *laid, *dn, *canvas),
-                }
-            }
-            self.replaying -= 1;
-            self.gui.memo.insert(k, m);
-            self.gui.memo_hits += 1;
+            let delta = origin - m.origin;
+            self.replay_memo_shifted(k, delta, dn.clip, m);
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();
@@ -3878,6 +4212,10 @@ impl Walk<'_, '_> {
                 segs: Vec::new(),
                 no_cache: self.gui.no_cache.take(),
                 has_rot_clip: false,
+                had_cull: false,
+                needs_exact_origin: !dn.aff.is_id(),
+                visual_bounds: Rect::NOTHING,
+                cull_bounds: Rect::NOTHING,
             });
             let cur = std::mem::replace(&mut self.cur, k);
             let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
@@ -3886,8 +4224,45 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
+            if let Some(parent_rec) = self.rec.last_mut() {
+                if !rec.visual_bounds.is_negative() {
+                    parent_rec.visual_bounds = parent_rec.visual_bounds.union(rec.visual_bounds);
+                }
+                if rec.had_cull {
+                    parent_rec.had_cull = true;
+                    if !rec.cull_bounds.is_negative() {
+                        parent_rec.cull_bounds = parent_rec.cull_bounds.union(rec.cull_bounds);
+                    }
+                }
+                if rec.needs_exact_origin {
+                    parent_rec.needs_exact_origin = true;
+                }
+            }
             if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() && !rec.has_rot_clip {
-                self.gui.memo.insert(k, Memo { key, segs: rec.segs });
+                let inv_origin = -origin.to_vec2();
+                let local_visual_bounds = if !rec.visual_bounds.is_negative() {
+                    rec.visual_bounds.translate(inv_origin)
+                } else {
+                    Rect::NOTHING
+                };
+                let local_cull_bounds = if !rec.cull_bounds.is_negative() {
+                    rec.cull_bounds.translate(inv_origin)
+                } else {
+                    Rect::NOTHING
+                };
+                self.gui.memo.insert(
+                    k,
+                    Memo {
+                        key,
+                        origin,
+                        recorded_clip: dn.clip,
+                        had_cull: rec.had_cull,
+                        local_visual_bounds,
+                        local_cull_bounds,
+                        needs_exact_origin: rec.needs_exact_origin,
+                        segs: rec.segs,
+                    },
+                );
             } else {
                 self.gui.memo.remove(&k);
             }
@@ -3992,14 +4367,81 @@ impl Walk<'_, '_> {
         let group_t = if is_canvas_group { num(d, r, "GroupTransparency", 0.0).clamp(0.0, 1.0) } else { 0.0 };
         let group_c = if is_canvas_group { color(d, r, "GroupColor3", [1.0, 1.0, 1.0]) } else { [1.0, 1.0, 1.0] };
         let outer_me = me;
+        // Exact conservative visual outset including BorderSizePixel, UIStroke
+        // thickness, and UIShadow blur+offset+spread so offscreen cards with
+        // strokes/shadows are culled accurately instead of disabling culling.
+        let mut cull_bounds = rect.expand(mech::GUI_CULL_MARGIN * me.scale);
+        let border_px = num(d, r, "BorderSizePixel", 0.0) * me.scale;
+        if border_px > 0.0 {
+            cull_bounds = cull_bounds.expand(border_px);
+        }
+        let has_stroke_or_shadow = if let Some(inst) = d.dom.get_by_ref(r) {
+            let mut found = false;
+            for &c in inst.children() {
+                match d.class_of(c).as_deref() {
+                    Some("UIStroke") => {
+                        found = true;
+                        if boolp(d, c, "Enabled", true) {
+                            let th = num(d, c, "Thickness", 1.0) * me.scale;
+                            let ox = udim(d, c, "BorderOffset");
+                            let extra = th * 2.0 + ox[0].abs() * rect.width().max(rect.height()) + ox[1].abs() * me.scale;
+                            cull_bounds = cull_bounds.expand(extra.max(0.0));
+                        }
+                    }
+                    Some("UIShadow") => {
+                        found = true;
+                        if boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) {
+                            let short = rect.width().min(rect.height()).max(0.0);
+                            let br = udim(d, c, "BlurRadius");
+                            let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
+                            let o = udim2(d, c, "Offset");
+                            let off = egui::vec2(o[0] * rect.width() + o[1] * me.scale, o[2] * rect.height() + o[3] * me.scale);
+                            let sp = udim2(d, c, "Spread");
+                            let half_sp = egui::vec2(
+                                (sp[0] * rect.width() + sp[1] * me.scale) * 0.5,
+                                (sp[2] * rect.height() + sp[3] * me.scale) * 0.5,
+                            );
+                            let sh_rect = rect.translate(off).expand2(half_sp).expand(1.5 * blur + 2.0 * me.scale);
+                            cull_bounds = cull_bounds.union(sh_rect);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            found
+        } else {
+            false
+        };
+        // Also check style-injected UIStroke/UIShadow modifiers if any exist.
+        if !has_stroke_or_shadow {
+            crate::gui::with_style_modifiers(d, r, |mods| {
+                for &c in mods {
+                    match crate::gui::modifier_class(d, c).as_deref() {
+                        Some("UIStroke") if boolp(d, c, "Enabled", true) => {
+                            let th = num(d, c, "Thickness", 1.0) * me.scale;
+                            cull_bounds = cull_bounds.expand((th * 2.0).max(0.0));
+                        }
+                        Some("UIShadow") if boolp(d, c, "Enabled", true) && !boolp(d, c, "Inset", false) => {
+                            let short = rect.width().min(rect.height()).max(0.0);
+                            let br = udim(d, c, "BlurRadius");
+                            let blur = (br[0] * short + br[1] * me.scale).clamp(0.0, 1000.0);
+                            cull_bounds = cull_bounds.expand(1.5 * blur + 32.0 * me.scale);
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
         // Wholly outside its clip (and unturned): nothing of its own shows,
-        // so its own drawing is skipped; its box, hits, text bounds and
-        // children are still worked out (mech::GUI_CULL_MARGIN leaves room
-        // for what draws past the box: text overflow, shadows).
-        let culled = me.aff.is_id()
-            && !rect.expand(mech::GUI_CULL_MARGIN * me.scale).intersects(dn.clip)
-            && child_of_class(d, r, "UIStroke").is_none()
-            && child_of_class(d, r, "UIShadow").is_none();
+        // so its own drawing (background, image, text, border strokes, shadows)
+        // is skipped cleanly.
+        let culled = me.aff.is_id() && dn.clip != Rect::EVERYTHING && !cull_bounds.intersects(dn.clip);
+        if culled {
+            if let Some(top) = self.rec.last_mut() {
+                top.had_cull = true;
+                top.cull_bounds = top.cull_bounds.union(cull_bounds);
+            }
+        }
         // Record only UI modifiers (and nested modifiers such as a UIStroke's
         // UIGradient), not non-UI subtrees like a ViewportFrame's 3D WorldModel
         // or script/Folder children (handled by `children()`). Culled objects
@@ -4196,27 +4638,30 @@ impl Walk<'_, '_> {
         }
         let text_class = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
         // UIStrokes: a text object's first Contextual stroke outlines its text;
-        // every other stroke borders the box (ZIndex ascending).
+        // every other stroke borders the box (ZIndex ascending). Skip reading
+        // stroke geometry when the object is clip-culled.
         let mut text_stroke = None;
         let mut border_strokes: Vec<BorderStroke> = Vec::new();
-        let strokes = crate::gui::with_style_modifiers(d, r, |mods| {
-            let mut kids = children(d, r);
-            kids.extend_from_slice(mods);
-            kids
-        });
-        for s in strokes {
-            if crate::gui::modifier_class(d, s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
-                continue;
+        if !culled {
+            let strokes = crate::gui::with_style_modifiers(d, r, |mods| {
+                let mut kids = children(d, r);
+                kids.extend_from_slice(mods);
+                kids
+            });
+            for s in strokes {
+                if crate::gui::modifier_class(d, s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
+                    continue;
+                }
+                if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
+                    text_stroke.get_or_insert(s);
+                    continue;
+                }
+                if let Some(b) = BorderStroke::read(d, s, rect, me.scale) {
+                    border_strokes.push(b);
+                }
             }
-            if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
-                text_stroke.get_or_insert(s);
-                continue;
-            }
-            if let Some(b) = BorderStroke::read(d, s, rect, me.scale) {
-                border_strokes.push(b);
-            }
+            border_strokes.sort_by_key(|b| b.z);
         }
-        border_strokes.sort_by_key(|b| b.z);
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
         // BorderMode: Outline 0, Middle 1, Inset 2.
@@ -4368,17 +4813,11 @@ impl Walk<'_, '_> {
         if !culled && class == "ViewportFrame" {
             self.viewport_frame(r, rect, &draw_me, corner, gradient);
         }
-        if text_class {
+        if text_class && !culled {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
             let text_rect = padded(d, r, text_base, me.scale);
-            let fill_grad = (!culled).then(|| gradient.map(|g| Grad::new(d, g, rect))).flatten();
-            let drawn_before = self.items.len();
-            let seq_before = self.seq;
+            let fill_grad = gradient.map(|g| Grad::new(d, g, rect));
             let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
-            if culled {
-                self.items.truncate(drawn_before);
-                self.seq = seq_before;
-            }
             gb.text = tb;
             gb.text_fits = fits;
         }
@@ -4387,15 +4826,17 @@ impl Walk<'_, '_> {
             self.shadow_inset(r, rect, corner_arr, &draw_me);
         }
         // Border strokes go over the object's own content (image, text) and under its children.
-        if !offscreen_canvas {
+        if !culled && !offscreen_canvas {
             for b in &border_strokes {
                 self.border_stroke(b, rect, corner_arr, feather, &me);
             }
         }
         // ParticleEmitter2D children, over the object, under its children.
-        self.particles(r, rect, &draw_me);
+        if !culled {
+            self.particles(r, rect, &draw_me);
+        }
         // GuiService.SelectedCoreObject / SelectedObject (keyboard / gamepad selection).
-        if !offscreen_canvas {
+        if !culled && !offscreen_canvas {
             if let Some((sel, is_core)) = self.selected_object() {
                 if sel == r {
                     self.draw_selection_cursor(r, is_core, rect, corner, feather, &me);
@@ -4425,7 +4866,17 @@ impl Walk<'_, '_> {
         } else {
             0.0
         };
-        if !self.input.playing || interactable || active {
+        let hit_clipped_out = me.aff.is_id() && dn.clip != Rect::EVERYTHING && !rect.intersects(dn.clip);
+        if hit_clipped_out && (!self.input.playing || interactable || active) {
+            // Track clipped-out hit bounds in `cull_bounds` so scrolling a
+            // partially-visible row's clipped child into view re-walks it
+            // and restores its `LocalHit` (exact parity with a cold walk).
+            if let Some(top) = self.rec.last_mut() {
+                top.had_cull = true;
+                top.cull_bounds = top.cull_bounds.union(rect);
+            }
+        }
+        if (!self.input.playing || interactable || active) && !hit_clipped_out {
             self.hits.push(LocalHit {
                 z: me.z,
                 r,
@@ -4447,6 +4898,13 @@ impl Walk<'_, '_> {
         if textbox {
             self.chat_pill_hit(d, r);
         }
+        // Ensure `visual_bounds` covers `rect` even for transparent containers
+        // with visible hits so `visible_subtree` never suppresses a scrolled hit.
+        if let Some(top) = self.rec.last_mut() {
+            if rect.is_positive() && (!self.input.playing || interactable || active) && !hit_clipped_out {
+                top.visual_bounds = top.visual_bounds.union(rect);
+            }
+        }
         self.gui.layout.insert(r, gb);
         self.boxes.push((r, gb));
 
@@ -4467,7 +4925,8 @@ impl Walk<'_, '_> {
         }
         let mut child_me = draw_me;
         let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
-        if boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group {
+        let clips_children = boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group;
+        if clips_children {
             let mut clip_box = rect;
             if !offscreen_canvas {
                 if let Some((safe_c, screen_c)) = self.fullscreen_ext {
@@ -4522,74 +4981,111 @@ impl Walk<'_, '_> {
             }
         }
         if scrolling {
-            // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
-            let cs = match eff_prop(d, r, "CanvasSize") {
-                Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
-                _ => [0.0, 0.0, 2.0, 0.0],
-            };
             let parent_size = canvas.map_or_else(|| parent.size(), |v| v * dn.scale);
-            let [x, y] = crate::gui::canvas_size(cs, [parent_size.x, parent_size.y], me.scale);
-            let mut raw = egui::vec2(x, y);
             let frame = egui::vec2(abs_size.x.abs(), abs_size.y.abs());
             let corner = (abs_min + abs_size * 0.5) - abs_size * 0.5;
             let acs = enum_u32(eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
-            let held = if acs != 0 {
-                self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
-            } else {
-                egui::Vec2::ZERO
-            };
-            if acs & 1 != 0 {
-                raw.x = raw.x.max(held.x);
-            }
-            if acs & 2 != 0 {
-                raw.y = raw.y.max(held.y);
-            }
             let th = scroll_th;
-            // ScrollingFrame reserves ScrollBarThickness + BorderSizePixel (default 1 px).
-            let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
-            let local_bar = if th > 0.0 { num(d, r, "ScrollBarThickness", 12.0) + sf_border } else { 0.0 };
-            let gutter = local_bar * me.scale;
-            // ScrollingDirection: X 1, Y 2, XY 4 (default).
-            let sd = enum_u32(eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
-            let can_x = sd != 2;
-            let can_y = sd != 1;
-            // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
-            // by `gutter`, which can push the other axis over its window too.
-            let mut show_v = can_y && raw.y > frame.y;
-            let mut show_h = can_x && raw.x > frame.x;
-            if show_v && !show_h && can_x && raw.x >= frame.x - gutter {
-                show_h = true;
-            }
-            if show_h && !show_v && can_y && raw.y >= frame.y - gutter {
-                show_v = true;
-            }
-            // ScrollBarInset: None 0, ScrollBar 1, Always 2.
-            let vi = enum_u32(eff_prop(d, r, "VerticalScrollBarInset")).unwrap_or(0);
-            let hi = enum_u32(eff_prop(d, r, "HorizontalScrollBarInset")).unwrap_or(0);
             let vpos = scroll_vpos; // Right 0, Left 1
-            let inset_v = if vi == 2 || (vi == 1 && show_v) { gutter } else { 0.0 };
-            let inset_h = if hi == 2 || (hi == 1 && show_h) { gutter } else { 0.0 };
-            let held = if acs != 0 && (inset_v > 0.0 || inset_h > 0.0) {
-                let inset_sz = egui::vec2((rect.width() - inset_v).max(0.0), (rect.height() - inset_h).max(0.0));
-                self.content_size_in(r, inset_sz, me.scale, acs, 0, inset_sz.x)
-            } else {
-                held
-            };
-            let auto_x = if acs & 1 != 0 { held.x + if inset_v > 0.0 { th } else { 0.0 } } else { 0.0 };
-            let auto_y = if acs & 2 != 0 { held.y + if inset_h > 0.0 { th } else { 0.0 } } else { 0.0 };
-            if acs & 1 != 0 {
-                raw.x = raw.x.max(auto_x);
-            }
-            if acs & 2 != 0 {
-                raw.y = raw.y.max(auto_y);
-            }
-            let floor = egui::vec2(
-                (frame.x - inset_v).max(0.0).max(auto_x),
-                (frame.y - inset_h).max(0.0).max(auto_y),
-            );
-            let canvas = raw.max(floor);
-            let bars = egui::vec2(if show_v { gutter } else { 0.0 }, if show_h { gutter } else { 0.0 });
-            let window = frame - bars;
+            let frame_bits = [frame.x.to_bits(), frame.y.to_bits()];
+            let parent_bits = [parent_size.x.to_bits(), parent_size.y.to_bits()];
+            let scale_bits = me.scale.to_bits();
+            let cached_scroll = (!self.gui.memo_off && self.gui.rot_clips.is_empty())
+                .then(|| {
+                    self.gui.scroll_cache.get(&r).filter(|sc| {
+                        sc.frame_size == frame_bits
+                            && sc.parent_size == parent_bits
+                            && sc.scale == scale_bits
+                            && sc.acs == acs
+                            && sc.global_z == self.global_z
+                    })
+                })
+                .flatten()
+                .map(|sc| {
+                    (
+                        sc.canvas,
+                        sc.window,
+                        sc.floor,
+                        sc.bars,
+                        sc.show_v,
+                        sc.show_h,
+                        sc.inset_v,
+                        sc.inset_h,
+                        sc.local_bar,
+                        sc.sf_border,
+                    )
+                });
+            let (canvas, window, floor, bars, show_v, show_h, inset_v, inset_h, local_bar, sf_border, had_scroll_hit) =
+                if let Some((canvas, window, floor, bars, show_v, show_h, inset_v, inset_h, local_bar, sf_border)) =
+                    cached_scroll
+                {
+                    (canvas, window, floor, bars, show_v, show_h, inset_v, inset_h, local_bar, sf_border, true)
+                } else {
+                    // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
+                    let cs = match eff_prop(d, r, "CanvasSize") {
+                        Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
+                        _ => [0.0, 0.0, 2.0, 0.0],
+                    };
+                    let [x, y] = crate::gui::canvas_size(cs, [parent_size.x, parent_size.y], me.scale);
+                    let mut raw = egui::vec2(x, y);
+                    let held = if acs != 0 {
+                        self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
+                    } else {
+                        egui::Vec2::ZERO
+                    };
+                    if acs & 1 != 0 {
+                        raw.x = raw.x.max(held.x);
+                    }
+                    if acs & 2 != 0 {
+                        raw.y = raw.y.max(held.y);
+                    }
+                    // ScrollingFrame reserves ScrollBarThickness + BorderSizePixel (default 1 px).
+                    let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
+                    let local_bar = if th > 0.0 { num(d, r, "ScrollBarThickness", 12.0) + sf_border } else { 0.0 };
+                    let gutter = local_bar * me.scale;
+                    // ScrollingDirection: X 1, Y 2, XY 4 (default).
+                    let sd = enum_u32(eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
+                    let can_x = sd != 2;
+                    let can_y = sd != 1;
+                    // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
+                    // by `gutter`, which can push the other axis over its window too.
+                    let mut show_v = can_y && raw.y > frame.y;
+                    let mut show_h = can_x && raw.x > frame.x;
+                    if show_v && !show_h && can_x && raw.x >= frame.x - gutter {
+                        show_h = true;
+                    }
+                    if show_h && !show_v && can_y && raw.y >= frame.y - gutter {
+                        show_v = true;
+                    }
+                    // ScrollBarInset: None 0, ScrollBar 1, Always 2.
+                    let vi = enum_u32(eff_prop(d, r, "VerticalScrollBarInset")).unwrap_or(0);
+                    let hi = enum_u32(eff_prop(d, r, "HorizontalScrollBarInset")).unwrap_or(0);
+                    let inset_v = if vi == 2 || (vi == 1 && show_v) { gutter } else { 0.0 };
+                    let inset_h = if hi == 2 || (hi == 1 && show_h) { gutter } else { 0.0 };
+                    let held = if acs != 0 && (inset_v > 0.0 || inset_h > 0.0) {
+                        let inset_sz = egui::vec2((rect.width() - inset_v).max(0.0), (rect.height() - inset_h).max(0.0));
+                        self.content_size_in(r, inset_sz, me.scale, acs, 0, inset_sz.x)
+                    } else {
+                        held
+                    };
+                    let auto_x = if acs & 1 != 0 { held.x + if inset_v > 0.0 { th } else { 0.0 } } else { 0.0 };
+                    let auto_y = if acs & 2 != 0 { held.y + if inset_h > 0.0 { th } else { 0.0 } } else { 0.0 };
+                    if acs & 1 != 0 {
+                        raw.x = raw.x.max(auto_x);
+                    }
+                    if acs & 2 != 0 {
+                        raw.y = raw.y.max(auto_y);
+                    }
+                    let floor = egui::vec2(
+                        (frame.x - inset_v).max(0.0).max(auto_x),
+                        (frame.y - inset_h).max(0.0).max(auto_y),
+                    );
+                    let canvas = raw.max(floor);
+                    let bars = egui::vec2(if show_v { gutter } else { 0.0 }, if show_h { gutter } else { 0.0 });
+                    let window = frame - bars;
+                    (canvas, window, floor, bars, show_v, show_h, inset_v, inset_h, local_bar, sf_border, false)
+                };
+            let gutter = local_bar * me.scale;
             let max_scroll = (canvas - window).max(egui::Vec2::ZERO);
             let cp = vec2(d, r, "CanvasPosition", [0.0, 0.0]);
             let cp = [cp[0].clamp(0.0, max_scroll.x), cp[1].clamp(0.0, max_scroll.y)];
@@ -4652,7 +5148,70 @@ impl Walk<'_, '_> {
                 let auto_h = (rect.height() - inset_h).max(0.0);
                 inner_canvas.max.y = inner_canvas.min.y + auto_h;
             }
-            self.children_in(r, inner_canvas, child_me, child_basis);
+            let inner_bits = [inner_canvas.width().to_bits(), inner_canvas.height().to_bits()];
+            let basis_bits = child_basis.map(|b| [b.x.to_bits(), b.y.to_bits()]);
+            let sc_hit = had_scroll_hit
+                && self
+                    .gui
+                    .scroll_cache
+                    .get(&r)
+                    .is_some_and(|sc| sc.inner_size == inner_bits && sc.child_basis == basis_bits);
+            if sc_hit {
+                let sc = self.gui.scroll_cache.remove(&r).unwrap();
+                let shift = inner_canvas.min.to_vec2();
+                self.gui.walk_reads.extend_from_slice(&sc.reads);
+                self.gui.walk_kids.extend_from_slice(&sc.kids);
+                for &(lr, lb) in &sc.layout_boxes {
+                    self.gui.layout.insert(lr, lb);
+                    self.boxes.push((lr, lb));
+                }
+                for &k in &sc.sorted_kids {
+                    let laid = sc.placed_local.get(&k).map(|&(local_rect, laid_sz)| {
+                        if let Some(sz) = laid_sz {
+                            self.gui.laid_sizes.insert(k, sz);
+                        }
+                        local_rect.translate(shift)
+                    });
+                    self.object_memo(k, inner_canvas, laid, child_me, child_basis);
+                }
+                if sc.has_paths2d {
+                    self.paths2d(r, inner_canvas, &child_me);
+                }
+                self.gui.scroll_cache.insert(r, sc);
+            } else {
+        let (sorted_kids, placed_local, layout_boxes, reads, kids, has_paths2d) =
+            self.children_in_scroll(r, inner_canvas, child_me, child_basis);
+        if !self.gui.memo_off && self.gui.rot_clips.is_empty() && self.gui.no_cache.is_none() {
+            self.gui.scroll_cache.insert(
+                        r,
+                        ScrollLayoutCache {
+                            frame_size: frame_bits,
+                            parent_size: parent_bits,
+                            scale: scale_bits,
+                            acs,
+                            canvas,
+                            window,
+                            floor,
+                            bars,
+                            show_v,
+                            show_h,
+                            inset_v,
+                            inset_h,
+                            local_bar,
+                            sf_border,
+                            sorted_kids,
+                            placed_local,
+                            layout_boxes,
+                            reads,
+                            kids,
+                            has_paths2d,
+                            inner_size: inner_bits,
+                            child_basis: basis_bits,
+                            global_z: self.global_z,
+                        },
+                    );
+                }
+            }
             let st = num(d, r, "ScrollBarImageTransparency", 0.0);
             let div_w = sf_border * me.scale;
             if div_w > 0.0 && bg_t < 1.0 {
@@ -4715,7 +5274,18 @@ impl Walk<'_, '_> {
                 }
                 _ => content,
             };
-            self.children_in(r, content, child_me, local.map(|(_, size)| size));
+            // When this container clips its descendants (ClipsDescendants or CanvasGroup)
+            // and its intersected clip rect is completely empty (offscreen), nothing inside
+            // can ever paint or receive pointer hits — skip recursing into its subtree!
+            let clipped_empty = clips_children && child_me.aff.is_id() && !child_me.clip.is_positive();
+            if clipped_empty {
+                if let Some(top) = self.rec.last_mut() {
+                    top.had_cull = true;
+                    top.cull_bounds = top.cull_bounds.union(rect);
+                }
+            } else {
+                self.children_in(r, content, child_me, local.map(|(_, size)| size));
+            }
         }
         if let Some((prev_len, prev_arc)) = rot_clip_restore {
             self.gui.rot_clips.truncate(prev_len);

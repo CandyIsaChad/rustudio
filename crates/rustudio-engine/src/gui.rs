@@ -1070,6 +1070,9 @@ pub struct Gui {
     tex_to_id: HashMap<egui::TextureId, String>,
     /// Cached offscreen composited textures for `CanvasGroup` instances (CPU fallback / world GUIs).
     canvas_groups: HashMap<Ref, TextureHandle>,
+    /// Cached `(size_px, radii, content_hash)` for CPU `CanvasGroup` textures so
+    /// scrolling a `CanvasGroup` skips CPU rasterization and texture upload.
+    canvas_group_cpu_key: rustc_hash::FxHashMap<Ref, ([usize; 2], [u32; 4], u64)>,
     /// CPU pixel mirrors of composited `CanvasGroup` textures (for nested CPU `CanvasGroup`s).
     canvas_group_cpu: HashMap<egui::TextureId, Arc<egui::ColorImage>>,
     /// Cached 256×1 premultiplied 1D Gaussian CDF lookup texture for `UIShadow`
@@ -1309,6 +1312,9 @@ pub struct Gui {
     /// it or anything under it: Studio's per-node LayoutDirty /
     /// ViewportDirty bits.
     memo: rustc_hash::FxHashMap<Ref, walk::Memo>,
+    /// Cached scroll-invariant layout & AutomaticCanvasSize results per
+    /// `ScrollingFrame`, preserved across `CanvasPosition`-only changes.
+    scroll_cache: rustc_hash::FxHashMap<Ref, walk::ScrollLayoutCache>,
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
