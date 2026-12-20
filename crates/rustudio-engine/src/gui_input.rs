@@ -1566,6 +1566,7 @@ impl Gui {
         self.memo_frames += 1;
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
+            self.hover_visual.retain(|r| d.exists(*r));
             self.canvas_groups.retain(|r, h| {
                 let keep = d.exists(*r);
                 if !keep {
@@ -1634,11 +1635,22 @@ impl Gui {
         let focus_changed = now.focus != was.focus;
         let old_focus = was.focus.as_ref().map(|f| f.r);
         let new_focus = now.focus.as_ref().map(|f| f.r);
+        // Only invalidate cached roots/memos on hover/press transitions for
+        // buttons whose rendered appearance directly reacts to hover/press
+        // (`hover_visual`: AutoButtonColor, HoverImage, PressedImage). StyleSheet
+        // `:hover` / `:press` rules invalidate their exact targets via `styled_dirty_log`.
+        let hover_pressed_reactive = |r: &Ref| self.hover_visual.contains(r);
         let touched: Vec<Ref> = now
             .hovered
             .symmetric_difference(&was.hovered)
             .copied()
-            .chain([now.pressed, was.pressed].into_iter().flatten().filter(|_| now.pressed != was.pressed))
+            .filter(hover_pressed_reactive)
+            .chain(
+                [now.pressed, was.pressed]
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| now.pressed != was.pressed && hover_pressed_reactive(r)),
+            )
             .chain(old_focus.filter(|_| old_focus != new_focus))
             .chain(new_focus.filter(|_| focus_changed))
             .chain([now.selected, was.selected].into_iter().flatten().filter(|_| vis_changed || now.selected != was.selected))
@@ -1678,17 +1690,78 @@ impl Gui {
             }
         }
         // Path2D control points, SortOrder.Custom orders, and StyleSheet overrides mutate GuiShare outside the DOM.
-        let (p2d_rev, cs_rev, st_rev) = {
+        // Drain bounded per-Ref dirty logs so single-node style updates (e.g., `:hover`) invalidate only that
+        // node's ancestor path instead of clearing every ScreenGui's cache and memo table.
+        let (mut full_clear, mut surgical_refs): (bool, Vec<Ref>) = (false, Vec::new());
+        {
             let sh = super::share();
-            (sh.path2d_rev, sh.custom_sorts_rev, sh.styled_rev)
-        };
-        if p2d_rev != self.path2d_rev || cs_rev != self.custom_sorts_rev || st_rev != self.styled_rev {
-            self.path2d_rev = p2d_rev;
-            self.custom_sorts_rev = cs_rev;
-            self.styled_rev = st_rev;
+            if sh.path2d_rev != self.path2d_rev {
+                if self.path2d_rev < sh.path2d_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, r) in &sh.path2d_dirty_log {
+                        if rev > self.path2d_rev {
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.path2d_rev = sh.path2d_rev;
+            }
+            if sh.custom_sorts_rev != self.custom_sorts_rev {
+                if self.custom_sorts_rev < sh.custom_sorts_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, r) in &sh.custom_sorts_dirty_log {
+                        if rev > self.custom_sorts_rev {
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.custom_sorts_rev = sh.custom_sorts_rev;
+            }
+            if sh.styled_rev != self.styled_rev {
+                let effective_doc = sh.styled_doc_alias.get(&d.id).copied().unwrap_or(d.id);
+                if self.styled_rev < sh.styled_dirty_floor {
+                    full_clear = true;
+                } else {
+                    for &(rev, doc_id, r) in &sh.styled_dirty_log {
+                        if rev > self.styled_rev && (doc_id == effective_doc || doc_id == d.id) {
+                            if r.is_none() {
+                                full_clear = true;
+                                break;
+                            }
+                            surgical_refs.push(r);
+                        }
+                    }
+                }
+                self.styled_rev = sh.styled_rev;
+            }
+        }
+        if full_clear {
             self.cache.clear();
             self.memo.clear();
             self.clear_billboard_canvases();
+        } else if !surgical_refs.is_empty() {
+            for r in surgical_refs {
+                self.invalidate_billboard_archive(r);
+                let owner = self.cache_owner.get(&r).copied().or_else(|| {
+                    d.dom
+                        .get_by_ref(r)
+                        .map(|i| i.parent())
+                        .filter(|p| p.is_some())
+                        .and_then(|p| self.cache_owner.get(&p).copied())
+                });
+                if let Some((g, by, _)) = owner {
+                    self.cache.remove(&g);
+                    self.memo_up(d, r, g);
+                    if by != r {
+                        self.memo_up(d, by, g);
+                    }
+                } else if let Some(&g) = self.cache_kids.get(&r) {
+                    self.cache.remove(&g);
+                    self.memo_up(d, r, g);
+                }
+            }
         }
     }
 

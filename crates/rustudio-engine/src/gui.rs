@@ -213,10 +213,17 @@ pub struct GuiShare {
     pub path2d: HashMap<Ref, Vec<Path2DPointData>>,
     /// Bumped whenever `path2d` changes so cached ScreenGuis re-walk.
     pub path2d_rev: u64,
+    /// Bounded `(path2d_rev, path2d_ref)` log for surgical cache invalidation.
+    pub path2d_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    /// Lowest `path2d_rev` still retained in `path2d_dirty_log` (strictly greater means overflow).
+    pub path2d_dirty_floor: u64,
     /// Custom child order computed by Luau `UIGridStyleLayout:SetCustomSortFunction`.
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
+    /// Bounded `(custom_sorts_rev, layout_ref)` log for surgical cache invalidation.
+    pub custom_sorts_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    pub custom_sorts_dirty_floor: u64,
     /// Effective styled properties applied by StyleSheets per document id,
     /// isolated from DOM `Instance.properties` so scripts read own/default
     /// values from `inst[k]` while layout & painting read the styled values
@@ -227,6 +234,10 @@ pub struct GuiShare {
     pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
     /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
     pub styled_rev: u64,
+    /// Bounded `(styled_rev, doc_id, target_ref)` log for surgical cache invalidation.
+    /// `Ref::none()` acts as a full-document clear barrier (e.g., alias or clear_styled_doc).
+    pub styled_dirty_log: std::collections::VecDeque<(u64, u64, Ref)>,
+    pub styled_dirty_floor: u64,
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
     /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
@@ -425,6 +436,7 @@ pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
         sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
         if sh.styled_by_doc.contains_key(&source_doc_id) {
             sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+            push_styled_dirty(&mut sh, source_doc_id, Ref::none());
             STYLED_REV[ch as usize].store(sh.styled_rev, Ordering::Release);
         }
     }
@@ -448,6 +460,7 @@ pub fn clear_styled_doc(doc_id: u64) {
     sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
     if removed_props || sh.styled_doc_alias.len() != prev_aliases {
         sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
         let has = !sh.styled_by_doc.is_empty();
         let rev = sh.styled_rev;
         HAS_STYLED[ch].store(has, Ordering::Release);
@@ -460,6 +473,40 @@ pub fn clear_styled_doc(doc_id: u64) {
         });
     }
 }
+const DIRTY_LOG_CAP: usize = 4096;
+
+pub(crate) fn push_path2d_dirty(sh: &mut GuiShare, r: Ref) {
+    sh.path2d_rev = sh.path2d_rev.wrapping_add(1).max(1);
+    let rev = sh.path2d_rev;
+    if sh.path2d_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.path2d_dirty_log.pop_front() {
+            sh.path2d_dirty_floor = sh.path2d_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.path2d_dirty_log.push_back((rev, r));
+}
+
+pub(crate) fn push_custom_sort_dirty(sh: &mut GuiShare, r: Ref) {
+    sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1).max(1);
+    let rev = sh.custom_sorts_rev;
+    if sh.custom_sorts_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.custom_sorts_dirty_log.pop_front() {
+            sh.custom_sorts_dirty_floor = sh.custom_sorts_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.custom_sorts_dirty_log.push_back((rev, r));
+}
+
+fn push_styled_dirty(sh: &mut GuiShare, doc_id: u64, r: Ref) {
+    let rev = sh.styled_rev;
+    if sh.styled_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _, _)) = sh.styled_dirty_log.pop_front() {
+            sh.styled_dirty_floor = sh.styled_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.styled_dirty_log.push_back((rev, doc_id, r));
+}
+
 /// Applies a batch of styled-property sets and deletions for `doc_id` into
 /// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
 pub(crate) fn update_styled_props(
@@ -474,9 +521,11 @@ pub(crate) fn update_styled_props(
     }
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
     let mut sh = share();
+    let mut dirty_refs: rustc_hash::FxHashSet<Ref> = Default::default();
     let entry = sh.styled_by_doc.entry(doc_id).or_default();
     let map = Arc::make_mut(entry);
     for &(r, key) in dels {
+        dirty_refs.insert(r);
         if let Some(m) = map.get_mut(&r) {
             // (all its values, or one; its components stay with their host)
             match key {
@@ -491,13 +540,16 @@ pub(crate) fn update_styled_props(
         }
     }
     for (r, k, v) in sets {
+        dirty_refs.insert(*r);
         map.entry(*r).or_default().values.insert(*k, v.clone());
     }
     for (host, components) in modifiers {
+        dirty_refs.insert(host);
         let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
         let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
         // (a component the host no longer has is forgotten)
         for gone in old.into_iter().filter(|c| !refs.contains(c)) {
+            dirty_refs.insert(gone);
             if let Some(m) = map.get_mut(&gone) {
                 m.detached = None;
                 if m.is_empty() {
@@ -506,6 +558,7 @@ pub(crate) fn update_styled_props(
             }
         }
         for (c, inst) in components {
+            dirty_refs.insert(c);
             map.entry(c).or_default().detached = Some(Arc::new(inst));
         }
         if refs.is_empty() {
@@ -524,6 +577,14 @@ pub(crate) fn update_styled_props(
         None
     };
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+    const STYLED_DIRTY_CAP: usize = 4096;
+    if dirty_refs.len() > STYLED_DIRTY_CAP / 2 {
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
+    } else {
+        for r in dirty_refs {
+            push_styled_dirty(&mut sh, doc_id, r);
+        }
+    }
     let has = !sh.styled_by_doc.is_empty();
     let rev = sh.styled_rev;
     HAS_STYLED[ch].store(has, Ordering::Release);
@@ -1305,6 +1366,11 @@ pub struct Gui {
     path2d_rev: u64,
     custom_sorts_rev: u64,
     styled_rev: u64,
+    /// `GuiButton`s whose drawn appearance reacts directly to hover/press
+    /// (`AutoButtonColor`, `HoverImage`, or `PressedImage`). Plain frames and
+    /// non-reactive buttons skip hover-driven cache invalidation (`:hover`
+    /// StyleRules invalidate surgically via `styled_dirty_log`).
+    hover_visual: rustc_hash::FxHashSet<Ref>,
 }
 
 /// Everything a draw needs from the editor.

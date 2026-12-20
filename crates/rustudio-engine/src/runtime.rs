@@ -16711,6 +16711,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         }
     }
 
+    /// Returns true if any script or actor is currently listening to `event` on `r`.
+    #[inline]
+    pub fn hears_event(&self, r: Ref, event: &str) -> bool {
+        let listening = self
+            .lua
+            .try_app_data_ref::<World>()
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.listening.contains(&r) || w.has_actors);
+        listening && hears(&self.lua, r, event)
+    }
+
     pub fn fire_at_seq(&self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire_at_seq(r, name, args, seq);

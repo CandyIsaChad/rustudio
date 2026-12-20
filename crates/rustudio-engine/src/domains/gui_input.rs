@@ -2123,19 +2123,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
             let _scope = rustudio_core::bench::scope("input_style_watch_changed");
-            let (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty) = {
+            let (any_changed, sheets_changed, links_changed, dirty, sel_rules_all, sel_rules_dirty) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
                 let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
-                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
+                    return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 }
                 let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
                     rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
-                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
+                    return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 };
                 let mut any_changed = false;
                 let mut sheets_changed = false;
+                let mut links_changed = false;
                 let mut sel_rules_all = false;
                 let mut sel_rules_dirty: Vec<Ref> = Vec::new();
                 let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
@@ -2143,19 +2144,24 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     for &mark in &marks {
                         match mark {
                             rustudio_core::doc::Mark::Tree(r) => {
-                                if !sel_rules_all
-                                    && d.class_of(r).is_some_and(|c| {
-                                        matches!(
+                                if let Some(c) = d.class_of(r) {
+                                    if c.as_str() == "StyleLink" {
+                                        links_changed = true;
+                                        sel_rules_all = true;
+                                    } else if !sel_rules_all
+                                        && matches!(
                                             c.as_str(),
-                                            "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive" | "StyleLink"
+                                            "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive"
                                         )
-                                    })
-                                {
-                                    sel_rules_all = true;
+                                    {
+                                        sel_rules_all = true;
+                                    }
                                 }
                             }
                             rustudio_core::doc::Mark::Prop(r, name) => {
-                                if !sel_rules_all
+                                if name.as_str() == "StyleSheet" && d.class_of(r).as_deref() == Some("StyleLink") {
+                                    links_changed = true;
+                                } else if !sel_rules_all
                                     && name.as_str() == "Selector"
                                     && d.class_of(r).as_deref() == Some("StyleRule")
                                 {
@@ -2164,8 +2170,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             }
                         }
                     }
-                    if !sel_rules_all && sel_rules_dirty.is_empty() {
-                        return Ok((false, false, Value::Nil, false, Value::Nil));
+                    if !sel_rules_all && sel_rules_dirty.is_empty() && !links_changed {
+                        return Ok((false, false, false, Value::Nil, false, Value::Nil));
                     }
                 } else {
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
@@ -2199,6 +2205,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let (r, matching) = match mark {
                         rustudio_core::doc::Mark::Tree(r) => {
                             let cls = d.class_of(r);
+                            if cls.as_deref() == Some("StyleLink") {
+                                links_changed = true;
+                            }
+                            if watch.tree_roots.contains(&r) || watch.tree_ancestors.contains(&r) {
+                                // A watched StyleLink root or one of its ancestors moved/left.
+                                links_changed = true;
+                            }
                             if !sel_rules_all
                                 && cls.as_ref().is_some_and(|c| {
                                     matches!(c.as_str(), "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive")
@@ -2220,8 +2233,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         rustudio_core::doc::Mark::Prop(r, name) => {
                             let ns = name.as_str();
+                            if ns == "StyleSheet" {
+                                links_changed = true;
+                            }
                             let matching = matches!(ns, "Name" | "Tags" | "Interactable");
-                            if !matching && ns != "Selector" && !watch.sheet_members.contains(&r) {
+                            if !matching && ns != "Selector" && ns != "StyleSheet" && !watch.sheet_members.contains(&r) {
                                 continue;
                             }
                             if !sel_rules_all
@@ -2236,6 +2252,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     if watch.sheet_members.contains(&r) {
                         any_changed = true;
                         sheets_changed = true;
+                        links_changed = true;
                         sel_rules_all = true;
                         break;
                     }
@@ -2257,6 +2274,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         if sheets_changed {
                             any_changed = true;
+                            links_changed = true;
                             sel_rules_all = true;
                             break;
                         }
@@ -2308,7 +2326,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 }
-                (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty)
+                (any_changed, sheets_changed, links_changed, dirty, sel_rules_all, sel_rules_dirty)
             };
             let dirty_val = if dirty.is_empty() {
                 Value::Nil
@@ -2333,7 +2351,50 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 Value::Table(s)
             };
-            Ok((any_changed, sheets_changed, dirty_val, sel_rules_all, sel_dirty_val))
+            Ok((any_changed, sheets_changed, links_changed, dirty_val, sel_rules_all, sel_dirty_val))
+        })?,
+    )?;
+    // Tracks which Ref instances existed under a StyleLink root at its most recent
+    // full pass (for `GetStyled(prop, selector)` active-style checks) natively in
+    // Rust, avoiding `root:GetDescendants()` Lua userdata churn and leaks.
+    let full_pass_refs: std::rc::Rc<std::cell::RefCell<(u64, rustc_hash::FxHashSet<Ref>)>> = Default::default();
+    let fp_mark = full_pass_refs.clone();
+    g.set(
+        "style_mark_full_roots",
+        lua.create_function(move |lua, roots: Vec<Value>| {
+            let w = world(lua)?;
+            let d = w.d();
+            let mut slot = fp_mark.borrow_mut();
+            if slot.0 != d.id {
+                slot.0 = d.id;
+                slot.1.clear();
+            } else if slot.1.len() > 16_384 {
+                slot.1.retain(|r| d.dom.get_by_ref(*r).is_some());
+            }
+            let mut stack: Vec<Ref> = Vec::new();
+            for v in roots {
+                let Some(root) = opt_inst(&v) else { continue };
+                stack.push(root);
+                while let Some(r) = stack.pop() {
+                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                    if style_match::skip_non_ui_class(inst.class.as_str()) {
+                        continue;
+                    }
+                    slot.1.insert(r);
+                    stack.extend_from_slice(inst.children());
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    let fp_check = full_pass_refs.clone();
+    g.set(
+        "style_in_full_pass",
+        lua.create_function(move |lua, inst: Value| {
+            let Some(r) = opt_inst(&inst) else { return Ok(false) };
+            let w = world(lua)?;
+            let slot = fp_check.borrow();
+            Ok(slot.0 == w.d().id && slot.1.contains(&r))
         })?,
     )?;
     g.set(
@@ -2345,6 +2406,93 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let d = w.dm();
             let mut watch = watch.borrow_mut();
             let _scope = rustudio_core::bench::scope("input_style_watch_reset");
+            // Incremental fast path when same document and only adding/removing disjoint
+            // tree roots (e.g., opening/closing a dialog with its own StyleLink): avoid
+            // walking every unchanged ScreenGui's tree.
+            let same_doc = watch.document == d.id;
+            let sheets_same = same_doc && watch.sheet_roots == sheet_roots;
+            let added_trees: Vec<Ref> = if same_doc {
+                tree_roots.iter().copied().filter(|r| !watch.tree_roots.contains(r)).collect()
+            } else {
+                Vec::new()
+            };
+            let removed_trees: Vec<Ref> = if same_doc {
+                watch.tree_roots.iter().copied().filter(|r| !tree_roots.contains(r)).collect()
+            } else {
+                Vec::new()
+            };
+            // Safe incremental update when none of the added/removed roots is nested inside
+            // or encloses another existing tree root (checked via tree_members/tree_ancestors).
+            let can_incremental = same_doc
+                && !watch.tree_roots.is_empty()
+                && !tree_roots.is_empty()
+                && added_trees.iter().all(|r| !watch.tree_members.contains_key(r) && !watch.tree_ancestors.contains(r))
+                && removed_trees.iter().all(|r| {
+                    watch.tree_members.get(r).is_none_or(|&enc| enc == *r)
+                        && !watch.tree_ancestors.contains(r)
+                });
+            if can_incremental {
+                if !removed_trees.is_empty() {
+                    let removed_set: rustc_hash::FxHashSet<Ref> = removed_trees.into_iter().collect();
+                    watch.tree_members.retain(|_, near| !removed_set.contains(near));
+                }
+                let mut stack: Vec<(Ref, Ref)> = Vec::new();
+                for &root in &added_trees {
+                    if d.dom.get_by_ref(root).is_none() {
+                        continue;
+                    }
+                    stack.push((root, root));
+                    while let Some((r, near)) = stack.pop() {
+                        let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                        if style_match::skip_non_ui_class(inst.class.as_str()) {
+                            continue;
+                        }
+                        if watch.tree_members.contains_key(&r) {
+                            continue;
+                        }
+                        watch.tree_members.insert(r, near);
+                        let carry = if tree_roots.contains(&r) { r } else { near };
+                        stack.extend(inst.children().iter().map(|&c| (c, carry)));
+                    }
+                }
+                watch.tree_ancestors.clear();
+                for &root in &tree_roots {
+                    let mut ancestor = root;
+                    while let Some(parent) = d.dom.get_by_ref(ancestor).map(|inst| inst.parent()).filter(Ref::is_some) {
+                        if !watch.tree_ancestors.insert(parent) {
+                            break;
+                        }
+                        ancestor = parent;
+                    }
+                }
+                if !sheets_same {
+                    watch.sheet_members.clear();
+                    for &root in &sheet_roots {
+                        if d.dom.get_by_ref(root).is_none() {
+                            continue;
+                        }
+                        stack.push((root, root));
+                        while let Some((r, _)) = stack.pop() {
+                            let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                            if !watch.sheet_members.insert(r) {
+                                continue;
+                            }
+                            stack.extend(inst.children().iter().map(|&c| (c, root)));
+                        }
+                    }
+                }
+                let ws = d.workspace();
+                let root_ref = d.dom.root_ref();
+                let touches_ws = |r: Ref| ws.is_some_and(|w| r == w || d.is_ancestor(w, r));
+                watch.watches_root = tree_roots.contains(&root_ref) || sheet_roots.contains(&root_ref);
+                watch.watches_workspace = watch.watches_root
+                    || tree_roots.iter().copied().any(touches_ws)
+                    || sheet_roots.iter().copied().any(touches_ws);
+                d.take_style_marks();
+                watch.tree_roots = tree_roots;
+                watch.sheet_roots = sheet_roots;
+                return Ok(());
+            }
             watch.tree_members.clear();
             watch.tree_ancestors.clear();
             watch.sheet_members.clear();
@@ -2593,6 +2741,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "image_loaded",
         lua.create_function(|_, id: String| Ok(!id.is_empty() && crate::gui::share().loaded.contains(&id)))?,
     )?;
+    g.set(
+        "note_gui_state",
+        lua.create_function(|lua, (v, state): (Value, u8)| {
+            if let Some(r) = opt_inst(&v) {
+                note_gui_state_native(lua, r, state);
+            }
+            Ok(())
+        })?,
+    )?;
     // Polling is per runtime. A GUI snapshot can belong to another client
     // or already contain the release for a same-frame click.
     g.set(
@@ -2691,7 +2848,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     sh.custom_sorts.remove(&l);
                 }
             }
-            sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+            crate::gui::push_custom_sort_dirty(&mut sh, l);
             Ok(())
         })?,
     )?;
@@ -3036,12 +3193,88 @@ pub fn apply_textbox_edit(
     let _ = f.call::<()>((inst, text, cursor, selection));
 }
 
+/// Cached native `GuiState` values per `Ref` (0=Idle, 1=Hover, 2=Press, 3=NonInteractable).
+#[derive(Default)]
+struct GuiStateCache {
+    doc_id: u64,
+    states: rustc_hash::FxHashMap<Ref, u8>,
+}
+
+/// Computes `GuiObject.GuiState` natively in Rust without Lua FFI or pcall closures.
+fn compute_gui_state_native(d: &rustudio_core::doc::Document, r: Ref) -> Option<u8> {
+    let mut cur = r;
+    let first = d.dom.get_by_ref(cur)?;
+    if !rustudio_core::doc::is_a(first.class.as_str(), "GuiObject") {
+        return None;
+    }
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if !rustudio_core::doc::is_a(i.class.as_str(), "GuiObject") {
+            break;
+        }
+        if matches!(d.prop(cur, "Interactable"), Some(Variant::Bool(false))) {
+            return Some(3); // NonInteractable
+        }
+        cur = i.parent();
+    }
+    let sh = crate::gui::share();
+    if sh.pressed == Some(r) {
+        Some(2) // Press
+    } else if sh.hovered.contains(&r) {
+        Some(1) // Hover
+    } else {
+        Some(0) // Idle
+    }
+}
+
+/// Records an explicit `GuiState` value in `GuiStateCache` when Luau updates
+/// `Interactable` or reads `GuiObject.GuiState`, keeping native and Luau paths
+/// aligned.
+fn note_gui_state_native(lua: &Lua, r: Ref, state: u8) {
+    let Ok(doc_id) = world(lua).map(|w| w.d().id) else { return };
+    if lua.app_data_ref::<GuiStateCache>().is_none() {
+        lua.set_app_data(GuiStateCache { doc_id, states: Default::default() });
+    }
+    let mut cache = lua.app_data_mut::<GuiStateCache>().expect("GuiStateCache");
+    if cache.doc_id != doc_id {
+        cache.doc_id = doc_id;
+        cache.states.clear();
+    }
+    cache.states.insert(r, state);
+}
+
 /// Checks whether a GuiObject's `GuiState` transitioned (hover / press / focus)
 /// and fires `Changed` / `GetPropertyChangedSignal("GuiState")` if so.
+/// Runs natively in Rust and skips signal dispatch when no listener is attached.
 pub fn check_gui_state(lua: &Lua, r: Ref) {
-    let Ok(inst) = inst_value(lua, r) else { return };
-    let Ok(f) = module(lua).and_then(|m| m.get::<Function>("check_gui_state")) else { return };
-    let _ = f.call::<()>(inst);
+    let (doc_id, now, has_listener) = {
+        let Ok(w) = world(lua) else { return };
+        let d = w.d();
+        let Some(state) = compute_gui_state_native(d, r) else { return };
+        let listens = (w.listening.contains(&r) || w.has_actors)
+            && (hears(lua, r, "Changed") || hears(lua, r, "Changed:GuiState"));
+        (d.id, state, listens)
+    };
+    let changed = {
+        if lua.app_data_ref::<GuiStateCache>().is_none() {
+            lua.set_app_data(GuiStateCache { doc_id, states: Default::default() });
+        }
+        let mut cache = lua.app_data_mut::<GuiStateCache>().expect("GuiStateCache");
+        if cache.doc_id != doc_id {
+            cache.doc_id = doc_id;
+            cache.states.clear();
+        }
+        let prev = cache.states.insert(r, now);
+        // Preserve initial-transition semantics: first check with non-Idle or changed state fires.
+        prev != Some(now)
+    };
+    if changed && has_listener {
+        if let Ok(prop) = lua.create_string("GuiState") {
+            if let Ok(mut w) = world(lua) {
+                w.fire(r, "Changed", vec![Value::String(prop)]);
+                w.fire(r, "Changed:GuiState", vec![]);
+            }
+        }
+    }
 }
 
 #[derive(Default)]

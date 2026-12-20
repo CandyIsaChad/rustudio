@@ -905,6 +905,7 @@ M.check_gui_state = check_gui_state
 get["GuiObject.GuiState"] = function(o)
     local now = compute_gui_state(o, o.Interactable)
     last_gui_state[o] = now
+    G.note_gui_state(o, now.Value)
     return now
 end
 set["GuiObject.Interactable"] = function(o, _, v)
@@ -917,7 +918,9 @@ set["GuiObject.Interactable"] = function(o, _, v)
     -- and on 2 2 2 Top.GuiState,Child.GuiState,Deep.GuiState,
     -- Top.Interactable").
     if o.Interactable ~= v then
-        last_gui_state[o] = compute_gui_state(o, v)
+        local s = compute_gui_state(o, v)
+        last_gui_state[o] = s
+        G.note_gui_state(o, s.Value)
         changed(o, "GuiState")
         for _, d in o:GetDescendants() do
             if d:IsA("GuiObject") then
@@ -925,6 +928,7 @@ set["GuiObject.Interactable"] = function(o, _, v)
                 local now = compute_gui_state(d, own, o, v)
                 if compute_gui_state(d, own) ~= now then
                     last_gui_state[d] = now
+                    G.note_gui_state(d, now.Value)
                     changed(d, "GuiState")
                 end
             end
@@ -2966,7 +2970,7 @@ local function inst_has_active_styles(inst)
     -- (one that entered a link's reach since its full pass, matched by no
     -- rule since, has none: REE style_pseudo_edges "active entered | M
     -- active | U none", "reach Frame that entered reach since")
-    if not (SQ.full[inst] or SQ.matched[inst]) then return false end
+    if not (SQ.matched[inst] or G.style_in_full_pass(inst)) then return false end
     if active_links then
         for _, al in active_links do
             if inst == al.root or inst:IsDescendantOf(al.root) then return true end
@@ -3291,21 +3295,21 @@ function step_styles(style_rev, w, h, hover_sig)
     -- the matcher, which restyles only the instances whose rules changed:
     -- REE style_edit_points "query ... Q | ... g0.5 ... SG", no S)
     local dirty_roots, dirty_all = {}, false
-    local function note_dirty(changed, dr)
-        if changed then links_dirty = true end
+    local function note_dirty(links_ch, dr)
+        if links_ch then links_dirty = true end
         if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
     end
     local watch_changed = false
     if style_rev ~= last_style_rev then
-        local changed, sc, dr, sr_all, sr_list = G.style_watch_changed()
-        watch_changed = changed
+        local changed, sc, lc, dr, sr_all, sr_list = G.style_watch_changed()
+        watch_changed = changed or lc
         if sc then sheets_dirty = true end
         if sr_all then
             rule_state.selectors_dirty = true
         elseif sr_list then
             for _, r in sr_list do rule_state.selector_dirty[r] = true end
         end
-        note_dirty(changed, dr)
+        note_dirty(lc, dr)
     end
     flush_sel_err()
     local links = tracked.StyleLink
@@ -3556,32 +3560,93 @@ function step_styles(style_rev, w, h, hover_sig)
     -- a link to the same sheet above already covers: REE style_link_signals
     -- "another link in A, the same sheet | A.spc=1 ... B.spc=1")
     rule_state.links_moved = false
+    local changed_link_roots = nil
     if links_redone then
+        local prev_links = rule_state.links_seen or {}
+        local prev_roots = rule_state.links_roots or {}
+        local prev_set = {}
+        for i, l in prev_links do prev_set[l] = prev_roots[i] end
         local now = table.create(#active_links)
-        for _, al in active_links do table.insert(now, al.link) end
-        rule_state.links_moved = not same_list(now, rule_state.links_seen or {})
+        local now_roots = table.create(#active_links)
+        local now_set = {}
+        for i, al in active_links do
+            now[i] = al.link
+            now_roots[i] = al.root
+            now_set[al.link] = al.root
+        end
+        rule_state.links_moved = not same_list(now, prev_links)
+        if rule_state.links_moved then
+            changed_link_roots = {}
+            for l, r in prev_set do
+                if now_set[l] ~= r then
+                    if r then changed_link_roots[r] = true end
+                    if now_set[l] then changed_link_roots[now_set[l]] = true end
+                end
+            end
+            for l, r in now_set do
+                if prev_set[l] ~= r and r then
+                    changed_link_roots[r] = true
+                end
+            end
+        end
         rule_state.links_seen = now
+        rule_state.links_roots = now_roots
     end
     do
         local seen = {}
+        local full_roots = nil
         for _, al in active_links do
             local n = #sheet_rules(al.sheet).rules
             local prev = SQ.full_seen[al.link]
             if not prev or prev[1] ~= al.sheet or n < prev[2] then
-                local root = al.root
-                SQ.full[root] = true
-                for _, d in root:GetDescendants() do SQ.full[d] = true end
+                if not full_roots then full_roots = {} end
+                table.insert(full_roots, al.root)
             end
             seen[al.link] = { al.sheet, n }
+        end
+        if full_roots then
+            G.style_mark_full_roots(full_roots)
         end
         SQ.full_seen = seen
     end
     if rule_state.links_moved or not same_list(ran, last_ran) then
-        -- Another link order merges differently: every want again.
-        for _, link in ran do
-            for inst in match_cache[link].want do cand[inst] = true end
+        -- Re-merge only instances whose link reach actually changed (affected
+        -- roots and any overlapping ancestor/descendant links), rather than
+        -- re-merging every styled node in unrelated ScreenGuis.
+        if changed_link_roots and next(changed_link_roots) ~= nil then
+            local function touches_changed(inst)
+                local owner = pseudo_owner[inst]
+                local host = if owner then owner[1] else inst
+                for r in changed_link_roots do
+                    if host == r or host:IsDescendantOf(r) then return true end
+                end
+                return false
+            end
+            local function root_overlaps(link_root)
+                for r in changed_link_roots do
+                    if link_root == r or link_root:IsDescendantOf(r) or r:IsDescendantOf(link_root) then
+                        return true
+                    end
+                end
+                return false
+            end
+            for _, link in ran do
+                local c = match_cache[link]
+                if root_overlaps(c.root) then
+                    for inst in c.want do
+                        if touches_changed(inst) then cand[inst] = true end
+                    end
+                end
+            end
+            for inst in merged do
+                if touches_changed(inst) then cand[inst] = true end
+            end
+        else
+            for _, link in ran do
+                for inst in match_cache[link].want do cand[inst] = true end
+            end
+            for inst in merged do cand[inst] = true end
         end
-        for inst in merged do cand[inst] = true end
     end
     last_ran = ran
     for inst in pending_dirty do cand[inst] = true end
@@ -3842,7 +3907,7 @@ function M.restyle(dt)
         then
             local _, style_rev = G.style_state()
             if style_rev ~= last_style_rev then
-                local _, _, _, sr_all, sr_list = G.style_watch_changed()
+                local _, _, _, _, sr_all, sr_list = G.style_watch_changed()
                 if sr_all then
                     rule_state.selectors_dirty = true
                 elseif sr_list then
@@ -3906,7 +3971,7 @@ function M._step_style_transitions(dt)
     return next(style_tweens) ~= nil
 end
 function prune_styles()
-    G.drop_gone(merged, merged_tr, pending_dirty)
+    G.drop_gone(merged, merged_tr, pending_dirty, SQ.matched, SQ.reached)
 end
 end
 

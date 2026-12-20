@@ -467,6 +467,10 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
             )
         })
     };
+    // Cache mouse InputObjects within this batch so multiple listening GuiObjects
+    // under the cursor share one InputObject instead of invoking Lua per object.
+    let mut shared_mouse_io: rustc_hash::FxHashMap<(&'static str, u8, bool, u32, u32), Value> =
+        Default::default();
     for ev in events {
         if debug
             && !matches!(
@@ -484,6 +488,21 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
         match ev {
             GuiEvent::Fire(r, name, args) => {
+                // Fast-path skip pure listener events (hover / move / wheel) when
+                // nothing listens to `(r, name)`, avoiding ancestor visibility walks
+                // and Lua `InputObject` allocations across dozens of nested frames.
+                let has_side_effects = matches!(name, "MouseButton1Down" | "MouseButton1Up" | "Focused" | "FocusLost")
+                    || (name == "InputBegan" && args.iter().any(|a| matches!(a, GuiArg::Touch { .. })))
+                    || (name == "InputEnded"
+                        && args.iter().any(|a| {
+                            matches!(
+                                a,
+                                GuiArg::Touch { state: 2, .. } | GuiArg::Input { button: 1, began: false, .. }
+                            )
+                        }));
+                if !has_side_effects && !rt.hears_event(r, name) {
+                    continue;
+                }
                 // Threaded Play hit-tests against the previous snapshot: drop
                 // stale hover / press / click events if the GuiObject (or any
                 // ancestor) is already hidden or removed on the worker, so a
@@ -515,7 +534,19 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                             began,
                             x,
                             y,
-                        } => mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y))).ok(),
+                        } => {
+                            let io_key = (name, *button, *began, x.to_bits(), y.to_bits());
+                            if let Some(cached) = shared_mouse_io.get(&io_key) {
+                                Some(cached.clone())
+                            } else if let Ok(v) =
+                                mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y)))
+                            {
+                                shared_mouse_io.insert(io_key, v.clone());
+                                Some(v)
+                            } else {
+                                None
+                            }
+                        }
                         // (the finger's own InputObject, shared with UserInputService's Touch events)
                         GuiArg::Touch { id, state, x, y } => {
                             let st = ["Begin", "Change", "End"][(*state as usize).min(2)];

@@ -4137,9 +4137,19 @@ impl Walk<'_, '_> {
         let mut bg = color(d, r, "BackgroundColor3", [1.0, 1.0, 1.0]);
         let has_drag_detector = child_of_class(d, r, "UIDragDetector")
             .is_some_and(|dd| boolp(d, dd, "Enabled", true));
+        let btn_auto_color = is_button && !has_drag_detector && boolp(d, r, "AutoButtonColor", true);
+        if is_button {
+            let image_hover_reactive = class == "ImageButton"
+                && (!text_prop(d, r, "HoverImage").is_empty() || !text_prop(d, r, "PressedImage").is_empty());
+            if btn_auto_color || image_hover_reactive {
+                self.gui.hover_visual.insert(r);
+            } else {
+                self.gui.hover_visual.remove(&r);
+            }
+        }
         let btn_pressed = is_button && self.gui.pressed.is_some_and(|(p, _)| p == r);
         let btn_hovered = is_button && self.gui.hovered.contains(&r);
-        if is_button && button_style == 0 && !has_drag_detector && boolp(d, r, "AutoButtonColor", true) {
+        if btn_auto_color && button_style == 0 {
             if btn_pressed {
                 let k = mech::GUI_BUTTON_PRESS_LIGHTEN;
                 bg = [
