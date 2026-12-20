@@ -1188,6 +1188,7 @@ pub(super) struct Rec {
     start: [usize; 6],
     segs: Vec<Seg>,
     no_cache: Option<&'static str>,
+    has_rot_clip: bool,
 }
 
 /// Laying out one GUI root.
@@ -3867,7 +3868,12 @@ impl Walk<'_, '_> {
         } else {
             let replaying = std::mem::replace(&mut self.replaying, 0);
             let lens = self.lens();
-            self.rec.push(Rec { start: lens, segs: Vec::new(), no_cache: self.gui.no_cache.take() });
+            self.rec.push(Rec {
+                start: lens,
+                segs: Vec::new(),
+                no_cache: self.gui.no_cache.take(),
+                has_rot_clip: false,
+            });
             let cur = std::mem::replace(&mut self.cur, k);
             let waiting = std::mem::replace(&mut self.gui.walk_cur, Some(k));
             self.object(k, parent, laid, dn, canvas);
@@ -3875,7 +3881,7 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
-            if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() {
+            if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() && !rec.has_rot_clip {
                 self.gui.memo.insert(k, Memo { key, segs: rec.segs });
             } else {
                 self.gui.memo.remove(&k);
@@ -4493,6 +4499,11 @@ impl Walk<'_, '_> {
                 }
                 self.gui.rot_clips_arc = (!self.gui.rot_clips.is_empty()).then(|| Arc::from(self.gui.rot_clips.as_slice()));
                 rot_clip_restore = Some((prev_len, prev_arc));
+                // Do not memoize this container: replaying its `Seg::Child` entries
+                // would skip pushing its rotated clip planes and draw children unclipped.
+                if let Some(top) = self.rec.last_mut() {
+                    top.has_rot_clip = true;
+                }
             }
         }
         if scrolling {
@@ -9451,6 +9462,157 @@ mod layout_tests {
             );
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn rotated_clips_descendants_memo_replay_preserves_child_clipping() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let clipper = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                .with_property("Rotation", 45.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 1.0f32),
+        );
+        // Wide child extending far past the 100x100 rotated clipper.
+        let _child = doc.dom.insert(
+            clipper,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, -200), UDim::new(0.0, 20)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 40)))
+                .with_property("BackgroundColor3", rbx_dom_weak::types::Color3::new(1.0, 0.0, 0.0)),
+        );
+        let sibling = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+                .with_property("BackgroundColor3", rbx_dom_weak::types::Color3::new(0.0, 1.0, 0.0)),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+
+        let mut draw_red_x_bounds = |doc: &mut Document| -> (f32, f32) {
+            gui.sync_roots(doc);
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter_at(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            for s in &out.shapes {
+                if let Shape::Mesh(m) = &s.shape {
+                    for v in &m.vertices {
+                        if v.color.r() > 200 && v.color.g() < 20 {
+                            min_x = min_x.min(v.pos.x);
+                            max_x = max_x.max(v.pos.x);
+                        }
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            (min_x, max_x)
+        };
+
+        // Frame 1: populate ScreenGui cache & memos. Rotated 100x100 square centered at (250, 250)
+        // has half-diagonal ~70.71, so clipped red vertices must lie within [178, 322].
+        let (min1, max1) = draw_red_x_bounds(&mut doc);
+        assert!(min1 >= 178.0 && max1 <= 322.0, "frame 1 clipped bounds out of range: [{min1}, {max1}]");
+
+        // Frame 2: add an unrelated child under sibling so ScreenGui re-walks and would hit
+        // any memo for `clipper`. Child clipping must remain identical (no unclipped flicker).
+        let added = doc.dom.insert(
+            sibling,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10))),
+        );
+        doc.mark_tree(added);
+        let (min2, max2) = draw_red_x_bounds(&mut doc);
+        assert!(
+            min2 >= 178.0 && max2 <= 322.0 && (min2 - min1).abs() < 0.5 && (max2 - max1).abs() < 0.5,
+            "frame 2 lost rotated ClipsDescendants clip on memo replay: [{min2}, {max2}] vs [{min1}, {max1}]"
+        );
+    }
+
+    #[test]
+    fn cross_root_reparent_invalidates_both_screen_gui_caches() {
+        let (mut doc, pg) = player_gui_doc();
+        let g1 = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("G1"));
+        let g2 = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("G2"));
+        let panel = doc.dom.insert(
+            g1,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 80)))
+                .with_property("BackgroundColor3", rbx_dom_weak::types::Color3::new(0.0, 0.0, 1.0)),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+
+        let mut draw_blue_count = |doc: &mut Document| -> usize {
+            gui.sync_roots(doc);
+            let mut count = 0usize;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter_at(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            for s in &out.shapes {
+                if let Shape::Mesh(m) = &s.shape {
+                    if m.vertices.iter().any(|v| v.color.b() > 200 && v.color.r() < 20) {
+                        count += 1;
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            count
+        };
+
+        // Frame 1: both G1 and G2 populate their root caches.
+        assert_eq!(draw_blue_count(&mut doc), 1, "frame 1 must draw blue frame in G1");
+        // Reparent `panel` from G1 into cached empty G2.
+        doc.dom.transfer_within(panel, g2);
+        doc.mark_tree(panel);
+        // Frame 2: both G1 and G2 must invalidate so `panel` draws immediately in G2 (not blank).
+        assert_eq!(draw_blue_count(&mut doc), 1, "frame 2 must draw blue frame immediately after cross-root reparent");
     }
 
 }

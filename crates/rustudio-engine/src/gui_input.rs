@@ -1038,8 +1038,9 @@ impl Gui {
             if let Some((g, p)) = listed {
                 self.memo_up(d, p, g);
             }
-            let hit = read.map(|x| x.0).or(listed.map(|x| x.0));
-            if let Some(g) = hit {
+            let g_read = read.map(|x| x.0);
+            let g_listed = listed.map(|x| x.0).filter(|g| Some(*g) != g_read);
+            for g in [g_read, g_listed].into_iter().flatten() {
                 if self.cache.remove(&g).is_some() && why_on {
                     let what = match *m {
                         doc::Mark::Prop(_, n) => n.to_string(),
