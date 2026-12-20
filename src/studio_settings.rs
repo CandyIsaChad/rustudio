@@ -1158,23 +1158,7 @@ impl Dialog {
         let tc = if dim { c::text_dim() } else { c::text() };
         let font = FontId::proportional(FONT);
         let restart = restart_pending(d);
-        let restart_reserve = if restart {
-            let rw = p.text(
-                Pos2::new(r.min.x + col - 8.0, inner.center().y),
-                egui::Align2::RIGHT_CENTER,
-                "Restart",
-                font.clone(),
-                c::warn(),
-            ).width();
-            rw + 8.0
-        } else {
-            0.0
-        };
-        let label_rect = Rect::from_min_max(
-            Pos2::new(r.min.x + 22.0, inner.min.y),
-            Pos2::new((r.min.x + col - 6.0 - restart_reserve).max(r.min.x + 22.0), inner.max.y),
-        );
-        let label_elided = paint_elided_text(ui, &p, label_rect, d.label, &font, tc);
+        let label_elided = paint_setting_label(ui, inner, col, d.label, &font, tc, restart, matches!(d.kind, Kind::Bool));
         if label_elided && no_effect {
             resp.on_hover_text(format!("{}\n\n{NO_EFFECT_TIP}", d.label));
         } else if label_elided && restart {
@@ -1231,7 +1215,7 @@ impl Dialog {
         let mut value_tip: Option<String> = None;
         match (d.kind, &v) {
             (Kind::Bool, Val::Bool(b)) => {
-                let br = Rect::from_center_size(Pos2::new(vx + 10.0, r.center().y), Vec2::splat(15.0));
+                let br = setting_checkbox(r, col);
                 if *b {
                     let on_fill = if dim { c::text_dim() } else { c::check_on() };
                     p.rect_filled(br, 2.0, on_fill);
@@ -1462,15 +1446,8 @@ impl Dialog {
             p.vline(r.min.x + col - 4.0, top.y_range(), egui::Stroke::new(1.0, c::col_divider()));
             let dim = disabled;
             let tc = if dim { c::text_dim() } else { c::text() };
-            let label = p.text(Pos2::new(r.min.x + 22.0, top.center().y), egui::Align2::LEFT_CENTER, o.label, font.clone(), tc);
-            if rs::restart_pending(o) {
-                p.text(
-                    Pos2::new(label.max.x + 8.0, top.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Restart",
-                    font.clone(),
-                    c::warn(),
-                );
+            if paint_setting_label(ui, top, col, o.label, &font, tc, rs::restart_pending(o), matches!(o.kind, OptKind::Bool)) {
+                resp.on_hover_text(o.label);
             }
             p.galley(Pos2::new(r.min.x + 22.0, top.max.y + 1.0), galley, c::text_dim());
             let vx = r.min.x + col;
@@ -1494,7 +1471,7 @@ impl Dialog {
                     } else {
                         b
                     };
-                    let br = Rect::from_center_size(Pos2::new(vx + 10.0, top.center().y), Vec2::splat(15.0));
+                    let br = setting_checkbox(top, col);
                     let on = if dim { c::text_dim() } else { c::check_on() };
                     if effective_b {
                         p.rect_filled(br, 2.0, on);
@@ -2074,6 +2051,34 @@ fn elide_text(ui: &egui::Ui, text: &str, font: &FontId, color: Color32, max_w: f
     (format!("{}{ellipsis}", text[..end].trim_end()), true)
 }
 
+fn setting_checkbox(row: Rect, col: f32) -> Rect {
+    Rect::from_center_size(Pos2::new(row.left() + col + 10.0, row.center().y), Vec2::splat(15.0))
+}
+
+fn paint_setting_label(
+    ui: &egui::Ui, row: Rect, col: f32, label: &str, font: &FontId, color: Color32, restart: bool,
+    checkbox: bool,
+) -> bool {
+    let p = ui.painter();
+    let mut rect = row;
+    rect.min.x += 22.0;
+    rect.max.x = row.left() + col - 4.0;
+    if restart && checkbox {
+        let pos = setting_checkbox(row, col).right_center() + Vec2::new(8.0, 0.0);
+        p.text(pos, egui::Align2::LEFT_CENTER, "Restart", font.clone(), c::warn());
+    } else if restart {
+        let badge = p.text(
+            rect.right_center() - Vec2::new(4.0, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            "Restart",
+            font.clone(),
+            c::warn(),
+        );
+        rect.max.x = badge.left() - 4.0;
+    }
+    paint_elided_text(ui, p, rect, label, font, color)
+}
+
 /// Paints `text` left-aligned inside `rect`, eliding with `…` and clipping to `rect`.
 /// Returns `true` when the text had to be elided.
 fn paint_elided_text(
@@ -2448,6 +2453,26 @@ mod tests {
                 "virtual_mouse_sensitivity",
             ]
         );
+    }
+
+    #[test]
+    fn restart_reminder_follows_checkbox() {
+        let label = rustudio_core::rustudio_settings::opt("builtin_plugins").label;
+        let row = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, ROW_H));
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            assert!(paint_setting_label(ui, row, 160.0, label, &FontId::proportional(FONT), Color32::WHITE, true, true));
+        });
+        out.textures_delta.clear();
+        let mut text = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        });
+        let badge = text.find(|t| t.galley.text() == "Restart").unwrap();
+        let label = text.find(|t| t.galley.text().ends_with('…')).unwrap();
+        let checkbox = setting_checkbox(row, 160.0);
+        assert!(label.pos.x + label.galley.size().x < checkbox.left());
+        assert!(badge.pos.x > checkbox.right());
+        assert!(badge.pos.x + badge.galley.size().x <= row.right());
     }
 
     #[test]
