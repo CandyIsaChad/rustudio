@@ -638,6 +638,65 @@ pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
     LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
 }
 
+/// Immutable, `Arc`-backed StyleSheet overlay captured alongside a `RenderSnapshot`
+/// so the presentation thread can render DOM + StyleSheet state from the exact same tick.
+#[derive(Clone, Default)]
+pub struct StyledSnapshot {
+    rev: u64,
+    map: Option<Arc<StyledPropMap>>,
+}
+
+/// Captures an `O(1)` (`Arc::clone`) snapshot of `source_doc_id`'s current StyleSheet
+/// overrides (for attaching to a `RenderSnapshot` on the simulation thread).
+pub fn capture_styled_snapshot(source_doc_id: u64) -> StyledSnapshot {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    if !HAS_STYLED[ch].load(Ordering::Acquire) {
+        return StyledSnapshot::default();
+    }
+    let sh = share();
+    StyledSnapshot {
+        rev: sh.styled_rev,
+        map: sh.styled_by_doc.get(&source_doc_id).cloned(),
+    }
+}
+
+/// Installs a `StyledSnapshot` directly onto `mirror_doc_id` (removing any live alias
+/// to `source_doc_id`) so presentation reads a tick-consistent StyleSheet overlay.
+pub fn apply_styled_snapshot(mirror_doc_id: u64, snap: StyledSnapshot) {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    let mut sh = share();
+    let had_alias = sh.styled_doc_alias.remove(&mirror_doc_id).is_some();
+    let same = match (sh.styled_by_doc.get(&mirror_doc_id), &snap.map) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !had_alias && same {
+        return;
+    }
+    match snap.map {
+        Some(m) if !m.is_empty() => {
+            sh.styled_by_doc.insert(mirror_doc_id, m);
+        }
+        _ => {
+            sh.styled_by_doc.remove(&mirror_doc_id);
+        }
+    }
+    sh.styled_rev = sh.styled_rev.wrapping_add(1).max(snap.rev.max(1));
+    push_styled_dirty(&mut sh, mirror_doc_id, Ref::none());
+    let has = !sh.styled_by_doc.is_empty();
+    let rev = sh.styled_rev;
+    HAS_STYLED[ch].store(has, Ordering::Release);
+    STYLED_REV[ch].store(rev, Ordering::Release);
+    LAST_STYLED_ALIAS.with(|c| {
+        if c.get().1 == mirror_doc_id {
+            c.set((0, 0, 0));
+        }
+    });
+}
+
 /// Releases any retained StyleSheet overrides for a finished document so stopped
 /// Play sessions do not accumulate entries in `GuiShare::styled_by_doc`.
 pub fn clear_styled_doc(doc_id: u64) {
@@ -1368,6 +1427,9 @@ pub struct Gui {
     gpu_canvas_groups: HashMap<Ref, canvas_gpu::GpuCanvasTarget>,
     /// Reverse lookup `TextureId -> CanvasGroup Ref` for bottom-up GPU pass scheduling.
     gpu_canvas_by_tex: HashMap<egui::TextureId, Ref>,
+    /// Set by `GpuCanvasBatch::prepare_with_textures` when a child texture was not
+    /// yet uploaded to `egui_wgpu::Renderer`; polled in `Gui::draw` to request repaint.
+    gpu_canvas_missing: Arc<std::sync::atomic::AtomicBool>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
@@ -2008,12 +2070,10 @@ fn recolor_galley_grad(
             continue;
         }
         let mut out = Mesh::with_texture(mesh.texture_id);
-        out.vertices.reserve(mesh.vertices.len());
-        out.indices.reserve(mesh.indices.len());
+        out.vertices.reserve(mesh.vertices.len() * 2);
+        out.indices.reserve(mesh.indices.len() * 2);
         let mut new_color_starts: Vec<u32> = Vec::with_capacity(color_starts.len());
         let mut shared: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
         for &s in color_starts {
             let su = s as usize;
             if su + 4 <= mesh.vertices.len() {
@@ -2025,6 +2085,20 @@ fn recolor_galley_grad(
                 }
             }
         }
+        let emit_poly = |out: &mut Mesh, poly: &[Vertex]| {
+            if poly.len() < 3 {
+                return;
+            }
+            let base = out.vertices.len() as u32;
+            for v in poly {
+                let mut tv = *v;
+                tv.color = grad.tint(tv.pos + off, base_tint.unwrap_or(tv.color));
+                out.vertices.push(tv);
+            }
+            for k in 1..poly.len() as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        };
         for tri in mesh.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if is_color_vert(i0) {
@@ -2054,61 +2128,99 @@ fn recolor_galley_grad(
                 }
                 continue;
             }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
+            // Linear O(K) strip-peeling along sorted ascending `inside` cuts:
+            // cutting a convex polygon by parallel half-planes produces convex strips
+            // of at most 4 vertices; zero inner heap allocations.
+            let mut rem = [Vertex::default(); 8];
+            let mut rem_ts = [0.0f32; 8];
+            rem[0] = *a;
+            rem[1] = *b;
+            rem[2] = *c;
+            rem_ts[0] = ta;
+            rem_ts[1] = tb;
+            rem_ts[2] = tc;
+            let mut rem_len = 3usize;
             for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| grad.t(v.pos + off)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
+                let mut all_ge = true;
+                let mut all_le = true;
+                for &t in &rem_ts[..rem_len] {
+                    if t < cut {
+                        all_ge = false;
                     }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
+                    if t > cut {
+                        all_le = false;
                     }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
+                }
+                if all_ge {
+                    continue;
+                }
+                if all_le {
+                    break;
+                }
+                let mut below = [Vertex::default(); 8];
+                let mut b_len = 0usize;
+                let mut above = [Vertex::default(); 8];
+                let mut above_ts = [0.0f32; 8];
+                let mut a_len = 0usize;
+                for k in 0..rem_len {
+                    let j = (k + 1) % rem_len;
+                    let tk = rem_ts[k];
+                    let tj = rem_ts[j];
+                    if tk <= cut && b_len < 8 {
+                        below[b_len] = rem[k];
+                        b_len += 1;
+                    }
+                    if tk >= cut && a_len < 8 {
+                        above[a_len] = rem[k];
+                        above_ts[a_len] = tk;
+                        a_len += 1;
+                    }
+                    if (tk < cut) != (tj < cut) && tk != cut && tj != cut {
+                        let (p, q, tp, tq) = if (rem[k].pos.x, rem[k].pos.y) <= (rem[j].pos.x, rem[j].pos.y) {
+                            (&rem[k], &rem[j], tk, tj)
+                        } else {
+                            (&rem[j], &rem[k], tj, tk)
+                        };
+                        let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
+                        if b_len < 8 {
+                            below[b_len] = v;
+                            b_len += 1;
+                        }
+                        if a_len < 8 {
+                            above[a_len] = v;
+                            above_ts[a_len] = cut;
+                            a_len += 1;
                         }
                     }
                 }
-                std::mem::swap(&mut pieces, &mut next);
+                emit_poly(&mut out, &below[..b_len]);
+                rem = above;
+                rem_ts = above_ts;
+                rem_len = a_len;
+                if rem_len < 3 {
+                    break;
+                }
             }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                for v in poly {
-                    let mut tv = *v;
-                    tv.color = grad.tint(tv.pos + off, base_tint.unwrap_or(tv.color));
-                    out.vertices.push(tv);
-                }
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
-                }
-            }
+            emit_poly(&mut out, &rem[..rem_len]);
         }
         *mesh = out;
         row.visuals.color_glyph_vertex_starts = new_color_starts;
     }
     Arc::new(g)
 }
+
+/// Exact translation-invariant cache key for a gradient-recolored `Galley`
+/// relative to its draw origin `pos`.
+#[derive(Clone, PartialEq)]
+pub(super) struct GradGalleyKey {
+    local_center: [u32; 2],
+    dir: [u32; 2],
+    inv_len: u32,
+    base_tint: Option<Color32>,
+    color: Option<Variant>,
+    transparency: Option<Variant>,
+}
+
 /// A UIGradient over a rect: point → (colour, transparency).
 struct Grad {
     color: Option<Variant>,
@@ -2124,6 +2236,32 @@ struct Grad {
 }
 
 impl Grad {
+    #[inline]
+    fn galley_key_matches(&self, key: &GradGalleyKey, pos: Pos2, base_tint: Option<Color32>) -> bool {
+        let lc = self.center - pos;
+        let qx = (lc.x * 16.0).round() as i32;
+        let qy = (lc.y * 16.0).round() as i32;
+        key.local_center == [qx as u32, qy as u32]
+            && key.dir == [self.dir.x.to_bits(), self.dir.y.to_bits()]
+            && key.inv_len == self.inv_len.to_bits()
+            && key.base_tint == base_tint
+            && key.color == self.color
+            && key.transparency == self.transparency
+    }
+
+    fn galley_key(&self, pos: Pos2, base_tint: Option<Color32>) -> GradGalleyKey {
+        let lc = self.center - pos;
+        let qx = (lc.x * 16.0).round() as i32;
+        let qy = (lc.y * 16.0).round() as i32;
+        GradGalleyKey {
+            local_center: [qx as u32, qy as u32],
+            dir: [self.dir.x.to_bits(), self.dir.y.to_bits()],
+            inv_len: self.inv_len.to_bits(),
+            base_tint,
+            color: self.color.clone(),
+            transparency: self.transparency.clone(),
+        }
+    }
     fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let offset = vec2(d, g, "Offset", [0.0, 0.0]);
@@ -2219,12 +2357,22 @@ impl Grad {
     }
     fn mesh_with(&self, m: Mesh, paint: impl Fn(&Vertex) -> Vertex) -> Mesh {
         let mut out = Mesh::with_texture(m.texture_id);
+        out.vertices.reserve(m.vertices.len());
+        out.indices.reserve(m.indices.len());
         // Most triangles cross no cut: they keep their shared vertices,
         // each coloured once.
         let ts: Vec<f32> = m.vertices.iter().map(|v| self.t(v.pos)).collect();
         let mut shared: Vec<Option<u32>> = vec![None; m.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
+        let emit_poly = |out: &mut Mesh, poly: &[Vertex]| {
+            if poly.len() < 3 {
+                return;
+            }
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(poly.iter().map(&paint));
+            for k in 1..poly.len() as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        };
         for tri in m.indices.chunks_exact(3) {
             let (Some(a), Some(b), Some(c)) = (
                 m.vertices.get(tri[0] as usize),
@@ -2246,53 +2394,79 @@ impl Grad {
                 }
                 continue;
             }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
+            let mut rem = [Vertex::default(); 8];
+            let mut rem_ts = [0.0f32; 8];
+            rem[0] = *a;
+            rem[1] = *b;
+            rem[2] = *c;
+            rem_ts[0] = ta;
+            rem_ts[1] = tb;
+            rem_ts[2] = tc;
+            let mut rem_len = 3usize;
             for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| self.t(v.pos)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
+                let mut all_ge = true;
+                let mut all_le = true;
+                for &t in &rem_ts[..rem_len] {
+                    if t < cut {
+                        all_ge = false;
                     }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            // Interpolate from the same end whichever triangle
-                            // owns the edge, so neighbours meet without a crack.
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
+                    if t > cut {
+                        all_le = false;
                     }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
+                }
+                if all_ge {
+                    continue;
+                }
+                if all_le {
+                    break;
+                }
+                let mut below = [Vertex::default(); 8];
+                let mut b_len = 0usize;
+                let mut above = [Vertex::default(); 8];
+                let mut above_ts = [0.0f32; 8];
+                let mut a_len = 0usize;
+                for k in 0..rem_len {
+                    let j = (k + 1) % rem_len;
+                    let tk = rem_ts[k];
+                    let tj = rem_ts[j];
+                    if tk <= cut && b_len < 8 {
+                        below[b_len] = rem[k];
+                        b_len += 1;
+                    }
+                    if tk >= cut && a_len < 8 {
+                        above[a_len] = rem[k];
+                        above_ts[a_len] = tk;
+                        a_len += 1;
+                    }
+                    if (tk < cut) != (tj < cut) && tk != cut && tj != cut {
+                        // Interpolate from the same end whichever triangle
+                        // owns the edge, so neighbours meet without a crack.
+                        let (p, q, tp, tq) = if (rem[k].pos.x, rem[k].pos.y) <= (rem[j].pos.x, rem[j].pos.y) {
+                            (&rem[k], &rem[j], tk, tj)
+                        } else {
+                            (&rem[j], &rem[k], tj, tk)
+                        };
+                        let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
+                        if b_len < 8 {
+                            below[b_len] = v;
+                            b_len += 1;
+                        }
+                        if a_len < 8 {
+                            above[a_len] = v;
+                            above_ts[a_len] = cut;
+                            a_len += 1;
                         }
                     }
                 }
-                std::mem::swap(&mut pieces, &mut next);
-            }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                out.vertices.extend(poly.iter().map(&paint));
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+                emit_poly(&mut out, &below[..b_len]);
+                rem = above;
+                rem_ts = above_ts;
+                rem_len = a_len;
+                if rem_len < 3 {
+                    break;
                 }
             }
+            emit_poly(&mut out, &rem[..rem_len]);
         }
         out
     }
@@ -2935,7 +3109,7 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
         let axis = u.x == 0.0 || u.y == 0.0;
         if crisp && (axis || c.is_sharp_corner(q)) { 0.0 } else { feather * 0.5 }
     };
-    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
+    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(0.0f32, f32::max);
     let clear = Color32::TRANSPARENT;
     let rings: usize;
     if feather > 0.0 && th < feather {
@@ -3198,25 +3372,58 @@ fn clip_mesh_front(m: &Mesh, w: impl Fn(Pos2) -> f32, min_w: f32) -> std::borrow
 
 /// Clips a mesh's triangles to a rect (Sutherland–Hodgman).
 fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
-    if m.vertices.iter().all(|v| clip.contains(v.pos)) {
+    if m.vertices.is_empty() || !clip.is_positive() {
+        return Mesh::with_texture(m.texture_id);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    if min_x >= clip.left() && max_x <= clip.right() && min_y >= clip.top() && max_y <= clip.bottom() {
         return m;
     }
+    if max_x < clip.left() || min_x > clip.right() || max_y < clip.top() || min_y > clip.bottom() {
+        return Mesh::with_texture(m.texture_id);
+    }
     let mut out = Mesh::with_texture(m.texture_id);
+    let cl = clip.left();
+    let cr = clip.right();
+    let ct = clip.top();
+    let cb = clip.bottom();
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
             m.vertices.get(tri[1] as usize),
             m.vertices.get(tri[2] as usize),
         ) else { continue };
+        let t_min_x = a.pos.x.min(b.pos.x).min(c.pos.x);
+        let t_max_x = a.pos.x.max(b.pos.x).max(c.pos.x);
+        let t_min_y = a.pos.y.min(b.pos.y).min(c.pos.y);
+        let t_max_y = a.pos.y.max(b.pos.y).max(c.pos.y);
+        if t_max_x < cl || t_min_x > cr || t_max_y < ct || t_min_y > cb {
+            continue;
+        }
+        if t_min_x >= cl && t_max_x <= cr && t_min_y >= ct && t_max_y <= cb {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         // Each of the four planes adds at most one vertex to a convex polygon.
         let mut poly = [Vertex::default(); 7];
         poly[..3].copy_from_slice(&[*a, *b, *c]);
         let mut len = 3;
         for (axis, val, ge) in [
-            (0, clip.left(), true),
-            (0, clip.right(), false),
-            (1, clip.top(), true),
-            (1, clip.bottom(), false),
+            (0, cl, true),
+            (0, cr, false),
+            (1, ct, true),
+            (1, cb, false),
         ] {
             if len == 0 {
                 break;
@@ -3256,16 +3463,43 @@ fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
 /// Clips a mesh's triangles against arbitrary canvas-space half-planes `[nx, ny, d]`
 /// (`nx * x + ny * y + d >= 0` is inside), used for rotated `ClipsDescendants` / `CanvasGroup`s.
 fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
-    if planes.is_empty()
-        || m.vertices
-            .iter()
-            .all(|v| planes.iter().all(|p| p[0] * v.pos.x + p[1] * v.pos.y + p[2] >= -1e-4))
-    {
+    if planes.is_empty() || m.vertices.is_empty() {
+        return m;
+    }
+    // Single-pass AABB early-accept / early-reject against every half-plane.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    let mut all_inside_aabb = true;
+    for &[nx, ny, d] in planes {
+        // Maximum signed distance over the AABB: if < 0, the entire mesh is outside.
+        let p_max = nx * (if nx >= 0.0 { max_x } else { min_x })
+            + ny * (if ny >= 0.0 { max_y } else { min_y })
+            + d;
+        if p_max < 0.0 {
+            return Mesh::with_texture(m.texture_id);
+        }
+        // Minimum signed distance over the AABB: if < -1e-4, AABB straddles this plane.
+        let p_min = nx * (if nx >= 0.0 { min_x } else { max_x })
+            + ny * (if ny >= 0.0 { min_y } else { max_y })
+            + d;
+        if p_min < -1e-4 {
+            all_inside_aabb = false;
+        }
+    }
+    if all_inside_aabb {
         return m;
     }
     let mut out = Mesh::with_texture(m.texture_id);
-    let mut poly: Vec<Vertex> = Vec::with_capacity(8);
-    let mut next: Vec<Vertex> = Vec::with_capacity(8);
+    let mut poly: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
+    let mut next: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
@@ -3274,6 +3508,29 @@ fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
         ) else {
             continue;
         };
+        let mut tri_all_in = true;
+        let mut tri_culled = false;
+        for &[nx, ny, d] in planes {
+            let da = nx * a.pos.x + ny * a.pos.y + d;
+            let db = nx * b.pos.x + ny * b.pos.y + d;
+            let dc = nx * c.pos.x + ny * c.pos.y + d;
+            if da < 0.0 && db < 0.0 && dc < 0.0 {
+                tri_culled = true;
+                break;
+            }
+            if da < -1e-4 || db < -1e-4 || dc < -1e-4 {
+                tri_all_in = false;
+            }
+        }
+        if tri_culled {
+            continue;
+        }
+        if tri_all_in {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         poly.clear();
         poly.extend_from_slice(&[*a, *b, *c]);
         for &[nx, ny, d] in planes {
@@ -7312,7 +7569,7 @@ pub(crate) fn layout_slots(
         gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),
         hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
-        replaying: 0, table_cells: HashMap::new(),
+        replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new(),
     };
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid

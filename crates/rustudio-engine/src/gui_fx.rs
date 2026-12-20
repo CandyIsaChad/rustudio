@@ -1289,35 +1289,51 @@ impl Walk<'_, '_> {
             // Reuse pre-tessellated unclipped mesh when available (populated by
             // Scroll-relative `Memo`s or prior walks) instead of re-tessellating.
             let base_opt = it.tess.get_or_init(|| {
-                let t = tess.get_or_insert_with(|| {
-                    egui::epaint::Tessellator::new(
-                        ppp,
-                        egui::epaint::TessellationOptions::default(),
-                        font_tex_size,
-                        vec![],
-                    )
-                });
-                let mut m = Mesh::default();
-                t.tessellate_shape(it.shape.clone(), &mut m);
-                if m.is_empty() {
-                    return None;
-                }
-                if !it.aff.is_id() {
-                    for v in &mut m.vertices {
-                        v.pos = it.aff.apply(v.pos);
+                let base_mesh = match &it.shape {
+                    Shape::Mesh(src) => {
+                        if src.is_empty() {
+                            return None;
+                        }
+                        if it.aff.is_id() {
+                            Arc::clone(src)
+                        } else {
+                            let mut m = (**src).clone();
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                            Arc::new(m)
+                        }
                     }
-                }
-                let mut b = Rect::NOTHING;
-                for v in &m.vertices {
-                    b.extend_with(v.pos);
-                }
+                    _ => {
+                        let t = tess.get_or_insert_with(|| {
+                            egui::epaint::Tessellator::new(
+                                ppp,
+                                egui::epaint::TessellationOptions::default(),
+                                font_tex_size,
+                                vec![],
+                            )
+                        });
+                        let mut m = Mesh::default();
+                        t.tessellate_shape(it.shape.clone(), &mut m);
+                        if m.is_empty() {
+                            return None;
+                        }
+                        if !it.aff.is_id() {
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                        }
+                        Arc::new(m)
+                    }
+                };
+                let b = base_mesh.calc_bounds();
                 if !b.is_positive() {
                     return None;
                 }
                 Some(walk::CachedTess {
                     raw_b: b,
                     cull_b: b.expand(1.0 / ppp),
-                    base_mesh: Arc::new(m),
+                    base_mesh,
                     clipped_at_zero: None,
                 })
             });
@@ -1450,9 +1466,10 @@ impl Walk<'_, '_> {
                 _ => false,
             });
             let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
+            let cur_atlas_h = self.ctx.fonts(|f| f.font_image_size()[1]);
             let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
                 Some(t) if t.size == [gw, gh] && t.world == is_world => {
-                    t.update_job(local_rect, clamped, arc_meshes, dynamic, content_hash);
+                    t.update_job(local_rect, clamped, arc_meshes, dynamic, content_hash, cur_atlas_h);
                     t.tex_id
                 }
                 _ => {
@@ -1468,6 +1485,7 @@ impl Walk<'_, '_> {
                         dynamic,
                         is_world,
                         content_hash,
+                        cur_atlas_h,
                     );
                     let id = target.tex_id;
                     self.gui.gpu_canvas_groups.insert(r, target);
@@ -1652,10 +1670,12 @@ impl Walk<'_, '_> {
     fn push_item(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
         let local_bounds = shape.visual_bounding_rect();
+        let inner_clip = self.current_inner_clip();
         self.items.push(Item {
             shape,
             local_bounds,
             clip: dn.clip,
+            inner_clip,
             rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
             offset: egui::Vec2::ZERO,

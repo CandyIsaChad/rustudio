@@ -196,9 +196,10 @@ pub(super) struct TextFitCache {
     // ligatures, TextScaled fitting, and LayoutJob allocation completely.
     nodes: rustc_hash::FxHashMap<Ref, CachedTextNode>,
     node_text_bytes: usize,
-    // Each object's last drawn text, drawn again while its new size or
-    // layout waits for a later frame's budget.
-    drawn: rustc_hash::FxHashMap<Ref, Arc<egui::Galley>>,
+    // Each object's last drawn `(size, galley)` and contextual stroke galley,
+    // drawn again while a new size or outline waits for a later frame's budget.
+    drawn: rustc_hash::FxHashMap<Ref, (f32, Arc<egui::Galley>)>,
+    drawn_stroke: rustc_hash::FxHashMap<Ref, Arc<egui::Galley>>,
     frame: Option<u64>,
     ppp: u32,
     // Reserve time for HUD text even when world signs fill their budget.
@@ -220,13 +221,10 @@ impl Drop for TextFitCache {
     }
 }
 
+const TEXT_NODE_MAX_VARIANTS: usize = 8;
+
 #[derive(PartialEq)]
-struct TextNodeKey {
-    text: String,
-    family: FontFamily,
-    font_weight: u32,
-    font_italic: bool,
-    legacy_scale: u32,
+struct TextVariantKey {
     col: [u32; 3],
     tt: u32,
     tint: [u32; 3],
@@ -237,7 +235,6 @@ struct TextNodeKey {
     line_height: u32,
     text_size: u32,
     tsc_bounds: Option<(u32, u32)>,
-    max_vis: i32,
     flags: u32,
     ppp: u32,
 }
@@ -279,18 +276,34 @@ impl FitBracket {
     }
 }
 
-struct CachedTextNode {
-    key: TextNodeKey,
+struct TextSizeVariant {
+    key: TextVariantKey,
     size: f32,
     has_custom_size: bool,
     at_end_width: Option<f32>,
     fit_bracket: Option<FitBracket>,
-    runs: Arc<Vec<Run>>,
-    run_fonts: Arc<Vec<(FontFamily, f32, bool, bool)>>,
     galley: Arc<egui::Galley>,
     /// Cached plain contextual `UIStroke` outline galley keyed by
     /// `(radius.to_bits(), join as u32)`.
     stroke_galley: Option<([u32; 2], Arc<egui::Galley>)>,
+    /// Cached fill `UIGradient`-recolored galley keyed by local gradient geometry.
+    grad_galley: Option<(GradGalleyKey, Arc<egui::Galley>)>,
+    /// Cached stroke `UIGradient`-recolored galley keyed by `(stroke_key, GradGalleyKey)`.
+    stroke_grad_galley: Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)>,
+}
+
+struct CachedTextNode {
+    text: String,
+    family: FontFamily,
+    font_weight: u32,
+    font_italic: bool,
+    legacy_scale: u32,
+    max_vis: i32,
+    rich: bool,
+    is_placeholder: bool,
+    runs: Arc<Vec<Run>>,
+    run_fonts: Arc<Vec<(FontFamily, f32, bool, bool)>>,
+    variants: Vec<TextSizeVariant>,
 }
 
 #[derive(Clone, Copy)]
@@ -524,24 +537,51 @@ impl TextFitCache {
         self.nodes.clear();
         self.node_text_bytes = 0;
         self.drawn.clear();
+        self.drawn_stroke.clear();
     }
 
     fn has_drawn(&self, ctx: &egui::Context, r: Ref) -> bool {
         let ppp = ctx.pixels_per_point();
-        self.drawn.get(&r).is_some_and(|g| g.pixels_per_point == ppp)
+        self.drawn.get(&r).is_some_and(|(_, g)| g.pixels_per_point == ppp)
     }
 
-    /// `galley` as `r`'s text this frame, or (None: deferred) the text it
-    /// last drew, so a label being resized never goes blank.
-    fn drawn(&mut self, ctx: &egui::Context, r: Ref, galley: Option<Arc<egui::Galley>>) -> Option<Arc<egui::Galley>> {
+    /// `(size, galley)` as `r`'s text this frame, or (None: deferred) the
+    /// `(size, galley)` it last drew, so a label being resized never goes blank
+    /// or jumps vertically / shrinks its `UIStroke` to `base_text_size`.
+    fn drawn(
+        &mut self,
+        ctx: &egui::Context,
+        r: Ref,
+        galley: Option<(f32, Arc<egui::Galley>)>,
+    ) -> Option<(f32, Arc<egui::Galley>)> {
+        match galley {
+            Some((size, galley)) => {
+                self.drawn.insert(r, (size, galley.clone()));
+                Some((size, galley))
+            }
+            None => {
+                let ppp = ctx.pixels_per_point();
+                self.drawn.get(&r).filter(|(_, g)| g.pixels_per_point == ppp).cloned()
+            }
+        }
+    }
+
+    fn has_drawn_stroke(&self, ctx: &egui::Context, r: Ref) -> bool {
+        let ppp = ctx.pixels_per_point();
+        self.drawn_stroke.get(&r).is_some_and(|g| g.pixels_per_point == ppp)
+    }
+
+    /// `galley` as `r`'s contextual `UIStroke` outline this frame, or (None:
+    /// deferred) the outline it last drew so strokes never flicker off.
+    fn drawn_stroke(&mut self, ctx: &egui::Context, r: Ref, galley: Option<Arc<egui::Galley>>) -> Option<Arc<egui::Galley>> {
         match galley {
             Some(galley) => {
-                self.drawn.insert(r, galley.clone());
+                self.drawn_stroke.insert(r, galley.clone());
                 Some(galley)
             }
             None => {
                 let ppp = ctx.pixels_per_point();
-                self.drawn.get(&r).filter(|g| g.pixels_per_point == ppp).cloned()
+                self.drawn_stroke.get(&r).filter(|g| g.pixels_per_point == ppp).cloned()
             }
         }
     }
@@ -549,11 +589,12 @@ impl TextFitCache {
     /// Forgets the last drawn text of objects that are gone.
     pub(super) fn retain_drawn(&mut self, mut keep: impl FnMut(Ref) -> bool) {
         self.drawn.retain(|r, _| keep(*r));
+        self.drawn_stroke.retain(|r, _| keep(*r));
         let mut bytes = 0usize;
         self.nodes.retain(|r, v| {
             let k = keep(*r);
             if k {
-                bytes += v.key.text.len();
+                bytes += v.text.len();
             }
             k
         });
@@ -1257,7 +1298,8 @@ impl Aff {
         }
     }
     pub(super) fn same(&self, o: &Aff) -> bool {
-        self.m == o.m && self.t == o.t
+        self.m.iter().zip(&o.m).all(|(a, b)| (a - b).abs() <= 1e-5)
+            && self.t.iter().zip(&o.t).all(|(a, b)| (a - b).abs() <= 1e-3)
     }
     pub(super) fn is_id(&self) -> bool {
         self.m == [1.0, 0.0, 0.0, 1.0] && self.t == [0.0, 0.0]
@@ -1295,6 +1337,9 @@ pub(super) struct Item {
     /// Precomputed `shape.visual_bounding_rect()` (unturned, before `offset`).
     pub local_bounds: Rect,
     pub clip: Rect,
+    /// Intersection of `ClipsDescendants` rects strictly inside the owning
+    /// `Memo` (never polluted by ancestor viewport clips), or `Rect::EVERYTHING`.
+    pub inner_clip: Rect,
     /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
     /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
     pub rot_clips: Option<Arc<[[f32; 3]]>>,
@@ -1319,6 +1364,8 @@ pub(super) struct LocalHit {
     pub rect: Rect,
     pub aff: Aff,
     pub clip: Option<Rect>,
+    /// Intersection of `ClipsDescendants` rects strictly inside the owning `Memo`.
+    pub inner_clip: Rect,
     pub corner: [f32; 4],
     pub button: bool,
     pub textbox: bool,
@@ -1417,6 +1464,9 @@ pub(super) struct Memo {
     /// Clip rect when recorded (used to check whether any recorded items were
     /// culled by the clip or whether a shifted replay can reuse them directly).
     recorded_clip: Rect,
+    /// `dn.aff.t` when recorded (verifies pure-translation affine consistency
+    /// when replaying rotated hierarchies).
+    recorded_aff_t: [f32; 2],
     /// True if this node or any descendant skipped painting/walking due to clip
     /// culling when recorded; a replay whose live clip intersects `culled_bounds`
     /// must re-walk so scrolled-in elements draw.
@@ -1425,8 +1475,8 @@ pub(super) struct Memo {
     local_visual_bounds: Rect,
     /// Conservative bounds of this subtree's clip-culled region relative to `origin`.
     local_cull_bounds: Rect,
-    /// True if any item in this subtree uses `aff != Aff::ID` or rotated clips
-    /// (requires exact origin match on replay).
+    /// True if any item in this subtree requires an exact origin match on replay
+    /// (e.g. rotated clips or fullscreen notch extension).
     needs_exact_origin: bool,
     pub(super) segs: Vec<Seg>,
 }
@@ -1440,12 +1490,20 @@ pub(super) enum Seg {
         kids: Vec<Ref>,
         vfs: Vec<(Ref, [u32; 2], egui::TextureId)>,
     },
-    Child { r: Ref, parent: Rect, laid: Option<Rect>, dn: Down, canvas: Option<egui::Vec2> },
+    Child {
+        r: Ref,
+        parent: Rect,
+        laid: Option<Rect>,
+        dn: Down,
+        inner_clip: Rect,
+        canvas: Option<egui::Vec2>,
+    },
 }
 
 /// A memo being written: where its current run of own pieces starts.
 pub(super) struct Rec {
     start: [usize; 6],
+    clip_depth: usize,
     segs: Vec<Seg>,
     no_cache: Option<&'static str>,
     has_rot_clip: bool,
@@ -1479,6 +1537,9 @@ pub(super) struct Walk<'a, 'b> {
     /// Memos being written, innermost last; and replay depth.
     pub rec: Vec<Rec>,
     pub replaying: u32,
+    /// Stack of raw (un-truncated) `ClipsDescendants` rects pushed by active
+    /// ancestors during this walk so inner clips stay translation-invariant.
+    pub clip_stack: Vec<Rect>,
     /// Pre-computed cell rects from a parent `UITableLayout`, consumed when
     /// walking each row/column strip's direct children.
     pub table_cells: HashMap<Ref, Rect>,
@@ -1531,13 +1592,27 @@ impl Walk<'_, '_> {
         self.hits.push(LocalHit { r: tb, button: false, textbox: true, sink: true, drag: false, painted: false, ..pill });
     }
 
+    #[inline]
+    pub(super) fn current_inner_clip(&self) -> Rect {
+        let Some(top) = self.rec.last() else {
+            return Rect::EVERYTHING;
+        };
+        let mut c = Rect::EVERYTHING;
+        for &r in &self.clip_stack[top.clip_depth.min(self.clip_stack.len())..] {
+            c = c.intersect(r);
+        }
+        c
+    }
+
     fn push(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
         let local_bounds = shape.visual_bounding_rect();
+        let inner_clip = self.current_inner_clip();
         self.items.push(Item {
             shape,
             local_bounds,
             clip: dn.clip,
+            inner_clip,
             rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
             offset: egui::Vec2::ZERO,
@@ -4317,11 +4392,18 @@ impl Walk<'_, '_> {
             let s = top.start;
             let items = self.items[s[0]..].to_vec();
             for it in &items {
-                if !it.aff.is_id() || it.rot_clips.is_some() {
+                if it.rot_clips.is_some() {
                     top.needs_exact_origin = true;
                 }
                 let b = it.local_bounds;
                 if !b.is_negative() {
+                    let b = if it.aff.is_id() {
+                        b
+                    } else {
+                        let c = [b.left_top(), b.right_top(), b.right_bottom(), b.left_bottom()]
+                            .map(|p| it.aff.apply(p));
+                        Rect::from_points(&c)
+                    };
                     let b = if it.offset == egui::Vec2::ZERO { b } else { b.translate(it.offset) };
                     top.visual_bounds = top.visual_bounds.union(b.expand(2.0));
                 }
@@ -4355,7 +4437,9 @@ impl Walk<'_, '_> {
                     .translate(m.origin.to_vec2() + delta)
                     .expand(mech::GUI_CULL_MARGIN)
                     .intersects(live_clip));
+        let mut replay_culled_hit = false;
         let clip_unchanged = m.recorded_clip == live_clip;
+        let outer_inner_clip = self.current_inner_clip();
         // Propagate subtree bounds & flags into enclosing `Rec` if one is recording.
         if let Some(top) = self.rec.last_mut() {
             let shift = m.origin.to_vec2() + delta;
@@ -4385,30 +4469,24 @@ impl Walk<'_, '_> {
                         for it in items {
                             let new_clip = if exact {
                                 it.clip
-                            } else if it.clip == m.recorded_clip {
+                            } else if it.inner_clip == Rect::EVERYTHING {
                                 live_clip
                             } else {
-                                // An inner container clip (e.g., nested ClipsDescendants):
-                                // translate its recorded clip by `delta` and intersect with `live_clip`.
-                                let shifted_inner = if it.clip == Rect::EVERYTHING {
-                                    Rect::EVERYTHING
-                                } else {
-                                    it.clip.translate(delta)
-                                };
-                                shifted_inner.intersect(live_clip)
+                                it.inner_clip.translate(delta).intersect(live_clip)
                             };
                             if new_clip != Rect::EVERYTHING {
                                 if !new_clip.is_positive() {
                                     continue;
                                 }
                                 let ib = it.local_bounds;
-                                if !ib.is_negative()
-                                    && !ib
+                                if !ib.is_negative() && it.aff.is_id() {
+                                    if !ib
                                         .translate(it.offset + delta)
                                         .expand(mech::GUI_CULL_MARGIN)
                                         .intersects(new_clip)
-                                {
-                                    continue;
+                                    {
+                                        continue;
+                                    }
                                 }
                             }
                             self.seq += 1;
@@ -4416,6 +4494,11 @@ impl Walk<'_, '_> {
                             it.seq = self.seq;
                             it.offset += delta;
                             it.clip = new_clip;
+                            it.inner_clip = if it.inner_clip == Rect::EVERYTHING {
+                                outer_inner_clip
+                            } else {
+                                it.inner_clip.translate(delta).intersect(outer_inner_clip)
+                            };
                             self.items.push(it);
                         }
                         for h in hits {
@@ -4423,25 +4506,39 @@ impl Walk<'_, '_> {
                             if delta != egui::Vec2::ZERO {
                                 h.rect = h.rect.translate(delta);
                                 if !h.aff.is_id() {
-                                    h.aff.t[0] += delta.x;
-                                    h.aff.t[1] += delta.y;
+                                    let mat = h.aff.m;
+                                    h.aff.t[0] += delta.x - (mat[0] * delta.x + mat[1] * delta.y);
+                                    h.aff.t[1] += delta.y - (mat[2] * delta.x + mat[3] * delta.y);
                                 }
                             }
                             if !exact {
-                                let new_clip = match h.clip {
-                                    Some(c) if c == m.recorded_clip => live_clip,
-                                    Some(c) => c.translate(delta).intersect(live_clip),
-                                    None => live_clip,
+                                let new_clip = if h.inner_clip == Rect::EVERYTHING {
+                                    live_clip
+                                } else if h.r == k && h.clip == Some(m.recorded_clip) {
+                                    live_clip
+                                } else {
+                                    h.inner_clip.translate(delta).intersect(live_clip)
                                 };
                                 h.clip = (new_clip != Rect::EVERYTHING).then_some(new_clip);
                             }
+                            h.inner_clip = if h.inner_clip == Rect::EVERYTHING {
+                                outer_inner_clip
+                            } else {
+                                h.inner_clip.translate(delta).intersect(outer_inner_clip)
+                            };
                             if let Some(c) = h.clip {
                                 if h.aff.is_id() && !h.rect.intersects(c) {
+                                    replay_culled_hit = true;
+                                    if let Some(top) = self.rec.last_mut() {
+                                        top.had_cull = true;
+                                        top.cull_bounds = top.cull_bounds.union(h.rect);
+                                    }
                                     continue;
                                 }
                             }
                             self.hits.push(h);
                         }
+                        let _ = replay_culled_hit;
                     }
                     if !self.gui.walk_paint_only {
                         if delta == egui::Vec2::ZERO {
@@ -4484,7 +4581,7 @@ impl Walk<'_, '_> {
                         self.gui.vf_walked.insert(r, Some(id));
                     }
                 }
-                Seg::Child { r, parent, laid, dn, canvas } => {
+                Seg::Child { r, parent, laid, dn, inner_clip, canvas } => {
                     let mut child_parent = *parent;
                     let mut child_laid = *laid;
                     let mut child_dn = *dn;
@@ -4493,15 +4590,28 @@ impl Walk<'_, '_> {
                         if let Some(l) = &mut child_laid {
                             *l = l.translate(delta);
                         }
+                        if !child_dn.aff.is_id() {
+                            let mat = child_dn.aff.m;
+                            child_dn.aff.t[0] += delta.x - (mat[0] * delta.x + mat[1] * delta.y);
+                            child_dn.aff.t[1] += delta.y - (mat[2] * delta.x + mat[3] * delta.y);
+                        }
                     }
                     if !clip_unchanged || delta != egui::Vec2::ZERO {
-                        child_dn.clip = if dn.clip == m.recorded_clip {
-                            live_clip
-                        } else if dn.clip == Rect::EVERYTHING {
+                        child_dn.clip = if *inner_clip == Rect::EVERYTHING {
                             live_clip
                         } else {
-                            dn.clip.translate(delta).intersect(live_clip)
+                            inner_clip.translate(delta).intersect(live_clip)
                         };
+                    }
+                    // Match cold walk's `clipped_empty`: when a `ClipsDescendants`
+                    // container's inner clip intersects `live_clip` to empty, skip
+                    // its children (and record `had_cull` on any enclosing `Rec`).
+                    if *inner_clip != Rect::EVERYTHING && child_dn.aff.is_id() && !child_dn.clip.is_positive() {
+                        if let Some(top) = self.rec.last_mut() {
+                            top.had_cull = true;
+                            top.cull_bounds = top.cull_bounds.union(inner_clip.translate(delta));
+                        }
+                        continue;
                     }
                     self.object_memo(*r, child_parent, child_laid, child_dn, *canvas);
                 }
@@ -4516,8 +4626,9 @@ impl Walk<'_, '_> {
     fn object_memo(&mut self, k: Ref, parent: Rect, laid: Option<Rect>, dn: Down, canvas: Option<egui::Vec2>) {
         if self.replaying == 0 {
             self.close_own();
+            let inner_clip = self.current_inner_clip();
             if let Some(top) = self.rec.last_mut() {
-                top.segs.push(Seg::Child { r: k, parent, laid, dn, canvas });
+                top.segs.push(Seg::Child { r: k, parent, laid, dn, inner_clip, canvas });
             }
         }
         let origin = Self::memo_origin(parent, laid);
@@ -4530,9 +4641,15 @@ impl Walk<'_, '_> {
                     return false;
                 }
                 let delta = origin - m.origin;
-                // Rotated items or non-identity inherited affines require exact origin match.
-                if (delta != egui::Vec2::ZERO || !dn.aff.is_id()) && (m.needs_exact_origin || !dn.aff.is_id()) {
-                    if delta != egui::Vec2::ZERO || m.recorded_clip != dn.clip {
+                if m.needs_exact_origin && (delta != egui::Vec2::ZERO || m.recorded_clip != dn.clip) {
+                    return false;
+                }
+                // For rotated ancestors, verify `dn.aff.t` matches pure translation by `delta`.
+                if !dn.aff.is_id() {
+                    let mat = dn.aff.m;
+                    let exp_tx = m.recorded_aff_t[0] + delta.x - (mat[0] * delta.x + mat[1] * delta.y);
+                    let exp_ty = m.recorded_aff_t[1] + delta.y - (mat[2] * delta.x + mat[3] * delta.y);
+                    if (dn.aff.t[0] - exp_tx).abs() > 1e-4 || (dn.aff.t[1] - exp_ty).abs() > 1e-4 {
                         return false;
                     }
                 }
@@ -4545,6 +4662,24 @@ impl Walk<'_, '_> {
                         return false;
                     }
                 }
+                // Check if any `Seg::Child` clip flips between positive and empty vs recorded.
+                if !m.segs.is_empty() && (m.recorded_clip != dn.clip || delta != egui::Vec2::ZERO) {
+                    let clip_flipped = m.segs.iter().any(|s| match s {
+                        Seg::Child { dn: cdn, inner_clip, .. } if *inner_clip != Rect::EVERYTHING && cdn.aff.is_id() => {
+                            let was_pos = cdn.clip.is_positive();
+                            let now_pos = inner_clip.translate(delta).intersect(dn.clip).is_positive();
+                            !was_pos && now_pos
+                        }
+                        _ => false,
+                    });
+                    if clip_flipped {
+                        return false;
+                    }
+                }
+                // Also ensure if the memo was recorded partially-visible (so its children were
+                // walked) and now `inner_clip.translate(delta).intersect(dn.clip)` becomes empty
+                // (so a cold walk would take `clipped_empty` and skip child boxes), we still stay
+                // consistent via `replay_memo_shifted` checking `clipped_empty` on each `Seg::Child`.
                 m.segs.iter().all(|s| match s {
                     Seg::Own { vfs, .. } => vfs
                         .iter()
@@ -4561,11 +4696,12 @@ impl Walk<'_, '_> {
             let lens = self.lens();
             self.rec.push(Rec {
                 start: lens,
+                clip_depth: self.clip_stack.len(),
                 segs: Vec::new(),
                 no_cache: self.gui.no_cache.take(),
                 has_rot_clip: false,
                 had_cull: false,
-                needs_exact_origin: !dn.aff.is_id(),
+                needs_exact_origin: false,
                 own_box_pos: None,
                 visual_bounds: Rect::NOTHING,
                 cull_bounds: Rect::NOTHING,
@@ -4610,6 +4746,7 @@ impl Walk<'_, '_> {
                         origin,
                         own_box_pos: rec.own_box_pos,
                         recorded_clip: dn.clip,
+                        recorded_aff_t: dn.aff.t,
                         had_cull: rec.had_cull,
                         local_visual_bounds,
                         local_cull_bounds,
@@ -4712,7 +4849,7 @@ impl Walk<'_, '_> {
             }
         };
         if let Some(top) = self.rec.last_mut() {
-            top.own_box_pos = Some(own_box_pos);
+            top.own_box_pos = dn.aff.is_id().then_some(own_box_pos);
         }
         // An object a UIListLayout / UIGridLayout places doesn't turn
         // [verified: Studio, AbsoluteRotation 0 for a Rotation 45 child of a
@@ -4745,7 +4882,12 @@ impl Walk<'_, '_> {
         if has_stroke || has_shadow {
             let mut expand_mod = |c: Ref, k: &str| match k {
                 "UIStroke" if has_stroke && boolp(d, c, "Enabled", true) => {
-                    let th = num(d, c, "Thickness", 1.0) * me.scale;
+                    let per = if enum_u32(eff_prop(d, c, "StrokeSizingMode")).unwrap_or(0) == 1 {
+                        rect.width().min(rect.height()).max(0.0)
+                    } else {
+                        me.scale
+                    };
+                    let th = num(d, c, "Thickness", 1.0) * per;
                     let ox = udim(d, c, "BorderOffset");
                     let extra = th * 2.0 + ox[0].abs() * rect.width().max(rect.height()) + ox[1].abs() * me.scale;
                     cull_bounds = cull_bounds.expand(extra.max(0.0));
@@ -4791,6 +4933,10 @@ impl Walk<'_, '_> {
                 top.cull_bounds = top.cull_bounds.union(cull_bounds);
             }
         }
+        // When `is_canvas_group` is culled, `offscreen_canvas` becomes `false`
+        // (no compositing), whereas when unculled `offscreen_canvas` may be `true`
+        // and records `needs_exact_origin`; `culled` already sets `had_cull` with
+        // `cull_bounds`, so scrolling into view will re-walk it cleanly.
         // Record only UI modifiers (and nested modifiers such as a UIStroke's
         // UIGradient), not non-UI subtrees like a ViewportFrame's 3D WorldModel
         // or script/Folder children (handled by `children()`). Culled objects
@@ -4910,6 +5056,7 @@ impl Walk<'_, '_> {
             (
                 std::mem::take(&mut self.items),
                 std::mem::take(&mut self.rec),
+                std::mem::take(&mut self.clip_stack),
                 self.gui.walk_reads.len(),
                 self.gui.walk_kids.len(),
                 std::mem::take(&mut self.gui.rot_clips),
@@ -5067,6 +5214,7 @@ impl Walk<'_, '_> {
                     {
                         fill_rect = fill_rect.union(screen_c);
                         bg_me.clip = draw_me.clip.union(screen_c);
+                        self.note_exact_origin();
                     }
                 }
             }
@@ -5243,12 +5391,14 @@ impl Walk<'_, '_> {
             }
         }
         if (!self.input.playing || interactable || active) && !hit_clipped_out {
+            let inner_clip = self.current_inner_clip();
             self.hits.push(LocalHit {
                 z: me.z,
                 r,
                 rect,
                 aff: me.aff,
                 clip: (dn.clip != Rect::EVERYTHING).then_some(dn.clip),
+                inner_clip,
                 corner: clamp_corner_radii(rect, corner_arr),
                 button: interactable && is_button,
                 textbox,
@@ -5300,6 +5450,7 @@ impl Walk<'_, '_> {
             content = content.shrink(6.0 * me.scale);
         }
         let mut child_me = draw_me;
+        let mut pushed_clip = false;
         let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
         let clips_children = node.clips || scrolling || is_canvas_group;
         if clips_children {
@@ -5316,8 +5467,9 @@ impl Walk<'_, '_> {
                 }
             }
             if child_me.aff.is_id() {
-                if child_me.clip != Rect::EVERYTHING && !child_me.clip.contains_rect(clip_box) {
-                    self.note_exact_origin();
+                if !offscreen_canvas {
+                    self.clip_stack.push(clip_box);
+                    pushed_clip = true;
                 }
                 child_me.clip = child_me.clip.intersect(clip_box);
             } else {
@@ -5669,13 +5821,17 @@ impl Walk<'_, '_> {
                 self.children_in(r, content, child_me, local.map(|(_, size)| size));
             }
         }
+        if pushed_clip {
+            self.clip_stack.pop();
+        }
         if let Some((prev_len, prev_arc)) = rot_clip_restore {
             self.gui.rot_clips.truncate(prev_len);
             self.gui.rot_clips_arc = prev_arc;
         }
-        if let Some((saved_items, saved_rec, reads_from, kids_from, saved_rot_clips, saved_rot_arc)) = cg_saved {
+        if let Some((saved_items, saved_rec, saved_clip_stack, reads_from, kids_from, saved_rot_clips, saved_rot_arc)) = cg_saved {
             let sub_items = std::mem::replace(&mut self.items, saved_items);
             self.rec = saved_rec;
+            self.clip_stack = saved_clip_stack;
             self.gui.rot_clips = saved_rot_clips;
             self.gui.rot_clips_arc = saved_rot_arc;
             let extra_reads: Vec<(Ref, Ref)> = self.gui.walk_reads[reads_from..]
@@ -5689,6 +5845,16 @@ impl Walk<'_, '_> {
                     if h.r != r {
                         h.aff = h.aff.then(&outer_me.aff);
                     }
+                }
+            }
+            // Offscreen CanvasGroup children were recorded with `clip = rect` (local),
+            // not `outer_me.clip`: intersect each child's clip with `outer_me.clip`
+            // (so clipped children match non-CanvasGroup clipping) and mark
+            // `needs_exact_origin` so shifted replays stay exact.
+            self.note_exact_origin();
+            for h in &mut self.hits[cg_hits_start..] {
+                if h.r != r {
+                    h.inner_clip = rect;
                 }
             }
             self.composite_canvas_group(r, rect, corner_arr, group_c, group_t, gradient, sub_items, &outer_me);
@@ -6069,28 +6235,108 @@ impl Walk<'_, '_> {
                     nx = (rect.width() / tsz.x).ceil().max(1.0) as usize;
                     ny = (rect.height() / tsz.y).ceil().max(1.0) as usize;
                 }
-                for j in 0..ny {
-                    for i in 0..nx {
-                        let dst = Rect::from_min_size(
-                            Pos2::new(rect.left() + i as f32 * tsz.x, rect.top() + j as f32 * tsz.y),
-                            tsz,
-                        );
-                        let vis = dst.intersect(rect);
-                        if vis.width() <= 0.0 || vis.height() <= 0.0 {
+                // Narrow tile index bounds to the active clip rect when unrotated
+                // (recording `note_cull` so memos re-walk when clipped tiles scroll in).
+                let (i0, i1, j0, j1) = if me.aff.is_id() && me.clip != Rect::EVERYTHING {
+                    if !me.clip.contains_rect(rect) {
+                        self.note_cull(rect);
+                    }
+                    let active = rect.intersect(me.clip);
+                    if !active.is_positive() {
+                        return;
+                    }
+                    let i0 = ((active.left() - rect.left()) / tsz.x).floor().max(0.0) as usize;
+                    let i1 = ((active.right() - rect.left()) / tsz.x).ceil().clamp(0.0, nx as f32) as usize;
+                    let j0 = ((active.top() - rect.top()) / tsz.y).floor().max(0.0) as usize;
+                    let j1 = ((active.bottom() - rect.top()) / tsz.y).ceil().clamp(0.0, ny as f32) as usize;
+                    (i0.min(nx), i1.min(nx), j0.min(ny), j1.min(ny))
+                } else {
+                    (0, nx, 0, ny)
+                };
+                let est = i1.saturating_sub(i0).saturating_mul(j1.saturating_sub(j0));
+                let mut batched = Mesh::with_texture(tex);
+                batched.vertices.reserve(est * 4);
+                batched.indices.reserve(est * 6);
+                let flat_col = if grad.is_some() { Color32::WHITE } else { paint(rect.min) };
+                let inv_tw = 1.0 / tw;
+                let inv_th = 1.0 / th;
+                let inv_tx = 1.0 / tsz.x;
+                let inv_ty = 1.0 / tsz.y;
+                let rot_planes = &self.gui.rot_clips;
+                let check_rot = !rot_planes.is_empty();
+                let clamped_r = if has_corner { clamp_corner_radii(rect, corner_arr) } else { [0.0; 4] };
+                let corner_boxes = if has_corner {
+                    let (l, t, ri, b) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+                    [
+                        Rect::from_min_max(Pos2::new(l, t), Pos2::new(l + clamped_r[0], t + clamped_r[0])),
+                        Rect::from_min_max(Pos2::new(ri - clamped_r[1], t), Pos2::new(ri, t + clamped_r[1])),
+                        Rect::from_min_max(Pos2::new(ri - clamped_r[2], b - clamped_r[2]), Pos2::new(ri, b)),
+                        Rect::from_min_max(Pos2::new(l, b - clamped_r[3]), Pos2::new(l + clamped_r[3], b)),
+                    ]
+                } else {
+                    [Rect::NOTHING; 4]
+                };
+                for j in j0..j1 {
+                    let ty0 = rect.top() + j as f32 * tsz.y;
+                    let vy0 = ty0.max(rect.top());
+                    let vy1 = (ty0 + tsz.y).min(rect.bottom());
+                    if vy1 <= vy0 {
+                        continue;
+                    }
+                    let v0 = (src_min.y + (vy0 - ty0) * inv_ty * src_h) * inv_th;
+                    let v1 = (src_min.y + (vy1 - ty0) * inv_ty * src_h) * inv_th;
+                    for i in i0..i1 {
+                        let tx0 = rect.left() + i as f32 * tsz.x;
+                        let vx0 = tx0.max(rect.left());
+                        let vx1 = (tx0 + tsz.x).min(rect.right());
+                        if vx1 <= vx0 {
                             continue;
                         }
-                        let u0 = src_min.x + (vis.left() - dst.left()) / tsz.x * src_w;
-                        let v0 = src_min.y + (vis.top() - dst.top()) / tsz.y * src_h;
-                        let u1 = src_min.x + (vis.right() - dst.left()) / tsz.x * src_w;
-                        let v1 = src_min.y + (vis.bottom() - dst.top()) / tsz.y * src_h;
-                        let mut m = quad_mesh(vis, uv_of(u0, v0, u1, v1), tex, &col, 1);
-                        if has_corner {
-                            m = clip_mesh_rounded(m, rect, corner_arr);
+                        if check_rot {
+                            let c0 = me.aff.apply(Pos2::new(vx0, vy0));
+                            let c1 = me.aff.apply(Pos2::new(vx1, vy0));
+                            let c2 = me.aff.apply(Pos2::new(vx1, vy1));
+                            let c3 = me.aff.apply(Pos2::new(vx0, vy1));
+                            let culled_tile = rot_planes.iter().any(|&[nx_p, ny_p, dp]| {
+                                nx_p * c0.x + ny_p * c0.y + dp < -1e-3
+                                    && nx_p * c1.x + ny_p * c1.y + dp < -1e-3
+                                    && nx_p * c2.x + ny_p * c2.y + dp < -1e-3
+                                    && nx_p * c3.x + ny_p * c3.y + dp < -1e-3
+                            });
+                            if culled_tile {
+                                continue;
+                            }
                         }
-                        if !m.indices.is_empty() {
-                            meshes.push(m);
+                        let u0 = (src_min.x + (vx0 - tx0) * inv_tx * src_w) * inv_tw;
+                        let u1 = (src_min.x + (vx1 - tx0) * inv_tx * src_w) * inv_tw;
+                        let vis = Rect::from_min_max(Pos2::new(vx0, vy0), Pos2::new(vx1, vy1));
+                        let touches_corner = has_corner
+                            && (0..4).any(|q| clamped_r[q] >= 0.5 && vis.intersects(corner_boxes[q]));
+                        if touches_corner {
+                            let m = clip_mesh_rounded(
+                                quad_mesh(vis, Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)), tex, &|_| flat_col, 1),
+                                rect,
+                                corner_arr,
+                            );
+                            if !m.indices.is_empty() {
+                                let base = batched.vertices.len() as u32;
+                                batched.vertices.extend_from_slice(&m.vertices);
+                                batched.indices.extend(m.indices.iter().map(|&idx| base + idx));
+                            }
+                        } else {
+                            let base = batched.vertices.len() as u32;
+                            batched.vertices.extend_from_slice(&[
+                                Vertex { pos: Pos2::new(vx0, vy0), uv: Pos2::new(u0, v0), color: flat_col },
+                                Vertex { pos: Pos2::new(vx1, vy0), uv: Pos2::new(u1, v0), color: flat_col },
+                                Vertex { pos: Pos2::new(vx0, vy1), uv: Pos2::new(u0, v1), color: flat_col },
+                                Vertex { pos: Pos2::new(vx1, vy1), uv: Pos2::new(u1, v1), color: flat_col },
+                            ]);
+                            batched.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
                         }
                     }
+                }
+                if !batched.indices.is_empty() {
+                    meshes.push(batched);
                 }
             }
             3 => {
@@ -6338,120 +6584,178 @@ impl Walk<'_, '_> {
             (rect.width().to_bits(), rect.height().to_bits())
         };
         let can_node_cache = !focused && !has_preedit && !pending;
-        let key_matches = |c: &CachedTextNode, s: &str| {
-            let core_ok = c.key.text == s
-                && c.key.family == family
-                && c.key.font_weight == font.1
-                && c.key.font_italic == font.2
-                && c.key.legacy_scale == legacy_scale.to_bits()
-                && c.key.col == key_col
-                && c.key.tt == key_tt
-                && c.key.tint == key_tint
-                && c.key.alpha == key_alpha
-                && c.key.ui_scale == key_ui_scale
-                && c.key.line_height == line_height.to_bits()
-                && c.key.text_size == key_text_size
-                && c.key.tsc_bounds == key_tsc
-                && c.key.max_vis == max_vis
-                && c.key.flags == node_flags
-                && c.key.ppp == ppp.to_bits();
+        let content_matches = |c: &CachedTextNode, s: &str| {
+            c.text == s
+                && c.family == family
+                && c.font_weight == font.1
+                && c.font_italic == font.2
+                && c.legacy_scale == legacy_scale.to_bits()
+                && c.max_vis == max_vis
+                && c.rich == rich
+                && c.is_placeholder == is_placeholder
+        };
+        let variant_matches = |v: &TextSizeVariant| {
+            let core_ok = v.key.col == key_col
+                && v.key.tt == key_tt
+                && v.key.tint == key_tint
+                && v.key.alpha == key_alpha
+                && v.key.ui_scale == key_ui_scale
+                && v.key.line_height == line_height.to_bits()
+                && v.key.text_size == key_text_size
+                && v.key.tsc_bounds == key_tsc
+                && v.key.flags == node_flags
+                && v.key.ppp == ppp.to_bits();
             if !core_ok {
                 return false;
             }
             if !scaled && !wrapped && !truncate {
                 true
             } else if !scaled && wrapped && !truncate {
-                c.key.rect_w == key_rect_w
-                    || (c.galley.rows.len() <= 1
-                        && c.galley.intrinsic_size().x <= wrap_w
-                        && c.galley.size().x + 1.0 <= wrap_w)
+                v.key.rect_w == key_rect_w
+                    || (v.galley.rows.len() <= 1
+                        && v.galley.intrinsic_size().x <= wrap_w
+                        && v.galley.size().x + 1.0 <= wrap_w)
             } else if scaled && !rich && !truncate {
-                (c.key.rect_w == key_rect_w
-                    && c.key.rect_h == key_rect_h
-                    && c.fit_bracket.is_none_or(|fb| fb.max_size == scaled_max_floor))
-                    || (c.galley.rows.len() <= 1
-                        && c.fit_bracket.is_some_and(|fb| {
-                            fb.matches(rect.size(), scaled_max_floor, ppp, c.galley.size().x)
+                (v.key.rect_w == key_rect_w
+                    && v.key.rect_h == key_rect_h
+                    && v.fit_bracket.is_none_or(|fb| fb.max_size == scaled_max_floor))
+                    || (v.galley.rows.len() <= 1
+                        && v.fit_bracket.is_some_and(|fb| {
+                            fb.matches(rect.size(), scaled_max_floor, ppp, v.galley.size().x)
                         }))
             } else {
-                c.key.rect_w == key_rect_w && c.key.rect_h == key_rect_h
+                v.key.rect_w == key_rect_w && v.key.rect_h == key_rect_h
             }
         };
-        let node_hit = if can_node_cache {
-            if let Some(t) = owned_text.as_deref().or(localized_text.as_deref()) {
-                self.gui.text_fit.nodes.get(&r).filter(|c| key_matches(c, t))
-            } else {
-                crate::gui::with_eff_str(d, r, rustudio_core::ukey!("Text"), |raw| {
-                    self.gui.text_fit.nodes.get(&r).filter(|c| key_matches(c, raw))
-                })
-            }
-        } else {
-            None
-        };
-        let mut node_cached_hit = false;
-        let mut cached_stroke_galley: Option<([u32; 2], Arc<egui::Galley>)> = None;
-        let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some(hit) = node_hit {
-            node_cached_hit = true;
-            cached_stroke_galley = hit.stroke_galley.clone();
-            (hit.size, hit.has_custom_size, hit.at_end_width, hit.runs.clone(), hit.run_fonts.clone(), hit.galley.clone())
-        } else {
-            let text_storage = owned_text
-                .take()
-                .or_else(|| localized_text.take())
-                .unwrap_or_else(|| text_prop(d, r, "Text"));
-            // Re-expose for later `focused` / `owned_text` if needed.
-            owned_text = Some(text_storage);
-            let text = owned_text.as_deref().unwrap();
-            let mut runs = if rich {
-                let mut rlist = rich_runs(text);
-                if !is_placeholder && max_vis >= 0 {
-                    rlist = truncate_runs_graphemes(rlist, max_vis);
-                }
-                rlist
-            } else {
-                let vis = if !is_placeholder && max_vis >= 0 {
-                    Cow::Borrowed(textbox::limit_visible_graphemes(text, max_vis))
-                } else {
-                    Cow::Borrowed(text)
-                };
-                let lig = apply_font_ligatures(&family, &vis);
-                vec![Run {
-                    text: lig.into_owned(),
-                    italic: font.2,
-                    ..Default::default()
-                }]
-            };
-            // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
-            let base_is_italic_file = crate::gui::face_is_italic(&family);
-            let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
-            for run in &mut runs {
-                if rich {
-                    let rf = resolve_run_font(&font, run);
-                    let (fam, em, real_it, has_b) = if rf == font {
-                        (family.clone(), em_per_size, base_is_italic_file, font.1 >= 600)
+        // Check `CachedTextNode`: hit both content + size variant (O(1) across up
+        // to 8 oscillating sizes), or reuse parsed `runs`/`run_fonts` on content hit.
+        let mut content_hit: Option<(Arc<Vec<Run>>, Arc<Vec<(FontFamily, f32, bool, bool)>>)> = None;
+        let mut variant_hit: Option<(
+            usize,
+            f32,
+            bool,
+            Option<f32>,
+            Arc<Vec<Run>>,
+            Arc<Vec<(FontFamily, f32, bool, bool)>>,
+            Arc<egui::Galley>,
+            Option<([u32; 2], Arc<egui::Galley>)>,
+            Option<(GradGalleyKey, Arc<egui::Galley>)>,
+            Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)>,
+        )> = None;
+        if can_node_cache {
+            let mut probe_cache = |s: &str| {
+                if let Some(cn) = self.gui.text_fit.nodes.get(&r).filter(|c| content_matches(c, s)) {
+                    if let Some(vi) = cn.variants.iter().rposition(&variant_matches) {
+                        let v = &cn.variants[vi];
+                        variant_hit = Some((
+                            vi,
+                            v.size,
+                            v.has_custom_size,
+                            v.at_end_width,
+                            cn.runs.clone(),
+                            cn.run_fonts.clone(),
+                            v.galley.clone(),
+                            v.stroke_galley.clone(),
+                            v.grad_galley.clone(),
+                            v.stroke_grad_galley.clone(),
+                        ));
                     } else {
-                        let fam = self.gui.family(self.ctx, self.input.store, &rf);
-                        let em = self.em_per_size(&fam);
-                        if self.gui.face_pending {
-                            pending = true;
-                        } else {
-                            note_text_face(self.ctx, &rf, &fam, em);
-                        }
-                        let r_it = crate::gui::face_is_italic(&fam);
-                        let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
-                        (fam, em, r_it, h_b)
-                    };
-                    if let Cow::Owned(s) = apply_font_ligatures(&fam, &run.text) {
-                        run.text = s;
+                        content_hit = Some((cn.runs.clone(), cn.run_fonts.clone()));
                     }
-                    run_fonts.push((fam, em, real_it, has_b));
-                } else {
-                    run_fonts.push((family.clone(), em_per_size, base_is_italic_file, font.1 >= 600));
                 }
+            };
+            if let Some(t) = owned_text.as_deref().or(localized_text.as_deref()) {
+                probe_cache(t);
+            } else {
+                crate::gui::with_eff_str(d, r, rustudio_core::ukey!("Text"), probe_cache);
             }
+        }
+        let mut matched_variant_idx: Option<usize> = None;
+        let mut cached_stroke_galley: Option<([u32; 2], Arc<egui::Galley>)> = None;
+        let mut cached_grad_galley: Option<(GradGalleyKey, Arc<egui::Galley>)> = None;
+        let mut cached_stroke_grad_galley: Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)> = None;
+        let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some((
+            vi,
+            sz,
+            custom_sz,
+            ae_w,
+            rs,
+            rf,
+            g,
+            sg,
+            gg,
+            sgg,
+        )) = variant_hit
+        {
+            matched_variant_idx = Some(vi);
+            cached_stroke_galley = sg;
+            cached_grad_galley = gg;
+            cached_stroke_grad_galley = sgg;
+            (sz, custom_sz, ae_w, rs, rf, g)
+        } else {
+            let reuse_content = content_hit.is_some();
+            let (runs, run_fonts) = if let Some((rs, rf)) = content_hit {
+                (rs, rf)
+            } else {
+                let text_storage = owned_text
+                    .take()
+                    .or_else(|| localized_text.take())
+                    .unwrap_or_else(|| text_prop(d, r, "Text"));
+                // Re-expose for later `focused` / `owned_text` if needed.
+                owned_text = Some(text_storage);
+                let text = owned_text.as_deref().unwrap();
+                let mut runs = if rich {
+                    let mut rlist = rich_runs(text);
+                    if !is_placeholder && max_vis >= 0 {
+                        rlist = truncate_runs_graphemes(rlist, max_vis);
+                    }
+                    rlist
+                } else {
+                    let vis = if !is_placeholder && max_vis >= 0 {
+                        Cow::Borrowed(textbox::limit_visible_graphemes(text, max_vis))
+                    } else {
+                        Cow::Borrowed(text)
+                    };
+                    let lig = apply_font_ligatures(&family, &vis);
+                    vec![Run {
+                        text: lig.into_owned(),
+                        italic: font.2,
+                        ..Default::default()
+                    }]
+                };
+                // Resolve per-run egui font family + em ratio (supports <font face/family/weight>, <b>, <i>).
+                let base_is_italic_file = crate::gui::face_is_italic(&family);
+                let mut run_fonts: Vec<(FontFamily, f32, bool, bool)> = Vec::with_capacity(runs.len());
+                for run in &mut runs {
+                    if rich {
+                        let rf = resolve_run_font(&font, run);
+                        let (fam, em, real_it, has_b) = if rf == font {
+                            (family.clone(), em_per_size, base_is_italic_file, font.1 >= 600)
+                        } else {
+                            let fam = self.gui.family(self.ctx, self.input.store, &rf);
+                            let em = self.em_per_size(&fam);
+                            if self.gui.face_pending {
+                                pending = true;
+                            } else {
+                                note_text_face(self.ctx, &rf, &fam, em);
+                            }
+                            let r_it = crate::gui::face_is_italic(&fam);
+                            let h_b = rf.1 >= 600 && (font.1 >= 600 || fam != family);
+                            (fam, em, r_it, h_b)
+                        };
+                        if let Cow::Owned(s) = apply_font_ligatures(&fam, &run.text) {
+                            run.text = s;
+                        }
+                        run_fonts.push((fam, em, real_it, has_b));
+                    } else {
+                        run_fonts.push((family.clone(), em_per_size, base_is_italic_file, font.1 >= 600));
+                    }
+                }
+                (Arc::new(runs), Arc::new(run_fonts))
+            };
             let build = |size: f32, wrap: bool| -> LayoutJob {
                 let mut job = LayoutJob::default();
-                for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(&run_fonts) {
+                for (run, (fam, em, real_italic, has_bold)) in runs.iter().zip(run_fonts.iter()) {
                     let mut rs = run.size.map(|s| device_text_size(s * ui_scale * legacy_scale, 1.0, ppp)).unwrap_or(size);
                     if run.smallcaps {
                         rs *= 0.78;
@@ -6532,7 +6836,8 @@ impl Walk<'_, '_> {
                 return (Some([0.0, size]), size <= rect.height() + 0.5);
             }
             let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
-            let simple = !rich && !truncate && single_line_ascii(&text);
+            let simple = !rich && !truncate && runs.len() == 1 && single_line_ascii(&runs[0].text);
+            let has_newline = runs.iter().any(|run| run.text.contains('\n'));
             let mut fitted = Some(size);
             let mut fit_bracket: Option<FitBracket> = None;
             if scaled {
@@ -6594,7 +6899,7 @@ impl Walk<'_, '_> {
                             self.gui.text_fit.layout(ctx, build(size, true))
                         }
                     })
-                } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !text.contains('\n') {
+                } else if trunc_mode == 1 && !wrapped && !scaled && !rich && !has_newline {
                     self.at_end_galley(build(size, false), rect.width(), ppp).map(|(g, w)| {
                         at_end_width = w;
                         g
@@ -6610,11 +6915,29 @@ impl Walk<'_, '_> {
             // still pending so next frame refines to the exact fitted size).
             if galley.is_none() && self.screen.is_some() && !had_drawn {
                 let fallback_size = if fitted.is_none() {
-                    let h = rect.height().floor().max(1.0);
-                    safe_font_size(device_text_size(size.min(h), 1.0, ppp))
+                    let est = if scaled {
+                        let max_fit = match tsc_bounds {
+                            Some((_, hi)) => hi.min(100.0),
+                            None => (100.0 * me.scale.max(1.0)).floor(),
+                        }
+                        .max(1.0);
+                        let h = rect.height().floor().max(1.0);
+                        let chars = runs.iter().map(|run| run.text.chars().count()).sum::<usize>().max(1);
+                        let by_w = if !wrapped {
+                            (rect.width() / (chars as f32 * 0.55)).floor().max(1.0)
+                        } else {
+                            h
+                        };
+                        let clamped = h.min(by_w).clamp(1.0, max_fit);
+                        tsc_bounds.map_or(clamped, |(lo, hi)| clamped.clamp(lo, hi))
+                    } else {
+                        size.min(rect.height().floor().max(1.0))
+                    };
+                    safe_font_size(device_text_size(est, if scaled { 1.0 } else { legacy_scale }, ppp))
                 } else {
                     size
                 };
+                size = fallback_size;
                 let _p = rustudio_core::bench::scope("gui_text_layout");
                 galley = Some(self.gui.text_fit.layout_now(ctx, build(fallback_size, wrapped || scaled)));
                 if fitted.is_some() {
@@ -6624,56 +6947,75 @@ impl Walk<'_, '_> {
             if !fresh_galley {
                 self.gui.no_cache = Some("text deferred");
             }
-            let Some(galley) = self.gui.text_fit.drawn(ctx, r, galley) else {
+            let Some((drawn_size, galley)) = self.gui.text_fit.drawn(ctx, r, galley.map(|g| (size, g))) else {
                 return (None, false);
             };
-            let runs = Arc::new(runs);
-            let run_fonts = Arc::new(run_fonts);
-            if fresh_galley && !focused && !has_preedit && !pending && text.len() <= TEXT_CACHE_MAX_LEN {
-                let text_len = text.len();
-                if self.gui.text_fit.node_text_bytes + text_len > TEXT_NODE_BYTES_BUDGET {
-                    self.gui.text_fit.nodes.clear();
-                    self.gui.text_fit.node_text_bytes = 0;
+            size = drawn_size;
+            if fresh_galley && !focused && !has_preedit && !pending {
+                let vkey = TextVariantKey {
+                    col: key_col,
+                    tt: key_tt,
+                    tint: key_tint,
+                    alpha: key_alpha,
+                    ui_scale: key_ui_scale,
+                    rect_w: key_rect_w,
+                    rect_h: key_rect_h,
+                    line_height: line_height.to_bits(),
+                    text_size: key_text_size,
+                    tsc_bounds: key_tsc,
+                    flags: node_flags,
+                    ppp: ppp.to_bits(),
+                };
+                let new_variant = TextSizeVariant {
+                    key: vkey,
+                    size,
+                    has_custom_size,
+                    at_end_width,
+                    fit_bracket,
+                    galley: galley.clone(),
+                    stroke_galley: None,
+                    grad_galley: None,
+                    stroke_grad_galley: None,
+                };
+                if reuse_content {
+                    if let Some(cn) = self.gui.text_fit.nodes.get_mut(&r) {
+                        if cn.variants.len() >= TEXT_NODE_MAX_VARIANTS {
+                            cn.variants.remove(0);
+                        }
+                        cn.variants.push(new_variant);
+                        matched_variant_idx = Some(cn.variants.len() - 1);
+                    }
+                } else if let Some(text) = owned_text.as_deref() {
+                    if text.len() <= TEXT_CACHE_MAX_LEN {
+                        let text_len = text.len();
+                        if self.gui.text_fit.node_text_bytes + text_len > TEXT_NODE_BYTES_BUDGET {
+                            self.gui.text_fit.nodes.clear();
+                            self.gui.text_fit.node_text_bytes = 0;
+                        }
+                        if let Some(prev) = self.gui.text_fit.nodes.remove(&r) {
+                            self.gui.text_fit.node_text_bytes =
+                                self.gui.text_fit.node_text_bytes.saturating_sub(prev.text.len());
+                        }
+                        self.gui.text_fit.node_text_bytes += text_len;
+                        matched_variant_idx = Some(0);
+                        self.gui.text_fit.nodes.insert(
+                            r,
+                            CachedTextNode {
+                                text: text.to_string(),
+                                family,
+                                font_weight: font.1,
+                                font_italic: font.2,
+                                legacy_scale: legacy_scale.to_bits(),
+                                max_vis,
+                                rich,
+                                is_placeholder,
+                                runs: runs.clone(),
+                                run_fonts: run_fonts.clone(),
+                                variants: vec![new_variant],
+                            },
+                        );
+                    }
                 }
-                if let Some(prev) = self.gui.text_fit.nodes.remove(&r) {
-                    self.gui.text_fit.node_text_bytes =
-                        self.gui.text_fit.node_text_bytes.saturating_sub(prev.key.text.len());
-                }
-                self.gui.text_fit.node_text_bytes += text_len;
-                node_cached_hit = true;
-                self.gui.text_fit.nodes.insert(
-                    r,
-                    CachedTextNode {
-                        key: TextNodeKey {
-                            text: text.to_string(),
-                            family,
-                            font_weight: font.1,
-                            font_italic: font.2,
-                            legacy_scale: legacy_scale.to_bits(),
-                            col: key_col,
-                            tt: key_tt,
-                            tint: key_tint,
-                            alpha: key_alpha,
-                            ui_scale: key_ui_scale,
-                            rect_w: key_rect_w,
-                            rect_h: key_rect_h,
-                            line_height: line_height.to_bits(),
-                            text_size: key_text_size,
-                            tsc_bounds: key_tsc,
-                            max_vis,
-                            flags: node_flags,
-                            ppp: ppp.to_bits(),
-                        },
-                        size,
-                        has_custom_size,
-                        at_end_width,
-                        fit_bracket,
-                        runs: runs.clone(),
-                        run_fonts: run_fonts.clone(),
-                        galley: galley.clone(),
-                        stroke_galley: None,
-                    },
-                );
             }
             (size, has_custom_size, at_end_width, runs, run_fonts, galley)
         };
@@ -6715,6 +7057,7 @@ impl Walk<'_, '_> {
         let mut scroll_x = 0.0f32;
         let mut scroll_y = 0.0f32;
         let mut text_down = *me;
+        let mut pushed_tb_clip = false;
         if (is_textbox || focused) && !wrapped && !scaled && rect.width() > 0.0 {
             let view_w = rect.width();
             let content_w = galley.rect.width();
@@ -6735,8 +7078,9 @@ impl Walk<'_, '_> {
                 self.gui.tb_scroll.remove(&r);
             }
             if me.aff.is_id() && (focused || scroll_x > 0.0 || content_w > view_w || boolp(d, r, "ClipsDescendants", false)) {
-                if me.clip != Rect::EVERYTHING && !me.clip.contains_rect(rect) {
-                    self.note_exact_origin();
+                if !pushed_tb_clip {
+                    self.clip_stack.push(rect);
+                    pushed_tb_clip = true;
                 }
                 text_down.clip = me.clip.intersect(rect);
             }
@@ -6762,8 +7106,9 @@ impl Walk<'_, '_> {
                 self.gui.tb_scroll_y.remove(&r);
             }
             if me.aff.is_id() && (focused || scroll_y > 0.0 || content_h > view_h || boolp(d, r, "ClipsDescendants", false)) {
-                if me.clip != Rect::EVERYTHING && !me.clip.contains_rect(rect) {
-                    self.note_exact_origin();
+                if !pushed_tb_clip {
+                    self.clip_stack.push(rect);
+                    pushed_tb_clip = true;
                 }
                 text_down.clip = me.clip.intersect(rect);
             }
@@ -6825,14 +7170,26 @@ impl Walk<'_, '_> {
             self.text_shadows(r, box_rect, pos, &galley, &text_down, shadow_text_alpha);
         }
         // Contextual UIStroke, RichText <stroke>, or legacy TextStrokeTransparency.
+        // Quantize contextual stroke radius to 0.25 device px so smooth `UIScale` /
+        // `Thickness` animations reuse rasterized outline glyphs instead of thrashing
+        // CPU stroking and the font atlas.
+        let q_step = 4.0 * ppp.max(1.0);
+        let quantize_radius = |rad: f32| -> f32 {
+            if rad > 0.0 && rad.is_finite() {
+                ((rad * q_step).round() / q_step).max(1.0 / q_step)
+            } else {
+                0.0
+            }
+        };
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
-            let th = num(d, s, "Thickness", 1.0)
+            let raw_th = num(d, s, "Thickness", 1.0)
                 * if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 {
                     size.min(100.0 * me.scale)
                 } else {
                     me.scale
                 };
+            let th = quantize_radius(raw_th);
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
         let has_rich_stroke = rich
@@ -6859,11 +7216,16 @@ impl Walk<'_, '_> {
                 (1.0 - base_st).clamp(0.0, 1.0) * alpha,
             );
             let stroke_key = [base_th.to_bits(), base_join as u32];
+            let prior_cached_stroke = cached_stroke_galley.take();
+            let mut stroke_fresh = false;
             let ring_opt = if uniform_plain_stroke && base_th > 0.0 && base_st < 1.0 {
-                if let Some((sk, sg)) = cached_stroke_galley.take().filter(|(sk, _)| *sk == stroke_key) {
+                if let Some((sk, sg)) = prior_cached_stroke.as_ref().filter(|(sk, _)| *sk == stroke_key) {
                     let _ = sk;
-                    Some(sg)
+                    stroke_fresh = true;
+                    let _ = self.gui.text_fit.drawn_stroke(ctx, r, Some(sg.clone()));
+                    Some(sg.clone())
                 } else {
+                    let _p = rustudio_core::bench::scope("gui_text_stroke_layout");
                     let mut job = LayoutJob::default();
                     job.wrap = galley.job.wrap.clone();
                     job.halign = galley.job.halign;
@@ -6882,17 +7244,31 @@ impl Walk<'_, '_> {
                         }
                         job.append(&run.text, 0.0, f);
                     }
-                    let laid = self.gui.text_fit.layout(ctx, job);
-                    if let Some(g) = &laid {
-                        if node_cached_hit {
-                            if let Some(cn) = self.gui.text_fit.nodes.get_mut(&r) {
-                                cn.stroke_galley = Some((stroke_key, g.clone()));
+                    // Newly mounted ScreenGui strokes must lay out immediately (just like fill
+                    // text) so they never flash missing on frame 1; existing strokes hold over
+                    // their previous outline galley when the per-frame budget is exhausted.
+                    let laid = if self.screen.is_some() && !self.gui.text_fit.has_drawn_stroke(ctx, r) {
+                        Some(self.gui.text_fit.layout_now(ctx, job))
+                    } else {
+                        self.gui.text_fit.layout(ctx, job)
+                    };
+                    if let Some(g) = laid {
+                        stroke_fresh = true;
+                        if let Some(vi) = matched_variant_idx {
+                            if let Some(v) = self.gui.text_fit.nodes.get_mut(&r).and_then(|cn| cn.variants.get_mut(vi)) {
+                                v.stroke_galley = Some((stroke_key, g.clone()));
                             }
                         }
+                        self.gui.text_fit.drawn_stroke(ctx, r, Some(g))
+                    } else {
+                        prior_cached_stroke
+                            .map(|(_, g)| g)
+                            .filter(|g| g.pixels_per_point == ppp)
+                            .or_else(|| self.gui.text_fit.drawn_stroke(ctx, r, None))
                     }
-                    laid
                 }
             } else {
+                let _p = rustudio_core::bench::scope("gui_text_stroke_layout");
                 let mut job = LayoutJob::default();
                 job.wrap = galley.job.wrap.clone();
                 job.halign = galley.job.halign;
@@ -6909,10 +7285,11 @@ impl Walk<'_, '_> {
                     let has_tag = run.stroke_color.is_some()
                         || run.stroke_thickness.is_some()
                         || run.stroke_joins.is_some();
-                    let r_th = run
-                        .stroke_thickness
-                        .map(|t| t * me.scale)
-                        .unwrap_or(if has_tag { 1.0 * me.scale } else { base_th });
+                    let r_th = quantize_radius(
+                        run.stroke_thickness
+                            .map(|t| t * me.scale)
+                            .unwrap_or(if has_tag { 1.0 * me.scale } else { base_th }),
+                    );
                     let r_join = run
                         .stroke_joins
                         .map(|j| match StrokeJoin::from_enum(j) {
@@ -6944,28 +7321,49 @@ impl Walk<'_, '_> {
                     }
                     job.append(&run.text, 0.0, f);
                 }
-                self.gui.text_fit.layout(ctx, job)
-            };
-            match ring_opt {
-                Some(ring) => {
-                    if let Some(g) = stroke_grad {
-                        let gl = Grad::new(d, g, box_rect);
-                        let ring = recolor_galley_grad(
-                            &ring,
-                            pos,
-                            &gl,
-                            uniform_plain_stroke.then_some(plain_stroke_color),
-                        );
-                        self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
-                    } else if uniform_plain_stroke {
-                        let mut ts = TextShape::new(pos, ring, Color32::TRANSPARENT);
-                        ts.override_text_color = Some(plain_stroke_color);
-                        self.push(Shape::Text(ts), &text_down);
-                    } else {
-                        self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
-                    }
+                let laid = if self.screen.is_some() && !self.gui.text_fit.has_drawn_stroke(ctx, r) {
+                    Some(self.gui.text_fit.layout_now(ctx, job))
+                } else {
+                    self.gui.text_fit.layout(ctx, job)
+                };
+                if let Some(g) = laid {
+                    stroke_fresh = true;
+                    self.gui.text_fit.drawn_stroke(ctx, r, Some(g))
+                } else {
+                    self.gui.text_fit.drawn_stroke(ctx, r, None)
                 }
-                None => self.gui.no_cache = Some("text deferred"),
+            };
+            if !stroke_fresh {
+                self.gui.no_cache = Some("text deferred");
+            }
+            if let Some(ring) = ring_opt {
+                if let Some(g) = stroke_grad {
+                    let gl = Grad::new(d, g, box_rect);
+                    let base_t = uniform_plain_stroke.then_some(plain_stroke_color);
+                    let ring = if let Some((_, _, sg)) = cached_stroke_grad_galley
+                        .as_ref()
+                        .filter(|(sk, gk, _)| stroke_fresh && *sk == stroke_key && gl.galley_key_matches(gk, pos, base_t))
+                    {
+                        sg.clone()
+                    } else {
+                        let colored = recolor_galley_grad(&ring, pos, &gl, base_t);
+                        if stroke_fresh {
+                            if let Some(vi) = matched_variant_idx {
+                                if let Some(v) = self.gui.text_fit.nodes.get_mut(&r).and_then(|cn| cn.variants.get_mut(vi)) {
+                                    v.stroke_grad_galley = Some((stroke_key, gl.galley_key(pos, base_t), colored.clone()));
+                                }
+                            }
+                        }
+                        colored
+                    };
+                    self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
+                } else if uniform_plain_stroke {
+                    let mut ts = TextShape::new(pos, ring, Color32::TRANSPARENT);
+                    ts.override_text_color = Some(plain_stroke_color);
+                    self.push(Shape::Text(ts), &text_down);
+                } else {
+                    self.push(Shape::Text(TextShape::new(pos, ring, Color32::TRANSPARENT)), &text_down);
+                }
             }
         } else if tt < 1.0 && num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
@@ -7006,7 +7404,21 @@ impl Walk<'_, '_> {
             }
         }
         if let Some(gl) = &fill_grad {
-            let fill = recolor_galley_grad(&galley, pos, gl, (!rich).then_some(fill_color));
+            let base_t = (!rich).then_some(fill_color);
+            let fill = if let Some((_, gg)) = cached_grad_galley
+                .as_ref()
+                .filter(|(gk, _)| gl.galley_key_matches(gk, pos, base_t))
+            {
+                gg.clone()
+            } else {
+                let colored = recolor_galley_grad(&galley, pos, gl, base_t);
+                if let Some(vi) = matched_variant_idx {
+                    if let Some(v) = self.gui.text_fit.nodes.get_mut(&r).and_then(|cn| cn.variants.get_mut(vi)) {
+                        v.grad_galley = Some((gl.galley_key(pos, base_t), colored.clone()));
+                    }
+                }
+                colored
+            };
             self.push(Shape::Text(TextShape::new(pos, fill, fill_color)), &text_down);
         } else if !rich {
             let has_color_glyphs = galley
@@ -7039,6 +7451,9 @@ impl Walk<'_, '_> {
                 Shape::rect_filled(caret_rect, 0.0, rgba(text_col, (1.0 - tt) * me.alpha)),
                 &text_down,
             );
+        }
+        if pushed_tb_clip {
+            self.clip_stack.pop();
         }
         let full_w = text_bound(at_end_width.unwrap_or(galley.rect.width()));
         // (TextFits compares the text as laid out; TextBounds reads it rounded up)
@@ -7746,7 +8161,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::new(20.0, 0.0), egui::vec2(309.7, 30.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let reply_box = &walk.boxes.iter().find(|(r, _)| *r == reply).unwrap().1;
             assert!((reply_box.size[0] - rect.width()).abs() < 0.01);
@@ -7805,7 +8220,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 };
             walk.children(wrap, rect, dn);
             walk.children(spread, rect, dn);
@@ -7849,7 +8264,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
             let shadow = walk.items.iter().find(|it| bounds(it).min.x < 40.0).expect("a shadow item");
@@ -7905,7 +8320,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
 
@@ -7978,7 +8393,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
 
@@ -8054,7 +8469,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 300.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
 
@@ -8129,7 +8544,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(200.0, 200.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bounds = |it: &Item| it.shape.visual_bounding_rect();
             let ring = |out: f32| {
@@ -8184,7 +8599,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             assert!(walk.boxes.iter().any(|(r, _)| *r == control), "nested Folder control was skipped");
             let boxes: Vec<_> = tabs.iter().map(|r| &walk.boxes.iter().find(|(k, _)| k == r).unwrap().1).collect();
@@ -8227,7 +8642,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 };
             walk.children(parent, rect, dn);
             // (with room below to grow into: what grows on Y stops at the
@@ -8273,7 +8688,7 @@ mod layout_tests {
                     // This frame's budget is already spent.
                     gui.text_fit.spent = [Duration::from_secs(1); 2];
                 }
-                let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                 walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
                 assert_eq!(texts(&walk.items), 1, "frame {frame}: the label's text is drawn");
                 if frame == 1 {
@@ -8323,7 +8738,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
             let (b, t, m) = (size(bubble), size(title), size(body));
@@ -8369,7 +8784,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
             let (c, l) = (size(column), size(label));
@@ -8401,7 +8816,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = walk.boxes.iter().find(|(k, _)| *k == label).expect("the label's box").1;
             assert!((b.pos[1] - 500.0).abs() < 0.5 && (b.size[0] - 80.0).abs() < 0.5, "{b:?}");
@@ -8432,7 +8847,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let size = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1.size;
             let a = size(yy);
@@ -8473,7 +8888,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = walk.boxes.iter().find(|(k, _)| *k == sf).unwrap().1;
             let laid = b.canvas.unwrap();
@@ -8522,7 +8937,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             let dn = Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 };
             walk.children(t_row, rect, dn);
             walk.children(t_col, rect, dn);
@@ -8565,7 +8980,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Cell 80x112 aspect-fit 2:1 -> 80x40; 2x2 grid; BottomRight puts i1 at (85,45), i2 at (0,45), i3 at (85,0).
@@ -8622,7 +9037,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             assert_eq!(b(min_gt_max).size, [100.0, 100.0]);
@@ -8657,7 +9072,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             assert_eq!(b(popup).size, [0.0, 0.0]);
@@ -8687,7 +9102,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // gutter = 16 + 1 = 17 -> acs = (163, 300), aws = (163, 100), child shifted right by 17.
@@ -8721,7 +9136,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Default Horizontal, stride = 210, acs = (4*200 + 3*10, 120) = (830, 120).
@@ -8760,7 +9175,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             let ctx = ui.ctx();
-            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx, input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let bx = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Overflow = 60: `a` hits MinSize 80 (shrinks 20), `b` absorbs remaining 40 -> 60.
@@ -8979,7 +9394,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut child_clip = None;
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(screen, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             child_clip = walk.hits.iter().find(|h| h.r == overflow).and_then(|h| h.clip);
         });
@@ -9020,7 +9435,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut tb_w = 0.0;
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(screen, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             tb_w = walk.boxes.iter().find(|(k, _)| *k == tb).unwrap().1.size[0];
         });
@@ -9071,7 +9486,7 @@ mod layout_tests {
         let mut exit_hit_rect = Rect::NOTHING;
         let mut exit_painted = false;
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(screen, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             container_box = walk.boxes.iter().find(|(k, _)| *k == container).unwrap().1;
             exit_box = walk.boxes.iter().find(|(k, _)| *k == exit).unwrap().1;
@@ -9102,7 +9517,7 @@ mod layout_tests {
         let mut input = DrawIn { render_state: None, doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut map = GuiLayoutMap::default();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(parent, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             for (r, b) in walk.boxes {
                 map.insert(r, b);
@@ -9323,7 +9738,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 60.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             let text_shapes: Vec<_> = walk.items.iter().filter_map(|it| match &it.shape {
                 Shape::Text(ts) => Some(ts),
@@ -9362,7 +9777,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             let text_shapes: Vec<_> = walk.items.iter().filter_map(|it| match &it.shape {
                 Shape::Text(ts) => Some(ts),
@@ -9401,7 +9816,7 @@ mod layout_tests {
             let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut shapes = Vec::new();
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                 walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
                 for it in &walk.items {
                     if let Shape::Text(ts) = &it.shape {
@@ -9515,6 +9930,7 @@ mod layout_tests {
                 cur: Ref::none(),
                 rec: Vec::new(),
                 replaying: 0,
+                clip_stack: Vec::new(),
                 table_cells: HashMap::new(),
             };
             walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
@@ -9627,6 +10043,7 @@ mod layout_tests {
                 cur: Ref::none(),
                 rec: Vec::new(),
                 replaying: 0,
+                clip_stack: Vec::new(),
                 table_cells: HashMap::new(),
             };
             walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
@@ -9775,7 +10192,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(409.0, 284.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(holder, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let sfb = walk.boxes.iter().find(|(k, _)| *k == sf).unwrap().1;
             let gb = walk.boxes.iter().find(|(k, _)| *k == grid).unwrap().1;
@@ -9991,7 +10408,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 80.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(wrapper, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             assert!((b(integration).size[0] - 300.0).abs() < 0.5, "integration={:?}", b(integration).size);
@@ -10096,7 +10513,7 @@ mod layout_tests {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, parent_h));
             let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                 walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
                 let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
                 assert!((b(rts).size[1] - 42.0).abs() < 0.5, "parent_h={parent_h} rts={:?}", b(rts).size);
@@ -10213,7 +10630,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(261.0, 500.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(col, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             let (rb, ab, ib, ilb) = (b(row), b(action_col), b(input_col), b(input_label));
@@ -10275,7 +10692,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 580.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(viewport, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
             // Column 1: g1(210) + g2(140) + g3(140) = 490 <= 580; Column 2: g4(280) + g5(175) = 455 <= 580.
@@ -10360,7 +10777,7 @@ mod layout_tests {
             {
                 let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
                 let mut out = ctx.run_ui(Default::default(), |ui| {
-                    let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                    let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                     walk.children(screen, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
                     overlay_h = walk.boxes.iter().find(|(k, _)| *k == overlay).unwrap().1.size[1];
                 });
@@ -10401,7 +10818,7 @@ mod layout_tests {
             let mut h2 = 0.0f32;
             let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                 walk.children(screen, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
                 h2 = walk.boxes.iter().find(|(k, _)| *k == overlay2).unwrap().1.size[1];
             });
@@ -10501,7 +10918,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 300.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(page, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
             let texts: Vec<&Item> = walk.items.iter().filter(|it| matches!(it.shape, Shape::Text(_))).collect();
             assert_eq!(texts.len(), 2, "expected stroke and fill galleys");
@@ -10544,7 +10961,7 @@ mod layout_tests {
             let mut input = DrawIn { render_state: None, doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut res = None;
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
                 walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha, tint, turn: 0.0 });
                 let texts: Vec<&TextShape> = walk
                     .items
@@ -10615,7 +11032,7 @@ mod layout_tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
         let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new() };
             walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
             let ts = walk
                 .items
@@ -10915,6 +11332,7 @@ mod layout_tests {
                 cur: Ref::none(),
                 rec: Vec::new(),
                 replaying: 0,
+                clip_stack: Vec::new(),
                 table_cells: HashMap::new(),
             };
             walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
@@ -10922,6 +11340,385 @@ mod layout_tests {
             assert!(has_text, "newly added ScreenGui TextLabel must not flash blank when text budget is exhausted");
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn contextual_uistroke_never_drops_on_budget_exhaustion_and_holds_over_on_resize() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let label = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 260), UDim::new(0.0, 64)))
+                .with_property("TextScaled", true)
+                .with_property("Text", "FIGHT!"),
+        );
+        let stroke = doc.dom.insert(
+            label,
+            InstanceBuilder::new("UIStroke")
+                .with_property("Thickness", 0.082f32)
+                .with_property("StrokeSizingMode", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+
+        // 1. Newly mounted ScreenGui label with contextual UIStroke under exhausted 2 ms budget:
+        //    BOTH fill text AND contextual UIStroke must emit (2 Text shapes), never flashing stroke-less.
+        {
+            let mut input = DrawIn {
+                render_state: None,
+                doc: &doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: false,
+                roots: Roots::View,
+            };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.text_fit.begin_frame(ui.ctx(), true);
+                gui.text_fit.set_screen(true);
+                gui.text_fit.spent[1] = Duration::from_millis(10);
+                let mut walk = Walk {
+                    gui: &mut gui,
+                    ctx: ui.ctx(),
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: Some(Pos2::ZERO),
+                    fullscreen_ext: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    clip_stack: Vec::new(),
+                    table_cells: HashMap::new(),
+                };
+                walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let text_shapes: Vec<&egui::epaint::TextShape> = walk
+                    .items
+                    .iter()
+                    .filter(|it| it.by == label)
+                    .filter_map(|it| match &it.shape {
+                        Shape::Text(ts) => Some(ts),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(text_shapes.len(), 2, "newly mounted label must emit both contextual UIStroke and fill text");
+                // Fallback TextScaled size must not collapse to 14 px on a 64 px tall box.
+                let fill_sz = text_shapes[1].galley.job.sections[0].format.studio_text_size.unwrap_or(0.0);
+                assert!(fill_sz > 20.0, "TextScaled fallback size should track box height, got {fill_sz}");
+            });
+            out.textures_delta.clear();
+        }
+
+        // 2. Warm unbudgeted frame to settle exact fitted size (~50+ px), then mutate Size +
+        //    UIStroke.Thickness under an exhausted budget: held-over size & stroke must stay present
+        //    and keep the settled vertical alignment (no snap to 14 px).
+        let settled_y = {
+            let mut input = DrawIn {
+                render_state: None,
+                doc: &doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: true,
+                roots: Roots::View,
+            };
+            let mut y = 0.0f32;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.text_fit.begin_frame(ui.ctx(), false);
+                gui.text_fit.set_screen(true);
+                let mut walk = Walk {
+                    gui: &mut gui,
+                    ctx: ui.ctx(),
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: Some(Pos2::ZERO),
+                    fullscreen_ext: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    clip_stack: Vec::new(),
+                    table_cells: HashMap::new(),
+                };
+                walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let text_shapes: Vec<&egui::epaint::TextShape> = walk
+                    .items
+                    .iter()
+                    .filter(|it| it.by == label)
+                    .filter_map(|it| match &it.shape {
+                        Shape::Text(ts) => Some(ts),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(text_shapes.len(), 2);
+                y = text_shapes[1].pos.y;
+            });
+            out.textures_delta.clear();
+            y
+        };
+
+        doc.set_prop_live(label, rbx_dom_weak::ustr("Size"), Variant::UDim2(UDim2::new(UDim::new(0.0, 270), UDim::new(0.0, 64))));
+        doc.set_prop_live(stroke, rbx_dom_weak::ustr("Thickness"), Variant::Float32(0.12));
+        {
+            let mut input = DrawIn {
+                render_state: None,
+                doc: &doc,
+                cam: &cam,
+                rect,
+                store: &mut store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: false,
+                roots: Roots::View,
+            };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.text_fit.begin_frame(ui.ctx(), true);
+                gui.text_fit.set_screen(true);
+                gui.text_fit.spent[1] = Duration::from_millis(10);
+                let mut walk = Walk {
+                    gui: &mut gui,
+                    ctx: ui.ctx(),
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: Some(Pos2::ZERO),
+                    fullscreen_ext: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    clip_stack: Vec::new(),
+                    table_cells: HashMap::new(),
+                };
+                walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let text_shapes: Vec<&egui::epaint::TextShape> = walk
+                    .items
+                    .iter()
+                    .filter(|it| it.by == label)
+                    .filter_map(|it| match &it.shape {
+                        Shape::Text(ts) => Some(ts),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(text_shapes.len(), 2, "contextual UIStroke must hold over instead of vanishing on budget exhaustion");
+                assert!(
+                    (text_shapes[1].pos.y - settled_y).abs() < 1.0,
+                    "deferred TextScaled must keep held-over vertical position ({} vs {})",
+                    text_shapes[1].pos.y,
+                    settled_y,
+                );
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn batched_scale_type_tile_emits_single_mesh_with_exact_tile_count() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let outer = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 400), UDim::new(0.0, 400)))
+                .with_property("Rotation", 15.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 1.0f32),
+        );
+        let img = doc.dom.insert(
+            outer,
+            InstanceBuilder::new("ImageLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 800), UDim::new(0.0, 800)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("Image", "rbxassetid://tile-test")
+                .with_property("ScaleType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)))
+                .with_property("TileSize", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20))),
+        );
+        let _grad = doc.dom.insert(
+            img,
+            InstanceBuilder::new("UIGradient")
+                .with_property("Rotation", -25.0f32)
+                .with_property(
+                    "Transparency",
+                    Variant::NumberSequence(rbx_dom_weak::types::NumberSequence {
+                        keypoints: vec![
+                            rbx_dom_weak::types::NumberSequenceKeypoint { time: 0.0, value: 1.0, envelope: 0.0 },
+                            rbx_dom_weak::types::NumberSequenceKeypoint { time: 0.5, value: 0.2, envelope: 0.0 },
+                            rbx_dom_weak::types::NumberSequenceKeypoint { time: 1.0, value: 0.9, envelope: 0.0 },
+                        ],
+                    }),
+                ),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let tex = ctx.load_texture("tile-test", egui::ColorImage::filled([8, 8], Color32::WHITE), egui::TextureOptions::LINEAR);
+        gui.images.insert(
+            "rbxassetid://tile-test".to_string(),
+            Img::Ready { handle: tex, size: [8, 8], base_bytes: 256, mip_bytes: 0, last_used: 0 },
+        );
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: true,
+            fixed_step: true,
+            roots: Roots::View,
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: Some(Pos2::ZERO),
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                clip_stack: Vec::new(),
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            let img_items: Vec<&Item> = walk.items.iter().filter(|it| it.by == img).collect();
+            assert_eq!(img_items.len(), 1, "ScaleType::Tile must emit 1 batched Mesh item, not 1600");
+            if let Shape::Mesh(m) = &img_items[0].shape {
+                let tris = m.indices.len() / 3;
+                assert!(tris > 100 && tris < 3200, "rotated clip should cull off-clip tiles while keeping visible ones (tris={tris})");
+            } else {
+                panic!("expected Shape::Mesh");
+            }
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn striped_16_stop_text_gradient_preserves_sharp_cuts_and_caches_across_translation() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let label = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 320), UDim::new(0.0, 64)))
+                .with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+                .with_property("TextSize", 48.0f32)
+                .with_property("Text", "THUNDER GOD"),
+        );
+        // 4 stripes = 16 sharp NumberSequence keypoints (TitleBackground.Stripes(4)).
+        let mut pts = Vec::new();
+        for i in 0..4 {
+            let start = i as f32 / 4.0;
+            let w = 0.25f32;
+            pts.push(rbx_dom_weak::types::NumberSequenceKeypoint { time: start, value: 0.0, envelope: 0.0 });
+            pts.push(rbx_dom_weak::types::NumberSequenceKeypoint { time: start + w * 0.55, value: 0.0, envelope: 0.0 });
+            pts.push(rbx_dom_weak::types::NumberSequenceKeypoint { time: start + w * 0.56, value: 1.0, envelope: 0.0 });
+            if i < 3 {
+                pts.push(rbx_dom_weak::types::NumberSequenceKeypoint { time: start + w * 0.99, value: 1.0, envelope: 0.0 });
+            }
+        }
+        pts.push(rbx_dom_weak::types::NumberSequenceKeypoint { time: 1.0, value: 1.0, envelope: 0.0 });
+        let _grad = doc.dom.insert(
+            label,
+            InstanceBuilder::new("UIGradient")
+                .with_property("Rotation", 90.0f32)
+                .with_property("Transparency", Variant::NumberSequence(rbx_dom_weak::types::NumberSequence { keypoints: pts })),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let draw_galley = |gui: &mut Gui, doc: &Document, store: &mut AssetStore| -> Arc<egui::Galley> {
+            let mut input = DrawIn {
+                render_state: None,
+                doc,
+                cam: &cam,
+                rect,
+                store,
+                doc_dir: None,
+                playing: true,
+                fixed_step: true,
+                roots: Roots::View,
+            };
+            let mut res = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                gui.text_fit.begin_frame(ui.ctx(), false);
+                let mut walk = Walk {
+                    gui,
+                    ctx: ui.ctx(),
+                    input: &mut input,
+                    items: Vec::new(),
+                    hits: Vec::new(),
+                    seq: 0,
+                    boxes: Vec::new(),
+                    global_z: false,
+                    abs_offset: [0.0; 2],
+                    screen: Some(Pos2::ZERO),
+                    fullscreen_ext: None,
+                    cur: Ref::none(),
+                    rec: Vec::new(),
+                    replaying: 0,
+                    clip_stack: Vec::new(),
+                    table_cells: HashMap::new(),
+                };
+                walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                res = walk.items.iter().find_map(|it| match &it.shape {
+                    Shape::Text(ts) if it.by == label => Some(ts.galley.clone()),
+                    _ => None,
+                });
+            });
+            out.textures_delta.clear();
+            res.expect("text galley")
+        };
+
+        // Warm one frame first so any lazy default font face finishes loading (`pending == false`).
+        let _ = draw_galley(&mut gui, &doc, &mut store);
+        gui.memo.clear();
+        let g1 = draw_galley(&mut gui, &doc, &mut store);
+        let verts1: usize = g1.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
+        assert!(verts1 > 40, "16-stop striped gradient must slice glyph triangles (verts={verts1})");
+        // Translate the label (dropping node_cache so `Walk::object` reads the new Position):
+        // `grad_galley` cache on `CachedTextNode` must still return the exact same Arc<Galley>.
+        doc.set_prop_live(label, rbx_dom_weak::ustr("Position"), Variant::UDim2(UDim2::new(UDim::new(0.0, 125), UDim::new(0.0, 20))));
+        gui.node_cache.remove(&label);
+        gui.memo.clear();
+        let g2 = draw_galley(&mut gui, &doc, &mut store);
+        assert!(
+            Arc::ptr_eq(&g1, &g2),
+            "translating a gradient-tinted label must reuse cached Arc<Galley> (nodes={})",
+            gui.text_fit.nodes.len(),
+        );
     }
 
 }

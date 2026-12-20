@@ -832,3 +832,78 @@ fn bench_parity_verify_cache_vs_cold() {
     gui::clear_styled_doc(doc_id);
     eprintln!("[bench] bench_parity_verify_cache_vs_cold: PASS (0 diffs across scroll, hover, parenting, style)");
 }
+
+#[test]
+fn scroll_nested_clips_and_rotated_cards_preserve_memo_and_parity() {
+    let (mut doc, pg) = play_doc_with_player_gui();
+    let sg = doc.insert(pg, InstanceBuilder::new("ScreenGui").with_name("NestedScrollGui"));
+    let sf = doc.insert(
+        sg,
+        InstanceBuilder::new("ScrollingFrame")
+            .with_name("List")
+            .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 300))))
+            .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40))))
+            .with_property("CanvasSize", Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 2000))))
+            .with_property("TopImage", Variant::String(String::new()))
+            .with_property("MidImage", Variant::String(String::new()))
+            .with_property("BottomImage", Variant::String(String::new()))
+            .with_property("ClipsDescendants", Variant::Bool(true)),
+    );
+    doc.insert(
+        sf,
+        InstanceBuilder::new("UIListLayout")
+            .with_property("Padding", Variant::UDim(UDim::new(0.0, 8))),
+    );
+    for i in 0..25 {
+        let card = doc.insert(
+            sf,
+            InstanceBuilder::new("Frame")
+                .with_name(format!("Card{i}"))
+                .with_property("LayoutOrder", Variant::Int32(i))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(1.0, -16), UDim::new(0.0, 60))))
+                .with_property("ClipsDescendants", Variant::Bool(true))
+                .with_property("BackgroundColor3", Variant::Color3(Color3::new(0.18, 0.2, 0.26))),
+        );
+        doc.insert(
+            card,
+            InstanceBuilder::new("Frame")
+                .with_name("InnerClipped")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 10), UDim::new(0.0, 10))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 40))))
+                .with_property("BackgroundColor3", Variant::Color3(Color3::new(0.3, 0.5, 0.8))),
+        );
+        doc.insert(
+            card,
+            InstanceBuilder::new("Frame")
+                .with_name("TiltedBadge")
+                .with_property("Position", Variant::UDim2(UDim2::new(UDim::new(0.0, 180), UDim::new(0.0, 12))))
+                .with_property("Size", Variant::UDim2(UDim2::new(UDim::new(0.0, 44), UDim::new(0.0, 36))))
+                .with_property("Rotation", Variant::Float32(12.0))
+                .with_property("BackgroundColor3", Variant::Color3(Color3::new(0.9, 0.6, 0.2))),
+        );
+    }
+
+    let ctx = egui::Context::default();
+    let mut warm = Gui::default();
+    let cam = Camera::default();
+    let mut store = AssetStore::default();
+    let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+    // Prime warm cache at y = 0.
+    draw_frame(&ctx, &mut warm, &mut doc, &cam, &mut store, rect, None, false);
+
+    // Scroll through partial-clip edges and verify exact layout + triangle/vertex parity against cold walk.
+    for step in 1..=12 {
+        let y = (step as f32) * 19.0;
+        doc.set_prop_live(sf, ustr("CanvasPosition"), Variant::Vector2(Vector2::new(0.0, y)));
+        let (w_tris, w_verts) = draw_and_collect_shapes(&ctx, &mut warm, &mut doc, &cam, &mut store, rect, None, false);
+        if matches!(step, 1 | 4 | 8 | 12) {
+            let cold_ctx = egui::Context::default();
+            let mut cold = Gui::default();
+            let (c_tris, c_verts) = draw_and_collect_shapes(&cold_ctx, &mut cold, &mut doc, &cam, &mut store, rect, None, false);
+            assert_layout_parity(&format!("nested_scroll_{step}"), &warm.layout, &cold.layout);
+            assert_eq!(w_tris, c_tris, "nested_scroll_{step}: triangle count mismatch");
+            assert_eq!(w_verts, c_verts, "nested_scroll_{step}: vertex count mismatch");
+        }
+    }
+}
