@@ -692,8 +692,13 @@ impl Game {
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
+            let text_focused = self.gui.focus.is_some()
+                || self
+                    .play
+                    .as_ref()
+                    .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
             let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
+                || (self.native_touch_mode() && !text_focused);
             if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
                 self.input_flip = InputFlip::Key;
             }

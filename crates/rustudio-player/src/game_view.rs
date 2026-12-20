@@ -3764,60 +3764,66 @@ impl Game {
                     self.gui.clear_pointer_hover();
                 }
                 let t = ctx.input(|i| i.time);
-                let mut gui_touches = Vec::with_capacity(real_touches.len());
-                let mut resolved = Vec::with_capacity(real_touches.len());
+                let gpos_to_win = |gpos: Pos2| -> Pos2 {
+                    match &device {
+                        Some(v) => v.to_window(egui::pos2(
+                            gpos.x + v.safe.left,
+                            gpos.y + mech::GUI_TOP_INSET + v.safe.top,
+                        )),
+                        None => egui::pos2(
+                            gui_rect.left() + gpos.x,
+                            gui_rect.top() + gpos.y + mech::GUI_TOP_INSET,
+                        ),
+                    }
+                };
+                let resolved = self
+                    .multi_touch
+                    .resolve_batch(&real_touches, is_game_layer, gpos_to_win);
+                let mut gui_touches = Vec::with_capacity(resolved.len());
                 let mut hotbar_claimed: std::collections::HashSet<u32> =
                     std::collections::HashSet::new();
-                for (tid, phase, pos) in &real_touches {
-                    if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
-                        continue;
-                    }
-                    if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                        let claimed_by_hotbar = match phase {
-                            egui::TouchPhase::Start => {
-                                if let Some(slot) = slot_hit {
-                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
-                                    true
-                                } else {
-                                    false
-                                }
+                for &(_tid, phase, pos, id) in &resolved {
+                    let slot_hit = hotbar_rects.iter().position(|r| r.contains(pos));
+                    let claimed_by_hotbar = match phase {
+                        egui::TouchPhase::Start => {
+                            if let Some(slot) = slot_hit {
+                                self.hotbar_touch_slot.insert(id, (slot, pos));
+                                true
+                            } else {
+                                false
                             }
-                            egui::TouchPhase::Move => {
-                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
-                                    entry.1 = *pos;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::End => {
-                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
-                                    if slot_hit == Some(start_slot) {
-                                        self.pending_hotbar_touch_slots.push(start_slot);
-                                    } else if let Some(end_slot) = slot_hit {
-                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::Cancel => {
-                                self.hotbar_touch_slot.remove(&id).is_some()
-                            }
-                        };
-                        if claimed_by_hotbar {
-                            hotbar_claimed.insert(id);
-                        } else {
-                            let phase_u8 = match phase {
-                                egui::TouchPhase::Start => 0u8,
-                                egui::TouchPhase::Move => 1u8,
-                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                            };
-                            gui_touches.push((id, phase_u8, *pos));
                         }
-                        resolved.push((*tid, *phase, *pos, id));
+                        egui::TouchPhase::Move => {
+                            if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
+                                entry.1 = pos;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        egui::TouchPhase::End => {
+                            if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
+                                if slot_hit == Some(start_slot) {
+                                    self.pending_hotbar_touch_slots.push(start_slot);
+                                } else if let Some(end_slot) = slot_hit {
+                                    self.pending_hotbar_slot_moves.push((start_slot, end_slot));
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        egui::TouchPhase::Cancel => self.hotbar_touch_slot.remove(&id).is_some(),
+                    };
+                    if claimed_by_hotbar {
+                        hotbar_claimed.insert(id);
+                    } else {
+                        let phase_u8 = match phase {
+                            egui::TouchPhase::Start => 0u8,
+                            egui::TouchPhase::Move => 1u8,
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                        };
+                        gui_touches.push((id, phase_u8, pos));
                     }
                 }
                 let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
@@ -3834,7 +3840,7 @@ impl Game {
                 for (tid, phase, win_pos, id) in resolved {
                     let xy = self.view_xy(win_pos);
                     let gpos = egui::pos2(xy[0], xy[1] - mech::GUI_TOP_INSET);
-                    let events = self.multi_touch.feed(tid, phase, gpos, t);
+                    let events = self.multi_touch.feed_with_id(tid, phase, gpos, t, id);
                     let mut ended_gpe: Option<bool> = None;
                     for e in events {
                         use crate::touch::TouchEvent as T;
@@ -6012,7 +6018,7 @@ impl Game {
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
-        let allow_mouse = !self.touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !self.client_touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
         let on_main_window = ctx.viewport_id() == egui::ViewportId::ROOT;
         // This frame's key presses (not the ones still queued for the client).
         let mut taps: Vec<egui::Key> = Vec::new();
@@ -6630,6 +6636,8 @@ impl Game {
         let mut touch_hotbar_slots: Vec<usize> = Vec::new();
         let mut touch_hotbar_moves: Vec<(usize, usize)> = Vec::new();
 
+        let emu_touch_id = (touch_mode && !vm_active && !use_multi_touch)
+            .then(|| self.touch.pointer_id(ctx.input(|i| i.modifiers.alt)));
         let prev_detail = {
             let mut sh = rustudio_engine::gui::share();
             std::mem::replace(&mut sh.blur_detail, quality.map(|p| p.detail() as u8))
@@ -6658,7 +6666,7 @@ impl Game {
                 win.gui.device = native_safe
                     .map(|_| rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 });
                 win.gui.pointer_map = None;
-                win.gui.touch_id = None;
+                win.gui.touch_id = emu_touch_id;
                 win.gui.hide_core_gui = !show_core_gui;
                 win.gui.topbar_chat = Some(win.chat_on);
                 win.gui.topbar_inset = win.topbar_inset;
@@ -6720,57 +6728,54 @@ impl Game {
                                 && touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
                         };
                         let t = ctx.input(|i| i.time);
-                        let mut gui_touches = Vec::with_capacity(real_touches.len());
-                        let mut resolved = Vec::with_capacity(real_touches.len());
+                        let gpos_to_win = |gpos: Pos2| {
+                            egui::pos2(gui_rect.left() + gpos.x, gui_rect.top() + gpos.y + mech::GUI_TOP_INSET)
+                        };
+                        let resolved = multi_touch.resolve_batch(&real_touches, is_game_layer, gpos_to_win);
+                        let mut gui_touches = Vec::with_capacity(resolved.len());
                         let mut hotbar_claimed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-                        for (tid, phase, pos) in &real_touches {
-                            if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
-                                continue;
-                            }
-                            if let Some(id) = multi_touch.resolve_id(*tid, *phase) {
-                                let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                                let claimed_by_hotbar = match phase {
-                                    egui::TouchPhase::Start => {
-                                        if let Some(slot) = slot_hit {
-                                            hotbar_touch_slot.insert(id, (slot, *pos));
-                                            true
-                                        } else {
-                                            false
-                                        }
+                        for &(_tid, phase, pos, id) in &resolved {
+                            let slot_hit = hotbar_rects.iter().position(|r| r.contains(pos));
+                            let claimed_by_hotbar = match phase {
+                                egui::TouchPhase::Start => {
+                                    if let Some(slot) = slot_hit {
+                                        hotbar_touch_slot.insert(id, (slot, pos));
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    egui::TouchPhase::Move => {
-                                        if let Some(entry) = hotbar_touch_slot.get_mut(&id) {
-                                            entry.1 = *pos;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    egui::TouchPhase::End => {
-                                        if let Some((start_slot, _)) = hotbar_touch_slot.remove(&id) {
-                                            if slot_hit == Some(start_slot) {
-                                                touch_hotbar_slots.push(start_slot);
-                                            } else if let Some(end_slot) = slot_hit {
-                                                touch_hotbar_moves.push((start_slot, end_slot));
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    egui::TouchPhase::Cancel => hotbar_touch_slot.remove(&id).is_some(),
-                                };
-                                if claimed_by_hotbar {
-                                    hotbar_claimed.insert(id);
-                                } else {
-                                    let phase_u8 = match phase {
-                                        egui::TouchPhase::Start => 0u8,
-                                        egui::TouchPhase::Move => 1u8,
-                                        egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                                    };
-                                    gui_touches.push((id, phase_u8, *pos));
                                 }
-                                resolved.push((*tid, *phase, *pos, id));
+                                egui::TouchPhase::Move => {
+                                    if let Some(entry) = hotbar_touch_slot.get_mut(&id) {
+                                        entry.1 = pos;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                egui::TouchPhase::End => {
+                                    if let Some((start_slot, _)) = hotbar_touch_slot.remove(&id) {
+                                        if slot_hit == Some(start_slot) {
+                                            touch_hotbar_slots.push(start_slot);
+                                        } else if let Some(end_slot) = slot_hit {
+                                            touch_hotbar_moves.push((start_slot, end_slot));
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                egui::TouchPhase::Cancel => hotbar_touch_slot.remove(&id).is_some(),
+                            };
+                            if claimed_by_hotbar {
+                                hotbar_claimed.insert(id);
+                            } else {
+                                let phase_u8 = match phase {
+                                    egui::TouchPhase::Start => 0u8,
+                                    egui::TouchPhase::Move => 1u8,
+                                    egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                                };
+                                gui_touches.push((id, phase_u8, pos));
                             }
                         }
                         let gui_hits = win.gui.input_touches(&ctx, gui_rect, &gui_touches);
@@ -6789,7 +6794,7 @@ impl Game {
                                 win_pos.x - gui_rect.left(),
                                 win_pos.y - gui_rect.top() - mech::GUI_TOP_INSET,
                             );
-                            let events = multi_touch.feed(tid, phase, gpos, t);
+                            let events = multi_touch.feed_with_id(tid, phase, gpos, t, id);
                             let mut ended_gpe: Option<bool> = None;
                             for e in events {
                                 use crate::touch::TouchEvent as T;

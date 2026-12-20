@@ -3287,13 +3287,6 @@ impl Gui {
                 Vec::new()
             };
             let top_sink = under.iter().rev().find(|h| h.sink).cloned();
-            let top_interactive_idx = under.iter().rposition(|h| h.button || h.textbox);
-            // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
-            // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
-            // world input without blocking GuiButton or TextBox clicks underneath it.
-            let top = top_interactive_idx
-                .map(|idx| under[idx].clone())
-                .or(top_sink);
             let top_scroll = under
                 .iter()
                 .rev()
@@ -3306,6 +3299,24 @@ impl Gui {
                 })
                 .or_else(|| under.iter().rev().find(|h| h.scrolling))
                 .cloned();
+            // Prefer sinking buttons/TextBoxes (`Active = true`) over non-sinking
+            // `Active = false` buttons (such as Roblox's IAS `DynamicThumbstickUIModifier`
+            // in `TouchGui`, which spans the lower/left viewport at DisplayOrder 0) so
+            // they never steal touches from user `ScrollingFrame`s or buttons underneath.
+            let top_interactive_idx = under
+                .iter()
+                .rposition(|h| (h.button || h.textbox) && h.sink)
+                .or_else(|| {
+                    (top_sink.is_none() && top_scroll.is_none())
+                        .then(|| under.iter().rposition(|h| h.button || h.textbox))
+                        .flatten()
+                });
+            // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
+            // inside an ImageButton or TouchGui's DynamicThumbstickFrame) sinks
+            // world input without blocking GuiButton or TextBox clicks underneath it.
+            let top = top_interactive_idx
+                .map(|idx| under[idx].clone())
+                .or(top_sink);
             // Stop GUI input dispatch at the topmost sinking/scrolling element so overlays
             // (e.g., Roblox SettingsHub, modal frames, ScrollingFrames) never leak touches
             // through to TouchGui / DynamicThumbstick underneath — while keeping the
@@ -3377,18 +3388,26 @@ impl Gui {
                         .map(|(_, h)| h.r);
                     let mut thumb_grab = false;
                     if let Some(sf) = &top_scroll {
+                        self.scroll_inertia.remove(&sf.r);
                         let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                        let min_y = sf.quad.iter().map(|q| q.y).fold(f32::INFINITY, f32::min);
                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
-                        let hit_th = sf.scroll_thickness.max(24.0);
-                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                        let frame_w = (max_x - min_x).max(0.0);
+                        let frame_h = (max_y - min_y).max(0.0);
+                        let has_bar = sf.scroll_thickness > 0.0;
+                        let hit_th = sf.scroll_thickness.clamp(12.0, 20.0);
+                        let in_vbar = has_bar
+                            && frame_w >= hit_th * 3.0
+                            && if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                        let in_hbar = has_bar && frame_h >= hit_th * 3.0 && p.y >= max_y - hit_th;
                         let mode = if let Some(b) = self.layout.get(&sf.r) {
                             let win = b.window.unwrap_or(b.size);
                             let canvas = b.canvas.unwrap_or(win);
                             if canvas[1] > win[1] + 1.0 && in_vbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                            } else if canvas[0] > win[0] + 1.0 && p.y >= max_y - hit_th {
+                            } else if canvas[0] > win[0] + 1.0 && in_hbar {
                                 thumb_grab = true;
                                 TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                             } else {
@@ -3430,7 +3449,8 @@ impl Gui {
                             );
                         }
                     }
-                    let hit_sink = top.is_some() || top_scroll.is_some() || drag_target.is_some();
+                    let hit_sink =
+                        top.as_ref().is_some_and(|t| t.sink) || top_scroll.is_some() || drag_target.is_some();
                     any_sink |= hit_sink;
                     if let Some(f) = self
                         .focus
@@ -3547,6 +3567,7 @@ impl Gui {
                         super::share().drags.push((d, 1, x, y));
                     }
                     let mut scroll_delta: Option<(Ref, [f32; 2])> = None;
+                    let mut scroll_track_inertia = false;
                     let mut cancel_press = false;
                     let mut scrolling_now = false;
                     if let Some(ts) = self.touch_scroll.get_mut(&id) {
@@ -3566,15 +3587,34 @@ impl Gui {
                                 ts.dragging = true;
                             }
                             TouchScrollMode::Content => {
+                                let (can_x, can_y) = self
+                                    .layout
+                                    .get(&ts.sf)
+                                    .map(|b| {
+                                        let w = b.window.unwrap_or(b.size);
+                                        let c = b.canvas.unwrap_or(w);
+                                        (c[0] > w[0] + 1.0, c[1] > w[1] + 1.0)
+                                    })
+                                    .unwrap_or((true, true));
                                 if !ts.dragging {
                                     let total = p - ts.start;
                                     if total.length() >= 6.0 {
                                         ts.dragging = true;
                                         cancel_press = true;
-                                        scroll_delta = Some((ts.sf, [-total.x, -total.y]));
+                                        let dx = if can_x { -total.x } else { 0.0 };
+                                        let dy = if can_y { -total.y } else { 0.0 };
+                                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                            scroll_delta = Some((ts.sf, [dx, dy]));
+                                            scroll_track_inertia = true;
+                                        }
                                     }
                                 } else if step.x.abs() > 0.01 || step.y.abs() > 0.01 {
-                                    scroll_delta = Some((ts.sf, [-step.x, -step.y]));
+                                    let dx = if can_x { -step.x } else { 0.0 };
+                                    let dy = if can_y { -step.y } else { 0.0 };
+                                    if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                        scroll_delta = Some((ts.sf, [dx, dy]));
+                                        scroll_track_inertia = true;
+                                    }
                                 }
                             }
                             TouchScrollMode::PageSwipe { .. } => {
@@ -3591,19 +3631,41 @@ impl Gui {
                             if self.touch_pressed.is_empty() {
                                 super::share().pressed = None;
                             }
+                            if self.focus == Some(pr) {
+                                self.blur_focus(ctx);
+                            }
                             self.events.push(GuiEvent::GuiStateChanged(pr));
                             self.events.push(GuiEvent::Fire(
                                 pr,
                                 "InputEnded",
-                                vec![GuiArg::Touch { id, state: 2, x, y }],
+                                vec![GuiArg::Touch { id, state: 3, x, y }],
                             ));
                         }
                     }
                     if let Some((sf, d)) = scroll_delta {
                         self.events.push(GuiEvent::TouchScroll(sf, d));
+                        if scroll_track_inertia {
+                            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.1);
+                            let now_s = ctx.input(|i| i.time);
+                            let inst_v = [
+                                (d[0] / dt_s).clamp(-4000.0, 4000.0),
+                                (d[1] / dt_s).clamp(-4000.0, 4000.0),
+                            ];
+                            self.scroll_inertia
+                                .entry(sf)
+                                .and_modify(|(v, t)| {
+                                    v[0] = v[0] * 0.4 + inst_v[0] * 0.6;
+                                    v[1] = v[1] * 0.4 + inst_v[1] * 0.6;
+                                    *t = now_s;
+                                })
+                                .or_insert((inst_v, now_s));
+                        }
                     }
                     let pressed_r = self.touch_pressed.get(&id).map(|&(r, _)| r);
-                    let hit_sink = pressed_r.is_some() || top.is_some() || scrolling_now || dragging_now;
+                    let hit_sink = pressed_r.is_some()
+                        || top.as_ref().is_some_and(|t| t.sink)
+                        || scrolling_now
+                        || dragging_now;
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3644,11 +3706,25 @@ impl Gui {
                         }
                     }
                     let was_scrolling = scroll_entry.is_some_and(|s| s.dragging);
+                    if let Some(se) = &scroll_entry {
+                        let stale_stop = self
+                            .scroll_inertia
+                            .get(&se.sf)
+                            .is_some_and(|(_, last_t)| ctx.input(|i| i.time) - *last_t > 0.12);
+                        if !se.dragging
+                            || !matches!(se.mode, TouchScrollMode::Content)
+                            || stale_stop
+                        {
+                            self.scroll_inertia.remove(&se.sf);
+                        }
+                    }
                     let pressed_entry = self.touch_pressed.remove(&id);
                     let pressed_r = pressed_entry.map(|(r, _)| r);
                     let pressed_is_button = pressed_entry.is_some_and(|(_, b)| b);
-                    let hit_sink =
-                        pressed_r.is_some() || top.is_some() || scroll_entry.is_some() || drag_entry.is_some();
+                    let hit_sink = pressed_r.is_some()
+                        || top.as_ref().is_some_and(|t| t.sink)
+                        || scroll_entry.is_some()
+                        || drag_entry.is_some();
                     any_sink |= hit_sink;
                     let mut fired_pressed = false;
                     for h in visible_under {
@@ -3722,6 +3798,36 @@ impl Gui {
             // so `last_over_sink`, touch hover, and pressed buttons (e.g. JumpButton)
             // never latch permanently.
             self.cancel_active_touches();
+        }
+        // Step inertial coasting for released ScrollingFrames during multi-touch Play.
+        if !self.scroll_inertia.is_empty() {
+            let now_s = ctx.input(|i| i.time);
+            let dt_s = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+            let decay = (-6.5 * dt_s).exp();
+            let mut coast_events = Vec::new();
+            let active_sfs: HashSet<Ref> = self.touch_scroll.values().map(|ts| ts.sf).collect();
+            self.scroll_inertia.retain(|&sf, (v, last_t)| {
+                if active_sfs.contains(&sf) {
+                    return true;
+                }
+                if now_s - *last_t > 0.2 && v[0].hypot(v[1]) < 15.0 {
+                    return false;
+                }
+                v[0] *= decay;
+                v[1] *= decay;
+                if v[0].hypot(v[1]) < 12.0 {
+                    return false;
+                }
+                coast_events.push((sf, [v[0] * dt_s, v[1] * dt_s]));
+                *last_t = now_s;
+                true
+            });
+            if !coast_events.is_empty() {
+                ctx.request_repaint();
+                for (sf, delta) in coast_events {
+                    self.events.push(GuiEvent::TouchScroll(sf, delta));
+                }
+            }
         }
         self.last_over_sink = any_sink
             || !self.touch_pressed.is_empty()
@@ -3966,16 +4072,23 @@ impl Gui {
             None => Vec::new(),
         };
         let top_sink = under.iter().rev().find(|h| h.sink).cloned();
+        let has_scroll = under.iter().any(|h| h.scrolling);
         // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
         // inside an ImageButton) sinks world input without blocking GuiButton
-        // or TextBox clicks underneath it.
+        // or TextBox clicks underneath it; prefer sinking interactive objects
+        // over `Active = false` buttons like `DynamicThumbstickUIModifier`.
         let top = under
             .iter()
             .rev()
-            .find(|h| h.button || h.textbox)
+            .find(|h| (h.button || h.textbox) && h.sink)
             .cloned()
-            .or_else(|| top_sink.clone());
-        self.last_over_sink = top_sink.is_some();
+            .or_else(|| top_sink.clone())
+            .or_else(|| {
+                (!has_scroll)
+                    .then(|| under.iter().rev().find(|h| h.button || h.textbox).cloned())
+                    .flatten()
+            });
+        self.last_over_sink = top_sink.is_some() || has_scroll || self.pointer_touch_scroll.is_some();
         self.last_wheel_sunk = false;
         // GUI coordinates: from the view's top-left, below the top bar inset (as InputObject.Position).
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
@@ -4390,11 +4503,42 @@ impl Gui {
             }
         }
         // Single-finger touch-drag scrolling for `ScrollingFrame`s in Edit-mode
-        // CoreGui and DockWidgetPluginGui (real touchscreens where no wheel
-        // events are generated inside the viewport or plugin widget).
+        // CoreGui, DockWidgetPluginGui, and TouchEmu / Device Simulator Play
+        // (where single-pointer mouse drag simulates a touch finger).
         let mut touch_scroll_consumed_release = false;
-        if self.touch_id.is_none() && !raw_touches.is_empty() {
-            for &(tid, phase, raw_pos) in &raw_touches {
+        let mut synthetic_touch_scroll: Vec<(u64, egui::TouchPhase, Pos2)> = Vec::new();
+        let scroll_touches: &[(u64, egui::TouchPhase, Pos2)] =
+            if self.touch_id.is_none() && !raw_touches.is_empty() {
+                &raw_touches
+            } else if let Some(emu_id) = self.touch_id {
+                if raw_touches.is_empty() && self.mouse_scroll_drag.is_none() {
+                    let (pressed, down, released, latest_pos) = ctx.input(|i| {
+                        (
+                            i.pointer.primary_pressed(),
+                            i.pointer.primary_down(),
+                            i.pointer.primary_released(),
+                            i.pointer.latest_pos().or(i.pointer.interact_pos()),
+                        )
+                    });
+                    if let Some(raw_pos) = btn_event_pos.or(latest_pos) {
+                        if pressed {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Start, raw_pos));
+                        } else if down && self.pointer_touch_scroll.is_some() {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Move, raw_pos));
+                        }
+                        if released {
+                            synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::End, raw_pos));
+                        }
+                    } else if released && self.pointer_touch_scroll.is_some() {
+                        synthetic_touch_scroll.push((emu_id as u64, egui::TouchPhase::Cancel, Pos2::ZERO));
+                    }
+                }
+                &synthetic_touch_scroll
+            } else {
+                &[]
+            };
+        if !scroll_touches.is_empty() {
+            for &(tid, phase, raw_pos) in scroll_touches {
                 let p = map.map_or(raw_pos, |m| m * raw_pos);
                 match phase {
                     egui::TouchPhase::Start => {
@@ -4404,6 +4548,7 @@ impl Gui {
                             && self.pointer_layer_ok(ctx, resp_layer, raw_pos)
                         {
                             if let Some(sf) = under.iter().rev().find(|h| h.scrolling) {
+                                self.scroll_inertia.remove(&sf.r);
                                 if let Some(b) = self.layout.get(&sf.r) {
                                     let win = b.window.unwrap_or(b.size);
                                     let canvas = b.canvas.unwrap_or(win);
@@ -4412,12 +4557,19 @@ impl Gui {
                                     if can_y || can_x {
                                         let min_x = sf.quad.iter().map(|q| q.x).fold(f32::INFINITY, f32::min);
                                         let max_x = sf.quad.iter().map(|q| q.x).fold(f32::NEG_INFINITY, f32::max);
+                                        let min_y = sf.quad.iter().map(|q| q.y).fold(f32::INFINITY, f32::min);
                                         let max_y = sf.quad.iter().map(|q| q.y).fold(f32::NEG_INFINITY, f32::max);
-                                        let hit_th = sf.scroll_thickness.max(24.0);
-                                        let in_vbar = if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                                        let frame_w = (max_x - min_x).max(0.0);
+                                        let frame_h = (max_y - min_y).max(0.0);
+                                        let has_bar = sf.scroll_thickness > 0.0;
+                                        let hit_th = sf.scroll_thickness.clamp(12.0, 20.0);
+                                        let in_vbar = has_bar
+                                            && frame_w >= hit_th * 3.0
+                                            && if sf.scroll_left { p.x <= min_x + hit_th } else { p.x >= max_x - hit_th };
+                                        let in_hbar = has_bar && frame_h >= hit_th * 3.0 && p.y >= max_y - hit_th;
                                         let mode = if can_y && in_vbar {
                                             TouchScrollMode::ThumbY((canvas[1] / win[1].max(1.0)).clamp(1.0, 20.0))
-                                        } else if can_x && p.y >= max_y - hit_th {
+                                        } else if can_x && in_hbar {
                                             TouchScrollMode::ThumbX((canvas[0] / win[0].max(1.0)).clamp(1.0, 20.0))
                                         } else {
                                             TouchScrollMode::Content
@@ -4576,8 +4728,11 @@ impl Gui {
                 *last_t = now_s;
                 true
             });
-            for (sf, delta) in coast_events {
-                self.events.push(GuiEvent::TouchScroll(sf, delta));
+            if !coast_events.is_empty() {
+                ctx.request_repaint();
+                for (sf, delta) in coast_events {
+                    self.events.push(GuiEvent::TouchScroll(sf, delta));
+                }
             }
         }
         if touch_scroll_consumed_release {
@@ -10031,6 +10186,258 @@ mod image_waiter_tests {
         assert!(
             gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Up", _) if *r == btn)),
             "expected MouseButton1Up on orphaned JumpButton touch, got {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn scrolling_frame_touch_drag_over_child_button_scrolls_cancels_click_and_coasts() {
+        let mut d = Document::new_place();
+        let sg = d.insert(
+            d.dom.root_ref(),
+            InstanceBuilder::new("ScreenGui").with_name("ShopGui"),
+        );
+        let sf = d.insert(
+            sg,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_name("List")
+                .with_property("ScrollBarThickness", 0i32),
+        );
+        let child_btn = d.insert(
+            sf,
+            InstanceBuilder::new("TextButton").with_name("ItemButton"),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let sf_rect = Rect::from_min_size(Pos2::new(40.0, 120.0), egui::vec2(300.0, 400.0));
+        let btn_rect = Rect::from_min_size(Pos2::new(50.0, 140.0), egui::vec2(280.0, 80.0));
+        let quad = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+
+        let mut gui = Gui::default();
+        gui.layout.insert(
+            sf,
+            GuiBox {
+                pos: [sf_rect.left(), sf_rect.top()],
+                size: [sf_rect.width(), sf_rect.height()],
+                window: Some([sf_rect.width(), sf_rect.height()]),
+                canvas: Some([sf_rect.width(), 1200.0]),
+                ..Default::default()
+            },
+        );
+        gui.hits.push(Hit {
+            r: sf,
+            quad: quad(sf_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: false,
+            textbox: false,
+            scrolling: true,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+        });
+        gui.hits.push(Hit {
+            r: child_btn,
+            quad: quad(btn_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+        });
+
+        let ctx = egui::Context::default();
+        // Start near right edge of the child button (even within 24px of sf right edge):
+        // ScrollBarThickness == 0 must stay in Content mode, not inverted ThumbY!
+        let p0 = Pos2::new(328.0, 200.0);
+        let p1 = Pos2::new(328.0, 160.0);
+        let p2 = Pos2::new(328.0, 120.0);
+        let run = |gui: &mut Gui, time: f64, touches: &[(u32, u8, Pos2)], keep_down: bool| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            if keep_down {
+                raw.events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(1),
+                    phase: egui::TouchPhase::Start,
+                    pos: p0,
+                    force: None,
+                });
+            }
+            let mut hits = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                hits = gui.input_touches(ui.ctx(), rect, touches);
+            });
+            out.textures_delta.clear();
+            hits
+        };
+
+        // Frame 1: Start on child button inside ScrollingFrame.
+        assert_eq!(run(&mut gui, 0.0, &[(10_000, 0, p0)], true), vec![(10_000, true)]);
+        gui.events.clear();
+
+        // Frame 2: Drag up 40px past tap slop -> scrolls +Y and cancels child button press.
+        assert_eq!(run(&mut gui, 0.016, &[(10_000, 1, p1)], true), vec![(10_000, true)]);
+        let scrolled_y: f32 = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::TouchScroll(r, d) if *r == sf => Some(d[1]),
+                _ => None,
+            })
+            .sum();
+        assert!(
+            scrolled_y > 35.0,
+            "dragging up over child button must scroll +Y in Content mode, got {scrolled_y} (events: {:?})",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, "InputEnded", args)
+                    if *r == child_btn && args.iter().any(|a| matches!(a, GuiArg::Touch { id: 10_000, state: 3, .. }))
+            )),
+            "cancelling child button press must emit Cancel InputEnded without corrupting touch to End: {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // Frame 3: Continue dragging up 40px then release.
+        assert_eq!(run(&mut gui, 0.032, &[(10_000, 1, p2)], true), vec![(10_000, true)]);
+        gui.events.clear();
+        assert_eq!(run(&mut gui, 0.048, &[(10_000, 2, p2)], false), vec![(10_000, true)]);
+        assert!(
+            !gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "MouseButton1Click" | "Activated", _) if *r == child_btn)),
+            "dragging to scroll must never fire child button click/Activated: {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // Frame 4: After finger lift, inertia should continue coasting +Y.
+        let _ = run(&mut gui, 0.064, &[], false);
+        let coast_y: f32 = gui
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                GuiEvent::TouchScroll(r, d) if *r == sf => Some(d[1]),
+                _ => None,
+            })
+            .sum();
+        assert!(coast_y > 1.0, "released flick should coast with inertia, got {coast_y}");
+    }
+
+    #[test]
+    fn active_false_overlay_button_does_not_steal_scrolling_frame_touch() {
+        let mut d = Document::new_place();
+        let user_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("UserGui"));
+        let sf = d.insert(user_sg, InstanceBuilder::new("ScrollingFrame").with_name("List"));
+        let touch_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("TouchGui"));
+        let dt_mod = d.insert(
+            touch_sg,
+            InstanceBuilder::new("ImageButton")
+                .with_name("DynamicThumbstickUIModifier")
+                .with_property("Active", false),
+        );
+
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 800.0));
+        let sf_rect = Rect::from_min_size(Pos2::new(20.0, 480.0), egui::vec2(200.0, 260.0));
+        let dt_rect = Rect::from_min_size(Pos2::new(0.0, 460.0), egui::vec2(400.0, 340.0));
+        let quad = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+
+        let mut gui = Gui::default();
+        gui.layout.insert(
+            sf,
+            GuiBox {
+                pos: [sf_rect.left(), sf_rect.top()],
+                size: [sf_rect.width(), sf_rect.height()],
+                window: Some([sf_rect.width(), sf_rect.height()]),
+                canvas: Some([sf_rect.width(), 1000.0]),
+                ..Default::default()
+            },
+        );
+        gui.hits.push(Hit {
+            r: sf,
+            quad: quad(sf_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: true,
+            button: false,
+            textbox: false,
+            scrolling: true,
+            scroll_left: false,
+            scroll_thickness: 12.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+        });
+        // Non-sinking `Active = false` button sitting above ScrollingFrame (like IAS DynamicThumbstickUIModifier).
+        gui.hits.push(Hit {
+            r: dt_mod,
+            quad: quad(dt_rect),
+            clip: None,
+            corner: [0.0; 4],
+            local_rect: Rect::NOTHING,
+            inv_aff: None,
+            sink: false,
+            button: true,
+            textbox: false,
+            scrolling: false,
+            scroll_left: false,
+            scroll_thickness: 0.0,
+            drag: false,
+            page_layout: None,
+            painted: true,
+        });
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+
+        // 1. Touch inside ScrollingFrame (under DynamicThumbstickUIModifier): must sink (gpe=true) and scroll!
+        let p0 = Pos2::new(100.0, 600.0);
+        let p1 = Pos2::new(100.0, 560.0);
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let h0 = gui.input_touches(ui.ctx(), rect, &[(10_000, 0, p0)]);
+            assert_eq!(h0, vec![(10_000, true)], "ScrollingFrame under Active=false overlay must sink touch");
+            let h1 = gui.input_touches(ui.ctx(), rect, &[(10_000, 1, p1)]);
+            assert_eq!(h1, vec![(10_000, true)]);
+        });
+        out.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::TouchScroll(r, d) if *r == sf && d[1] > 30.0)),
+            "ScrollingFrame must scroll even under Active=false DynamicThumbstickUIModifier: {:?}",
+            gui.events
+        );
+        gui.events.clear();
+
+        // 2. Touch on empty world under DynamicThumbstickUIModifier: must report gpe=false while still firing InputBegan.
+        let world_p = Pos2::new(320.0, 600.0);
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            let hw = gui.input_touches(ui.ctx(), rect, &[(10_001, 0, world_p)]);
+            assert_eq!(hw, vec![(10_001, false)], "Active=false UIModifier over empty world must not sink gpe");
+        });
+        out2.textures_delta.clear();
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputBegan", _) if *r == dt_mod)),
+            "DynamicThumbstickUIModifier must still receive InputBegan over empty world: {:?}",
             gui.events
         );
     }

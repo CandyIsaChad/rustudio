@@ -4058,6 +4058,8 @@ impl Editor {
                         let client_rect = ui.available_rect_before_wrap();
                         if client_rect.is_positive() {
                             let layer = ui.layer_id();
+                            self.game.viewport_rect = client_rect;
+                            self.hud.viewport_layer = Some(layer);
                             ui.ctx().data_mut(|d| {
                                 let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
                                 let mut zones = d

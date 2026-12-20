@@ -5713,6 +5713,12 @@ impl eframe::App for RustudioApp {
                     None
                 }
             });
+            let client_zones = ctx.data(|d| {
+                d.get_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
+                    crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
+                ))
+                .unwrap_or_default()
+            });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
@@ -5767,9 +5773,7 @@ impl eframe::App for RustudioApp {
                 if on_ribbon {
                     return false;
                 }
-                let on_viewport = viewport.contains(pos)
-                    && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
-                !on_viewport
+                !point_on_game_viewport(pos, layer, viewport, viewport_layer, &client_zones)
             });
             if scrolling {
                 ctx.request_repaint();
@@ -7777,9 +7781,25 @@ impl RustudioApp {
                 // Multi-client Play: the root view is the Server; the focused
                 // Client lives in a dock tab that is not drawn here.
                 match ed.game.focused_play_client().filter(|_| ed.game.is_multi_window()) {
-                    Some(idx) => ed.game.render_client_window_opts(
-                        ui, idx, ed.harness.run.started, ed.ui.play_client_frame_dt, true, true,
-                    ),
+                    Some(idx) => {
+                        let client_rect = ui.available_rect_before_wrap();
+                        if client_rect.is_positive() {
+                            let layer = ui.layer_id();
+                            ed.game.viewport_rect = client_rect;
+                            ed.hud.viewport_layer = Some(layer);
+                            ui.ctx().data_mut(|d| {
+                                let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                                let mut zones = d
+                                    .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                                    .unwrap_or_default();
+                                zones.push((client_rect, layer));
+                                d.insert_temp(key, zones);
+                            });
+                        }
+                        ed.game.render_client_window_opts(
+                            ui, idx, ed.harness.run.started, ed.ui.play_client_frame_dt, true, true,
+                        );
+                    }
                     None => ed.immersive_viewport_ui(ui),
                 }
             });
@@ -10240,6 +10260,25 @@ mod selection_ungroup_tests {
     }
 }
 
+/// Returns `true` when `pos` lands inside the main 3D viewport or any live
+/// multi-window Play client viewport (on its matching egui layer), so the
+/// editor-panel `TouchScroll` hook yields touches directly to Play input.
+#[allow(dead_code)]
+pub(crate) fn point_on_game_viewport(
+    pos: egui::Pos2,
+    layer: Option<egui::LayerId>,
+    viewport: egui::Rect,
+    viewport_layer: Option<egui::LayerId>,
+    client_zones: &[(egui::Rect, egui::LayerId)],
+) -> bool {
+    let on_main = viewport.contains(pos)
+        && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
+    let on_client = client_zones
+        .iter()
+        .any(|(r, cl)| r.contains(pos) && (layer.is_none() || layer == Some(*cl)));
+    on_main || on_client
+}
+
 /// Coalesces multiple `TouchPhase::Move` events per `TouchId` within a single
 /// frame while preserving relative ordering around `Start` / `End` / `Cancel`.
 pub(crate) fn coalesce_touch_moves(events: &mut Vec<egui::Event>) {
@@ -10391,6 +10430,32 @@ mod input_coalesce_tests {
                 Event::PointerMoved(Pos2::new(4.0, 0.0)),
             ]
         );
+    }
+
+    #[test]
+    fn point_on_game_viewport_covers_multi_window_play_client_zones() {
+        let main_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(390.0, 844.0));
+        let main_layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("central_panel"));
+        // e.g. Desktop-dock PlayClient tab on a tablet or rotated landscape client zone
+        // extending outside the stale pre-rotation main_vp with its own LayerId.
+        let client_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(844.0, 390.0));
+        let client_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("dock_play_client"));
+        let panel_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("explorer_drawer"));
+
+        assert!(super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(client_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
+        assert!(!super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(panel_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
     }
 }
 

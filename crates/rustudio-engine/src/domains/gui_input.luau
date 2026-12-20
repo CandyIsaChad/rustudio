@@ -4236,7 +4236,7 @@ local frame_dt = 1 / 60
 -- GUI-coordinate position it compares with AbsolutePositions, and that
 -- Min is (0, -58) in Studio's Play (GetInsetArea above).
 local function viewport_pos(x, y)
-    local inset = (G.is_client() and not G.is_edit()) and 58 or 0
+    local inset = (G.is_client() and not G.is_edit()) and __rs_gui_inset() or 0
     -- (a simulated device: from its whole screen's corner, notch included)
     local _, _, _, _, l, t = G.device()
     return Vector2.new(x + l, y + inset + t)
@@ -4400,6 +4400,7 @@ end
 do -- (its own scope: the chunk is near Luau's 200 locals)
 local fingers = {}
 local finger_order = {}
+local action_owner = {}
 local INACTIVE = Vector2.new(-1, -1)
 local function each_touch_binding(fn)
     for c in tracked.InputContext do
@@ -4440,8 +4441,15 @@ local function touch_actions(kind, io, gpe)
         if not gpe then
             each_touch_binding(function(_, a, b, k)
                 if k == Enum.KeyCode.TouchPosition and b.UIModifier == nil and not next(f.owns) then
-                    local v = position_value(a, f)
-                    if v ~= nil then f.owns[a] = true; set_state(a, v) end
+                    local cur = action_owner[a]
+                    if cur == nil or fingers[cur] == nil then
+                        local v = position_value(a, f)
+                        if v ~= nil then
+                            f.owns[a] = true
+                            action_owner[a] = io
+                            set_state(a, v)
+                        end
+                    end
                 end
             end)
         end
@@ -4453,8 +4461,10 @@ local function touch_actions(kind, io, gpe)
     f.pos = Vector2.new(io.Position.X, io.Position.Y)
     if kind == "Moved" then
         for a in f.owns do
-            local v = position_value(a, f)
-            if v ~= nil and a.Type ~= Enum.InputActionType.Bool then set_state(a, v) end
+            if action_owner[a] == nil or action_owner[a] == io then
+                local v = position_value(a, f)
+                if v ~= nil and a.Type ~= Enum.InputActionType.Bool then set_state(a, v) end
+            end
         end
         local free = free_fingers()
         local d = f.pos - old
@@ -4471,7 +4481,10 @@ local function touch_actions(kind, io, gpe)
         end)
     elseif kind == "Ended" then
         for a in f.owns do
-            if a.Parent ~= nil then set_state(a, a.Type == Enum.InputActionType.ViewportPosition and INACTIVE or zero_of(a.Type)) end
+            if action_owner[a] == io then
+                action_owner[a] = nil
+                if a.Parent ~= nil then set_state(a, a.Type == Enum.InputActionType.ViewportPosition and INACTIVE or zero_of(a.Type)) end
+            end
         end
         fingers[io] = nil
         for i, o in finger_order do
@@ -4484,13 +4497,24 @@ end
 local function touch_ui(obj, io)
     local f = fingers[io]
     if not f then return end
+    -- Non-active UIModifiers (e.g. DynamicThumbstickUIModifier with Active=false)
+    -- must yield when a sinking GUI object (ScrollingFrame / GuiButton) already
+    -- claimed this touch (`f.gpe == true`).
+    if f.gpe then
+        local ok, active = pcall(function() return obj.Active end)
+        if ok and active == false then return end
+    end
     each_touch_binding(function(c, a, b, k)
         if k == Enum.KeyCode.TouchPosition and b.UIModifier == obj and not f.owns[a] then
-            local v = position_value(a, f)
-            if v ~= nil then
-                f.owns[a] = true
-                if c.Sink then f.sunk = true end
-                set_state(a, v)
+            local cur = action_owner[a]
+            if cur == nil or fingers[cur] == nil then
+                local v = position_value(a, f)
+                if v ~= nil then
+                    f.owns[a] = true
+                    action_owner[a] = io
+                    if c.Sink then f.sunk = true end
+                    set_state(a, v)
+                end
             end
         end
     end)
