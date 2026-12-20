@@ -5926,8 +5926,26 @@ impl Game {
         self.sync_view_draws(&ctx);
         let dt = self.fixed_dt.unwrap_or_else(|| ctx.input(|i| i.stable_dt).min(0.1));
         self.draw_world(&ctx, &painter, rect, Vec::new(), started, dt);
-        let gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
-        self.render_viewport_frames(&Default::default());
+        let shapes_before_gui = ctx.graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+        let mut gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
+        if self.gui.has_unrendered_vfs() && self.renderer.is_some() && self.render_state.is_some() {
+            self.vf_scene.set_viewport_frames(&self.doc, self.gui.viewport_frames());
+            self.vf_scene.sync(&mut self.doc);
+            self.sync_view_draws(&ctx);
+            self.render_viewport_frames(&Default::default());
+            if !self.gui.has_unrendered_vfs() {
+                ctx.graphics_mut(|g| {
+                    let list = g.entry(painter.layer_id());
+                    let end = list.next_idx();
+                    for i in shapes_before_gui.0..end.0 {
+                        list.reset_shape(egui::layers::ShapeIdx(i));
+                    }
+                });
+                gui_took = self.draw_view_gui(&ctx, &painter, rect, &resp, true);
+            }
+        } else {
+            self.render_viewport_frames(&Default::default());
+        }
         self.finish_view_gui(&ctx, rect, dt);
         self.finish_pixel_inspect();
         self.poll_pixel_inspect(&ctx);
@@ -6659,22 +6677,11 @@ impl Game {
             std::mem::replace(&mut sh.blur_detail, quality.map(|p| p.detail() as u8))
         };
         let doc_dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
-        let gui_took = {
+        let client_shapes_before_gui = ctx.graphics_mut(|g| g.entry(painter.layer_id()).next_idx());
+        let no_gui = std::env::var_os("RUSTUDIO_NO_GUI").is_some();
+        let need_first_vf = {
             let _sgui = rustudio_core::bench::scope("client_win_gui");
-            let Game {
-                assets,
-                play,
-                render_state,
-                fixed_dt,
-                show_core_gui,
-                multi_touch,
-                touch_gpe,
-                hotbar_touch_slot,
-                input_flip,
-                ..
-            } = self;
-            let show_core_gui = *show_core_gui;
-            let mut took = false;
+            let Game { assets, play, render_state, fixed_dt, show_core_gui, .. } = self;
             if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
                 win.gui.world_batches.clear();
                 win.gui.begin_vram_frame();
@@ -6683,10 +6690,10 @@ impl Game {
                     .map(|_| rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 });
                 win.gui.pointer_map = None;
                 win.gui.touch_id = None;
-                win.gui.hide_core_gui = !show_core_gui;
+                win.gui.hide_core_gui = !*show_core_gui;
                 win.gui.topbar_chat = Some(win.chat_on);
                 win.gui.topbar_inset = win.topbar_inset;
-                if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
+                if !no_gui {
                     win.gui.sync_roots(&mut win.doc);
                     win.gui.draw(
                         &ctx,
@@ -6703,6 +6710,84 @@ impl Game {
                             roots: rustudio_engine::gui::Roots::View,
                         },
                     );
+                    win.gui.has_unrendered_vfs()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if !no_gui {
+            if need_first_vf && self.renderer.is_some() && self.render_state.is_some() {
+                if self.swap_client_window_scene(idx) {
+                    let vf_roots = self
+                        .play
+                        .as_ref()
+                        .and_then(|s| s.client_windows.get(idx))
+                        .map(|w| w.gui.viewport_frames().clone())
+                        .unwrap_or_default();
+                    self.vf_scene.set_viewport_frames(&self.doc, &vf_roots);
+                    self.vf_scene.sync(&mut self.doc);
+                    synced_vf_roots = vf_roots;
+                    self.sync_draws();
+                    self.swap_client_window_scene(idx);
+                }
+                let Game { renderer, render_state, play, assets, fixed_dt, .. } = self;
+                if let (Some(r), Some(rs), Some(win)) = (
+                    renderer.as_mut(),
+                    render_state.as_ref(),
+                    play.as_mut().and_then(|s| s.client_windows.get_mut(idx)),
+                ) {
+                    let reqs = win.gui.vf_requests(&win.doc);
+                    r.render_viewport_frames(rs, &reqs);
+                    win.gui.set_vf_textures(|vf| r.vf_texture(vf));
+                    if !win.gui.has_unrendered_vfs() {
+                        ctx.graphics_mut(|g| {
+                            let list = g.entry(painter.layer_id());
+                            let end = list.next_idx();
+                            for i in client_shapes_before_gui.0..end.0 {
+                                list.reset_shape(egui::layers::ShapeIdx(i));
+                            }
+                        });
+                        win.gui.world_batches.clear();
+                        win.gui.draw(
+                            &ctx,
+                            &painter,
+                            rustudio_engine::gui::DrawIn {
+                                render_state: Some(rs),
+                                doc: &win.doc,
+                                cam: &win.cam,
+                                rect: gui_rect,
+                                store: assets,
+                                doc_dir: doc_dir.as_deref(),
+                                playing: true,
+                                fixed_step: fixed_dt.is_some(),
+                                roots: rustudio_engine::gui::Roots::View,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let gui_took = {
+            let _sgui = rustudio_core::bench::scope("client_win_gui");
+            let Game {
+                assets,
+                play,
+                render_state: _,
+                fixed_dt: _,
+                show_core_gui,
+                multi_touch,
+                touch_gpe,
+                hotbar_touch_slot,
+                input_flip,
+                ..
+            } = self;
+            let show_core_gui = *show_core_gui;
+            let mut took = false;
+            if let Some(win) = play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                if std::env::var_os("RUSTUDIO_NO_GUI").is_none() {
                     let (image, at) = if lock_center_held {
                         (
                             rustudio_engine::mouse_lock::locked_icon(win.mouse_icon, win.cursor_image.as_deref()),

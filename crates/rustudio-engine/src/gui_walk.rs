@@ -6011,14 +6011,22 @@ impl Walk<'_, '_> {
         self.gui.walk_vfs.push(r);
         self.gui.vf_live.insert(r);
         self.gui.vf_size.insert(r, size);
-        let tex = self.gui.vf_tex.get(&r).filter(|t| t.1 == size).map(|t| t.0);
-        self.gui.vf_walked.insert(r, tex);
-        let Some(id) = tex else {
-            // (not drawn at this size yet: walked again next frame)
+        let prev = self.gui.vf_tex.get(&r).copied();
+        let exact = prev.filter(|t| t.1 == size).map(|t| t.0);
+        self.gui.vf_walked.insert(r, exact);
+        let Some((id, _)) = prev else {
+            // (not drawn yet: walked again once rendered)
             self.gui.no_cache = Some("viewport frame target");
             return;
         };
-        self.gui.walk_vf_meta.push((r, size, id));
+        if exact.is_some() {
+            self.gui.walk_vf_meta.push((r, size, id));
+        } else {
+            // Size changed this frame: keep displaying the previous texture
+            // stretched to `rect` instead of blanking for a frame, and re-walk
+            // once the new-size target is rendered.
+            self.gui.no_cache = Some("viewport frame target");
+        }
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let base_c = std::array::from_fn::<f32, 3, _>(|k| ic[k] * me.tint[k]);
         let alpha = (1.0 - it) * me.alpha;
@@ -9613,6 +9621,87 @@ mod layout_tests {
         doc.mark_tree(panel);
         // Frame 2: both G1 and G2 must invalidate so `panel` draws immediately in G2 (not blank).
         assert_eq!(draw_blue_count(&mut doc), 1, "frame 2 must draw blue frame immediately after cross-root reparent");
+    }
+
+    #[test]
+    fn viewport_frame_resize_keeps_previous_texture_instead_of_blank_frame() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let vf = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("ViewportFrame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 20), UDim::new(0.0, 20)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
+                .with_property("BackgroundTransparency", 1.0f32),
+        );
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let old_tex = egui::TextureId::User(101);
+        let new_tex = egui::TextureId::User(102);
+
+        let draw_vf_tex = |gui: &mut Gui, doc: &mut Document| -> Option<(egui::TextureId, f32)> {
+            gui.sync_roots(doc);
+            let mut found = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let painter = ui.painter_at(rect);
+                gui.draw(
+                    ui.ctx(),
+                    &painter,
+                    DrawIn {
+                        render_state: None,
+                        doc,
+                        cam: &cam,
+                        rect,
+                        store: &mut store,
+                        doc_dir: None,
+                        playing: true,
+                        fixed_step: true,
+                        roots: Roots::View,
+                    },
+                );
+            });
+            for s in &out.shapes {
+                if let Shape::Mesh(m) = &s.shape {
+                    if matches!(m.texture_id, egui::TextureId::User(_)) {
+                        let w = m.vertices.iter().map(|v| v.pos.x).fold(f32::NEG_INFINITY, f32::max)
+                            - m.vertices.iter().map(|v| v.pos.x).fold(f32::INFINITY, f32::min);
+                        found = Some((m.texture_id, w));
+                    }
+                }
+            }
+            out.textures_delta.clear();
+            found
+        };
+
+        // Frame 1: VF has no texture yet (`has_unrendered_vfs() == true`).
+        assert_eq!(draw_vf_tex(&mut gui, &mut doc), None);
+        assert!(gui.has_unrendered_vfs());
+        gui.set_vf_textures(|r| (r == vf).then_some((old_tex, [100, 100])));
+        assert!(!gui.has_unrendered_vfs());
+        let (t1, w1) = draw_vf_tex(&mut gui, &mut doc).expect("frame 1b must draw old_tex");
+        assert_eq!(t1, old_tex);
+        assert!((w1 - 100.0).abs() < 0.5);
+
+        // Frame 2: resize VF to 150x100 while vf_tex still holds old_tex@[100,100].
+        // Must NOT blank: must keep drawing old_tex stretched to 150px wide!
+        doc.dom.get_by_ref_mut(vf).unwrap().properties.insert(
+            rustudio_core::ukey!("Size"),
+            Variant::UDim2(UDim2::new(UDim::new(0.0, 150), UDim::new(0.0, 100))),
+        );
+        doc.mark_prop(vf, rustudio_core::ukey!("Size"));
+        let (t2, w2) = draw_vf_tex(&mut gui, &mut doc).expect("frame 2 resize must NOT blank ViewportFrame");
+        assert_eq!(t2, old_tex);
+        assert!((w2 - 150.0).abs() < 0.5, "stretched quad width must match new rect 150px, got {w2}");
+
+        // Frame 3: renderer delivers new_tex@[150,100]; VF seamlessly switches to new_tex.
+        gui.set_vf_textures(|r| (r == vf).then_some((new_tex, [150, 100])));
+        let (t3, w3) = draw_vf_tex(&mut gui, &mut doc).expect("frame 3 must draw new_tex");
+        assert_eq!(t3, new_tex);
+        assert!((w3 - 150.0).abs() < 0.5);
     }
 
 }

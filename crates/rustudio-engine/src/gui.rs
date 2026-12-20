@@ -4611,6 +4611,12 @@ impl Gui {
         &self.vf_live
     }
 
+    /// True when the latest GUI walk discovered at least one visible
+    /// `ViewportFrame` that has no rendered texture yet (first appearance).
+    pub fn has_unrendered_vfs(&self) -> bool {
+        self.vf_live.iter().any(|r| !self.vf_tex.contains_key(r))
+    }
+
     /// The last laid-out render size of a ViewportFrame, if known.
     pub fn vf_size_of(&self, r: Ref) -> Option<[u32; 2]> {
         self.vf_size.get(&r).copied()
