@@ -2364,6 +2364,9 @@ impl Editor {
         };
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
+        if self.game.play.is_some() && !self.game.is_multi_window() {
+            self.game.drain_play_clients_for_render(None);
+        }
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = !immersive

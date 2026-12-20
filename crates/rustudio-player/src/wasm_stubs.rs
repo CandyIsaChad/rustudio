@@ -659,6 +659,7 @@ pub mod play_worker {
             _host: &mut dyn crate::game::GameHost,
         ) {
         }
+        pub fn drain_play_clients_for_render(&mut self, _target_idx: Option<usize>) {}
         pub(crate) fn threaded_luau(
             &mut self,
             _side: rustudio_engine::runtime::Side,

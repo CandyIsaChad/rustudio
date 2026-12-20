@@ -139,6 +139,9 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// `frame_no` on which `pre_capture_focused_client_input` already
+    /// accumulated locked mouse deltas in single-window mode before `play_tick`.
+    pub pre_captured_mouse_frame: u64,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
@@ -531,6 +534,7 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            pre_captured_mouse_frame: 0,
             render_state,
             renderer,
             automatic_quality,

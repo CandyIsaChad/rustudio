@@ -945,6 +945,18 @@ pub struct ClientWindowState {
     pub pending_wheel_processed: bool,
     pub pending_key_taps: Vec<(egui::Key, bool)>,
     pub pending_active: bool,
+    /// True when this Client window is docked inside the main root OS window
+    /// (as opposed to a popped-out secondary OS window with its own context).
+    pub on_root_window: bool,
+    /// `Game::frame_no` on which `pre_capture_focused_client_input` already
+    /// ingested keyboard events for this window before `play_tick`.
+    pub pre_captured_frame: u64,
+    /// `Game::frame_no` on which `pre_capture_focused_client_input` already
+    /// accumulated locked mouse deltas for this window before `play_tick`.
+    pub pre_captured_mouse_frame: u64,
+    /// Key taps recorded during `pre_capture_focused_client_input` and reused
+    /// by `render_client_window_opts` later in the same frame for Escape/menu/hotbar.
+    pub pre_captured_taps: Vec<egui::Key>,
     /// Tracks whether a multi-touch `LongPress` latched `Button1Down` in this
     /// client window so GUI-ended touches, menu-open, or focus loss release it.
     pub touch_tool_latched: bool,
@@ -1009,6 +1021,10 @@ impl ClientWindowState {
             pending_wheel_processed: false,
             pending_key_taps: Vec::new(),
             pending_active: false,
+            on_root_window: true,
+            pre_captured_frame: 0,
+            pre_captured_mouse_frame: 0,
+            pre_captured_taps: Vec::new(),
             touch_tool_latched: false,
         }
     }
@@ -1019,6 +1035,7 @@ impl ClientWindowState {
         self.phys.clear();
         self.pending_keyboard = None;
         self.pending_touch_input.clear();
+        self.pre_captured_taps.clear();
         self.game_grab = None;
         self.cursor_hidden = false;
     }
@@ -1110,6 +1127,9 @@ pub struct PlaySession {
     /// every op to `streaming_index` exactly once.
     streaming_rep_cursor: usize,
     pub physics: PlayPhysics,
+    /// Last observed completed physics step count, retained while async physics
+    /// is in flight so `SimRateCounter` does not drop to `None` mid-tick.
+    pub(crate) last_sim_steps: Option<u64>,
     pending_frame: Option<PendingPlayFrame>,
     /// A tick whose server half the gameplay worker already ran while it
     /// waited for the display boundary (`play_worker_idle`), with the
@@ -1353,6 +1373,7 @@ impl PlaySession {
             streaming_batch_id: 0,
             streaming_rep_cursor: 0,
             physics: PlayPhysics(None),
+            last_sim_steps: None,
             pending_frame: None,
             closing: None,
             close_done: false,
@@ -8366,6 +8387,94 @@ impl Game {
             })
     }
 
+    /// Returns true when every active client slot in this server session is a
+    /// `network_proxy()` (parallel local clients or networked guests) and
+    /// Server Authority fixed-step rollback is inactive.
+    fn all_proxy_clients_realtime(&mut self) -> bool {
+        let Some((client_count, active, sa)) = self
+            .play
+            .as_ref()
+            .map(|s| (s.client_count, s.active_client, s.authority.server))
+        else {
+            return false;
+        };
+        if client_count == 0 || sa {
+            return false;
+        }
+        let mut all_proxy = true;
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            if !self.play.as_ref().is_some_and(PlaySession::network_proxy) {
+                all_proxy = false;
+                break;
+            }
+        }
+        self.swap_client(active);
+        all_proxy
+    }
+
+    /// Replicates completed server-phase deltas and queued arrivals into each
+    /// proxy client replica immediately after physics completes, so local peers
+    /// receive the current tick's poses without waiting for the next server tick.
+    fn flush_proxy_replication(&mut self) {
+        let Some((client_count, server, viewed)) = self
+            .play
+            .as_ref()
+            .map(|s| (s.client_count, s.server.is_some(), s.viewed_client))
+        else {
+            return;
+        };
+        if !server || client_count == 0 {
+            return;
+        }
+        self.replicate_with(true, false);
+        self.deliver_to_clients();
+        let arrivals = self
+            .play
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.arrivals))
+            .unwrap_or_default();
+        for a in arrivals {
+            self.swap_client(a.idx);
+            let Some(s2c) = self.play.as_ref().map(|s| {
+                let refs = a
+                    .hums
+                    .iter()
+                    .flat_map(|e| [e.humanoid_server, e.seat_server])
+                    .flatten()
+                    .chain(a.npcs.iter().map(|e| match *e {
+                        npc::NpcEvent::Prop(h, _)
+                        | npc::NpcEvent::State(h, _, _)
+                        | npc::NpcEvent::Running(h, _)
+                        | npc::NpcEvent::Move(h, _, _) => h,
+                    }))
+                    .chain(a.walks.iter().map(|w| w.0))
+                    .chain(a.unequips.iter().copied());
+                refs.filter_map(|r| Some((r, *s.map.s2c.get(&r)?)))
+                    .collect::<rustudio_core::RefMap>()
+            }) else {
+                continue;
+            };
+            self.with_side(Side::Client, |rt, _, _| {
+                ServerPhase::fire_humanoid_list(a.hums.iter(), rt, Some(&s2c), true);
+                ServerPhase::fire_npcs_list(&a.npcs, rt, Some(&s2c));
+                for &(h, reached) in &a.walks {
+                    if let Some(&ch) = s2c.get(&h) {
+                        rt.fire(ch, "MoveToFinished", vec![Value::Boolean(reached)]);
+                    }
+                }
+                for t in &a.unequips {
+                    if let Some(&ct) = s2c.get(t) {
+                        if !rt.take_unequipped_fired(ct) {
+                            rt.fire(ct, "Unequipped", Vec::new());
+                        }
+                    }
+                }
+            });
+        }
+        self.swap_client(viewed);
+    }
+
     /// The gameplay worker between steps: once the world's batch has
     /// finished, the tick's server half runs now instead of after the next
     /// display boundary. It needs nothing from that boundary (the keys reach
@@ -8374,16 +8483,31 @@ impl Game {
     /// replication (a test place on a low-end laptop: ~3.3 of ~11 ms). An unfinished
     /// batch is left to the step, which can still hurry it.
     pub(crate) fn play_worker_idle(&mut self) {
+        self.play_worker_idle_inner(None);
+    }
+
+    /// Like [`Self::play_worker_idle`], and when all clients are proxy peers
+    /// (parallel local Play), immediately finishes the proxy client mirror and
+    /// replicates server deltas so `PlayWorker` can call `publish_local_peers`
+    /// right after physics finishes instead of waiting one full server tick.
+    /// Returns `true` when fresh proxy deltas are ready to publish now.
+    pub(crate) fn play_worker_idle_for_peers(&mut self, host: &mut dyn GameHost) -> bool {
+        self.play_worker_idle_inner(Some(host))
+    }
+
+    fn play_worker_idle_inner(&mut self, peer_host: Option<&mut dyn GameHost>) -> bool {
         if !self.play_worker_idle_due() {
-            return;
+            return false;
         }
-        let Some(s) = self.play.as_mut() else { return };
-        let Some(pending) = s.pending_frame.as_mut() else { return };
-        let Some((physics, ready)) = pending.job.as_ref().and_then(|job| job.try_join()) else { return };
+        let Some(s) = self.play.as_mut() else { return false };
+        let Some(pending) = s.pending_frame.as_mut() else { return false };
+        let Some((physics, ready)) = pending.job.as_ref().and_then(|job| job.try_join()) else {
+            return false;
+        };
         pending.job = None;
         s.physics.0 = Some(physics);
         pending.ready = Some(ready);
-        let Some(pending) = s.pending_frame.take() else { return };
+        let Some(pending) = s.pending_frame.take() else { return false };
         let _early = rustudio_core::bench::scope("gameplay_early_server");
         self.server_front();
         // (Before the batch's poses land: a script's move of the player's
@@ -8394,10 +8518,26 @@ impl Game {
         );
         self.trace_step_motion();
         let phase = self.finish_server_phase(pending.input, result);
-        if let Some(s) = self.play.as_mut() {
-            s.server_phase = Some((phase, pending.deferred_dt));
-        }
+        let ready_to_publish = if let Some(host) = peer_host {
+            if self.all_proxy_clients_realtime() {
+                let mut unfocused = self.capture_play_keys(&PlayKeyboard::unfocused());
+                self.finish_client_phase(host, phase, &mut unfocused);
+                self.flush_proxy_replication();
+                true
+            } else {
+                if let Some(s) = self.play.as_mut() {
+                    s.server_phase = Some((phase, pending.deferred_dt));
+                }
+                false
+            }
+        } else {
+            if let Some(s) = self.play.as_mut() {
+                s.server_phase = Some((phase, pending.deferred_dt));
+            }
+            false
+        };
         self.shown_front();
+        ready_to_publish
     }
 
     /// RUSTUDIO_MOTION_TRACE: the world steps a published batch ran and
@@ -8925,6 +9065,7 @@ impl Game {
         };
         let s = self.play.as_mut().expect("playing");
         let mut physics = s.physics.0.take().expect("physics is ready");
+        s.last_sim_steps = Some(physics.steps);
         physics.set_realtime(realtime);
         let queued = if realtime {
             let skip = physics.skip.clone();
@@ -10763,7 +10904,8 @@ impl Game {
         if self.play_thread.is_some() {
             return self.threaded_sim_steps();
         }
-        self.play.as_ref()?.physics.sim_steps()
+        let s = self.play.as_ref()?;
+        s.physics.sim_steps().or(s.last_sim_steps)
     }
 
     /// Status text for the toolbar / status bar.

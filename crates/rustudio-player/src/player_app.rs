@@ -157,6 +157,7 @@ impl PlayerApp {
             if game.fixed_dt.is_some() {
                 self.run.advance_play_game_time(step, game.fixed_dt);
             }
+            game.pre_capture_focused_client_input(&ctx);
             let _scope = rustudio_core::bench::scope("play_tick");
             game.play_tick(&ctx, step, &mut self.host, true, self.run.input.shift);
             if rustudio_core::motion_trace::on() {
@@ -178,6 +179,9 @@ impl PlayerApp {
             }
         }
         self.run.end_value = self.host.end_value.take().or(self.run.end_value.take());
+        if game.is_playing() {
+            game.drain_play_clients_for_render(None);
+        }
         game.scene.sync(&mut game.doc);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::bg())).show(ui, |ui| {
             let _scope = rustudio_core::bench::scope("viewport");

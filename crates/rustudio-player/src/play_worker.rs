@@ -16,7 +16,6 @@ use crate::game::Game;
 mod local_clients;
 use local_clients::{
     ClientCmd, ClientInitCfg, ClientInputFrame, ClientPublishedFrame, LocalClientWorker,
-    CLIENT_JOIN_BUDGET,
 };
 
 /// Opt-in, zero-overhead stall diagnostic gated by `RUSTUDIO_STALL_TRACE=<path>`.
@@ -77,7 +76,54 @@ type Job = Box<dyn FnOnce(&mut Game, &mut WorkerHost) + Send>;
 
 pub(crate) struct PlayWorker {
     jobs: Option<Sender<Job>>,
+    shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Flushes a finished async physics job between server ticks, and when local
+/// peers are hosted on this worker, immediately publishes their updated poses
+/// and velocities instead of waiting for the next 60 Hz tick's `pre_physics`.
+fn flush_idle_physics_and_peers(game: &mut Game, host: &mut WorkerHost) {
+    if !game.play_worker_idle_due() {
+        return;
+    }
+    if !host.local_peers.is_empty() {
+        if game.play_worker_idle_for_peers(host) {
+            let mut peers = std::mem::take(&mut host.local_peers);
+            {
+                let _pub = rustudio_core::bench::scope("local_peers_pub");
+                crate::play::network::publish_local_peers(game, &mut peers, host);
+            }
+            host.local_peers = peers;
+        }
+    } else {
+        game.play_worker_idle();
+    }
+}
+
+/// Evaluates whether the self-paced server worker should run a step now
+/// (either its regular 60 Hz `next_step_at` elapsed, or an urgent Guest→Host
+/// `CharacterControl` edge arrived after `MIN_URGENT_SERVER_GAP`), and returns
+/// `(step_now, urgent_early, wait_duration)`.
+fn eval_auto_step_schedule(
+    urgent: bool,
+    now: rustudio_core::time::Instant,
+    last_step: rustudio_core::time::Instant,
+    next_step_at: rustudio_core::time::Instant,
+    physics_pending: bool,
+) -> (bool, bool, std::time::Duration) {
+    if now >= next_step_at {
+        return (true, false, std::time::Duration::ZERO);
+    }
+    let regular_wait = next_step_at.saturating_duration_since(now);
+    if urgent && !physics_pending {
+        let earliest = last_step + MIN_URGENT_SERVER_GAP;
+        if now >= earliest {
+            return (true, true, std::time::Duration::ZERO);
+        }
+        return (false, false, earliest.saturating_duration_since(now).min(regular_wait));
+    }
+    (false, false, regular_wait)
 }
 
 impl PlayWorker {
@@ -86,6 +132,10 @@ impl PlayWorker {
         init: impl FnOnce(&mut Game, &mut WorkerHost) + Send + 'static,
     ) -> io::Result<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
+        let wake_tx = jobs.clone();
+        let host_wake_flag = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
         let thread = thread::Builder::new()
             .name("rustudio-gameplay".into())
             .stack_size(8 * 1024 * 1024)
@@ -96,17 +146,33 @@ impl PlayWorker {
                 end_test: None,
                 local_peers: Vec::new(),
                 auto_step: None,
+                host_wake_flag: Some(Arc::clone(&host_wake_flag)),
+                wake_tx: Some(wake_tx),
             };
             init(&mut game, &mut host);
             loop {
+                if shutdown_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                // Always check whether a recently launched async physics job
+                // already completed so local peers get poses with sub-ms lag.
+                flush_idle_physics_and_peers(&mut game, &mut host);
                 // When self-paced parallel Play is active, step the server at
                 // 60 Hz independently of Main's display/VSync cadence while
-                // still running posted UI/RPC jobs immediately on arrival.
+                // waking promptly on urgent CharacterControl edges and posted
+                // UI/RPC jobs.
                 let wait = if let Some(auto) = host.auto_step.as_ref() {
-                    let step_wait = auto
-                        .next_step_at
-                        .saturating_duration_since(rustudio_core::time::Instant::now());
-                    if game.play_worker_idle_due() {
+                    let now = rustudio_core::time::Instant::now();
+                    let urgent = host_wake_flag.load(Ordering::Acquire);
+                    let phys_pending = game.play_worker_idle_due();
+                    let (_, _, step_wait) = eval_auto_step_schedule(
+                        urgent,
+                        now,
+                        auto.last_step,
+                        auto.next_step_at,
+                        phys_pending,
+                    );
+                    if phys_pending {
                         step_wait.min(std::time::Duration::from_micros(250))
                     } else {
                         step_wait
@@ -116,6 +182,9 @@ impl PlayWorker {
                 } else {
                     match queue.recv() {
                         Ok(job) => {
+                            if shutdown_worker.load(Ordering::Acquire) {
+                                break;
+                            }
                             job(&mut game, &mut host);
                             continue;
                         }
@@ -124,31 +193,54 @@ impl PlayWorker {
                 };
                 if wait.is_zero() {
                     while let Ok(job) = queue.try_recv() {
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
                         job(&mut game, &mut host);
                     }
                 } else {
                     match queue.recv_timeout(wait) {
                         Ok(job) => {
+                            if shutdown_worker.load(Ordering::Acquire) {
+                                break;
+                            }
                             job(&mut game, &mut host);
                             while let Ok(job) = queue.try_recv() {
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
                                 job(&mut game, &mut host);
                             }
                         }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if game.play_worker_idle_due() {
-                                game.play_worker_idle();
-                            }
-                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                if host
-                    .auto_step
-                    .as_ref()
-                    .is_some_and(|a| rustudio_core::time::Instant::now() >= a.next_step_at)
-                {
+                if shutdown_worker.load(Ordering::Acquire) {
+                    break;
+                }
+                flush_idle_physics_and_peers(&mut game, &mut host);
+                let step_due = host.auto_step.as_ref().map(|a| {
+                    let now = rustudio_core::time::Instant::now();
+                    let urgent = host_wake_flag.load(Ordering::Acquire);
+                    let (due, early, _) = eval_auto_step_schedule(
+                        urgent,
+                        now,
+                        a.last_step,
+                        a.next_step_at,
+                        game.play_worker_idle_due(),
+                    );
+                    (due, early)
+                });
+                if let Some((true, urgent_early)) = step_due {
+                    host_wake_flag.store(false, Ordering::Release);
+                    for peer in &host.local_peers {
+                        if let Some(w) = peer.host_wake_handle() {
+                            w.clear();
+                        }
+                    }
                     let mut auto = host.auto_step.take().unwrap();
-                    let keep_running = run_auto_server_step(&mut game, &mut host, &mut auto);
+                    let keep_running = run_auto_server_step(&mut game, &mut host, &mut auto, urgent_early);
                     if keep_running {
                         host.auto_step = Some(auto);
                     } else if let Ok(mut mb) = auto.mailbox.lock() {
@@ -162,9 +254,10 @@ impl PlayWorker {
                 }
             }
             host.local_peers.clear();
+            host.wake_tx = None;
             game.stop_play(&mut host);
         })?;
-        Ok(Self { jobs: Some(jobs), thread: Some(thread) })
+        Ok(Self { jobs: Some(jobs), shutdown, thread: Some(thread) })
     }
 
     /// Frame steps have one outstanding publication. UI commands share
@@ -187,7 +280,10 @@ impl PlayWorker {
 
 impl Drop for PlayWorker {
     fn drop(&mut self) {
-        self.jobs.take();
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(tx) = self.jobs.take() {
+            let _ = tx.send(Box::new(|_, _| {}));
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -1336,6 +1432,16 @@ pub(crate) struct ThreadedPlay {
     skip_main_snapshot: Arc<AtomicBool>,
     /// Last `lua_prof_on()` state forwarded to the self-paced server worker.
     last_profile_lua: bool,
+    /// Per-client previous `PhysicalKeys` snapshot on `Main` so
+    /// `dispatch_local_clients` can flag urgent input edges for `JoinTracker`.
+    last_sent_phys: rustc_hash::FxHashMap<u64, crate::keys::PhysicalKeys>,
+    /// Latest `main.frame_no` drained for rendering so multi-client render
+    /// passes stay coordinated within a single display frame.
+    last_drained_frame: u64,
+    /// True once `drain_local_clients` has run since the last
+    /// `dispatch_local_clients` (handles hidden windows & unit tests where
+    /// `render_client_window_opts` is not called and `frame_no` may stay 0).
+    drained_since_dispatch: bool,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -1344,6 +1450,10 @@ pub(crate) struct ThreadedPlay {
 
 /// Target server simulation interval for self-paced parallel Play (60 Hz).
 const SERVER_STEP_INTERVAL: std::time::Duration = std::time::Duration::from_nanos(16_666_667);
+/// Minimum spacing between an urgent Guest→Host `CharacterControl` early wake
+/// and the previous server step, preventing input bursts from spinning the
+/// server while cutting worst-case key-edge wait from 16.67 ms to 6 ms.
+const MIN_URGENT_SERVER_GAP: std::time::Duration = std::time::Duration::from_millis(6);
 /// Maximum queued server delta snapshots waiting for the UI thread; once full,
 /// the server keeps simulating at 60 Hz and defers capturing a fresh UI mirror
 /// snapshot until Main drains, so simulation never stalls on UI VSync/hitches.
@@ -1442,7 +1552,12 @@ struct AutoStep {
     last_step: rustudio_core::time::Instant,
 }
 
-fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mut AutoStep) -> bool {
+fn run_auto_server_step(
+    game: &mut Game,
+    worker_host: &mut WorkerHost,
+    auto: &mut AutoStep,
+    urgent_early: bool,
+) -> bool {
     let trace = stall_trace::enabled();
     let started = rustudio_core::time::Instant::now();
     let dt = started
@@ -1450,11 +1565,17 @@ fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mu
         .as_secs_f32()
         .clamp(1.0 / 240.0, rustudio_core::mech::MAX_FRAME_DT);
     auto.last_step = started;
-    let target = auto.next_step_at + SERVER_STEP_INTERVAL;
-    auto.next_step_at = if target + SERVER_STEP_INTERVAL < started {
+    auto.next_step_at = if urgent_early {
+        // Re-anchor 60 Hz phase cleanly from the early urgent step so
+        // steady-state ticks never double-step or burst above 60 Hz.
         started + SERVER_STEP_INTERVAL
     } else {
-        target
+        let target = auto.next_step_at + SERVER_STEP_INTERVAL;
+        if target + SERVER_STEP_INTERVAL < started {
+            started + SERVER_STEP_INTERVAL
+        } else {
+            target
+        }
     };
     let mut poll_assets_ms = 0.0f64;
     let mut recv_peers_ms = 0.0f64;
@@ -1496,7 +1617,10 @@ fn run_auto_server_step(game: &mut Game, worker_host: &mut WorkerHost, auto: &mu
         if let Some(t) = t_step {
             step_play_ms = (t.elapsed().as_secs_f64() * 1000.0 - pub_peers_ms).max(0.0);
         }
-        if !published_peers {
+        // When physics ran synchronously (no pending async job), `step_play_with_pre_physics`
+        // already finished and replicated the current tick's poses AFTER `before_async_physics`
+        // ran; publish immediately so local peers do not wait an extra 16.67 ms tick.
+        if !published_peers || !game.play_worker_idle_due() {
             let _pub = rustudio_core::bench::scope("local_peers_pub");
             let t_pub = trace.then(rustudio_core::time::Instant::now);
             crate::play::network::publish_local_peers(game, &mut peers, worker_host);
@@ -1608,6 +1732,28 @@ struct WorkerHost {
     local_peers: Vec<crate::play::network::Peer>,
     /// Autonomous 60 Hz server stepping state for realtime parallel Play.
     auto_step: Option<AutoStep>,
+    /// Coalesced flag set by Guest→Host `LocalWake` on urgent `CharacterControl` edges.
+    host_wake_flag: Option<Arc<AtomicBool>>,
+    /// Channel sender used to wake `PlayWorker::spawn`'s `recv_timeout` on urgent edges.
+    wake_tx: Option<Sender<Job>>,
+}
+
+impl WorkerHost {
+    fn bind_peer_wake(&self, peer: &crate::play::network::Peer) {
+        let (Some(flag), Some(tx), Some(wake)) = (
+            self.host_wake_flag.as_ref(),
+            self.wake_tx.as_ref(),
+            peer.host_wake_handle(),
+        ) else {
+            return;
+        };
+        let flag = Arc::clone(flag);
+        let tx = tx.clone();
+        wake.bind(move || {
+            flag.store(true, Ordering::Release);
+            let _ = tx.send(Box::new(|_, _| {}));
+        });
+    }
 }
 
 impl GameHost for WorkerHost {
@@ -2248,7 +2394,7 @@ impl Publication {
                     hotbar: game.play_hotbar(),
                     status,
                     settings,
-                    sim_steps: s.physics.sim_steps(),
+                    sim_steps: s.physics.sim_steps().or(s.last_sim_steps),
                 };
                 let server_id = (s.showing == Side::Client).then(|| s.other_doc_id()).flatten();
                 let map = |r| s.map.s2c.get(&r).copied();
@@ -2550,7 +2696,19 @@ impl Publication {
                 s.game.kicked = frame.kicked;
                 s.game.core_scripts_active = frame.core_scripts_active;
                 s.game.flashes = frame.flashes;
-                s.presentation = Some(frame.view);
+                let mut view = frame.view;
+                if view.sim_steps.is_none() {
+                    view.sim_steps = s.presentation.as_ref().and_then(|p| p.sim_steps);
+                }
+                s.presentation = Some(view);
+            } else if let Some(steps) = frame.view.sim_steps {
+                // Parallel client frames own the rendered client presentation,
+                // while the server worker still owns simulation steps.
+                if let Some(pres) = s.presentation.as_mut() {
+                    pres.sim_steps = Some(steps);
+                } else {
+                    s.presentation = Some(frame.view);
+                }
             }
             // Track the inverse mapping back to `saved_doc` so Stop Play can
             // seamlessly rekey back to Edit mode too.
@@ -2939,9 +3097,9 @@ impl Game {
                 for peer_link in peer_links {
                     if let Some(slot) = game.add_play_slot(worker_host, true) {
                         if let Some(id) = game.play.as_ref().and_then(|s| s.client_ids.get(slot).copied()) {
-                            worker_host
-                                .local_peers
-                                .push(crate::play::network::Peer::new_local(id, peer_link));
+                            let peer = crate::play::network::Peer::new_local(id, peer_link);
+                            worker_host.bind_peer_wake(&peer);
+                            worker_host.local_peers.push(peer);
                         }
                     }
                 }
@@ -3182,6 +3340,9 @@ impl Game {
             server_mailbox,
             skip_main_snapshot,
             last_profile_lua: rustudio_core::bench::lua_prof_on(),
+            last_sent_phys: Default::default(),
+            last_drained_frame: 0,
+            drained_since_dispatch: true,
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3236,13 +3397,40 @@ impl Game {
         );
     }
 
+    /// Drains published frames from in-process parallel `LocalClientWorker`
+    /// threads right before the 3D client viewport renders (after `Main`'s
+    /// non-client UI pass overlapped with `LocalClientWorker`'s step for this
+    /// frame), using a bounded join on the focused client so frame `N`'s
+    /// input lands on frame `N` instead of slipping to frame `N+1`.
+    pub fn drain_play_clients_for_render(&mut self, target_idx: Option<usize>) {
+        let Some(mut threaded) = self.play_thread.take() else { return };
+        if threaded.parallel_clients {
+            threaded.drain_local_clients(self, target_idx, true);
+        }
+        self.play_thread = Some(threaded);
+    }
+
     /// Joins the preceding publication only at the display boundary. The
     /// next step runs while the viewport reads the completed mirror.
     pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
         let mut taken = EditorEdits::take(self);
         if threaded.parallel_clients {
-            threaded.dispatch_and_drain_local_clients(self, &mut keyboard, &mut taken);
+            // 1. Dispatch frame `N`'s input FIRST so `LocalClientWorker` steps
+            //    frame `N` in parallel with `Main`'s non-client UI work; the
+            //    3D client viewport then calls `drain_play_clients_for_render`
+            //    right before drawing. If the previous frame had no render
+            //    drain (hidden window / Server-only view), do a non-blocking
+            //    catch-up drain first so logs and deltas never accumulate.
+            if !threaded.drained_since_dispatch {
+                threaded.drain_local_clients(self, None, false);
+                if self.play.is_none() {
+                    self.play_thread = Some(threaded);
+                    self.stop_play(host);
+                    return;
+                }
+            }
+            threaded.dispatch_local_clients(self, &mut keyboard, &mut taken);
             if self.play.is_none() {
                 self.play_thread = Some(threaded);
                 self.stop_play(host);
@@ -3380,7 +3568,7 @@ impl Game {
                         }
                     },
                 );
-                if parallel && !published_peers {
+                if parallel && (!published_peers || !game.play_worker_idle_due()) {
                     let _pub = rustudio_core::bench::scope("local_peers_pub");
                     crate::play::network::publish_local_peers(game, &mut peers, worker_host);
                 }
@@ -3534,22 +3722,26 @@ impl ThreadedPlay {
             s.game.kicked = frame.kicked;
             s.game.core_scripts_active = frame.core_scripts_active;
             s.game.flashes = frame.flashes;
-            s.presentation = Some(frame.view);
+            let mut view = frame.view;
+            if view.sim_steps.is_none() {
+                view.sim_steps = s.presentation.as_ref().and_then(|p| p.sim_steps);
+            }
+            s.presentation = Some(view);
         }
     }
 
-    /// Drains published frames (with a bounded join on the active focused
-    /// client so frame `N-1` lands cleanly before presenting), then routes UI
-    /// input and Explorer edits for frame `N` so each `LocalClientWorker`
-    /// simulates frame `N` in parallel with `Main`'s render pass.
-    fn dispatch_and_drain_local_clients(
+    /// Drains published frames from `LocalClientWorker` threads into `Main`.
+    /// When `allow_join` is true (called right before rendering the 3D client
+    /// viewport after `Main`'s non-client UI pass overlapped with the client
+    /// step), uses a bounded frame-period-scaled `Condvar` join on the focused
+    /// client so frame `N`'s input lands on frame `N`.
+    fn drain_local_clients(
         &mut self,
         main: &mut Game,
-        keyboard: &mut PlayKeyboard,
-        taken_edits: &mut EditorEdits,
+        target_idx: Option<usize>,
+        allow_join: bool,
     ) {
         let multi_window = main.is_multi_window();
-        let profile_lua = rustudio_core::bench::lua_prof_on();
         let viewed = self.local_viewed;
         let showing_client = self.local_showing == Side::Client;
         let focused_multi = multi_window
@@ -3575,23 +3767,22 @@ impl ThreadedPlay {
         let mut tracked_frames_drained = 0usize;
         let mut tracked_join_waited_ms = 0.0f64;
 
-        // 1. Drain completed frames from the previous display tick first,
-        //    using a short bounded Condvar join for the single active focused
-        //    client so near-complete steps never cause 0-frame / 2-frame beats.
         let mut main_frames: Vec<ClientPublishedFrame> = Vec::new();
         let mut any_leave = false;
+        let already_drained_this_frame = self.drained_since_dispatch && self.last_drained_frame == main.frame_no;
         for (idx, lc) in self.local_clients.iter_mut().enumerate() {
-            let join_budget = if multi_window {
-                if focused_multi == Some(idx) {
-                    CLIENT_JOIN_BUDGET
+            // If another client tab already drained all mailboxes on this
+            // frame, only re-poll the specific target client being rendered now.
+            if already_drained_this_frame && target_idx != Some(idx) {
+                continue;
+            }
+            let is_join_target = allow_join
+                && if multi_window {
+                    focused_multi == Some(idx) && target_idx.is_none_or(|t| t == idx)
                 } else {
-                    rustudio_core::time::Duration::ZERO
-                }
-            } else if showing_client && idx == viewed {
-                CLIENT_JOIN_BUDGET
-            } else {
-                rustudio_core::time::Duration::ZERO
-            };
+                    showing_client && idx == viewed
+                };
+            let join_budget = lc.join_budget(is_join_target);
             let t_join = (trace && active_tracked_idx == Some(idx)).then(rustudio_core::time::Instant::now);
             let Some((frames, log, scopes, terrain_lod)) = lc.drain_for_display(join_budget) else {
                 continue;
@@ -3652,6 +3843,9 @@ impl ThreadedPlay {
                             if let Some(prev) = s.presentation.as_ref() {
                                 mirrored.skip = prev.skip.clone();
                                 mirrored.status = prev.status.clone();
+                                if mirrored.sim_steps.is_none() {
+                                    mirrored.sim_steps = prev.sim_steps;
+                                }
                             }
                             s.presentation = Some(mirrored);
                         }
@@ -3692,12 +3886,29 @@ impl ThreadedPlay {
                 }
             }
         }
+        self.last_drained_frame = main.frame_no;
+        self.drained_since_dispatch = true;
         if any_leave {
             main.play = None;
-            return;
         }
+    }
 
-        // 2. Dispatch UI input and Explorer edits for the new display frame.
+    /// Dispatches frame `N`'s UI input and Explorer edits to every
+    /// `LocalClientWorker` so the client thread simulates frame `N` in
+    /// parallel with `Main`'s non-client UI pass before `drain_local_clients`
+    /// runs ahead of the 3D client viewport render.
+    fn dispatch_local_clients(
+        &mut self,
+        main: &mut Game,
+        keyboard: &mut PlayKeyboard,
+        taken_edits: &mut EditorEdits,
+    ) {
+        self.drained_since_dispatch = false;
+        let multi_window = main.is_multi_window();
+        let profile_lua = rustudio_core::bench::lua_prof_on();
+        let viewed = self.local_viewed;
+        let showing_client = self.local_showing == Side::Client;
+
         let mut client_edits_by_id: rustc_hash::FxHashMap<u64, Vec<EditorEdit>> = Default::default();
         for (cid, ops) in std::mem::take(&mut taken_edits.client_edits) {
             client_edits_by_id.entry(cid).or_default().extend(ops);
@@ -3861,7 +4072,10 @@ impl ThreadedPlay {
                 };
                 if let Some(frame) = input {
                     if is_focused {
-                        lc.note_sent_frame(frame.frame_no);
+                        let prev = self.last_sent_phys.entry(lc.client_id).or_default();
+                        let urgent = frame.has_urgent_input(prev);
+                        *prev = frame.phys.clone();
+                        lc.note_sent_frame(frame.frame_no, urgent);
                     }
                     lc.send(ClientCmd::Input(Box::new(frame)));
                 }
@@ -3909,7 +4123,10 @@ impl ThreadedPlay {
                         full_quality: true,
                         audible,
                     };
-                    lc.note_sent_frame(frame.frame_no);
+                    let prev = self.last_sent_phys.entry(lc.client_id).or_default();
+                    let urgent = frame.has_urgent_input(prev);
+                    *prev = frame.phys.clone();
+                    lc.note_sent_frame(frame.frame_no, urgent);
                     lc.send(ClientCmd::Input(Box::new(frame)));
                 } else {
                     if !edits.is_empty() {
@@ -4171,9 +4388,9 @@ impl Game {
                         s.client_names.get(slot).cloned().unwrap_or_else(|| format!("Player{}", slot + 1)),
                     )
                 };
-                worker_host
-                    .local_peers
-                    .push(crate::play::network::Peer::new_local(id, peer_link));
+                let peer = crate::play::network::Peer::new_local(id, peer_link);
+                worker_host.bind_peer_wake(&peer);
+                worker_host.local_peers.push(peer);
                 Some((slot, id, name))
             }) else {
                 self.error("Play worker stopped before adding client");
@@ -4554,5 +4771,159 @@ mod server_mailbox_tests {
             PublishedFrame::Updated(pres) => assert_eq!(pres.tb_ack_seq, 7),
             _ => panic!("expected updated publication"),
         }
+    }
+
+    /// P4: Urgent Guest→Host CharacterControl wake respects `MIN_URGENT_SERVER_GAP`
+    /// and never fires while an async physics batch is still running.
+    #[test]
+    fn urgent_auto_step_schedule_respects_min_gap_and_physics_guard() {
+        let t0 = rustudio_core::time::Instant::now();
+        let next = t0 + SERVER_STEP_INTERVAL;
+
+        // Non-urgent: waits until full 16.67 ms boundary.
+        let (due, early, wait) = eval_auto_step_schedule(false, t0 + std::time::Duration::from_millis(8), t0, next, false);
+        assert!(!due && !early);
+        assert!(wait > std::time::Duration::from_millis(8));
+
+        // Urgent before MIN_URGENT_SERVER_GAP (2 ms < 6 ms): sleeps only the remaining 4 ms.
+        let (due, early, wait) = eval_auto_step_schedule(true, t0 + std::time::Duration::from_millis(2), t0, next, false);
+        assert!(!due && !early);
+        assert_eq!(wait, std::time::Duration::from_millis(4));
+
+        // Urgent at/after MIN_URGENT_SERVER_GAP (7 ms >= 6 ms) with physics idle: steps early immediately.
+        let (due, early, wait) = eval_auto_step_schedule(true, t0 + std::time::Duration::from_millis(7), t0, next, false);
+        assert!(due && early);
+        assert!(wait.is_zero());
+
+        // Urgent while async physics is still pending: defers until physics finishes.
+        let (due, early, _) = eval_auto_step_schedule(true, t0 + std::time::Duration::from_millis(7), t0, next, true);
+        assert!(!due && !early);
+    }
+
+    /// P0: `play_worker_idle_for_peers` immediately finishes the proxy mirror and
+    /// replicates moved poses once async physics completes so `publish_local_peers`
+    /// delivers them without waiting for the next 60 Hz server tick.
+    #[test]
+    fn post_physics_idle_publishes_local_peers_without_waiting_for_next_tick() {
+        use crate::play::network::{local_pair, publish_local_peers, receive_local_peers, Guest, Peer};
+        use rbx_dom_weak::{types::Variant, InstanceBuilder};
+        use rustudio_core::time::{Duration, Instant};
+
+        let mut host = Game::new(None);
+        host.default_player_scripts = false;
+        host.doc.ensure_services();
+        let ws = host.doc.workspace().unwrap();
+        host.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Floor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(128.0, 2.0, 128.0)))
+                .with_property(
+                    "CFrame",
+                    Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, -1.0, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    )),
+                ),
+        );
+        let (peer_link, guest_link) = local_pair();
+        host.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+        let slot = host.add_play_slot(&mut (), true).expect("add proxy slot");
+        let id = host.play.as_ref().unwrap().client_ids[slot];
+        let mut peers = vec![Peer::new_local(id, peer_link)];
+        let mut guest_game = Game::new(None);
+        guest_game.default_player_scripts = false;
+        let mut guest = Guest::new_local(guest_link, "Client".into(), None);
+        let kb = PlayKeyboard::focused();
+
+        // Advance until character spawns, lands on the floor, and guest joins.
+        let mut joined = false;
+        let mut settled = 0u32;
+        let guest_has_char = |gg: &Game| {
+            gg.play.as_ref().is_some_and(|s| {
+                let Some(&lp) = s.map.s2c.get(&s.player) else { return false };
+                let Some(Variant::Ref(m)) = gg.doc.prop(lp, "Character") else { return false };
+                m.is_some() && gg.doc.find_named(m, "HumanoidRootPart").is_some()
+            })
+        };
+        for _ in 0..120 {
+            receive_local_peers(&mut host, &mut peers, &mut ());
+            let mut published = false;
+            host.step_play_with_pre_physics(1.0 / 60.0, &mut (), &kb, true, |g, h| {
+                publish_local_peers(g, &mut peers, h);
+                published = true;
+            });
+            if !published {
+                publish_local_peers(&mut host, &mut peers, &mut ());
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while host.play_worker_idle_due() && Instant::now() < deadline {
+                if host.play_worker_idle_for_peers(&mut ()) {
+                    publish_local_peers(&mut host, &mut peers, &mut ());
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            if guest.tick_with_keyboard(&mut guest_game, &mut (), &kb, 1.0 / 60.0, true).unwrap() {
+                joined = true;
+                if host.play_has_character() && guest_has_char(&guest_game) {
+                    settled += 1;
+                    if settled >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(joined && guest_has_char(&guest_game), "guest must join with character");
+
+        // Trigger a Space jump on the guest, deliver it to the host, launch ONE
+        // realtime server tick with async physics, and verify `play_worker_idle_for_peers`
+        // + `publish_local_peers` immediately emits the post-physics jump velocity
+        // BEFORE any second server tick runs.
+        guest_game.phys.ingest_events(&[egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = guest.tick_with_keyboard(&mut guest_game, &mut (), &kb, 1.0 / 60.0, true);
+        receive_local_peers(&mut host, &mut peers, &mut ());
+
+        host.step_play_with_pre_physics(1.0 / 60.0, &mut (), &kb, true, |g, h| {
+            publish_local_peers(g, &mut peers, h);
+        });
+        // Mirror the exact AutoStep post-physics publish contract: if physics
+        // ran asynchronously, wait for `play_worker_idle_for_peers` and publish;
+        // if physics ran synchronously, publish immediately without waiting for
+        // a second server tick.
+        if !host.play_worker_idle_due() {
+            publish_local_peers(&mut host, &mut peers, &mut ());
+        } else {
+            // Drain any pre-physics packet first.
+            let _ = guest.tick_with_keyboard(&mut guest_game, &mut (), &kb, 1.0 / 60.0, true);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut idle_published = false;
+            while host.play_worker_idle_due() && Instant::now() < deadline {
+                if host.play_worker_idle_for_peers(&mut ()) {
+                    publish_local_peers(&mut host, &mut peers, &mut ());
+                    idle_published = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            assert!(idle_published, "play_worker_idle_for_peers must complete and publish after async physics");
+        }
+        // Guest receives the post-physics jump velocity BEFORE any second server tick runs!
+        let _ = guest.tick_with_keyboard(&mut guest_game, &mut (), &kb, 1.0 / 60.0, true);
+        let err = guest_game.run_luau(
+            Side::Client,
+            r#"
+                local hrp = game.Players.LocalPlayer.Character.HumanoidRootPart
+                assert(hrp.AssemblyLinearVelocity.Y > 5.0, "expected post-physics jump velocity immediately, got " .. tostring(hrp.AssemblyLinearVelocity.Y))
+            "#,
+        );
+        assert_eq!(err, None, "guest did not receive immediate post-physics jump velocity: {err:?}");
     }
 }

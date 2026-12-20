@@ -742,18 +742,134 @@ impl Game {
         let hover_pos = resp.hover_pos();
         let wheel_sunk = menu || hover_pos.is_some_and(|p| self.gui.sinks_wheel_at(p));
         let move_sunk = menu || self.gui.pointer_over_sink();
+        let already_captured_mouse = self.pre_captured_mouse_frame == self.frame_no;
         if let Some(s) = self.play.as_mut().filter(|_| allow_mouse) {
-            if !menu {
+            if !menu && !already_captured_mouse {
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
             }
-            if moved || (!menu && d != Vec2::ZERO) {
+            if moved || (!menu && !already_captured_mouse && d != Vec2::ZERO) {
                 s.mouse_moved = true;
                 s.mouse_move_processed |= move_sunk;
             }
             if (resp.hovered() || grabbed) && !wheel.is_empty() {
                 s.wheel.extend_from_slice(wheel);
                 s.wheel_processed |= wheel_sunk;
+            }
+        }
+    }
+
+    /// Captures the focused Play client's keyboard and already-grabbed mouse
+    /// deltas at the start of the frame *before* `play_tick` dispatches input
+    /// to `LocalClientWorker` / `PlayWorker`. Eliminates the 1-frame delay
+    /// caused by `render_client_window_opts` / `viewport_ui` running after
+    /// `play_tick`, while guarding against double-consumption when those draw
+    /// passes execute later in the same frame.
+    pub fn pre_capture_focused_client_input(&mut self, ctx: &egui::Context) {
+        if self.play.is_none() {
+            return;
+        }
+        let os_focused = ctx.input(|i| i.focused);
+        let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
+            || egui::Popup::is_any_open(ctx)
+            || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
+        let core_menu = self.show_core_gui && rustudio_engine::gui::share().core_menu_open;
+        let touch = self.touch_mode();
+        let vm_active = rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !touch || vm_active;
+        let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
+        let frame_no = self.frame_no;
+
+        if self.is_multi_window() {
+            if !os_focused {
+                return;
+            }
+            let egui_wants_kb = ctx.egui_wants_keyboard_input();
+            let Some(s) = self.play.as_mut() else { return };
+            let Some(idx) = s.focused_client else { return };
+            let menu_here = s.focused_client.or_else(|| (!s.multi_client).then_some(0)) == Some(idx);
+            let menu_shown = menu_here && self.show_core_gui && s.game.menu_open;
+            let Some(win) = s.client_windows.get_mut(idx) else { return };
+            if !win.on_root_window || !win.open {
+                return;
+            }
+            win.pre_captured_taps.clear();
+            let pointer_delta = ctx.input(|i| i.pointer.delta());
+            ctx.input(|i| {
+                win.phys.ingest_events(&i.raw.events);
+                if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
+                    win.pending_active = true;
+                }
+                if !egui_wants_kb && win.gui.focus.is_none() {
+                    for e in &i.raw.events {
+                        if let egui::Event::Key {
+                            key,
+                            physical_key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } = e
+                        {
+                            if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
+                                let phys = physical_key.unwrap_or(*key);
+                                win.pending_key_taps.push((phys, false));
+                                win.pre_captured_taps.push(phys);
+                            }
+                        }
+                    }
+                }
+            });
+            let textbox = win.gui.focus.is_some();
+            win.pending_keyboard = Some(crate::play::PlayKeyboard::read(ctx, textbox, false, false));
+            if !textbox && !egui_wants_kb {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                });
+            }
+            win.pre_captured_frame = frame_no;
+
+            // If cursor grab is already active (LockCenter, shift-lock, or
+            // ongoing RMB right-drag), forward locked mouse motion immediately
+            // so CameraModule turns on this frame instead of frame N+1.
+            let free_for_ui = menu_shown || core_menu || win.kicked.is_some() || modal_open;
+            let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
+            if allow_mouse && !free_for_ui && grab_ready && win.mouse_behavior != 0 {
+                let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
+                win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
+                if d != Vec2::ZERO {
+                    win.pending_mouse_moved = true;
+                    win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                }
+                win.pre_captured_mouse_frame = frame_no;
+            }
+        } else if self.play_game_input() && os_focused && allow_mouse {
+            let Some((behavior, menu, kicked)) = self
+                .play
+                .as_ref()
+                .map(|s| (s.mouse_behavior, s.game.menu_open, s.game.kicked.is_some()))
+            else {
+                return;
+            };
+            let menu = (self.show_core_gui && menu) || core_menu || kicked || modal_open;
+            let grab_ready = self.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
+            let active_behavior = if behavior == 0 && self.right_pan { 2 } else { behavior };
+            if !menu && grab_ready && active_behavior != 0 {
+                let raw_only = touch && active_behavior == 1;
+                let pointer_delta = ctx.input(|i| i.pointer.delta());
+                let d = if raw_only {
+                    raw_mouse_delta(ctx).unwrap_or(Vec2::ZERO)
+                } else {
+                    ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
+                };
+                if let Some(s) = self.play.as_mut() {
+                    s.mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
+                    if d != Vec2::ZERO {
+                        s.mouse_moved = true;
+                        s.mouse_move_processed |= self.gui.pointer_over_sink();
+                    }
+                }
+                self.pre_captured_mouse_frame = frame_no;
             }
         }
     }
@@ -6036,6 +6152,10 @@ impl Game {
         if rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
+        // Drain parallel LocalClientWorker frames right before rendering this
+        // 3D client viewport so frame N's step (dispatched at the start of
+        // play_tick and overlapped with Main's UI pass) lands on frame N.
+        self.drain_play_clients_for_render(Some(idx));
         let ctx = ui.ctx().clone();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
@@ -6072,52 +6192,62 @@ impl Game {
             main_grab_snap,
             main_hidden_snap,
         ) = {
+            let frame_no = self.frame_no;
             let Some(s) = self.play.as_mut() else { return };
             let now = s.time;
             let Some(win) = s.client_windows.get_mut(idx) else { return };
             win.viewport_rect = rect;
+            win.on_root_window = on_main_window;
 
             if focused {
-                // Read egui_wants_keyboard_input() BEFORE ctx.input() —
-                // ctx.input() holds the Context write lock and calling another
-                // Context reader inside its closure deadlocks on parking_lot::RwLock!
-                let egui_wants_kb = ctx.egui_wants_keyboard_input();
-                ctx.input(|i| {
-                    win.phys.ingest_events(&i.raw.events);
-                    if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
-                        win.pending_active = true;
-                    }
-                    if !egui_wants_kb && win.gui.focus.is_none() {
-                        for e in &i.raw.events {
-                            if let egui::Event::Key {
-                                key,
-                                physical_key,
-                                pressed: true,
-                                repeat: false,
-                                modifiers,
-                                ..
-                            } = e
-                            {
-                                if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                    let phys = physical_key.unwrap_or(*key);
-                                    win.pending_key_taps.push((phys, false));
-                                    taps.push(phys);
+                if win.pre_captured_frame == frame_no {
+                    // Keyboard was already ingested before `play_tick` this
+                    // frame; reuse recorded taps for Escape/menu/hotbar without
+                    // double-ingesting into `win.phys` or `win.pending_key_taps`.
+                    taps = std::mem::take(&mut win.pre_captured_taps);
+                } else {
+                    // Read egui_wants_keyboard_input() BEFORE ctx.input() —
+                    // ctx.input() holds the Context write lock and calling another
+                    // Context reader inside its closure deadlocks on parking_lot::RwLock!
+                    let egui_wants_kb = ctx.egui_wants_keyboard_input();
+                    ctx.input(|i| {
+                        win.phys.ingest_events(&i.raw.events);
+                        if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
+                            win.pending_active = true;
+                        }
+                        if !egui_wants_kb && win.gui.focus.is_none() {
+                            for e in &i.raw.events {
+                                if let egui::Event::Key {
+                                    key,
+                                    physical_key,
+                                    pressed: true,
+                                    repeat: false,
+                                    modifiers,
+                                    ..
+                                } = e
+                                {
+                                    if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
+                                        let phys = physical_key.unwrap_or(*key);
+                                        win.pending_key_taps.push((phys, false));
+                                        taps.push(phys);
+                                    }
                                 }
                             }
                         }
-                    }
-                });
-                let textbox = win.gui.focus.is_some();
-                win.pending_keyboard = Some(crate::play::PlayKeyboard::read(&ctx, textbox, false, false));
-                // Keep Tab for the game (leaderboard) unless a TextBox or egui widget owns keyboard.
-                if !textbox && !egui_wants_kb {
-                    ctx.input_mut(|i| {
-                        i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
                     });
+                    let textbox = win.gui.focus.is_some();
+                    win.pending_keyboard = Some(crate::play::PlayKeyboard::read(&ctx, textbox, false, false));
+                    // Keep Tab for the game (leaderboard) unless a TextBox or egui widget owns keyboard.
+                    if !textbox && !egui_wants_kb {
+                        ctx.input_mut(|i| {
+                            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                        });
+                    }
                 }
             } else {
                 win.phys.clear();
                 win.pending_keyboard = None;
+                win.pre_captured_taps.clear();
             }
 
             // Mouse grab & cursor visibility scoped to THIS Client window.
@@ -6244,9 +6374,10 @@ impl Game {
                     }
                 }
                 let first = win.game_grab.as_ref().is_some_and(|g| g.frames <= 1);
+                let already_captured_mouse = win.pre_captured_mouse_frame == frame_no;
                 let d = if grabbed && first {
                     Vec2::ZERO
-                } else if grabbed {
+                } else if grabbed && !already_captured_mouse {
                     ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta))
                 } else {
                     Vec2::ZERO
@@ -6256,8 +6387,10 @@ impl Game {
                 let wheel_sunk = hover_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
                 let move_sunk = win.gui.pointer_over_sink();
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
-                win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
-                if moved || d != Vec2::ZERO {
+                if !already_captured_mouse {
+                    win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
+                }
+                if moved || (!already_captured_mouse && d != Vec2::ZERO) {
                     win.pending_mouse_moved = true;
                     win.pending_mouse_move_processed |= move_sunk;
                 }
@@ -8446,5 +8579,62 @@ mod decal_tests {
         );
         assert_eq!(sz, [1600, 900]);
         assert_eq!(delay, None);
+    }
+
+    /// P2: `pre_capture_focused_client_input` captures physical keys (AZERTY
+    /// included) and grabbed mouse deltas BEFORE `play_tick` on frame N, and
+    /// sets `pre_captured_frame` / `pre_captured_mouse_frame` so the later
+    /// `render_client_window_opts` pass does not double-count them.
+    #[test]
+    fn pre_capture_focused_client_input_populates_before_play_tick_without_double_consume() {
+        let mut game = crate::game::Game::new(None);
+        game.default_player_scripts = false;
+        game.allow_multi_window = true;
+        game.start_play(rustudio_engine::runtime::RunMode::Play, &mut (), false, None);
+        {
+            let s = game.play.as_mut().unwrap();
+            s.multi_window = true;
+            let mut win = crate::play::ClientWindowState::new(1, "Client".into());
+            win.mouse_behavior = 1;
+            win.game_grab = Some(super::LookGrab {
+                start: egui::pos2(100.0, 100.0),
+                confined: false,
+                frames: 2,
+                moving: 0,
+            });
+            s.client_windows.push(win);
+            s.focused_client = Some(0);
+        }
+        game.frame_no = 42;
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            focused: true,
+            events: vec![
+                // AZERTY Z at physical W position: must capture physical W.
+                egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: Some(egui::Key::W),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseMoved(egui::vec2(12.0, -4.0)),
+            ],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |_ui| {
+            game.pre_capture_focused_client_input(&ctx);
+        });
+
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert_eq!(win.pre_captured_frame, 42);
+        assert_eq!(win.pre_captured_mouse_frame, 42);
+        assert!(win.phys.down(egui::Key::W), "AZERTY physical W must be ingested pre-play_tick");
+        assert_eq!(win.pending_key_taps, vec![(egui::Key::W, false)]);
+        assert_eq!(win.pre_captured_taps, vec![egui::Key::W]);
+        assert!(win.pending_keyboard.is_some());
+        assert!(win.pending_mouse_delta.x > 0.0 && win.pending_mouse_delta.y < 0.0);
+        assert!(win.pending_mouse_moved);
     }
 }

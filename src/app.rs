@@ -6541,6 +6541,7 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+            ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 ed.harness.run.advance_play_game_time(step, ed.game.fixed_dt);
@@ -7877,6 +7878,9 @@ impl RustudioApp {
     /// with every key going to it (game_keys).
     fn no_ui_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
+        if ed.game.play.is_some() {
+            ed.game.drain_play_clients_for_render(None);
+        }
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);

@@ -45,9 +45,14 @@ const ACTIVE_CLIENT_STEP: Duration = Duration::from_nanos(16_666_667);
 /// headless benchmarks from spinning Lua at thousands of Hz.
 const MIN_DISPLAY_STEP: Duration = Duration::from_nanos(3_000_000);
 /// Bounded wait budget on `Main` when joining the focused client thread's
-/// in-flight display frame before presenting (eliminates 0-frame / 2-frame
-/// cadence beats without stalling when a client frame overruns).
+/// in-flight display frame before presenting on high-refresh / unpaced runs.
 pub(super) const CLIENT_JOIN_BUDGET: Duration = Duration::from_millis(3);
+/// Bounded wait budget on `Main` when paced near 60 Hz (<=75 Hz) and overlapping
+/// `Main` UI work with `LocalClientWorker` before rendering the 3D client view.
+pub(super) const CLIENT_PACED_JOIN_BUDGET: Duration = Duration::from_millis(5);
+/// Extended bounded wait budget on frames carrying fresh local input (key press,
+/// jump, mouse look) so the response renders on the same display frame.
+pub(super) const CLIENT_URGENT_JOIN_BUDGET: Duration = Duration::from_millis(8);
 /// Active-presentation recency window: while `Main` is actively advancing
 /// `frame_no`, live host packets are delivered cleanly at the top of each
 /// display step rather than mid-sleep inside `client_wait`.
@@ -100,7 +105,12 @@ fn compute_step_deadline(
 ) -> Instant {
     if !joined {
         join_deadline
-    } else if active && (urgent || has_new_display_frame) {
+    } else if active && urgent {
+        // Urgent user input (key edge, jump, mouse delta) wakes immediately
+        // without waiting out `MIN_DISPLAY_STEP` so high-refresh / unpaced
+        // frames never add an extra 3 ms sleep before processing input.
+        last_step
+    } else if active && has_new_display_frame {
         last_step + MIN_DISPLAY_STEP
     } else if active_presenting {
         last_display_at
@@ -167,7 +177,7 @@ pub(super) struct ClientInputFrame {
 impl ClientInputFrame {
     /// True only when this UI frame carries a fresh user interaction or edit
     /// that warrants waking the client thread ahead of its regular 60 Hz tick.
-    fn has_urgent_input(&self, prev_phys: &PhysicalKeys) -> bool {
+    pub(super) fn has_urgent_input(&self, prev_phys: &PhysicalKeys) -> bool {
         !self.key_taps.is_empty()
             || self.phys != *prev_phys
             || !self.events.clicks.is_empty()
@@ -259,19 +269,78 @@ pub(super) struct ClientMailbox {
 #[derive(Default)]
 struct JoinTracker {
     last_sent_frame: u64,
+    last_sent_urgent: bool,
+    last_sent_at: Option<Instant>,
+    frame_period_ema: f32,
     overrunning: bool,
     step_secs_ema: f32,
 }
 
 impl JoinTracker {
-    /// Steps exceeding 8 ms cannot stay inside a 120+ Hz display budget; skip
-    /// bounded waiting until the smoothed step duration recovers below 5.5 ms.
-    const OVERRUN_ENTER_SECS: f32 = 0.008;
-    const OVERRUN_RESUME_SECS: f32 = 0.0055;
+    /// Minimum overrun enter threshold (8 ms, suited for 120+ Hz displays).
+    const OVERRUN_ENTER_MIN_SECS: f32 = 0.008;
+    /// Maximum overrun enter threshold (13 ms, suited for 60 Hz paced displays
+    /// where client steps of 8–11 ms still fit cleanly inside a 16.67 ms budget).
+    const OVERRUN_ENTER_MAX_SECS: f32 = 0.013;
+    /// Frame period threshold (<= 75 Hz) treated as display-paced rather than unpaced.
+    const PACED_FRAME_PERIOD_SECS: f32 = 1.0 / 75.0;
 
+    fn overrun_enter_secs(&self) -> f32 {
+        if self.frame_period_ema <= 0.0 {
+            0.012
+        } else {
+            (self.frame_period_ema * 0.72).clamp(Self::OVERRUN_ENTER_MIN_SECS, Self::OVERRUN_ENTER_MAX_SECS)
+        }
+    }
+
+    fn overrun_resume_secs(&self) -> f32 {
+        self.overrun_enter_secs() * 0.80
+    }
+
+    fn is_paced_display(&self) -> bool {
+        self.frame_period_ema >= Self::PACED_FRAME_PERIOD_SECS
+    }
+
+    #[cfg(test)]
     fn note_sent(&mut self, frame_no: u64) {
+        self.note_sent_at(frame_no, false, Instant::now());
+    }
+
+    fn note_sent_at(&mut self, frame_no: u64, urgent: bool, now: Instant) {
+        if let Some(prev) = self.last_sent_at {
+            let dt = now.saturating_duration_since(prev).as_secs_f32();
+            if (0.002..=0.050).contains(&dt) {
+                self.frame_period_ema = if self.frame_period_ema == 0.0 {
+                    dt
+                } else {
+                    self.frame_period_ema * 0.85 + dt * 0.15
+                };
+            }
+        }
+        self.last_sent_at = Some(now);
         if frame_no > self.last_sent_frame {
             self.last_sent_frame = frame_no;
+            self.last_sent_urgent = urgent;
+        } else if frame_no == self.last_sent_frame {
+            self.last_sent_urgent |= urgent;
+        }
+    }
+
+    fn join_budget(&self, allow_join: bool) -> Duration {
+        if !allow_join {
+            return Duration::ZERO;
+        }
+        let paced = self.is_paced_display();
+        if self.last_sent_urgent {
+            if paced {
+                CLIENT_URGENT_JOIN_BUDGET
+            } else {
+                CLIENT_PACED_JOIN_BUDGET
+            }
+        } else if paced {
+            CLIENT_PACED_JOIN_BUDGET
+        } else {
+            CLIENT_JOIN_BUDGET
         }
     }
 
@@ -287,11 +356,14 @@ impl JoinTracker {
         Vec<rustudio_core::terrain::LodMesh>,
     )> {
         let mut mb = mailbox.lock().ok()?;
+        let urgent_override = self.last_sent_urgent
+            && self.is_paced_display()
+            && self.step_secs_ema < 0.015;
         let should_wait = !wait_budget.is_zero()
             && mb.joined
             && mb.disconnected.is_none()
             && mb.frames.is_empty()
-            && !self.overrunning
+            && (!self.overrunning || urgent_override)
             && self.last_sent_frame > 0
             && mb.published_frame < self.last_sent_frame;
         if should_wait {
@@ -323,14 +395,19 @@ impl JoinTracker {
             } else {
                 self.step_secs_ema * 0.8 + mb.last_step_secs * 0.2
             };
-            if self.step_secs_ema > Self::OVERRUN_ENTER_SECS {
+            let enter = self.overrun_enter_secs();
+            let resume = self.overrun_resume_secs();
+            if self.step_secs_ema > enter {
                 self.overrunning = true;
             } else if self.overrunning
                 && mb.published_frame >= self.last_sent_frame
-                && self.step_secs_ema < Self::OVERRUN_RESUME_SECS
+                && self.step_secs_ema < resume
             {
                 self.overrunning = false;
             }
+        }
+        if mb.published_frame >= self.last_sent_frame {
+            self.last_sent_urgent = false;
         }
         Some((
             std::mem::take(&mut mb.frames),
@@ -520,7 +597,9 @@ fn capture_client_frame(
         hotbar,
         status,
         settings,
-        sim_steps: s.physics.sim_steps(),
+        // Guest clients do not own server simulation physics; keep `None` so
+        // applying a parallel client frame never overwrites the server's count.
+        sim_steps: None,
     };
     let mouse_behavior = s.mouse_behavior;
     let mouse_icon = s.mouse_icon;
@@ -607,8 +686,12 @@ impl LocalClientWorker {
         }
     }
 
-    pub(super) fn note_sent_frame(&mut self, frame_no: u64) {
-        self.join_tracker.note_sent(frame_no);
+    pub(super) fn note_sent_frame(&mut self, frame_no: u64, urgent: bool) {
+        self.join_tracker.note_sent_at(frame_no, urgent, Instant::now());
+    }
+
+    pub(super) fn join_budget(&self, allow_join: bool) -> Duration {
+        self.join_tracker.join_budget(allow_join)
     }
 
     pub(super) fn drain_for_display(
@@ -712,6 +795,8 @@ fn run_client_thread(
         end_test: None,
         local_peers: Vec::new(),
         auto_step: None,
+        host_wake_flag: None,
+        wake_tx: None,
     };
     let mut guest = Guest::new_local(guest_link, name.clone(), cfg.avatar.clone());
     let mut source = SnapshotSource::default();
@@ -1410,5 +1495,73 @@ mod tests {
             next_step_at,
         );
         assert_eq!(deadline_bg, next_step_at);
+
+        // 4) Urgent user input (key edge / mouse move) wakes immediately without
+        //    waiting out `MIN_DISPLAY_STEP`.
+        let deadline_urgent = compute_step_deadline(
+            true,
+            join_deadline,
+            true,
+            true,
+            last_display_at,
+            true,
+            true,
+            false,
+            last_step,
+            next_step_at,
+        );
+        assert_eq!(deadline_urgent, last_step);
+    }
+
+    #[test]
+    fn join_tracker_scales_overrun_threshold_for_60hz_vs_unpaced() {
+        let mailbox = Arc::new(Mutex::new(ClientMailbox {
+            joined: true,
+            ..Default::default()
+        }));
+        let ready = Arc::new(Condvar::new());
+        let mut tracker = JoinTracker::default();
+        let mut t = Instant::now();
+
+        // Simulate 60 Hz display cadence (16.67 ms period) with 8.5 ms client steps:
+        // must NOT trip overrun (threshold scales to ~12.0 ms at 60 Hz).
+        for f in 1..=12u64 {
+            tracker.note_sent_at(f, f == 12, t);
+            t += Duration::from_micros(16_667);
+            {
+                let mut mb = mailbox.lock().unwrap();
+                mb.published_frame = f;
+                mb.last_step_secs = 0.0085;
+                mb.frames.push(dummy_published_frame(1));
+            }
+            let _ = tracker.drain(&mailbox, &ready, tracker.join_budget(true));
+        }
+        assert!(
+            !tracker.overrunning,
+            "8.5 ms client steps must stay within 60 Hz join threshold ({:.4}s)",
+            tracker.overrun_enter_secs()
+        );
+        assert!(tracker.is_paced_display());
+        tracker.note_sent_at(13, true, t);
+        assert_eq!(tracker.join_budget(true), CLIENT_URGENT_JOIN_BUDGET);
+
+        // Switch to unpaced 144 Hz display cadence (6.9 ms period) with 9.0 ms steps:
+        // threshold drops back to 8.0 ms and trips overrun so Main stays fast.
+        for f in 14..=40u64 {
+            t += Duration::from_micros(6_944);
+            tracker.note_sent_at(f, false, t);
+            {
+                let mut mb = mailbox.lock().unwrap();
+                mb.published_frame = f;
+                mb.last_step_secs = 0.009;
+                mb.frames.push(dummy_published_frame(1));
+            }
+            let _ = tracker.drain(&mailbox, &ready, tracker.join_budget(true));
+        }
+        assert!(
+            tracker.overrunning,
+            "9.0 ms client steps must trip overrun on 144 Hz unpaced display"
+        );
+        assert!(!tracker.is_paced_display());
     }
 }
