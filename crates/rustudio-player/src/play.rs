@@ -954,6 +954,12 @@ pub struct ClientWindowState {
     /// `Game::frame_no` on which `pre_capture_focused_client_input` already
     /// accumulated locked mouse deltas for this window before `play_tick`.
     pub pre_captured_mouse_frame: u64,
+    /// `Game::frame_no` on which `pre_capture_focused_client_input` already
+    /// ingested mouse button events for this window before `play_tick`.
+    pub pre_captured_buttons_frame: u64,
+    /// `Game::frame_no` on which `pre_capture_focused_client_input` already
+    /// ingested scroll wheel events for this window before `play_tick`.
+    pub pre_captured_wheel_frame: u64,
     /// Key taps recorded during `pre_capture_focused_client_input` and reused
     /// by `render_client_window_opts` later in the same frame for Escape/menu/hotbar.
     pub pre_captured_taps: Vec<egui::Key>,
@@ -1022,8 +1028,10 @@ impl ClientWindowState {
             pending_key_taps: Vec::new(),
             pending_active: false,
             on_root_window: true,
-            pre_captured_frame: 0,
-            pre_captured_mouse_frame: 0,
+            pre_captured_frame: u64::MAX,
+            pre_captured_mouse_frame: u64::MAX,
+            pre_captured_buttons_frame: u64::MAX,
+            pre_captured_wheel_frame: u64::MAX,
             pre_captured_taps: Vec::new(),
             touch_tool_latched: false,
         }

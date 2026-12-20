@@ -829,19 +829,110 @@ impl Game {
             }
             win.pre_captured_frame = frame_no;
 
-            // If cursor grab is already active (LockCenter, shift-lock, or
-            // ongoing RMB right-drag), forward locked mouse motion immediately
-            // so CameraModule turns on this frame instead of frame N+1.
+            // Forward mouse motion (locked or unlocked), scroll wheel, and
+            // MB1/MB2 press/release immediately BEFORE `play_tick` so all
+            // input types land on Frame N instead of slipping to Frame N+1.
             let free_for_ui = menu_shown || core_menu || win.kicked.is_some() || modal_open;
+            let rect = win.viewport_rect;
+            let has_rect = rect != egui::Rect::NOTHING;
+            let grabbed = win.game_grab.is_some();
             let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
-            if allow_mouse && !free_for_ui && grab_ready && win.mouse_behavior != 0 {
-                let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
-                win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
-                if d != Vec2::ZERO {
-                    win.pending_mouse_moved = true;
-                    win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+            if allow_mouse && !free_for_ui {
+                if grab_ready && win.mouse_behavior != 0 {
+                    let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
+                    win.pending_mouse_delta += glam::Vec2::new(d.x * scale, d.y * scale);
+                    if d != Vec2::ZERO {
+                        win.pending_mouse_moved = true;
+                        win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                    }
+                    win.pre_captured_mouse_frame = frame_no;
+                } else if has_rect && pointer_delta != egui::Vec2::ZERO {
+                    let latest = ctx.input(|i| i.pointer.latest_pos());
+                    if latest.is_some_and(|p| rect.contains(p)) {
+                        win.pending_mouse_moved = true;
+                        win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                    }
                 }
-                win.pre_captured_mouse_frame = frame_no;
+                if has_rect || grabbed {
+                    let latest_pos = ctx.input(|i| i.pointer.latest_pos());
+                    let pointer_in_rect = latest_pos.is_some_and(|p| rect.contains(p));
+                    if let Some(p) = latest_pos.filter(|_| has_rect && pointer_in_rect) {
+                        let ray = win.cam.ray(rect, p);
+                        win.pending_input.pointer = Some(crate::play::game::Pointer {
+                            origin: ray.origin,
+                            dir: ray.dir,
+                            hit: None,
+                            click: None,
+                            xy: [p.x - rect.left(), p.y - rect.top()],
+                            view: [rect.width(), rect.height()],
+                            side: rustudio_engine::runtime::Side::Client,
+                        });
+                    }
+                    // Pre-capture scroll wheel events before play_tick.
+                    if pointer_in_rect || grabbed {
+                        let wheel_steps: Vec<f32> = ctx.input(|i| {
+                            i.events
+                                .iter()
+                                .filter_map(|e| match e {
+                                    egui::Event::MouseWheel { delta, .. } if delta.y.abs() > 1e-4 => {
+                                        Some(delta.y.signum())
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        });
+                        if !wheel_steps.is_empty() {
+                            let wheel_sunk = latest_pos.is_some_and(|p| win.gui.sinks_wheel_at(p));
+                            win.pending_wheel.extend_from_slice(&wheel_steps);
+                            win.pending_wheel_processed |= wheel_sunk;
+                            win.pre_captured_wheel_frame = frame_no;
+                        }
+                    }
+                    // Pre-capture MB1/MB2 press & release before play_tick so
+                    // InputBegan / Tool / ClickDetector / RemoteEvent fire on Frame N.
+                    let mut captured_any_btn = false;
+                    let over_gui = win.gui.pointer_over_sink();
+                    ctx.input(|i| {
+                        for e in &i.events {
+                            if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
+                                let b = match button {
+                                    PointerButton::Primary => 1u8,
+                                    PointerButton::Secondary => 2u8,
+                                    _ => continue,
+                                };
+                                let was_held = win.world_mouse.is_held(b);
+                                let in_view = grabbed || (has_rect && rect.contains(*pos));
+                                if in_view || (!*pressed && was_held) {
+                                    win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
+                                    captured_any_btn = true;
+                                }
+                                if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
+                                    win.pending_input.buttons.push((b, *pressed));
+                                    captured_any_btn = true;
+                                }
+                                if has_rect && in_view {
+                                    let ray = win.cam.ray(rect, *pos);
+                                    let ptr = crate::play::game::Pointer {
+                                        origin: ray.origin,
+                                        dir: ray.dir,
+                                        hit: None,
+                                        click: None,
+                                        xy: [pos.x - rect.left(), pos.y - rect.top()],
+                                        view: [rect.width(), rect.height()],
+                                        side: rustudio_engine::runtime::Side::Client,
+                                    };
+                                    win.pending_input.pointer = Some(ptr);
+                                    if !*pressed && was_held && !over_gui {
+                                        win.pending_input.ray_clicks.push((ptr, b));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if captured_any_btn {
+                        win.pre_captured_buttons_frame = frame_no;
+                    }
+                }
             }
         } else if self.play_game_input() && os_focused && allow_mouse {
             let Some((behavior, menu, kicked)) = self
@@ -6394,7 +6485,7 @@ impl Game {
                     win.pending_mouse_moved = true;
                     win.pending_mouse_move_processed |= move_sunk;
                 }
-                if (resp.hovered() || grabbed) && !wheel.is_empty() {
+                if (resp.hovered() || grabbed) && !wheel.is_empty() && win.pre_captured_wheel_frame != frame_no {
                     win.pending_wheel.extend_from_slice(&wheel);
                     win.pending_wheel_processed |= wheel_sunk;
                 }
@@ -7504,7 +7595,8 @@ impl Game {
             if focused {
                 win.pending_input.pointer = pointer;
                 let suppress_raw_mouse = use_multi_touch && !vm_active;
-                if !suppress_raw_mouse {
+                let already_captured_buttons = win.pre_captured_buttons_frame == self.frame_no;
+                if !suppress_raw_mouse && !already_captured_buttons {
                     if let Some(p) = pointer.filter(|_| !over_gui) {
                         for (btn, id) in [(PointerButton::Primary, 1u8), (PointerButton::Secondary, 2u8)] {
                             if resp.clicked_by(btn) {
@@ -7540,7 +7632,7 @@ impl Game {
                             }
                         }
                     });
-                } else {
+                } else if suppress_raw_mouse {
                     for b in [1u8, 2u8] {
                         if win.world_mouse.event(b, false, false) {
                             win.pending_input.buttons.push((b, false));

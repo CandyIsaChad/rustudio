@@ -534,7 +534,7 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
-            pre_captured_mouse_frame: 0,
+            pre_captured_mouse_frame: u64::MAX,
             render_state,
             renderer,
             automatic_quality,
