@@ -2289,23 +2289,7 @@ impl Editor {
     }
 
     fn dom_ac_kind_badge(kind: autocomplete::ItemKind) -> &'static str {
-        match kind {
-            autocomplete::ItemKind::Keyword => "K",
-            autocomplete::ItemKind::Local => "L",
-            autocomplete::ItemKind::Function => "f",
-            autocomplete::ItemKind::Method => "M",
-            autocomplete::ItemKind::Property => "P",
-            autocomplete::ItemKind::Event => "E",
-            autocomplete::ItemKind::Service => "S",
-            autocomplete::ItemKind::Class => "C",
-            autocomplete::ItemKind::Enum | autocomplete::ItemKind::EnumItem => "e",
-            autocomplete::ItemKind::Instance => "I",
-            autocomplete::ItemKind::Global => "G",
-            autocomplete::ItemKind::Field => "F",
-            autocomplete::ItemKind::Type => "T",
-            autocomplete::ItemKind::Plugin => "P",
-            autocomplete::ItemKind::Snippet => "s",
-        }
+        kind.web_icon_kind()
     }
 
     fn apply_web_dom_events(&mut self, ctx: &egui::Context, r: Ref, editor_id: egui::Id) -> bool {
@@ -2513,6 +2497,60 @@ impl Editor {
         any_edit
     }
 
+    /// Applies a remote or rebased Live Scripting text update to an open script buffer
+    /// and shifts its `TextEdit` caret/selection cleanly using `cursor_atoms` so typing
+    /// never scrambles or jumps around concurrent remote edits.
+    pub(crate) fn apply_live_script_text(
+        &mut self,
+        ctx: &egui::Context,
+        script_ref: Ref,
+        new_text: &str,
+        cursor_atoms: &[rustudio_net::jupiter::Atom],
+    ) {
+        let mut text_changed = false;
+        if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+            if buf.text != new_text {
+                buf.text = new_text.to_string();
+                buf.checked = None;
+                buf.autocomplete.dismiss();
+                buf.code_assist.clear_all();
+                buf.active_snippet = None;
+                buf.color_picker = None;
+                text_changed = true;
+            }
+        }
+        if !text_changed && cursor_atoms.is_empty() {
+            return;
+        }
+        let ed_id = egui::Id::new(("script_text", script_ref));
+        if let Some(mut st) = egui::TextEdit::load_state(ctx, ed_id) {
+            if let Some(cr) = st.cursor.char_range() {
+                let max_ch = new_text.chars().count();
+                let p = rustudio_net::jupiter::transform_char_offset(
+                    cr.primary.index.0,
+                    cursor_atoms,
+                )
+                .min(max_ch);
+                let s = rustudio_net::jupiter::transform_char_offset(
+                    cr.secondary.index.0,
+                    cursor_atoms,
+                )
+                .min(max_ch);
+                st.cursor.set_char_range(Some(
+                    egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    ),
+                ));
+                st.store(ctx, ed_id);
+                if let Some(buf) = self.scripts.bufs.get_mut(&script_ref) {
+                    let pa = crate::plugin_host::script_docs::pos_of(&buf.text, p);
+                    buf.last_cursor = (pa.0.max(1) as usize, pa.1.max(1) as usize);
+                }
+            }
+        }
+    }
+
     pub fn script_tab_ui(&mut self, ui: &mut egui::Ui, r: Ref) {
         self.live_script_opened(r);
         self.live_draft_toolbar(ui,r);
@@ -2628,14 +2666,32 @@ impl Editor {
             matches!(ev, egui::Event::Key { pressed: true, .. })
         }));
         let dom_focused = web_dom_mode && web_dom::is_focused();
-        // Undo/redo or a script change elsewhere: follow the document.
+        // Undo/redo or a script change elsewhere: follow the document, transforming
+        // the caret/selection across the diff so remote updates never scramble typing.
         if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
+            let atoms = rustudio_net::jupiter::diff_to_atoms(&buf.text, &source);
             buf.text = source.clone();
             buf.checked = None;
             buf.autocomplete.dismiss();
             buf.code_assist.clear_all();
             buf.active_snippet = None;
             buf.color_picker = None;
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                if let Some(cr) = st.cursor.char_range() {
+                    let max_ch = buf.text.chars().count();
+                    let p = rustudio_net::jupiter::transform_char_offset(cr.primary.index.0, &atoms)
+                        .min(max_ch);
+                    let s = rustudio_net::jupiter::transform_char_offset(cr.secondary.index.0, &atoms)
+                        .min(max_ch);
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    )));
+                    st.store(ui.ctx(), editor_id);
+                    let pa = crate::plugin_host::script_docs::pos_of(&buf.text, p);
+                    buf.last_cursor = (pa.0.max(1) as usize, pa.1.max(1) as usize);
+                }
+            }
         }
         // Custom `Tab::Script` replacement editor provider (addon seam).
         if let Some((_addon_id, _provider_id, provider_title)) =
@@ -4601,20 +4657,48 @@ impl Editor {
             // transition a shorter area would invert the clamp bounds.
             && clipboard_bar_fits(code_rect);
         if show_touch_clipboard {
+            let screen = ui.ctx().content_rect();
+            let insets = crate::android_bridge::safe_insets_for(ui.ctx());
+            let lift = ui
+                .ctx()
+                .data(|d| d.get_temp::<f32>(egui::Id::new("ios_keyboard_lift")))
+                .unwrap_or(0.0);
+            let safe_left = screen.min.x + insets[0].max(8.0);
+            let safe_right = (screen.max.x - insets[2].max(8.0)).max(safe_left + 1.0);
+            let safe_top = screen.min.y + insets[1].max(6.0);
+            let usable_bottom = (screen.max.y - ime_h.max(insets[3].max(8.0)) - 8.0)
+                .max(safe_top + 44.0);
+            let half_bar_w = 104.0_f32.min((safe_right - safe_left) * 0.5);
+            let min_cx = (code_rect.min.x.max(safe_left) + half_bar_w).min(safe_right - half_bar_w);
+            let max_cx = (code_rect.max.x.min(safe_right) - half_bar_w).max(min_cx);
             let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
-                let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
-                if sb.min.y - 38.0 >= code_rect.min.y + 34.0 {
-                    (egui::pos2(cx, (sb.min.y - 8.0).min(code_rect.max.y - 10.0)), egui::Align2::CENTER_BOTTOM)
+                let to_global = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                let sb_global = to_global * sb;
+                let cx = sb_global.center().x.clamp(min_cx, max_cx);
+                let above_bottom = sb_global.min.y - 22.0;
+                let below_top = sb_global.max.y + 22.0;
+                let bar_h = 34.0;
+                if above_bottom - bar_h >= safe_top && above_bottom <= usable_bottom {
+                    (egui::pos2(cx, above_bottom + lift), egui::Align2::CENTER_BOTTOM)
+                } else if below_top >= safe_top && below_top + bar_h <= usable_bottom {
+                    (egui::pos2(cx, below_top + lift), egui::Align2::CENTER_TOP)
                 } else {
-                    (egui::pos2(cx, (sb.max.y + 8.0).clamp(code_rect.min.y + 38.0, code_rect.max.y - 38.0)), egui::Align2::CENTER_TOP)
+                    let y = (above_bottom.clamp(safe_top + bar_h, usable_bottom)) + lift;
+                    (egui::pos2(cx, y), egui::Align2::CENTER_BOTTOM)
                 }
             } else {
-                (egui::pos2(code_rect.center().x, code_rect.max.y - 10.0), egui::Align2::CENTER_BOTTOM)
+                let cx = code_rect.center().x.clamp(min_cx, max_cx);
+                let y = (code_rect.max.y.min(usable_bottom) - 10.0).max(safe_top + 38.0) + lift;
+                (egui::pos2(cx, y), egui::Align2::CENTER_BOTTOM)
             };
             let bar_out = egui::Area::new(egui::Id::new(("script_touch_clipboard_bar", r)))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Tooltip)
                 .pivot(bar_pivot)
                 .fixed_pos(bar_pos)
+                .constrain(false)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(
@@ -4702,6 +4786,9 @@ impl Editor {
             if buf.autocomplete.open {
                 if let Some(r_ac) = buf.autocomplete.popup_rect {
                     ios_overlays.push(r_ac);
+                }
+                if let Some(r_doc) = buf.autocomplete.doc_rect {
+                    ios_overlays.push(r_doc);
                 }
             }
             if !ios_overlays.is_empty() {
@@ -5499,7 +5586,16 @@ impl Editor {
                 if ime_h > 0.0 {
                     bounds.max.y = full_avail.bottom();
                 }
-                autocomplete::show_popup(ui.ctx(), editor_id, caret_rect, bounds, &mut b.autocomplete, &font, &ac_colors)
+                autocomplete::show_popup(
+                    ui.ctx(),
+                    editor_id,
+                    caret_rect,
+                    bounds,
+                    &mut b.autocomplete,
+                    &font,
+                    &ac_colors,
+                    ac_cfg.show_doc_view,
+                )
             } else {
                 None
             };
@@ -5549,9 +5645,11 @@ impl Editor {
             } else if !web_dom_mode && b.autocomplete.open {
                 let now_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
                 if !now_focused {
-                    let pointer_in_popup = b.autocomplete.popup_rect.is_some_and(|pr| {
-                        ui.ctx()
-                            .input(|i| i.pointer.interact_pos().is_some_and(|p| pr.contains(p)))
+                    let pointer_in_popup = ui.ctx().input(|i| {
+                        i.pointer.interact_pos().is_some_and(|p| {
+                            b.autocomplete.popup_rect.is_some_and(|pr| pr.contains(p))
+                                || b.autocomplete.doc_rect.is_some_and(|dr| dr.contains(p))
+                        })
                     });
                     if pointer_in_popup {
                         // Touching/clicking down on a completion row fires TextEdit's
@@ -5839,11 +5937,12 @@ impl Editor {
                     b.autocomplete
                         .items
                         .iter()
-                        .take(24)
+                        .take(50)
                         .map(|it| web_dom::DomAutocompleteItem {
                             label: it.label.clone(),
                             detail: it.detail.clone(),
                             kind: Self::dom_ac_kind_badge(it.kind),
+                            deprecated: it.deprecated,
                         })
                         .collect()
                 } else {
@@ -5860,6 +5959,8 @@ impl Editor {
                     tab_size: file_indent.width.max(1),
                     read_only: false,
                     theme: script_theme,
+                    ac_colors,
+                    ac_show_doc: ac_cfg.show_doc_view,
                     diags: dom_diags,
                     ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
                     ac_selected: b.autocomplete.selected.min(dom_ac_items.len().saturating_sub(1)),
@@ -7156,7 +7257,7 @@ mod tests {
         let anchored = autocomplete::popup_rect(caret, bounds, 820.0, 42.0, 3);
         assert!(bounds.contains_rect(anchored));
         assert!(
-            anchored.bottom() < caret.top(),
+            anchored.bottom() <= caret.top(),
             "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"
         );
     }
@@ -7333,5 +7434,66 @@ mod tests {
             out2.platform_output.ime.is_none(),
             "disabling Text Select mode when keyboard was hidden must not pop up IME"
         );
+    }
+
+    #[test]
+    fn apply_live_script_text_shifts_caret_without_scrambling_subsequent_typing() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let initial = "local embeds = {}\nif #embeds > 0 then";
+        let script = app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("NPC System")
+                .with_property("Source", initial),
+        );
+        let editor_id = egui::Id::new(("script_text", script));
+
+        // Open script once to initialize its buffer and place caret at the end of line 2.
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.ed.script_tab_ui(ui, script);
+            });
+        });
+        out.textures_delta.clear();
+
+        let caret_before = initial.chars().count();
+        let mut st = egui::TextEdit::load_state(&ctx, editor_id).unwrap_or_default();
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(caret_before),
+        )));
+        st.store(&ctx, editor_id);
+
+        // Remote collaborator inserts a header line at offset 0.
+        let header = "-- remote peer edit\n";
+        let merged = format!("{header}{initial}");
+        let atoms = vec![rustudio_net::jupiter::Atom::insert(0, header)];
+        app.ed.apply_live_script_text(&ctx, script, &merged, &atoms);
+
+        assert_eq!(app.ed.scripts.bufs.get(&script).unwrap().text, merged);
+        let cr = egui::TextEdit::load_state(&ctx, editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("cursor preserved");
+        assert_eq!(
+            cr.primary.index.0,
+            merged.chars().count(),
+            "caret must shift by remote insert length so subsequent typing stays at end of line"
+        );
+        assert_eq!(cr.secondary.index.0, merged.chars().count());
     }
 }

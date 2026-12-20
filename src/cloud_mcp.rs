@@ -44,7 +44,7 @@ impl crate::app::Editor {
     pub(crate) fn live_draft_state(&self, reference: Ref) -> DraftState {
         let Some(live) = self.cloud.live.as_ref().filter(|l| l.document_id == Some(self.game.doc.id)) else { return DraftState::NotLive };
         let Some(id) = live.model.server_id(reference) else { return DraftState::NotLive };
-        if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+        if live.live_scripting.has_commit_in_flight(id) {
             return DraftState::Committing;
         }
         match live.drafts.get(id) {
@@ -68,7 +68,7 @@ impl crate::app::Editor {
         Some(LiveActivity {
             joined: live.document_id == Some(self.game.doc.id),
             last_sent: live.sent.last_sent(),
-            pending_commits: live.script_commits.len(),
+            pending_commits: live.live_scripting.script_commits.len(),
             unsynced: live.unsynced.len(),
             sync_failed: live.sync_failed,
         })
@@ -124,9 +124,13 @@ impl crate::app::Editor {
             })
             .collect();
         let commits: Vec<J> = live
+            .live_scripting
             .script_commits
             .values()
-            .map(|(id, at, _, _)| json!({ "script": live.labels.get(id).cloned().or_else(|| live.model.reference(*id).map(path)).unwrap_or_else(|| format!("server #{id}")), "seconds": at.elapsed().as_secs_f32() }))
+            .map(|c| {
+                let id = c.server_id;
+                json!({ "script": live.labels.get(&id).cloned().or_else(|| live.model.reference(id).map(path)).unwrap_or_else(|| format!("server #{id}")), "seconds": c.sent_at.elapsed().as_secs_f32() })
+            })
             .collect();
         let recent = live.sent.recent(Instant::now(), UNCONFIRMED_WINDOW);
         json!({
@@ -173,7 +177,7 @@ impl crate::app::Editor {
         }
         let id = live.model.server_id(reference).ok_or("That script isn't on the Team Create server yet")?;
         let Some(draft) = live.drafts.get(id).cloned() else {
-            if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+            if live.live_scripting.has_commit_in_flight(id) {
                 return Ok(if collab_editing {
                     "a commit is already waiting for the server".into()
                 } else {
@@ -188,7 +192,7 @@ impl crate::app::Editor {
         if draft.submitted {
             return Ok("already sent".into());
         }
-        if live.script_commits.values().any(|(script, _, _, _)| *script == id) {
+        if live.live_scripting.has_commit_in_flight(id) {
             return Ok("a commit is already waiting for the server".into());
         }
         let conflict = live.drafts.conflict(id);
@@ -197,18 +201,12 @@ impl crate::app::Editor {
         let guid = inst.properties.get(&"ScriptGuid".into()).and_then(|v| if let rbx_types::Variant::String(g) = v { Some(g.clone()) } else { None });
         let class = inst.class.to_string();
         if let (Some(service), Some(guid)) = (live.script_service, guid) {
-            if !live.script_configuration_sent {
-                live.session
-                    .send_event(service, "LiveScriptingService".into(), "LiveEditingClientConfiguration".into(), vec![rustudio_net::scripts::client_configuration()])
-                    .map_err(|e| e.to_string())?;
-                live.script_configuration_sent = true;
-            }
-            let request = live.next_script_request;
-            live.next_script_request = live.next_script_request.checked_add(1).ok_or("Script request counter exhausted")?;
-            let base = live.drafts.source(id).ok_or("The server source is unavailable")?;
-            let args = rustudio_net::scripts::replace(request, &guid, base, &text);
+            Self::ensure_live_scripting_config_sent(live)?;
+            let request = live.live_scripting.allocate_request_id()?;
+            let base = live.drafts.source(id).ok_or("The server source is unavailable")?.to_string();
+            let args = rustudio_net::scripts::replace(request, &guid, &base, &text);
             live.session.send_event(service, "LiveScriptingService".into(), "SendAtomicOperation".into(), args).map_err(|e| e.to_string())?;
-            live.script_commits.insert(request, (id, Instant::now(), text, false));
+            live.live_scripting.record_draft_commit(request, id, base, text, rustudio_core::time::Instant::now());
             Ok(if conflict { "commit sent, replacing a newer server version; waiting for the server".into() } else { "commit sent; waiting for the server".into() })
         } else {
             live.session.send_property(id, class, "Source".into(), rustudio_net::replicator::PropValue::String(text)).map_err(|e| e.to_string())?;

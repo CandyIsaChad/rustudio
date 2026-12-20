@@ -4346,7 +4346,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 19]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 21]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -4367,6 +4367,8 @@ impl Document {
             k_style_lower,
             k_use2022,
             k_use2022_xml,
+            k_mesh_size,
+            k_initial_size,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -4388,6 +4390,8 @@ impl Document {
                 ustr("style"),
                 ustr("Use2022Materials"),
                 ustr("Use2022MaterialsXml"),
+                ustr("MeshSize"),
+                ustr("InitialSize"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -4444,6 +4448,28 @@ impl Document {
                 return Some(v.clone());
             }
             return Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        } else if key == k_mesh_size && is_a(&inst.class, "TriangleMeshPart") {
+            // Studio's TriangleMeshPart.MeshSize is a non-serialized read-only
+            // alias for InitialSize; Studio .rbxl/.rbxlx files save InitialSize
+            // and omit MeshSize.
+            let nonzero = |v: &Variant| match v {
+                Variant::Vector3(s) => {
+                    s.x.is_finite()
+                        && s.y.is_finite()
+                        && s.z.is_finite()
+                        && s.x.min(s.y).min(s.z) > 1e-4
+                }
+                _ => false,
+            };
+            if let Some(v) = inst.properties.get(&k_mesh_size).filter(|v| nonzero(v)) {
+                return Some(v.clone());
+            }
+            if let Some(v) = inst.properties.get(&k_initial_size).filter(|v| nonzero(v)) {
+                return Some(v.clone());
+            }
+            if let Some(v) = inst.properties.get(&k_mesh_size).or_else(|| inst.properties.get(&k_initial_size)) {
+                return Some(v.clone());
+            }
         } else if (key == k_use2022 || key == k_use2022_xml) && inst.class == "MaterialService" {
             if let Some(v) = inst.properties.get(&key) {
                 return Some(v.clone());
@@ -6774,6 +6800,58 @@ pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
         "CageMeshId", "ReferenceMeshId", "Icon", "MouseIcon",
     ];
     LEGACY.into_iter().filter(|l| content_twin(l) == Some(twin)).collect()
+}
+
+/// Whether `prop` is an image/texture asset property (legacy `ContentId`, modern
+/// `Content`, or string icon URI) eligible for editor-time Decal-to-Image
+/// replacement. Excludes non-image asset fields such as `MeshId`/`MeshContent`,
+/// `SoundId`/`AudioContent`, `AnimationId`/`AnimationContent`, `Video`,
+/// `TexturePack`, `PackageId`, `LinkedSource`, `Face`, and `SourceAssetId`.
+pub fn is_image_content_property(prop: &str) -> bool {
+    matches!(
+        content_twin(prop).unwrap_or(prop),
+        "TextureContent"
+            | "BaseTextureContent"
+            | "OverlayTextureContent"
+            | "ImageContent"
+            | "LocalizedImageContent"
+            | "LocalizedTextureContent"
+            | "ColorMapContent"
+            | "NormalMapContent"
+            | "RoughnessMapContent"
+            | "MetalnessMapContent"
+            | "EmissiveMask"
+            | "EmissiveMaskContent"
+            | "HoverImageContent"
+            | "PressedImageContent"
+            | "ShirtTemplateContent"
+            | "PantsTemplateContent"
+            | "TopImageContent"
+            | "MidImageContent"
+            | "BottomImageContent"
+            | "FallbackImageContent"
+            | "SkyboxBackContent"
+            | "SkyboxDownContent"
+            | "SkyboxFrontContent"
+            | "SkyboxLeftContent"
+            | "SkyboxRightContent"
+            | "SkyboxUpContent"
+            | "SunTextureContent"
+            | "MoonTextureContent"
+            | "CursorIconContent"
+            | "ActivatedCursorIconContent"
+            | "IconContent"
+            | "MouseIconContent"
+            | "DisplayImage"
+            | "CameraButtonIcon"
+            | "CameraButtonIconContent"
+            | "DetailContent"
+            | "WarpContent"
+            | "ExplorerIconContent"
+            | "ColorLutContent"
+            | "RewardImageContent"
+            | "ResolvedImageContent"
+    )
 }
 
 /// The instances of some classes, kept current from a document's change
@@ -10425,5 +10503,124 @@ mod spill_tests {
         xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
         let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
         assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
+    }
+
+    #[test]
+    fn image_content_property_filter_matches_only_image_fields() {
+        for prop in [
+            "Texture",
+            "TextureId",
+            "TextureID",
+            "TextureContent",
+            "Image",
+            "ImageContent",
+            "ColorMap",
+            "ColorMapContent",
+            "NormalMap",
+            "NormalMapContent",
+            "MetalnessMap",
+            "MetalnessMapContent",
+            "RoughnessMap",
+            "RoughnessMapContent",
+            "EmissiveMaskContent",
+            "SkyboxBk",
+            "SkyboxBackContent",
+            "SkyboxDn",
+            "SkyboxFt",
+            "SkyboxLf",
+            "SkyboxRt",
+            "SkyboxUp",
+            "MoonTextureId",
+            "SunTextureId",
+            "ShirtTemplate",
+            "ShirtTemplateContent",
+            "PantsTemplate",
+            "PantsTemplateContent",
+            "Graphic",
+            "CursorIcon",
+            "ActivatedCursorIcon",
+            "HoverImage",
+            "PressedImage",
+            "TopImage",
+            "MidImage",
+            "BottomImage",
+            "Icon",
+            "MouseIcon",
+        ] {
+            assert!(is_image_content_property(prop), "expected image property: {prop}");
+        }
+        for prop in [
+            "MeshId",
+            "MeshContent",
+            "SoundId",
+            "AudioContent",
+            "Asset",
+            "AnimationId",
+            "AnimationContent",
+            "Video",
+            "VideoContent",
+            "SourceAssetId",
+            "SliceCenter",
+            "Face",
+            "TexturePack",
+            "TexturePackContent",
+            "PackageId",
+            "PackageContent",
+            "LinkedSource",
+            "CageMeshId",
+            "ReferenceMeshId",
+            "Name",
+        ] {
+            assert!(!is_image_content_property(prop), "expected non-image property: {prop}");
+        }
+    }
+
+    #[test]
+    fn triangle_mesh_part_mesh_size_reads_initial_size_from_studio_rbxl() {
+        use rbx_dom_weak::types::Vector3;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let _u = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("Ladder")
+                .with_property("Size", Variant::Vector3(Vector3::new(4.8, 16.0, 0.8)))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(2.4, 8.0, 0.4))),
+        );
+        // Binary round-trip as Roblox Studio writes `.rbxl` (InitialSize serialized, MeshSize omitted).
+        let roots = doc.save_roots();
+        let mut bin = Vec::new();
+        binary_to_writer(&mut bin, &doc.dom, &roots).expect("binary encode");
+        let rt_dom = Document::decode(&bin).expect("binary decode");
+        let rt = Document::from_play_dom(rt_dom, "studio-union".into());
+        let rt_u = rt
+            .dom
+            .descendants()
+            .find(|i| i.name == "Ladder")
+            .expect("Ladder")
+            .referent();
+        // Raw DOM has InitialSize but no stored MeshSize property; Document::prop("MeshSize")
+        // must mirror InitialSize instead of returning the 0,0,0 reflection default.
+        assert!(rt.dom.get_by_ref(rt_u).unwrap().properties.get(&ustr("MeshSize")).is_none());
+        assert_eq!(
+            rt.prop(rt_u, "MeshSize"),
+            Some(Variant::Vector3(Vector3::new(2.4, 8.0, 0.4)))
+        );
+        assert_eq!(
+            rt.prop(rt_u, "Size"),
+            Some(Variant::Vector3(Vector3::new(4.8, 16.0, 0.8)))
+        );
+        // Same for MeshPart with only InitialSize.
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(3.0, 5.0, 2.0))),
+        );
+        assert_eq!(
+            doc.prop(mp, "MeshSize"),
+            Some(Variant::Vector3(Vector3::new(3.0, 5.0, 2.0)))
+        );
     }
 }

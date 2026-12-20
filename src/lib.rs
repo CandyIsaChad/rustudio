@@ -83,9 +83,11 @@ mod window_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
+pub mod live_scripting;
 pub mod live_sync;
 pub mod mcp;
 pub mod assistant;
+pub mod generator_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;

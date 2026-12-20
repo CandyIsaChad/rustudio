@@ -1063,6 +1063,34 @@ pub fn single_layer_arrays_break(device: &wgpu::Device) -> bool {
     device.adapter_info().backend == wgpu::Backend::Gl
 }
 
+/// OpenGL/GLES: `wgpu-hal` chooses a `D2` texture's GL target from its
+/// dimensions and layer count:
+/// - `layers == 1` -> `GL_TEXTURE_2D`
+/// - square texture with `layers % 6 == 0` -> `GL_TEXTURE_CUBE_MAP` (6) or
+///   `GL_TEXTURE_CUBE_MAP_ARRAY` (12, 18, 24, 48, ...).
+/// Neither can be bound as `TextureViewDimension::D2Array` (`GL_TEXTURE_2D_ARRAY`),
+/// so on `Backend::Gl` bump `1 -> 2` and multiples of 6 (`n -> n + 1`, within
+/// `max_texture_array_layers`).
+pub fn safe_d2_array_layers(device: &wgpu::Device, layers: u32) -> u32 {
+    safe_d2_array_layers_for(
+        device.adapter_info().backend,
+        layers,
+        device.limits().max_texture_array_layers,
+    )
+}
+
+pub fn safe_d2_array_layers_for(backend: wgpu::Backend, layers: u32, max_layers: u32) -> u32 {
+    if backend != wgpu::Backend::Gl {
+        return layers;
+    }
+    let layers = layers.max(2);
+    if layers.is_multiple_of(6) && layers < max_layers {
+        layers + 1
+    } else {
+        layers
+    }
+}
+
 /// The sample type for a depth texture binding read with `textureLoad`.
 pub fn depth_sample_type(device: &wgpu::Device) -> wgpu::TextureSampleType {
     if depth_loads_as_float(device) {
@@ -1736,5 +1764,22 @@ mod tests {
                 "{name} should remain on Vulkan"
             );
         }
+    }
+
+    #[test]
+    fn safe_d2_array_layers_avoids_single_layer_and_cube_multiples_on_gl() {
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 1, 256), 2);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 4, 256), 4);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 6, 256), 7);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 8, 256), 8);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 12, 256), 13);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 16, 256), 16);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 18, 256), 19);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 256), 25);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 48, 256), 49);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 256, 256), 256);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 24), 24);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 1, 2048), 1);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 24, 2048), 24);
     }
 }

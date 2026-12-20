@@ -5,6 +5,7 @@
  * `Content-Encoding`, `Vary: Accept-Encoding`, MIME types, and immutable
  * caching on content-hashed WASM/JS/asset files.
  */
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -32,20 +33,199 @@ const DIAG_MAX_BYTES = 16 * 1024;
 const DIAG_MAX_LINES = 60;
 const diagRate = new Map();
 
-function diagAllow(ip) {
+function envPositiveInt(name, fallback, min = 1) {
+  const raw = Number(process.env[name]);
+  return Number.isFinite(raw) && raw >= min ? Math.floor(raw) : fallback;
+}
+
+function resolveDebugReportsDir() {
+  if (process.env.DISABLE_DEBUG_REPORTS === "1") return null;
+  const explicit = (process.env.DEBUG_REPORTS_DIR || "").trim();
+  if (explicit) return path.resolve(explicit);
+  const stateDir = (process.env.STATE_DIRECTORY || "")
+    .split(":")
+    .map((s) => s.trim())
+    .find(Boolean);
+  if (stateDir) {
+    return path.basename(stateDir) === "rustudio-debug-reports"
+      ? path.resolve(stateDir)
+      : path.join(path.resolve(stateDir), "debug-reports");
+  }
+  const vpsStateDir = "/var/lib/rustudio-web";
+  try {
+    fs.accessSync(vpsStateDir, fs.constants.W_OK);
+    return path.join(vpsStateDir, "debug-reports");
+  } catch {}
+  return path.join(os.tmpdir(), "rsw-debug-reports");
+}
+
+const DEBUG_REPORTS_DIR = resolveDebugReportsDir();
+const DEBUG_REPORT_RATE_WINDOW_MS = 60_000;
+const DEBUG_REPORT_RATE_LIMIT = envPositiveInt("DEBUG_REPORT_RATE_LIMIT", 30, 1);
+const DEBUG_REPORT_MAX_BATCH_BYTES = 64 * 1024;
+const DEBUG_REPORT_MAX_BATCH_LINES = 200;
+const DEBUG_REPORT_MAX_FILE_BYTES = envPositiveInt("DEBUG_REPORT_MAX_FILE_BYTES", 512 * 1024, 1024);
+const DEBUG_REPORT_MAX_FILES = envPositiveInt("DEBUG_REPORT_MAX_FILES", 500, 1);
+const DEBUG_REPORT_MAX_TOTAL_BYTES = envPositiveInt("DEBUG_REPORT_MAX_TOTAL_BYTES", 32 * 1024 * 1024, 4096);
+const debugReportRate = new Map();
+
+function rateAllow(bucket, ip, windowMs, limit) {
   const now = Date.now();
-  let rec = diagRate.get(ip);
-  if (!rec || now - rec.t > DIAG_RATE_WINDOW_MS) {
+  let rec = bucket.get(ip);
+  if (!rec || now - rec.t > windowMs) {
     rec = { t: now, n: 0 };
-    diagRate.set(ip, rec);
-    if (diagRate.size > 2048) {
-      for (const [k, v] of diagRate) {
-        if (now - v.t > DIAG_RATE_WINDOW_MS) diagRate.delete(k);
+    bucket.set(ip, rec);
+    if (bucket.size > 2048) {
+      for (const [k, v] of bucket) {
+        if (now - v.t > windowMs) bucket.delete(k);
       }
     }
   }
   rec.n += 1;
-  return rec.n <= DIAG_RATE_LIMIT;
+  return rec.n <= limit;
+}
+
+function diagAllow(ip) {
+  return rateAllow(diagRate, ip, DIAG_RATE_WINDOW_MS, DIAG_RATE_LIMIT);
+}
+
+function debugReportAllow(ip) {
+  return rateAllow(debugReportRate, ip, DEBUG_REPORT_RATE_WINDOW_MS, DEBUG_REPORT_RATE_LIMIT);
+}
+
+function isManualDebugReportRequest(req) {
+  const ua = String(req.headers["user-agent"] || "").trim();
+  // Manual Help > Send Debug Report (Desktop, iOS, Android) uses `rustudio/<ver>`,
+  // whereas mobile auto-telemetry uses `rustudio-ios/<ver>` / `rustudio-android/<ver>`
+  // and web auto-logging uses a browser User-Agent.
+  return /^rustudio\/\d/i.test(ua);
+}
+
+function sanitizeReportId(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 32);
+}
+
+function extractReportId(req, cleanBody) {
+  const fromHeader = sanitizeReportId(req.headers["x-report-id"]);
+  if (fromHeader) return fromHeader;
+  for (const line of cleanBody.split(/\r?\n/)) {
+    const m = /^\[([a-zA-Z0-9_-]{1,32})\]\s+\[/.exec(line.trim());
+    if (m && m[1]) return m[1];
+  }
+  return `anon-${crypto.randomBytes(2).toString("hex")}`;
+}
+
+function utcYmd(date) {
+  const y = date.getUTCFullYear();
+  const m = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(date.getUTCDate()).padStart(2, "0");
+  return `${y}${m}${d}`;
+}
+
+function resolveReportFilePath(dir, reportId, now) {
+  const todayPath = path.join(dir, `${utcYmd(now)}-${reportId}.txt`);
+  if (fs.existsSync(todayPath)) return todayPath;
+  const yesterday = new Date(now.getTime() - 86_400_000);
+  const yesterdayPath = path.join(dir, `${utcYmd(yesterday)}-${reportId}.txt`);
+  try {
+    const st = fs.statSync(yesterdayPath);
+    if (now.getTime() - st.mtimeMs < 10 * 60_000) return yesterdayPath;
+  } catch {}
+  return todayPath;
+}
+
+function pruneDebugReports(dir, keepPath) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const files = [];
+  let totalBytes = 0;
+  for (const name of entries) {
+    if (!name.endsWith(".txt")) continue;
+    const full = path.join(dir, name);
+    try {
+      const st = fs.statSync(full);
+      if (!st.isFile()) continue;
+      files.push({ full, size: st.size, mtimeMs: st.mtimeMs, name });
+      totalBytes += st.size;
+    } catch {}
+  }
+  if (files.length <= DEBUG_REPORT_MAX_FILES && totalBytes <= DEBUG_REPORT_MAX_TOTAL_BYTES) {
+    return;
+  }
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+  let remaining = files.length;
+  for (const f of files) {
+    if (remaining <= DEBUG_REPORT_MAX_FILES && totalBytes <= DEBUG_REPORT_MAX_TOTAL_BYTES) break;
+    if (f.full === keepPath && remaining > 1) continue;
+    try {
+      fs.unlinkSync(f.full);
+      remaining -= 1;
+      totalBytes -= f.size;
+    } catch {}
+  }
+}
+
+function saveManualDebugReport(req, body) {
+  if (!DEBUG_REPORTS_DIR) return { saved: false, reportId: "" };
+  const clean = scrubSecrets(body.trim());
+  if (!clean) return { saved: false, reportId: "" };
+  const reportId = extractReportId(req, clean);
+  const lines = clean
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .slice(0, DEBUG_REPORT_MAX_BATCH_LINES)
+    .map((l) => l.slice(0, 1500));
+  if (lines.length === 0) return { saved: false, reportId };
+
+  fs.mkdirSync(DEBUG_REPORTS_DIR, { recursive: true, mode: 0o750 });
+  const now = new Date();
+  const filePath = resolveReportFilePath(DEBUG_REPORTS_DIR, reportId, now);
+  if (!isInsideDir(DEBUG_REPORTS_DIR, filePath)) {
+    throw new Error("Invalid report path");
+  }
+
+  let existingSize = 0;
+  let isNew = true;
+  try {
+    existingSize = fs.statSync(filePath).size;
+    isNew = false;
+  } catch {}
+  if (existingSize >= DEBUG_REPORT_MAX_FILE_BYTES) {
+    return { saved: true, capped: true, reportId, filePath };
+  }
+
+  const ts = now.toISOString();
+  const safeUa = scrubSecrets(String(req.headers["user-agent"] || "unknown"))
+    .replace(/[\r\n]+/g, " ")
+    .slice(0, 120);
+  let out = (isNew ? `# received=${ts} ua=${safeUa}\n` : "") + lines.join("\n") + "\n";
+  const remaining = DEBUG_REPORT_MAX_FILE_BYTES - existingSize;
+  if (Buffer.byteLength(out, "utf8") > remaining) {
+    const marker = "\n# [truncated: per-report size limit reached]\n";
+    let budget = Math.max(0, remaining - Buffer.byteLength(marker, "utf8"));
+    const rawBuf = Buffer.from(out, "utf8");
+    while (budget > 0 && budget < rawBuf.length && (rawBuf[budget] & 0xc0) === 0x80) {
+      budget -= 1;
+    }
+    out = budget > 0 ? rawBuf.subarray(0, budget).toString("utf8") + marker : "";
+  }
+  if (!out) return { saved: true, capped: true, reportId, filePath };
+
+  fs.appendFileSync(filePath, out, { mode: 0o640 });
+  if (isNew) {
+    console.log(
+      `[debug-report ${ts}] saved id=${reportId} file=${path.basename(filePath)} bytes=${Buffer.byteLength(out, "utf8")}`,
+    );
+  }
+  pruneDebugReports(DEBUG_REPORTS_DIR, filePath);
+  return { saved: true, reportId, filePath };
 }
 
 function scrubSecrets(text) {
@@ -144,6 +324,7 @@ function cacheHeader(urlPath) {
 }
 
 const RBX_HOST_RE = /^([a-z0-9-]+\.)+(roblox\.com|rbxcdn\.com)$/i;
+const PRESIGNED_S3_HOST_RE = /^([a-z0-9-]+\.)+s3([.-][a-z0-9-]+)?\.amazonaws\.com$/i;
 
 async function handleRbxProxy(req, res, rawUrl) {
   // Format: /__rbx/<host>/<path>?<query>
@@ -151,14 +332,18 @@ async function handleRbxProxy(req, res, rawUrl) {
   const slash = rest.indexOf("/");
   const host = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase();
   const pathAndQuery = slash === -1 ? "/" : rest.slice(slash);
-  if (!RBX_HOST_RE.test(host)) {
+  const method = (req.method || "GET").toUpperCase();
+  const isPresignedS3Get =
+    (method === "GET" || method === "HEAD") &&
+    PRESIGNED_S3_HOST_RE.test(host) &&
+    pathAndQuery.includes("X-Amz-Signature=");
+  if (!RBX_HOST_RE.test(host) && !isPresignedS3Get) {
     res.writeHead(403, { "Content-Type": "text/plain" });
     res.end("Disallowed proxy host");
     return;
   }
 
   const targetUrl = `https://${host}${pathAndQuery}`;
-  const method = (req.method || "GET").toUpperCase();
   let bodyBuf = null;
   if (method !== "GET" && method !== "HEAD") {
     const chunks = [];
@@ -220,7 +405,7 @@ async function handleRbxProxy(req, res, rawUrl) {
       headers[k] = String(v);
     }
   }
-  if (req.headers["x-rbx-cookie"]) {
+  if (!isPresignedS3Get && req.headers["x-rbx-cookie"]) {
     headers["Cookie"] = `.ROBLOSECURITY=${String(req.headers["x-rbx-cookie"]).trim()}`;
   }
 
@@ -755,6 +940,61 @@ function handle(req, res) {
     handleRbxProxy(req, res, rawUrl);
     return;
   }
+  if (
+    req.method === "POST" &&
+    (urlPath === "/__debug_report" || (urlPath === "/__debug_log" && isManualDebugReportRequest(req)))
+  ) {
+    if (!DEBUG_REPORTS_DIR) {
+      req.resume();
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    const clientIp =
+      String(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
+        .split(",")[0]
+        .trim() || "unknown";
+    if (!debugReportAllow(clientIp)) {
+      req.resume();
+      res.writeHead(429);
+      res.end();
+      return;
+    }
+    const contentLength = Number(req.headers["content-length"] || 0);
+    if (Number.isFinite(contentLength) && contentLength > DEBUG_REPORT_MAX_BATCH_BYTES * 2) {
+      req.resume();
+      res.writeHead(413);
+      res.end();
+      return;
+    }
+    const chunks = [];
+    let totalBytes = 0;
+    req.on("data", (chunk) => {
+      if (totalBytes < DEBUG_REPORT_MAX_BATCH_BYTES) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const take =
+          buf.length <= DEBUG_REPORT_MAX_BATCH_BYTES - totalBytes
+            ? buf
+            : buf.subarray(0, DEBUG_REPORT_MAX_BATCH_BYTES - totalBytes);
+        chunks.push(take);
+        totalBytes += take.length;
+      }
+    });
+    req.on("end", () => {
+      try {
+        const body = Buffer.concat(chunks).toString("utf8");
+        const result = saveManualDebugReport(req, body);
+        const headers = result.reportId ? { "X-Report-Id": result.reportId } : undefined;
+        res.writeHead(204, headers);
+        res.end();
+      } catch (err) {
+        console.error("[debug-report] failed to save manual report:", err?.message || err);
+        res.writeHead(500);
+        res.end();
+      }
+    });
+    return;
+  }
   if (req.method === "POST" && (urlPath === "/__diag" || urlPath === "/__debug_log")) {
     // Acknowledge older clients without buffering or logging their debug batches.
     if (urlPath === "/__debug_log" || !DIAG_LOG_PATH) {
@@ -981,7 +1221,7 @@ for (const host of HOSTS) {
     if ((req.url || "").split("?")[0] !== "/__tc_udp") socket.destroy();
   });
   srv.listen(PORT, host, () => {
-    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp${mcpRelay ? " + /__mcp" : ""} + /__rbx_ws relay)`);
+    console.log(`[rustudio-web] serving ${DIST} on http://${host}:${PORT} (br/gzip + immutable cache + /__tc_udp${mcpRelay ? " + /__mcp" : ""} + /__rbx_ws relay${DEBUG_REPORTS_DIR ? ` + /__debug_report -> ${DEBUG_REPORTS_DIR}` : ""})`);
   });
   servers.push(srv);
 }

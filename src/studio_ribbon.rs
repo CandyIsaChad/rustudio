@@ -289,7 +289,7 @@ fn tool_key(t: Tool) -> &'static str {
     }
 }
 
-/// Computes `(tab, width)` for each ribbon tab, total width of tabs only, and total width including `+`.
+/// Computes `(tab, width)` for each ribbon tab and the total width of all tabs.
 fn measure_ribbon_tabs(ui: &egui::Ui) -> (Vec<(RibbonTab, f32)>, f32, f32) {
     let font = egui::FontId::proportional(13.0);
     let gap = 4.0;
@@ -308,9 +308,7 @@ fn measure_ribbon_tabs(ui: &egui::Ui) -> (Vec<(RibbonTab, f32)>, f32, f32) {
         tabs_only += w;
         widths.push((t, w));
     }
-    // Gap + "+" button.
-    let total_with_plus = tabs_only + 8.0 + 24.0;
-    (widths, tabs_only, total_with_plus)
+    (widths, tabs_only, tabs_only)
 }
 
 /// Paints a smooth horizontal alpha fade-out from transparent on the left to
@@ -440,11 +438,6 @@ impl Editor {
                 }
                 x += w + gap;
             }
-            let plus = Rect::from_min_size(egui::pos2(x + 4.0, y), egui::vec2(24.0, h));
-            let font = egui::FontId::proportional(15.0);
-            ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", font, theme::text_dim());
-            ui.interact(plus, egui::Id::new("ribbon_tab_add"), Sense::hover())
-                .on_hover_text("Custom tabs: not in rustudio yet");
             return;
         }
 
@@ -572,19 +565,6 @@ impl Editor {
                     }
                     let _ = i;
                 }
-                ui.add_space(2.0);
-                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(116.0, 1.0), Sense::hover());
-                ui.painter().rect_filled(sep_r.shrink2(Vec2::new(4.0, 0.0)), 0.0, theme::divider());
-                ui.add_space(2.0);
-                let (add_r, add_resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::hover());
-                ui.painter().text(
-                    egui::pos2(add_r.min.x + 10.0, add_r.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Add",
-                    font,
-                    theme::text_dim(),
-                );
-                add_resp.on_hover_text("Custom tabs: not in rustudio yet");
             });
     }
 
@@ -1491,6 +1471,10 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
+                    let mat_gen_on = self.ui.panels_open.contains("Material Generator");
+                    self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
+                    self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
+                    self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
                     self.group_button(ui, a);
                     self.lock_button(ui, a);
@@ -3064,5 +3048,45 @@ mod tests {
                 "unimplemented action {action:?} should say 'not in rustudio yet', got: {tip:?}"
             );
         }
+    }
+
+    #[test]
+    fn ribbon_tab_strip_hides_unimplemented_add_tab_button() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0))),
+            ..Default::default()
+        };
+        let mut tabs_only_w = 0.0;
+        let mut total_w = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, a, b) = super::measure_ribbon_tabs(ui);
+            tabs_only_w = a;
+            total_w = b;
+            egui::Panel::top("testbar_no_plus").show(ui, |ui| {
+                ed.studio_top_row(ui);
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            (tabs_only_w - total_w).abs() < 0.01,
+            "ribbon tab measurement should not reserve space for a dead '+' button ({tabs_only_w} vs {total_w})"
+        );
+        assert!(
+            ctx.read_response(egui::Id::new("ribbon_tab_add")).is_none(),
+            "dead ribbon '+' button must not be rendered"
+        );
     }
 }

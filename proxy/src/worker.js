@@ -7,6 +7,7 @@
  */
 
 const RBX_HOST_RE = /^([a-z0-9-]+\.)+(roblox\.com|rbxcdn\.com)$/i;
+const PRESIGNED_S3_HOST_RE = /^([a-z0-9-]+\.)+s3([.-][a-z0-9-]+)?\.amazonaws\.com$/i;
 const RBXCDN_HOST_RE = /^([a-z0-9-]+\.)+rbxcdn\.com$/i;
 const REALTIME_HOST_RE = /^realtime[a-z0-9-]*\.roblox\.com$/i;
 const DEFAULT_ALLOWED_ORIGINS = [
@@ -150,7 +151,12 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
   const host = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase();
   const upstreamPath = slash === -1 ? "/" : rest.slice(slash);
 
-  if (!RBX_HOST_RE.test(host)) {
+  const isPresignedS3Get =
+    (request.method === "GET" || request.method === "HEAD") &&
+    PRESIGNED_S3_HOST_RE.test(host) &&
+    url.searchParams.has("X-Amz-Signature");
+
+  if (!RBX_HOST_RE.test(host) && !isPresignedS3Get) {
     return new Response("Disallowed proxy host", {
       status: 403,
       headers: {
@@ -160,7 +166,9 @@ export async function handleRequest(request, env = {}, fetchImpl = fetch) {
     });
   }
 
-  const rbxCookie = request.headers.get("x-rbx-cookie")?.replace(/[\r\n]/g, "").trim();
+  const rbxCookie = isPresignedS3Get
+    ? null
+    : request.headers.get("x-rbx-cookie")?.replace(/[\r\n]/g, "").trim();
 
   // Quick Login (`auth-token-service` + `auth.roblox.com`) and authenticated
   // `.ROBLOSECURITY` requests require a consistent egress IP (Roblox binds

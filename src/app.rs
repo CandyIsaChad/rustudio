@@ -79,6 +79,8 @@ pub enum Tab {
     FileSync,
     /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
     Assistant,
+    /// Roblox AI Generator (Material / 3D Mesh / Procedural / Texture): src/generator_panel.
+    Generator,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
     /// open, the virtual controller is on.
     ControllerEmulator,
@@ -115,6 +117,7 @@ impl Tab {
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
             Tab::Assistant => "AI Assistant",
+            Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
             Tab::Script(_) => "Script",
@@ -374,6 +377,8 @@ pub struct Editor {
     pub app_suspended_at: Option<Instant>,
     /// Roblox AI Assistant panel and agent loop (src/assistant).
     pub assistant: crate::assistant::Assistant,
+    /// Dockable AI Generator panel (Material / 3D Mesh / Procedural / Texture).
+    pub generator: crate::generator_panel::GeneratorPanel,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -912,6 +917,7 @@ impl RustudioApp {
             app_suspended: false,
             app_suspended_at: None,
             assistant: Default::default(),
+            generator: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -1369,7 +1375,38 @@ impl Editor {
         for cmd in cmds {
             use crate::plugin_store::runtime::{host_source, RtCmd};
             match cmd {
-                RtCmd::Load(src) | RtCmd::Reload(src) => {
+                RtCmd::Load(src) => {
+                    let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
+                    let host_path = |h: &crate::plugin_host::PluginHost, pid| {
+                        h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
+                    };
+                    let r = match known {
+                        // Already loaded from the same path and not pending unload: keep running.
+                        Some(pid)
+                            if self.plugins.has_live_spec(pid)
+                                && host_path(&self.plugins, pid).as_deref() == Some(src.path.as_path()) =>
+                        {
+                            Ok(pid)
+                        }
+                        Some(pid) => {
+                            self.plugins.unload(pid);
+                            host_source(&src).and_then(|h| self.plugins.load(h))
+                        }
+                        None => host_source(&src).and_then(|h| self.plugins.load(h)),
+                    };
+                    let b = self.plugin_store.runtime.bridge().unwrap();
+                    match r {
+                        Ok(pid) => {
+                            b.ids.insert(src.id.clone(), pid);
+                        }
+                        Err(e) => {
+                            b.ids.remove(&src.id);
+                            b.loaded.retain(|l| *l != src.id);
+                            self.push_log(Level::Error, format!("Plugin {} failed to load: {e}", src.id));
+                        }
+                    }
+                }
+                RtCmd::Reload(src) => {
                     let known = self.plugin_store.runtime.bridge().and_then(|b| b.ids.get(&src.id).copied());
                     let host_path = |h: &crate::plugin_host::PluginHost, pid| {
                         h.loaded().into_iter().find(|i| i.id == pid).and_then(|i| i.source.path().map(|p| p.to_path_buf()))
@@ -1547,6 +1584,7 @@ impl Editor {
         self.props.number_seq_editor = None;
         self.props.color_seq_editor = None;
         self.props.ref_pick = None;
+        self.props.clear_pending_decal_replaces();
         self.weld_place = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
@@ -1979,6 +2017,9 @@ impl Editor {
                     Purpose::AssistantAttach => {
                         self.assistant_attach_bytes(vec![(name, bytes)]);
                     }
+                    Purpose::GeneratorImage => {
+                        self.generator_attach_image_bytes(name, bytes);
+                    }
                     _ => {}
                 }
             }
@@ -2027,15 +2068,32 @@ impl Editor {
                                     continue;
                                 }
                             };
+                            let ext_lower = std::path::Path::new(&clean)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase);
                             let has_known_ext = matches!(
-                                std::path::Path::new(&clean)
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_ascii_lowercase)
-                                    .as_deref(),
+                                ext_lower.as_deref(),
                                 Some("lua" | "luau" | "rbxm" | "rbxmx")
                             );
                             if !has_known_ext {
+                                // Reject explicit non-plugin extensions (e.g. .obj, .fbx, .glb, .png)
+                                // instead of silently saving UTF-8 .obj/.mtl files as `.lua` plugins.
+                                if let Some(ext) = ext_lower.as_deref() {
+                                    let msg = if rustudio_core::asset_import::is_supported_import_ext(ext) {
+                                        format!(
+                                            "Not a plugin ({name}) — use Import File / Animation… for .{ext} assets"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Import Local Plugin: {name} is not a .lua, .luau, .rbxm, or .rbxmx file"
+                                        )
+                                    };
+                                    self.error(msg.clone());
+                                    last_err = Some(msg);
+                                    continue;
+                                }
+                                // Only sniff extensionless SAF/content files.
                                 let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                                 let trimmed = trimmed
                                     .iter()
@@ -2078,8 +2136,18 @@ impl Editor {
                             } else {
                                 format!("Imported local plugin: {}", imported.join(", "))
                             };
+                            self.show_mobile_toast(
+                                "check",
+                                msg.clone(),
+                                crate::mobile_ui::ActionToastTone::Success,
+                            );
                             self.plugin_store.ui.import_status = Some((msg, false));
                         } else if let Some(err) = last_err {
+                            self.show_mobile_toast(
+                                "alert-triangle",
+                                err.clone(),
+                                crate::mobile_ui::ActionToastTone::Warning,
+                            );
                             self.plugin_store.ui.import_status = Some((err, true));
                         }
                     }
@@ -2217,6 +2285,16 @@ impl Editor {
             Purpose::GameSettingsIcon => self.game_settings_picked_image(true, path),
             Purpose::GameSettingsThumbnail => self.game_settings_picked_image(false, path),
             Purpose::AssistantAttach => self.assistant_attach_files(vec![path]),
+            Purpose::GeneratorImage => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image.png")
+                        .to_string();
+                    self.generator_attach_image_bytes(name, bytes);
+                }
+            }
         }
     }
 
@@ -2586,10 +2664,25 @@ impl Editor {
             }
         }
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
+        let short_name = std::path::Path::new(display_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_name.to_string());
         if refs.is_empty() {
             self.warn(format!("{display_name}: file contained no objects"));
+            self.show_mobile_toast(
+                "alert-triangle",
+                format!("{short_name}: file contained no objects"),
+                crate::mobile_ui::ActionToastTone::Warning,
+            );
         } else {
-            self.info(format!("Inserted {} object(s) from {display_name}", refs.len()));
+            let count = refs.len();
+            self.info(format!("Inserted {count} object(s) from {display_name}"));
+            self.show_mobile_toast(
+                "check",
+                format!("Inserted {count} object(s) from {short_name}"),
+                crate::mobile_ui::ActionToastTone::Success,
+            );
             self.select_created(refs);
         }
     }
@@ -4755,6 +4848,7 @@ impl TabViewer for Viewer<'_> {
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
+            Tab::Generator => self.ed.generator_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
                 let rect = ui.available_rect_before_wrap();
@@ -5734,6 +5828,12 @@ impl eframe::App for RustudioApp {
                     None
                 }
             });
+            let client_zones = ctx.data(|d| {
+                d.get_temp::<Vec<(egui::Rect, egui::LayerId)>>(egui::Id::new(
+                    crate::virtual_mouse::VM_CLIENT_ZONES_KEY,
+                ))
+                .unwrap_or_default()
+            });
             let explorer_dragging = crate::explorer::explorer_drag_active(ctx);
             let desktop_dock = !rustudio_core::rustudio_settings::mobile_ui();
             let block_scroll = self.ed.mobile_ui.customize_mode
@@ -5788,9 +5888,7 @@ impl eframe::App for RustudioApp {
                 if on_ribbon {
                     return false;
                 }
-                let on_viewport = viewport.contains(pos)
-                    && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
-                !on_viewport
+                !point_on_game_viewport(pos, layer, viewport, viewport_layer, &client_zones)
             });
             if scrolling {
                 ctx.request_repaint();
@@ -6167,6 +6265,7 @@ impl RustudioApp {
             let dt = now.saturating_duration_since(ed.last_frame).as_secs_f32();
             ed.last_frame = now;
             ed.game.poll_assets();
+            ed.poll_pending_decal_replaces();
             ed.flush_output_changes();
             if ed.game.play.is_some() {
                 let step = ed.game.play_step(dt);
@@ -6409,6 +6508,8 @@ impl RustudioApp {
         ed.poll_file_dialogs();
         ed.poll_model_imports();
         #[cfg(not(target_arch = "wasm32"))]
+        crate::assistant::gen_tools::poll_edit_procedural_models(ed, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = ed.export_jobs.poll(&ctx) {
             match result {
                 Ok((message, skipped)) => { ed.system(message); if skipped > 0 { ed.warn(format!("{skipped} objects skipped; see export diagnostics")); } }
@@ -6473,6 +6574,7 @@ impl RustudioApp {
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
+        ed.poll_pending_decal_replaces();
         ed.flush_output_changes();
         self.watchdog.stage("asset polling", "Play tick: scripts/physics");
         let play_starting = ed.poll_play_start();
@@ -6606,7 +6708,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator | Tab::Bytecode)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -6677,7 +6779,8 @@ impl RustudioApp {
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
             }
-            crate::christmas::paint_overlay(&ctx);
+            ed.generator_floating_popovers_ui(&ctx);
+        crate::christmas::paint_overlay(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
@@ -7129,6 +7232,7 @@ impl RustudioApp {
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
             (Tab::Assistant, "AI Assistant"),
+            (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
         ]
@@ -7680,6 +7784,7 @@ impl RustudioApp {
                     });
             });
         }
+        ed.generator_floating_popovers_ui(&ctx);
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx, &self.watchdog);
         #[cfg(unix)]
@@ -7691,6 +7796,7 @@ impl RustudioApp {
         ed.ui_shots_tick(&ctx);
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
+        ed.game.quality_frame_cpu_ms = Some(work_ms);
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
@@ -7742,6 +7848,7 @@ impl RustudioApp {
         if throttle
             && ed.drag.is_none()
             && !ed.game.assets.busy()
+            && !ed.props.has_pending_decal_replaces()
             && !ed.game.textures.decoding()
             && ed.harness.run.screenshot.is_none()
             && ed.harness.selftest.is_none()
@@ -7753,6 +7860,7 @@ impl RustudioApp {
             || ed.game.is_play_starting()
             || (ed.game.play.is_none() && ed.game.edit_audio.has_active())
             || ed.game.assets.busy()
+            || ed.props.has_pending_decal_replaces()
             || ed.game.textures.decoding()
             || ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty())
             || ed.virtual_mouse.has_active_touch()
@@ -7794,9 +7902,25 @@ impl RustudioApp {
                 // Multi-client Play: the root view is the Server; the focused
                 // Client lives in a dock tab that is not drawn here.
                 match ed.game.focused_play_client().filter(|_| ed.game.is_multi_window()) {
-                    Some(idx) => ed.game.render_client_window_opts(
-                        ui, idx, ed.harness.run.started, ed.ui.play_client_frame_dt, true, true,
-                    ),
+                    Some(idx) => {
+                        let client_rect = ui.available_rect_before_wrap();
+                        if client_rect.is_positive() {
+                            let layer = ui.layer_id();
+                            ed.game.viewport_rect = client_rect;
+                            ed.hud.viewport_layer = Some(layer);
+                            ui.ctx().data_mut(|d| {
+                                let key = egui::Id::new(crate::virtual_mouse::VM_CLIENT_ZONES_KEY);
+                                let mut zones = d
+                                    .get_temp::<Vec<(egui::Rect, egui::LayerId)>>(key)
+                                    .unwrap_or_default();
+                                zones.push((client_rect, layer));
+                                d.insert_temp(key, zones);
+                            });
+                        }
+                        ed.game.render_client_window_opts(
+                            ui, idx, ed.harness.run.started, ed.ui.play_client_frame_dt, true, true,
+                        );
+                    }
                     None => ed.immersive_viewport_ui(ui),
                 }
             });
@@ -10303,6 +10427,25 @@ mod selection_ungroup_tests {
     }
 }
 
+/// Returns `true` when `pos` lands inside the main 3D viewport or any live
+/// multi-window Play client viewport (on its matching egui layer), so the
+/// editor-panel `TouchScroll` hook yields touches directly to Play input.
+#[allow(dead_code)]
+pub(crate) fn point_on_game_viewport(
+    pos: egui::Pos2,
+    layer: Option<egui::LayerId>,
+    viewport: egui::Rect,
+    viewport_layer: Option<egui::LayerId>,
+    client_zones: &[(egui::Rect, egui::LayerId)],
+) -> bool {
+    let on_main = viewport.contains(pos)
+        && (layer.is_none() || (viewport_layer.is_some() && layer == viewport_layer));
+    let on_client = client_zones
+        .iter()
+        .any(|(r, cl)| r.contains(pos) && (layer.is_none() || layer == Some(*cl)));
+    on_main || on_client
+}
+
 /// Coalesces multiple `TouchPhase::Move` events per `TouchId` within a single
 /// frame while preserving relative ordering around `Start` / `End` / `Cancel`.
 pub(crate) fn coalesce_touch_moves(events: &mut Vec<egui::Event>) {
@@ -10454,6 +10597,32 @@ mod input_coalesce_tests {
                 Event::PointerMoved(Pos2::new(4.0, 0.0)),
             ]
         );
+    }
+
+    #[test]
+    fn point_on_game_viewport_covers_multi_window_play_client_zones() {
+        let main_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(390.0, 844.0));
+        let main_layer = egui::LayerId::new(egui::Order::Background, egui::Id::new("central_panel"));
+        // e.g. Desktop-dock PlayClient tab on a tablet or rotated landscape client zone
+        // extending outside the stale pre-rotation main_vp with its own LayerId.
+        let client_vp = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), egui::vec2(844.0, 390.0));
+        let client_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("dock_play_client"));
+        let panel_layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("explorer_drawer"));
+
+        assert!(super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(client_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
+        assert!(!super::point_on_game_viewport(
+            Pos2::new(700.0, 200.0),
+            Some(panel_layer),
+            main_vp,
+            Some(main_layer),
+            &[(client_vp, client_layer)],
+        ));
     }
 }
 

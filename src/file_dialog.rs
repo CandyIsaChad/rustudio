@@ -58,6 +58,8 @@ pub enum Purpose {
     GameSettingsThumbnail,
     /// AI Assistant > Attach photo(s) or text/code file(s) to the prompt.
     AssistantAttach,
+    /// AI Generator > Attach a reference image for 3D Mesh / Procedural / Texture generation.
+    GeneratorImage,
 }
 
 pub enum Kind {

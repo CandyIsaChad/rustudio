@@ -39,7 +39,7 @@ fn benchmark_enabled() -> bool {
 
 static AUTOMATIC: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn set_automatic(enabled: bool) {
+pub fn set_automatic(enabled: bool) {
     AUTOMATIC.store(enabled, Ordering::Relaxed);
 }
 

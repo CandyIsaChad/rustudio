@@ -144,6 +144,7 @@ pub struct Game {
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
+    pub quality_frame_cpu_ms: Option<f32>,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
     /// The document's ForceFields, kept from its change journal (game_view.rs).
@@ -532,6 +533,7 @@ impl Game {
             automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
+            quality_frame_cpu_ms: None,
             highlight_index: None,
             forcefield_index: None,
             forcefield_clock: 0.0,
@@ -692,8 +694,13 @@ impl Game {
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
+            let text_focused = self.gui.focus.is_some()
+                || self
+                    .play
+                    .as_ref()
+                    .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
             let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
+                || (self.native_touch_mode() && !text_focused);
             if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
                 self.input_flip = InputFlip::Key;
             }
@@ -1075,8 +1082,14 @@ impl Game {
         let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
         let (col_q, col_n) = rustudio_physics::collision::stats();
         let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.automatic_quality.profile().level();
+        let q_desc = self.quality_summary();
         let cpu_ms = self.quality_cpu_ms;
+        let lights_n = self.lighting.drawn_lights;
+        let fx_n = self.effects.drawn_count();
+        let clouds_on = u8::from(
+            self.quality_profile().is_none_or(|p| p.clouds())
+                && rustudio_render::clouds::look(&self.doc).is_some(),
+        );
         let (lua_s, lua_c) = self
             .play
             .as_ref()
@@ -1086,8 +1099,7 @@ impl Game {
             .as_ref()
             .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
         format!(
-            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
-            q_lvl,
+            "q={q_desc} cpu={:.1}ms lights={lights_n} fx={fx_n} cl={clouds_on} {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
             cpu_ms,
             self.assets.memory_bytes() >> 20,
             self.textures.pixels_bytes() >> 20,
@@ -1110,6 +1122,48 @@ impl Game {
             voxels_chunks,
             self.scene.parts.len(),
         )
+    }
+
+    fn quality_summary(&self) -> String {
+        format_quality_summary(
+            self.quality_profile(),
+            self.is_playing(),
+            rustudio_engine::gui::share().saved_quality,
+            rustudio_core::rustudio_settings::performance_value("detail"),
+            rustudio_core::rustudio_settings::performance_value("shadows"),
+            rustudio_core::rustudio_settings::performance_value("ssao"),
+        )
+    }
+}
+
+fn format_quality_summary(
+    profile: Option<rustudio_render::quality::Profile>,
+    playing: bool,
+    saved_play_quality: Option<u8>,
+    detail: &str,
+    shadows: &str,
+    ssao: &str,
+) -> String {
+    if let Some(p) = profile {
+        let slider = playing && saved_play_quality.is_some_and(|lvl| lvl > 0);
+        if slider {
+            format!("slider(L{})", p.level())
+        } else {
+            format!("auto(L{})", p.level())
+        }
+    } else {
+        let d = match detail {
+            "low" => "low",
+            "medium" => "med",
+            _ => "high",
+        };
+        let sh = match shadows {
+            "off" => "off",
+            "reduced" => "red",
+            _ => "full",
+        };
+        let ao = if ssao == "off" { "off" } else { "on" };
+        format!("manual({d}/{sh}/{ao})")
     }
 }
 
@@ -1371,5 +1425,34 @@ mod native_safe_inset_tests {
         assert!(d1.flip);
         assert!(d1.flags.keyboard && d1.flags.mouse);
         assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn quality_summary_distinguishes_auto_slider_and_manual() {
+        use rustudio_render::quality::Profile;
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(10)), false, None, "high", "full", "on"),
+            "auto(L10)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(8)), true, Some(0), "high", "full", "on"),
+            "auto(L8)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(12)), true, Some(6), "high", "full", "on"),
+            "slider(L12)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "high", "full", "on"),
+            "manual(high/full/on)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "medium", "reduced", "off"),
+            "manual(med/red/off)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "low", "off", "off"),
+            "manual(low/off/off)"
+        );
     }
 }

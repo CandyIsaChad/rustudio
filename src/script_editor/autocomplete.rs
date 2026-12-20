@@ -16,13 +16,43 @@ use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{BrickColor, Ref, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
 use rustudio_core::api::{self, Api, Kind as ApiKind};
-use rustudio_engine::theme;
 
 use super::pairs::{self, CursorContext};
 use super::{tokenize, Tok};
 
 const MAX_ITEMS: usize = 100;
-const POPUP_MAX_VISIBLE_ROWS: usize = 10;
+/// Studio's default visible row count in the autocomplete list.
+pub const POPUP_MAX_VISIBLE_ROWS: usize = 5;
+/// Studio's default autocomplete list width multiplier (`20 * font_px`).
+const POPUP_WIDTH_FONT_MULT: f32 = 20.0;
+/// Studio's documentation flyout max width multiplier (`50 * font_px`).
+const DOC_MAX_WIDTH_FONT_MULT: f32 = 50.0;
+/// Studio's documentation flyout max visible body lines.
+const DOC_MAX_DISPLAY_LINES: usize = 8;
+/// Studio's crisp 1px solid border around the autocomplete menu and doc view.
+const POPUP_BORDER_PX: f32 = 1.0;
+
+/// Studio's row height: `font_size + 2pt` (in RusTudio's 1.3 px/pt scale).
+pub fn popup_row_height(font_size: f32) -> f32 {
+    (font_size + 2.6).round().max(14.0)
+}
+
+/// Studio's default menu outer width: `20 * font_size + 2px` border, clamped to viewport.
+pub fn popup_outer_width(font_size: f32, screen_w: f32) -> f32 {
+    (POPUP_WIDTH_FONT_MULT * font_size + 2.0 * POPUP_BORDER_PX)
+        .round()
+        .min((screen_w - 8.0).max(120.0))
+}
+
+/// Studio's 2pt horizontal/vertical inset inside each autocomplete row.
+fn popup_pad_2pt(font_size: f32) -> f32 {
+    (font_size * 0.2).clamp(2.0, 5.0).round()
+}
+
+fn is_light_color(c: Color32) -> bool {
+    let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    luma > 140.0
+}
 
 // ------------------------------------------------------------------ config
 
@@ -60,6 +90,7 @@ pub struct Cfg {
     pub enabled: bool,
     pub on_type: bool,
     pub show_plugin_methods: bool,
+    pub show_doc_view: bool,
     pub acceptance: AcceptBehavior,
 }
 
@@ -70,6 +101,7 @@ impl Default for Cfg {
             enabled: true,
             on_type: true,
             show_plugin_methods: false,
+            show_doc_view: true,
             acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
         }
     }
@@ -93,6 +125,7 @@ impl Cfg {
                 "ScriptEditorShouldShowPluginMethods",
                 d.show_plugin_methods,
             ),
+            show_doc_view: flag("Studio", "Enable Autocomplete Doc View", d.show_doc_view),
             acceptance,
         }
     }
@@ -105,6 +138,10 @@ pub struct ThemeColors {
     pub primary_text: Color32,
     pub secondary_text: Color32,
     pub selected_text: Color32,
+    pub border: Color32,
+    pub scrollbar_bg: Color32,
+    pub scrollbar_handle: Color32,
+    pub doc_code_bg: Color32,
     pub kind_keyword: Color32,
     pub kind_local: Color32,
     pub kind_function: Color32,
@@ -131,6 +168,10 @@ impl Default for ThemeColors {
             primary_text: Color32::WHITE,
             secondary_text: Color32::from_rgb(106, 111, 129),
             selected_text: Color32::WHITE,
+            border: Color32::from_rgb(102, 102, 102),
+            scrollbar_bg: Color32::from_rgb(25, 26, 31),
+            scrollbar_handle: Color32::from_rgb(188, 190, 200),
+            doc_code_bg: Color32::from_rgb(53, 55, 65),
             kind_keyword: ItemKind::Keyword.color(),
             kind_local: ItemKind::Local.color(),
             kind_function: ItemKind::Function.color(),
@@ -158,24 +199,54 @@ impl ThemeColors {
         }
         use crate::studio_settings::color;
         let d = Self::default();
+        let menu_bg = color("Studio", "Menu Item Background Color", d.menu_bg);
+        let light = is_light_color(menu_bg);
+        let default_border = if light {
+            Color32::from_rgb(188, 190, 200)
+        } else {
+            d.border
+        };
         Self {
-            menu_bg: color("Studio", "Menu Item Background Color", d.menu_bg),
+            menu_bg,
             selected_bg: color("Studio", "Selected Menu Item Background Color", d.selected_bg),
             primary_text: color("Studio", "Primary Text Color", d.primary_text),
             secondary_text: color("Studio", "Secondary Text Color", d.secondary_text),
             selected_text: color("Studio", "Selected Text Color", d.selected_text),
+            border: color("Studio", "ScriptEditorMenuBorderColor", default_border),
+            scrollbar_bg: color("Studio", "Script Editor Scrollbar Background Color", menu_bg),
+            scrollbar_handle: color(
+                "Studio",
+                "Script Editor Scrollbar Handle Color",
+                d.scrollbar_handle,
+            ),
+            doc_code_bg: color("Studio", "Doc View Code Background Color", d.doc_code_bg),
             ..d
         }
     }
 
     pub fn from_addon(ac: &rustudio_addons::ScriptAutocompleteColors) -> Self {
         let c = crate::addons::rgba_to_color32;
+        let menu_bg = c(ac.menu_bg);
+        let secondary_text = c(ac.secondary_text);
+        let light = is_light_color(menu_bg);
         Self {
-            menu_bg: c(ac.menu_bg),
+            menu_bg,
             selected_bg: c(ac.selected_bg),
             primary_text: c(ac.primary_text),
-            secondary_text: c(ac.secondary_text),
+            secondary_text,
             selected_text: c(ac.selected_text),
+            border: secondary_text,
+            scrollbar_bg: menu_bg,
+            scrollbar_handle: if light {
+                Color32::from_rgb(160, 160, 160)
+            } else {
+                Color32::from_rgb(188, 190, 200)
+            },
+            doc_code_bg: if light {
+                Color32::from_rgb(213, 215, 221)
+            } else {
+                Color32::from_rgb(53, 55, 65)
+            },
             kind_keyword: c(ac.kind_keyword),
             kind_local: c(ac.kind_local),
             kind_function: c(ac.kind_function),
@@ -282,6 +353,67 @@ impl ItemKind {
         }
     }
 
+    /// Studio's autocomplete kind icon filename stem under
+    /// `InsertableObjects/{Dark|Light}/Standard/`.
+    pub fn studio_icon_stem(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "Keyword",
+            ItemKind::Function | ItemKind::Method => "Function",
+            ItemKind::Event => "Event",
+            ItemKind::Enum | ItemKind::EnumItem => "Enum",
+            ItemKind::Snippet => "Snippet",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "Property",
+        }
+    }
+
+    /// Bundled Tabler glyph matching Studio's autocomplete kind icon shape.
+    pub fn tabler_icon(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "key",
+            ItemKind::Function | ItemKind::Method => "parentheses",
+            ItemKind::Event => "access-point",
+            ItemKind::Enum | ItemKind::EnumItem => "list",
+            ItemKind::Snippet => "code-dots",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "menu-2",
+        }
+    }
+
+    /// Canonical kind tag sent to the web DOM script editor for Studio SVG icons.
+    pub fn web_icon_kind(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "keyword",
+            ItemKind::Function | ItemKind::Method => "function",
+            ItemKind::Event => "event",
+            ItemKind::Enum | ItemKind::EnumItem => "enum",
+            ItemKind::Snippet => "snippet",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "property",
+        }
+    }
+
     pub fn color(self) -> Color32 {
         match self {
             ItemKind::Keyword => Color32::from_rgb(235, 121, 115),
@@ -370,6 +502,7 @@ pub struct State {
     pub last_cursor: Option<usize>,
     pub anchor_rect: Option<Rect>,
     pub popup_rect: Option<Rect>,
+    pub doc_rect: Option<Rect>,
     scroll_to_selected: bool,
 }
 
@@ -380,6 +513,7 @@ impl State {
         self.selected = 0;
         self.span = None;
         self.popup_rect = None;
+        self.doc_rect = None;
         self.scroll_to_selected = false;
     }
 
@@ -948,14 +1082,16 @@ fn analyze_context(src: &str, cursor: usize, manual: bool) -> Option<(Completion
             let mut replace_start = quote_pos + 1;
             let mut word_end = cursor;
             while word_end < b.len() && b[word_end] != q as u8 && b[word_end] != b'\n' {
-                if matches!(ctx, CompletionCtx::RequirePathString { .. }) && b[word_end] == b'/' {
+                if matches!(ctx, CompletionCtx::RequirePathString { .. })
+                    && (b[word_end] == b'/' || b[word_end] == b'\\')
+                {
                     break;
                 }
                 word_end += 1;
             }
             let full_prefix = &src[replace_start..cursor];
             let prefix = if let CompletionCtx::RequirePathString { ref mut dir_prefix } = ctx {
-                if let Some(slash) = full_prefix.rfind('/') {
+                if let Some(slash) = full_prefix.rfind(['/', '\\']) {
                     *dir_prefix = full_prefix[..=slash].to_string();
                     replace_start = quote_pos + 1 + slash + 1;
                     full_prefix[slash + 1..].to_string()
@@ -1280,26 +1416,253 @@ fn append_doc(base: String, doc: Option<String>) -> String {
     }
 }
 
-/// Resolves a Luau string-based `require` path (`./Mod`, `../Shared/Mod`, `@self/Sub`)
-/// relative to `script_ref` in `dom`.
-fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Option<Ref> {
-    let mut cur: Ref;
-    let rest: &str;
-    if let Some(after) = path.strip_prefix("@self/") {
-        cur = script_ref;
-        rest = after;
-    } else if path == "@self" {
-        return Some(script_ref);
-    } else if let Some(after) = path.strip_prefix("./") {
-        cur = dom.get_by_ref(script_ref)?.parent();
-        rest = after;
-    } else if path.starts_with("../") || path == ".." {
-        cur = dom.get_by_ref(script_ref)?.parent();
-        rest = path;
-    } else {
+fn is_config_script_name(name: &str) -> bool {
+    matches!(name, ".config" | ".config.luau" | ".luaurc")
+}
+
+fn is_valid_require_alias_name(name: &str) -> bool {
+    if name == "@" {
+        return true;
+    }
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    let rest = name.strip_prefix('@').unwrap_or(name);
+    rest.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// Finds the inner token slice of a named table field (`key = { ... }` or `["key"] = { ... }`)
+/// at the top level of a Luau table body `body` (tokens strictly inside `{` and `}`).
+fn find_luau_table_field_body<'a>(body: &'a [ScanTok<'a>], field_name: &str) -> Option<&'a [ScanTok<'a>]> {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].text == "," || body[i].text == ";" {
+            i += 1;
+            continue;
+        }
+        // Match `ident = ...` or `["str"] = ...`
+        let (key_opt, eq_idx) = if body[i].text == "[" {
+            let close = skip_balanced(body, i, "[", "]");
+            let key = if close == i + 3 && body[i + 1].tok == Tok::Str {
+                unquote_string(body[i + 1].text)
+            } else {
+                None
+            };
+            (key, close)
+        } else if body.get(i + 1).is_some_and(|t| t.text == "=") {
+            (Some(body[i].text), i + 1)
+        } else {
+            // Positional entry: skip balanced brackets/braces/parens until `,` or `;`.
+            i = skip_luau_table_value(body, i);
+            continue;
+        };
+
+        if body.get(eq_idx).is_some_and(|t| t.text == "=") {
+            let val_idx = eq_idx + 1;
+            if val_idx < body.len() && body[val_idx].text == "{" {
+                let after_brace = skip_balanced(body, val_idx, "{", "}");
+                if key_opt == Some(field_name) && after_brace > val_idx + 1 {
+                    return Some(&body[val_idx + 1..after_brace - 1]);
+                }
+                i = after_brace;
+            } else {
+                i = skip_luau_table_value(body, val_idx);
+            }
+        } else {
+            i = eq_idx.max(i + 1);
+        }
+    }
+    None
+}
+
+fn skip_luau_table_value(body: &[ScanTok<'_>], mut i: usize) -> usize {
+    while i < body.len() {
+        match body[i].text {
+            "," | ";" => return i + 1,
+            "{" => i = skip_balanced(body, i, "{", "}"),
+            "(" => i = skip_balanced(body, i, "(", ")"),
+            "[" => i = skip_balanced(body, i, "[", "]"),
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Statically parses Luau `.config` / `.config.luau` aliases from a table literal
+/// (`return { luau = { aliases = { pkg = "@game/ReplicatedStorage/Packages" } } }`).
+fn parse_luau_config_aliases(source: &str) -> Vec<(String, String)> {
+    let tokens = scan_significant(source);
+    // Find a top-level table literal `{ ... }` containing `luau = { ... }` (usually
+    // right after `return`, or assigned to a local and returned).
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].text == "{" {
+            let after = skip_balanced(&tokens, i, "{", "}");
+            if after > i + 1 {
+                let root_body = &tokens[i + 1..after - 1];
+                if let Some(luau_body) = find_luau_table_field_body(root_body, "luau") {
+                    if let Some(aliases_body) = find_luau_table_field_body(luau_body, "aliases") {
+                        return parse_luau_alias_entries(aliases_body);
+                    }
+                    return Vec::new();
+                }
+            }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    Vec::new()
+}
+
+fn parse_luau_alias_entries(body: &[ScanTok<'_>]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        if body[i].text == "," || body[i].text == ";" {
+            i += 1;
+            continue;
+        }
+        let (key_opt, eq_idx) = if body[i].text == "[" {
+            let close = skip_balanced(body, i, "[", "]");
+            let key = if close == i + 3 && body[i + 1].tok == Tok::Str {
+                unquote_string(body[i + 1].text)
+            } else {
+                None
+            };
+            (key, close)
+        } else if body.get(i + 1).is_some_and(|t| t.text == "=") {
+            (Some(body[i].text), i + 1)
+        } else {
+            i = skip_luau_table_value(body, i);
+            continue;
+        };
+
+        if body.get(eq_idx).is_some_and(|t| t.text == "=") {
+            let val_idx = eq_idx + 1;
+            if let (Some(key), Some(val_tok)) = (key_opt, body.get(val_idx)) {
+                if val_tok.tok == Tok::Str {
+                    if let Some(val) = unquote_string(val_tok.text) {
+                        if is_valid_require_alias_name(key) {
+                            out.push((key.to_string(), val.to_string()));
+                        }
+                    }
+                    i = val_idx + 1;
+                    continue;
+                }
+            }
+            i = skip_luau_table_value(body, val_idx);
+        } else {
+            i = eq_idx.max(i + 1);
+        }
+    }
+    out
+}
+
+/// Statically parses JSON `.luaurc` aliases (`{ "aliases": { "pkg": "./Packages" } }`).
+fn parse_luaurc_aliases(source: &str) -> Vec<(String, String)> {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(source) else {
+        return Vec::new();
+    };
+    let Some(serde_json::Value::Object(aliases)) = root.get("aliases") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in aliases {
+        if let Some(target) = v.as_str() {
+            if is_valid_require_alias_name(k) {
+                out.push((k.clone(), target.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn dom_config_aliases_in_dir(dom: &WeakDom, dir: Ref) -> Option<(Ref, Vec<(String, String)>)> {
+    let children = dom.get_by_ref(dir)?.children();
+    if let Some(&child) = children
+        .iter()
+        .find(|&&c| dom.get_by_ref(c).is_some_and(|i| i.name == ".config"))
+    {
+        let inst = dom.get_by_ref(child)?;
+        if inst.class.as_str() == "ModuleScript" {
+            let src = match inst.properties.get(&ustr("Source")) {
+                Some(Variant::String(s)) => s.as_str(),
+                _ => "",
+            };
+            return Some((child, parse_luau_config_aliases(src)));
+        }
         return None;
     }
+    if let Some(&child) = children.iter().find(|&&c| {
+        dom.get_by_ref(c)
+            .is_some_and(|i| i.name == ".config.luau" && i.class.as_str() == "ModuleScript")
+    }) {
+        let inst = dom.get_by_ref(child)?;
+        let src = match inst.properties.get(&ustr("Source")) {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => "",
+        };
+        return Some((child, parse_luau_config_aliases(src)));
+    }
+    if let Some(&child) = children.iter().find(|&&c| {
+        dom.get_by_ref(c)
+            .is_some_and(|i| i.name == ".luaurc" && matches!(i.class.as_str(), "ModuleScript" | "StringValue"))
+    }) {
+        let inst = dom.get_by_ref(child)?;
+        let prop_key = if inst.class.as_str() == "StringValue" {
+            ustr("Value")
+        } else {
+            ustr("Source")
+        };
+        let src = match inst.properties.get(&prop_key) {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => "",
+        };
+        return Some((child, parse_luaurc_aliases(src)));
+    }
+    None
+}
 
+/// Collects all aliases visible to `script_ref` from ancestor `.config` / `.config.luau` / `.luaurc`
+/// scripts (closest ancestor wins on case-insensitive collision).
+fn collect_visible_require_aliases(dom: &WeakDom, script_ref: Ref) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    let mut dir = dom.get_by_ref(script_ref).map(|i| i.parent()).unwrap_or(Ref::none());
+    while dir.is_some() {
+        if let Some((_, entries)) = dom_config_aliases_in_dir(dom, dir) {
+            for (name, target) in entries {
+                let lower = name.to_ascii_lowercase();
+                if seen_lower.insert(lower) {
+                    out.push((name, target));
+                }
+            }
+        }
+        dir = dom.get_by_ref(dir).map(|i| i.parent()).unwrap_or(Ref::none());
+    }
+    out
+}
+
+fn find_require_child(dom: &WeakDom, parent: Ref, seg: &str) -> Option<Ref> {
+    if let Some((r, _)) = find_dom_child_by_name(dom, parent, seg) {
+        return Some(r);
+    }
+    if parent == dom.root_ref() {
+        if let Some((r, _)) = find_dom_child_by_class(dom, parent, seg) {
+            return Some(r);
+        }
+        if let Some(svc_class) = rustudio_core::mech::service_class_for_name(seg) {
+            if let Some((r, _)) = find_dom_child_by_class(dom, parent, svc_class) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+fn walk_require_segments(dom: &WeakDom, mut cur: Ref, rest: &str) -> Option<Ref> {
     for seg in rest.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
@@ -1312,11 +1675,131 @@ fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Opt
             }
             cur = parent;
         } else {
-            let (child_ref, _) = find_dom_child_by_name(dom, cur, seg)?;
-            cur = child_ref;
+            cur = find_require_child(dom, cur, seg)?;
         }
     }
     Some(cur)
+}
+
+fn find_dom_alias_in_ancestors(
+    dom: &WeakDom,
+    mut dir: Ref,
+    lower_name: &str,
+) -> Option<(String, Ref, Vec<(String, String)>)> {
+    while dir.is_some() {
+        if let Some((cfg_ref, entries)) = dom_config_aliases_in_dir(dom, dir) {
+            if let Some((_, val)) = entries
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == lower_name)
+            {
+                return Some((val.clone(), cfg_ref, entries));
+            }
+        }
+        dir = dom.get_by_ref(dir).map(|i| i.parent()).unwrap_or(Ref::none());
+    }
+    None
+}
+
+fn resolve_dom_alias_value(
+    dom: &WeakDom,
+    value: &str,
+    config_ref: Ref,
+    config_entries: &[(String, String)],
+    current_lower: &str,
+    cycle: &mut Vec<String>,
+) -> Option<Ref> {
+    let norm = value.replace('\\', "/");
+    let config_dir = dom.get_by_ref(config_ref)?.parent();
+    if let Some(rest) = norm.strip_prefix("./") {
+        if config_dir.is_none() {
+            return None;
+        }
+        return walk_require_segments(dom, config_dir, rest);
+    }
+    if norm.starts_with("../") {
+        if config_dir.is_none() {
+            return None;
+        }
+        return walk_require_segments(dom, config_dir, &norm);
+    }
+    let after_at = norm.strip_prefix('@')?;
+    let (raw_next, rest) = match after_at.find('/') {
+        Some(at) => (&after_at[..at], &after_at[at + 1..]),
+        None => (after_at, ""),
+    };
+    let lower_next = raw_next.to_ascii_lowercase();
+    let start = match lower_next.as_str() {
+        "game" => dom.root_ref(),
+        "rbx" | "roblox" | "std" => return None,
+        _ => {
+            if cycle.iter().any(|s| s == &lower_next) || lower_next == current_lower {
+                return None;
+            }
+            cycle.push(current_lower.to_string());
+            let resolved = if let Some((_, same_val)) = config_entries
+                .iter()
+                .find(|(k, _)| k.to_ascii_lowercase() == lower_next)
+            {
+                resolve_dom_alias_value(dom, same_val, config_ref, config_entries, &lower_next, cycle)
+            } else {
+                let parent_dir = dom.get_by_ref(config_dir).map(|i| i.parent()).unwrap_or(Ref::none());
+                let (v, parent_cfg, parent_entries) =
+                    find_dom_alias_in_ancestors(dom, parent_dir, &lower_next)?;
+                let mut next_cycle = Vec::new();
+                resolve_dom_alias_value(dom, &v, parent_cfg, &parent_entries, &lower_next, &mut next_cycle)
+            };
+            cycle.pop();
+            resolved?
+        }
+    };
+    walk_require_segments(dom, start, rest)
+}
+
+/// Resolves a Luau string-based `require` path (`./Mod`, `../Shared/Mod`, `@self/Sub`,
+/// `@game/ReplicatedStorage/Mod`, or `@alias/Mod` from `.config` / `.config.luau` / `.luaurc`)
+/// relative to `script_ref` in `dom`.
+pub(crate) fn resolve_string_require_ref(dom: &WeakDom, script_ref: Ref, path: &str) -> Option<Ref> {
+    let norm = path.replace('\\', "/");
+    let path = norm.as_str();
+    let (cur, rest) = if let Some(after_at) = path.strip_prefix('@') {
+        let (raw_alias, rest) = match after_at.find('/') {
+            Some(at) => (&after_at[..at], &after_at[at + 1..]),
+            None => (after_at, ""),
+        };
+        let lower = raw_alias.to_ascii_lowercase();
+        let start = match lower.as_str() {
+            "self" => script_ref,
+            "game" => dom.root_ref(),
+            "rbx" => {
+                let pl = find_require_child(dom, dom.root_ref(), "PlatformLibraries")?;
+                find_require_child(dom, pl, "rbx")?
+            }
+            "roblox" | "std" => return None,
+            _ => {
+                let start_dir = dom.get_by_ref(script_ref)?.parent();
+                let (val, cfg_ref, entries) = find_dom_alias_in_ancestors(dom, start_dir, &lower)?;
+                let mut cycle = Vec::new();
+                resolve_dom_alias_value(dom, &val, cfg_ref, &entries, &lower, &mut cycle)?
+            }
+        };
+        (start, rest)
+    } else if let Some(after) = path.strip_prefix("./") {
+        let parent = dom.get_by_ref(script_ref)?.parent();
+        if parent.is_none() {
+            return None;
+        }
+        (parent, after)
+    } else if path.starts_with("../") || path == ".." {
+        let parent = dom.get_by_ref(script_ref)?.parent();
+        if parent.is_none() {
+            return None;
+        }
+        (parent, path)
+    } else {
+        return None;
+    };
+
+    walk_require_segments(dom, cur, rest)
 }
 
 /// Maps an API dump `(Category, Name)` pair into an `InferredType`.
@@ -4178,6 +4661,9 @@ fn gather_require_path_candidates(
                     continue;
                 }
                 if let Some(child) = dom.get_by_ref(cr) {
+                    if is_config_script_name(&child.name) {
+                        continue;
+                    }
                     let is_mod = child.class.as_str() == "ModuleScript";
                     let has_children = !child.children().is_empty();
                     if is_mod || has_children || child.class.as_str() == "Folder" {
@@ -4198,16 +4684,29 @@ fn gather_require_path_candidates(
             self_item.sort_boost = 32;
             out.push(self_item);
         }
+        let mut game_item = Item::new("@game/", ItemKind::Instance, "DataModel root (services)");
+        game_item.sort_boost = 33;
+        out.push(game_item);
+
+        for (alias_name, target) in collect_visible_require_aliases(dom, sref) {
+            let label = if alias_name.starts_with('@') {
+                format!("{alias_name}/")
+            } else {
+                format!("@{alias_name}/")
+            };
+            let mut item = Item::new(label, ItemKind::Instance, format!("Alias · {target}"));
+            item.sort_boost = 34;
+            out.push(item);
+        }
         return;
     }
 
-    // Resolve `dir_prefix` (e.g. `./`, `../`, `./Modules/`, `@self/`) to a container Ref.
-    let container_ref = if dir_prefix == "./" {
+    // Resolve `dir_prefix` (e.g. `./`, `../`, `./Modules/`, `@self/`, `@game/`, `@pkg/`) to a container Ref.
+    let norm_prefix = dir_prefix.replace('\\', "/");
+    let container_ref = if norm_prefix == "./" {
         script_inst.parent()
-    } else if dir_prefix == "@self/" {
-        sref
     } else {
-        let trimmed = dir_prefix.trim_end_matches('/');
+        let trimmed = norm_prefix.trim_end_matches('/');
         let Some(r) = resolve_string_require_ref(dom, sref, trimmed) else {
             return;
         };
@@ -4217,25 +4716,33 @@ fn gather_require_path_candidates(
     let Some(container) = dom.get_by_ref(container_ref) else {
         return;
     };
-    if !container.parent().is_none() && (dir_prefix == "./" || dir_prefix.starts_with("../")) {
+    if !container.parent().is_none() && (norm_prefix == "./" || norm_prefix.starts_with("../")) {
         let mut up = Item::new("../", ItemKind::Instance, "Parent directory");
         up.sort_boost = 10;
         out.push(up);
     }
+    let at_root = container_ref == dom.root_ref();
     for &cr in container.children() {
         if cr == sref {
             continue;
         }
         if let Some(child) = dom.get_by_ref(cr) {
+            if is_config_script_name(&child.name) {
+                continue;
+            }
+            if at_root && matches!(child.class.as_str(), "CoreGui" | "CorePackages") {
+                continue;
+            }
             let is_mod = child.class.as_str() == "ModuleScript";
             let has_children = !child.children().is_empty();
-            if is_mod || has_children || child.class.as_str() == "Folder" {
+            let is_service = at_root && rustudio_core::doc::is_service(child.class.as_str());
+            if is_mod || has_children || child.class.as_str() == "Folder" || is_service {
                 let mut item = Item::new(
                     child.name.clone(),
                     ItemKind::Instance,
                     format!("Require · {}", child.class),
                 );
-                item.sort_boost = if is_mod { 40 } else { 25 };
+                item.sort_boost = if is_mod { 40 } else if is_service { 30 } else { 25 };
                 out.push(item);
             }
         }
@@ -4840,23 +5347,49 @@ pub fn paint_inline_ghost(
 
 pub(super) fn popup_rect(anchor: Rect, screen: Rect, width: f32, row_h: f32, count: usize) -> Rect {
     let bounds = screen.shrink(4.0);
-    let below = bounds.bottom() - anchor.bottom() - 2.0;
-    let above = anchor.top() - bounds.top() - 2.0;
-    let rows = ((below.max(above) - 8.0) / row_h).floor().max(1.0) as usize;
-    let height = (count.min(POPUP_MAX_VISIBLE_ROWS).min(rows) as f32 * row_h + 8.0)
-        .min(bounds.height().max(8.0));
+    let below = bounds.bottom() - anchor.bottom();
+    let above = anchor.top() - bounds.top();
+    let border = 2.0 * POPUP_BORDER_PX;
+    let rows = ((below.max(above) - border) / row_h).floor().max(1.0) as usize;
+    let height = count.min(POPUP_MAX_VISIBLE_ROWS).min(rows) as f32 * row_h + border;
     let width = width.min(bounds.width().max(8.0));
-    let y = if below >= height { anchor.bottom() + 2.0 } else { anchor.top() - height - 2.0 };
+    let y = if below >= height { anchor.bottom() } else { anchor.top() - height };
     let y = y.min(bounds.bottom() - height).max(bounds.top());
     let x = if y < anchor.bottom() && y + height > anchor.top() && anchor.right() + width + 12.0 <= bounds.right() {
         anchor.right() + 12.0
     } else {
         anchor.left().min(bounds.right() - width).max(bounds.left())
     };
-    Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, height))
+    Rect::from_min_size(Pos2::new(x.round(), y.round()), Vec2::new(width, height))
 }
 
-/// Renders the floating autocomplete popup anchored at `caret_rect`.
+fn apply_studio_scrollbar_style(ui: &mut egui::Ui, font_size: f32, colors: &ThemeColors) {
+    let ex_px = (font_size * 0.55).clamp(6.0, 12.0);
+    let sb_pad = (ex_px * 0.125).max(1.0).round();
+    let sb_handle_w = (ex_px - 2.0 * sb_pad).max(4.0).round();
+    let style = ui.style_mut();
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = sb_handle_w;
+    style.spacing.scroll.bar_inner_margin = sb_pad;
+    style.spacing.scroll.bar_outer_margin = sb_pad;
+    style.spacing.scroll.handle_min_length = 16.0;
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.fade.strength = 0.0;
+    let vis = &mut style.visuals;
+    vis.extreme_bg_color = colors.scrollbar_bg;
+    vis.widgets.inactive.bg_fill = colors.scrollbar_handle;
+    vis.widgets.inactive.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.inactive.bg_stroke = Stroke::NONE;
+    vis.widgets.hovered.bg_fill = colors.scrollbar_handle;
+    vis.widgets.hovered.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.hovered.bg_stroke = Stroke::NONE;
+    vis.widgets.active.bg_fill = colors.scrollbar_handle;
+    vis.widgets.active.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.active.bg_stroke = Stroke::NONE;
+}
+
+/// Renders the floating Studio-style autocomplete menu anchored at `caret_rect`,
+/// plus the attached side-by-side documentation flyout when enabled.
 /// Returns `Some(clicked_index)` if the user clicked an item.
 pub fn show_popup(
     ctx: &egui::Context,
@@ -4866,25 +5399,29 @@ pub fn show_popup(
     ac: &mut State,
     font: &FontId,
     colors: &ThemeColors,
+    show_doc_view: bool,
 ) -> Option<usize> {
     if !ac.open || ac.items.is_empty() {
         ac.popup_rect = None;
+        ac.doc_rect = None;
         return None;
     }
     if let Some(r) = caret_rect {
         ac.anchor_rect = Some(r);
     }
     let anchor = ac.anchor_rect?;
-    let detail_font = FontId::proportional((font.size - 1.5).max(10.0));
-    let badge_font = FontId::monospace((font.size - 2.0).max(9.5));
-    let (row_h, badge_w) = ctx.fonts_mut(|f| {
-        let height = f.row_height(font).max(f.row_height(&detail_font)).max(f.row_height(&badge_font));
-        ((height + 6.0).max(22.0), (2.0 * f.glyph_width(&badge_font, 'M') + 6.0).max(22.0))
-    });
-    let popup = popup_rect(anchor, screen, (font.size * 30.0).max(340.0), row_h, ac.items.len());
+    let row_h = popup_row_height(font.size);
+    let pad_2pt = popup_pad_2pt(font.size);
+    let icon_size = font.size.round().min(row_h - 2.0).max(10.0);
+    let border_total = 2.0 * POPUP_BORDER_PX;
+    let width = popup_outer_width(font.size, screen.width());
+    let popup = popup_rect(anchor, screen, width, row_h, ac.items.len());
+    let inner_w = popup.width() - border_total;
+    let list_h = popup.height() - border_total;
+    let needs_scroll = ac.items.len() as f32 * row_h > list_h;
     let mut clicked: Option<usize> = None;
     let popup_id = editor_id.with("autocomplete_popup");
-    let content_size = popup.size() - Vec2::splat(8.0);
+    let light_menu_bg = is_light_color(colors.menu_bg);
 
     let area_resp = egui::Area::new(popup_id)
         .order(egui::Order::Tooltip)
@@ -4893,25 +5430,29 @@ pub fn show_popup(
         .default_size(popup.size())
         .interactable(true)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            apply_studio_scrollbar_style(ui, font.size, colors);
+
             let frame = egui::Frame::NONE
                 .fill(colors.menu_bg)
-                .stroke(Stroke::new(1.0, theme::divider()))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(3, 3))
-                .shadow(egui::Shadow {
-                    offset: [0, 3],
-                    blur: 10,
-                    spread: 0,
-                    color: Color32::from_black_alpha(110),
-                });
+                .stroke(Stroke::new(POPUP_BORDER_PX, colors.border))
+                .corner_radius(0.0)
+                .inner_margin(egui::Margin::ZERO);
             frame.show(ui, |ui| {
-                ui.set_width(content_size.x);
+                ui.set_width(inner_w);
+                ui.set_min_height(list_h);
+                ui.set_max_height(list_h);
                 egui::ScrollArea::vertical()
                     .id_salt(popup_id.with("scroll"))
-                    // Area remembers the last list's height, even when more rows now fit.
-                    .min_scrolled_height(content_size.y)
-                    .max_height(content_size.y)
+                    // Area remembers the previous list's height when more rows now fit.
+                    .min_scrolled_height(list_h)
+                    .max_height(list_h)
                     .auto_shrink([false, true])
+                    .scroll_bar_visibility(if needs_scroll {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                    })
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -4927,91 +5468,230 @@ pub fn show_popup(
                             if is_sel && scroll_sel {
                                 ui.scroll_to_rect(row_rect, None);
                             }
-                            if resp.clicked() {
-                                clicked = Some(idx);
-                            }
                             if !ui.is_rect_visible(row_rect) {
                                 continue;
                             }
                             let p = ui.painter_at(row_rect);
-                            if is_sel {
-                                p.rect_filled(row_rect, 2.0, colors.selected_bg);
-                            } else if resp.hovered() {
-                                p.rect_filled(row_rect, 2.0, colors.selected_bg.gamma_multiply(0.35));
-                            }
+                            let row_bg = if is_sel {
+                                colors.selected_bg
+                            } else {
+                                colors.menu_bg
+                            };
+                            p.rect_filled(row_rect, 0.0, row_bg);
 
-                            // Kind badge pill.
-                            let badge_rect = Rect::from_min_size(
-                                Pos2::new(row_rect.left() + 4.0, row_rect.top() + 2.0),
-                                Vec2::new(badge_w, row_h - 4.0),
-                            );
-                            let badge_color = colors.kind_color(item.kind);
-                            p.rect_filled(
-                                badge_rect,
-                                3.0,
-                                badge_color.gamma_multiply(if is_sel { 0.35 } else { 0.2 }),
-                            );
-                            p.text(
-                                badge_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                item.kind.badge(),
-                                badge_font.clone(),
-                                badge_color,
-                            );
-
-                            // Primary label.
                             let text_color = if is_sel {
                                 colors.selected_text
-                            } else if item.deprecated {
-                                colors.secondary_text
                             } else {
                                 colors.primary_text
                             };
-                            // Give the name priority, then fit the signature in the remaining space.
-                            let left = badge_rect.right() + 6.0;
-                            let right = row_rect.right() - 8.0;
-                            let layout = |text: &str, font: &FontId, color, width: f32| {
-                                let mut job = egui::text::LayoutJob::single_section(
-                                    text.to_owned(), egui::TextFormat::simple(font.clone(), color),
-                                );
-                                job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
-                                p.layout_job(job)
-                            };
-                            let label = layout(&item.label, font, text_color, right - left);
-                            let detail_w = right - left - label.size().x - font.size;
-                            let mut clipped = label.elided;
-                            let cy = row_rect.center().y;
-                            p.galley(Pos2::new(left, cy - label.size().y / 2.0), label, text_color);
-                            if !item.detail.is_empty() {
-                                if detail_w >= detail_font.size * 2.0 {
-                                    let color = if is_sel {
-                                        colors.selected_text.gamma_multiply(0.75)
+
+                            // Left kind icon (square `font_size`, inset `2pt` from row left).
+                            let icon_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    row_rect.left() + pad_2pt,
+                                    (row_rect.center().y - icon_size * 0.5).round(),
+                                ),
+                                Vec2::splat(icon_size),
+                            );
+                            crate::addons::paint_autocomplete_icon(
+                                &p,
+                                icon_rect,
+                                item.kind.studio_icon_stem(),
+                                item.kind.tabler_icon(),
+                                text_color,
+                                !is_sel && light_menu_bg,
+                            );
+
+                            // Primary completion label (single line, elided on the right, strikethrough if deprecated).
+                            let label_x = icon_rect.right() + pad_2pt;
+                            let max_label_w = (row_rect.right() - label_x - 2.0).max(8.0);
+                            let mut job = egui::text::LayoutJob::single_section(
+                                item.label.clone(),
+                                egui::TextFormat {
+                                    font_id: font.clone(),
+                                    color: text_color,
+                                    strikethrough: if item.deprecated {
+                                        Stroke::new(1.0, text_color)
                                     } else {
-                                        colors.secondary_text
-                                    };
-                                    let detail = layout(&item.detail, &detail_font, color, detail_w);
-                                    clipped |= detail.elided;
-                                    let pos = Pos2::new(right - detail.size().x, cy - detail.size().y / 2.0);
-                                    p.galley(pos, detail, color);
-                                } else {
-                                    clipped = true;
-                                }
-                            }
-                            if clipped {
-                                resp.on_hover_ui(|ui| {
-                                    ui.label(egui::RichText::new(&item.label).monospace());
-                                    if !item.detail.is_empty() {
-                                        ui.label(&item.detail);
-                                    }
-                                });
+                                        Stroke::NONE
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: max_label_w,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let text_y = row_rect.center().y - galley.size().y * 0.5;
+                            p.galley(Pos2::new(label_x, text_y), galley, text_color);
+
+                            if resp.clicked() {
+                                clicked = Some(idx);
                             }
                         }
                     });
             });
         });
 
-    ac.popup_rect = Some(area_resp.response.rect);
+    let menu_rect = area_resp.response.rect;
+    ac.popup_rect = Some(menu_rect);
+
+    // Side-by-side Studio Documentation Flyout (`Enable Autocomplete Doc View`).
+    ac.doc_rect = if show_doc_view {
+        show_doc_flyout(
+            ctx,
+            editor_id,
+            menu_rect,
+            screen,
+            screen.bottom() - 4.0,
+            popup.top() >= anchor.bottom().round(),
+            ac.selected_item(),
+            font,
+            colors,
+        )
+    } else {
+        None
+    };
+
     clicked
+}
+
+/// Renders Studio's attached documentation/signature flyout beside the autocomplete list.
+#[allow(clippy::too_many_arguments)]
+fn show_doc_flyout(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    menu_rect: Rect,
+    screen: Rect,
+    visible_bottom: f32,
+    placed_below: bool,
+    selected: Option<&Item>,
+    font: &FontId,
+    colors: &ThemeColors,
+) -> Option<Rect> {
+    let item = selected?;
+    let detail = item.detail.trim();
+    if detail.is_empty() && !item.deprecated {
+        return None;
+    }
+
+    let right_avail = (screen.right() - 4.0) - (menu_rect.right() - POPUP_BORDER_PX);
+    let left_avail = (menu_rect.left() + POPUP_BORDER_PX) - (screen.left() + 4.0);
+    let max_cap = (DOC_MAX_WIDTH_FONT_MULT * font.size).round();
+    let pad_x = 8.0_f32;
+    let pad_y = 5.0_f32;
+
+    // Measure ideal width from the detail text without inflating single-line signatures.
+    let detail_font = font.clone();
+    let note_font = FontId::proportional((font.size - 1.0).max(10.0));
+    let mut ideal_inner_w = 0.0_f32;
+    if !detail.is_empty() {
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap(detail.to_string(), detail_font.clone(), colors.primary_text));
+        ideal_inner_w = ideal_inner_w.max(g.size().x);
+    }
+    if item.deprecated {
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap("Deprecated".to_string(), note_font.clone(), colors.secondary_text));
+        ideal_inner_w = ideal_inner_w.max(g.size().x);
+    }
+    let desired_w = (ideal_inner_w + 2.0 * pad_x + 2.0 * POPUP_BORDER_PX + 2.0)
+        .clamp(60.0, max_cap)
+        .round();
+
+    // Place flush to the right of the menu if it fits, else flip to the left if that fits.
+    let (doc_x, doc_w) = if desired_w <= right_avail {
+        (menu_rect.right() - POPUP_BORDER_PX, desired_w)
+    } else if desired_w <= left_avail {
+        (menu_rect.left() + POPUP_BORDER_PX - desired_w, desired_w)
+    } else if right_avail >= left_avail && right_avail >= 90.0 {
+        (menu_rect.right() - POPUP_BORDER_PX, right_avail.floor())
+    } else if left_avail >= 90.0 {
+        let w = left_avail.floor();
+        (menu_rect.left() + POPUP_BORDER_PX - w, w)
+    } else {
+        return None;
+    };
+
+    let inner_w = (doc_w - 2.0 * POPUP_BORDER_PX).max(40.0);
+    let text_wrap_w = (inner_w - 2.0 * pad_x).max(32.0);
+    let max_doc_h = ((DOC_MAX_DISPLAY_LINES as f32) * (font.size + 4.0) + 2.0 * pad_y + 2.0 * POPUP_BORDER_PX)
+        .min((visible_bottom - screen.top() - 8.0).max(32.0));
+
+    // Estimate height so above-caret placement can bottom-align cleanly with `menu_rect.bottom()`.
+    let mut est_h = 2.0 * pad_y + 2.0 * POPUP_BORDER_PX;
+    if !detail.is_empty() {
+        let g = ctx.fonts_mut(|f| f.layout(detail.to_string(), detail_font.clone(), colors.primary_text, text_wrap_w));
+        est_h += g.size().y;
+    }
+    if item.deprecated {
+        if !detail.is_empty() {
+            est_h += 9.0;
+        }
+        let g = ctx.fonts_mut(|f| f.layout("Deprecated".to_string(), note_font.clone(), colors.secondary_text, text_wrap_w));
+        est_h += g.size().y;
+    }
+    let doc_h = est_h.min(max_doc_h).round();
+    let doc_y = if placed_below {
+        menu_rect.top().min((visible_bottom - doc_h).max(screen.top() + 4.0))
+    } else {
+        (menu_rect.bottom() - doc_h).max(screen.top() + 4.0)
+    };
+
+    let doc_id = editor_id.with("autocomplete_doc_view");
+    let resp = egui::Area::new(doc_id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(Pos2::new(doc_x.round(), doc_y.round()))
+        .interactable(true)
+        .show(ctx, |ui| {
+            apply_studio_scrollbar_style(ui, font.size, colors);
+            let frame = egui::Frame::NONE
+                .fill(colors.menu_bg)
+                .stroke(Stroke::new(POPUP_BORDER_PX, colors.border))
+                .corner_radius(0.0)
+                .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8));
+            frame.show(ui, |ui| {
+                ui.set_width(text_wrap_w);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(doc_id.with("scroll"))
+                    .max_height((max_doc_h - 2.0 * pad_y - 2.0 * POPUP_BORDER_PX).max(20.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if !detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(detail)
+                                        .font(detail_font)
+                                        .color(colors.primary_text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if item.deprecated {
+                            if !detail.is_empty() {
+                                let (sep, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(sep, 0.0, colors.border);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Deprecated")
+                                        .font(note_font)
+                                        .italics()
+                                        .color(colors.secondary_text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+        });
+
+    Some(resp.response.rect)
 }
 
 // ------------------------------------------------------------------ static catalogs
@@ -5857,6 +6537,7 @@ mod tests {
         enabled: true,
         on_type: true,
         show_plugin_methods: false,
+        show_doc_view: true,
         acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
     };
 
@@ -6267,6 +6948,7 @@ mod tests {
     #[test]
     fn large_completion_names_and_signatures_stay_in_separate_columns() {
         let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 480.0));
         let caret = Rect::from_min_size(Pos2::new(700.0, 60.0), Vec2::new(2.0, 32.0));
         let signature = "(childName: string, timeOut: number) → Instance · Instance";
@@ -6277,7 +6959,7 @@ mod tests {
         };
         let paint = |ac: &mut State| {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-                show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default());
+                show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default(), true);
             });
             output.textures_delta.clear();
             output.shapes
@@ -6285,18 +6967,19 @@ mod tests {
         paint(&mut ac);
         paint(&mut ac);
         ac.items.push(Item::new("WaitForChild", ItemKind::Method, signature));
+        ac.selected = 1;
         let shapes = paint(&mut ac);
         let text = |name: &str| shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == name => Some(t),
             _ => None,
         }).unwrap();
         let name = text("NumberSequenceKeypoint").visual_bounding_rect();
-        let kind = text("Datatype").visual_bounding_rect();
         let method = text("WaitForChild").visual_bounding_rect();
-        let detail = text(signature);
-        assert!(name.right() < kind.left() && name.bottom() < method.top());
-        assert!(method.right() < detail.visual_bounding_rect().left());
-        assert!(detail.galley.elided && !text("NumberSequenceKeypoint").galley.elided);
+        let doc = ac.doc_rect.unwrap();
+        assert!(name.center().y < method.center().y);
+        assert!(!text("NumberSequenceKeypoint").galley.elided);
+        assert!(screen.contains_rect(doc) && doc.right() <= method.left());
+        assert!(text(signature).visual_bounding_rect().right() < method.left());
         let popup = ac.popup_rect.unwrap();
         assert!(screen.contains_rect(popup) && popup.contains_rect(method));
     }
@@ -6357,6 +7040,7 @@ mod tests {
 
         // Popup UI renders cleanly and Ctrl+Z undoes accepted completion.
         let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
         let id = egui::Id::new("ac_popup_undo_test");
         let mut text = "loc".to_string();
         let mut ac = State::default();
@@ -6381,7 +7065,7 @@ mod tests {
                 if let Some(rect) = caret {
                     paint_inline_ghost(ui.painter(), text, rect, ac, &font, &colors);
                 }
-                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), ac, &font, &colors);
+                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), ac, &font, &colors, CFG.show_doc_view);
             });
             out.textures_delta.clear();
         };
@@ -6406,6 +7090,56 @@ mod tests {
         // Ctrl+Z restores `"loc"`.
         step(vec![key(Key::Z, egui::Modifiers::COMMAND)], &mut ac, &mut text);
         assert_eq!(text, "loc");
+    }
+
+    #[test]
+    fn studio_autocomplete_geometry_icons_and_doc_flyout() {
+        let font = FontId::monospace(13.0);
+        assert_eq!(popup_row_height(font.size), 16.0);
+        assert_eq!(popup_outer_width(font.size, 1280.0), 262.0);
+        assert_eq!(ItemKind::Keyword.studio_icon_stem(), "Keyword");
+        assert_eq!(ItemKind::Function.studio_icon_stem(), "Function");
+        assert_eq!(ItemKind::Method.studio_icon_stem(), "Function");
+        assert_eq!(ItemKind::Event.studio_icon_stem(), "Event");
+        assert_eq!(ItemKind::Enum.studio_icon_stem(), "Enum");
+        assert_eq!(ItemKind::EnumItem.studio_icon_stem(), "Enum");
+        assert_eq!(ItemKind::Snippet.studio_icon_stem(), "Snippet");
+        assert_eq!(ItemKind::Local.studio_icon_stem(), "Property");
+        assert_eq!(ItemKind::Class.studio_icon_stem(), "Property");
+        assert_eq!(ItemKind::Property.studio_icon_stem(), "Property");
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let id = egui::Id::new("ac_studio_parity_test");
+        let mut ac = State {
+            open: true,
+            items: (0..12)
+                .map(|i| Item::new(format!("item_{i}"), ItemKind::Function, "function() -> ()"))
+                .collect(),
+            selected: 0,
+            ..Default::default()
+        };
+        let colors = ThemeColors::default();
+        let caret = Some(Rect::from_min_size(Pos2::new(60.0, 80.0), Vec2::new(2.0, 16.0)));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), &mut ac, &font, &colors, true);
+            },
+        );
+        out.textures_delta.clear();
+
+        let menu = ac.popup_rect.expect("menu rect");
+        let doc = ac.doc_rect.expect("doc flyout rect");
+        // 5 visible rows * 16px + 2px border = 82px.
+        assert!((menu.height() - 82.0).abs() <= 1.0, "expected 5-row height ~82px, got {}", menu.height());
+        assert!((menu.width() - 262.0).abs() <= 1.0, "expected 20*font+2 width ~262px, got {}", menu.width());
+        // Doc flyout sits flush to the right of the menu, sharing the 1px border, top-aligned.
+        assert!((doc.left() - (menu.right() - 1.0)).abs() <= 1.5, "doc={doc:?} menu={menu:?}");
+        assert!((doc.top() - menu.top()).abs() <= 1.5, "doc={doc:?} menu={menu:?}");
     }
 
     #[test]
@@ -6917,5 +7651,184 @@ mod tests {
             false,
         );
         assert_eq!(labels(&tk).first().copied(), Some("Speed"));
+    }
+
+    #[test]
+    fn require_string_aliases_game_self_and_config_autocomplete() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let rs = dom.insert(
+            root,
+            InstanceBuilder::new("ReplicatedStorage").with_name("ReplicatedStorage"),
+        );
+        let ss = dom.insert(
+            root,
+            InstanceBuilder::new("ServerStorage").with_name("RenamedStorage"),
+        );
+        let sss = dom.insert(
+            root,
+            InstanceBuilder::new("ServerScriptService").with_name("ServerScriptService"),
+        );
+
+        let pkgs = dom.insert(rs, InstanceBuilder::new("Folder").with_name("Packages"));
+        let trove = dom.insert(
+            pkgs,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Trove")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "local Trove = {}\nfunction Trove.new() return {} end\nfunction Trove:Clean() end\nreturn Trove\n"
+                            .into(),
+                    ),
+                ),
+        );
+        let secret = dom.insert(
+            ss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Secret")
+                .with_property(
+                    "Source",
+                    Variant::String("local S = {}\nS.SecretKey = 42\nreturn S\n".into()),
+                ),
+        );
+        let shared = dom.insert(sss, InstanceBuilder::new("Folder").with_name("Shared"));
+        let util = dom.insert(
+            shared,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Util")
+                .with_property(
+                    "Source",
+                    Variant::String("local U = {}\nfunction U.clamp01(x) return x end\nreturn U\n".into()),
+                ),
+        );
+
+        // `.config` ModuleScript (Roblox DataModel representation of `.config.luau`)
+        dom.insert(
+            sss,
+            InstanceBuilder::new("ModuleScript")
+                .with_name(".config")
+                .with_property(
+                    "Source",
+                    Variant::String(
+                        "return {\n\
+                            luau = {\n\
+                                languagemode = \"strict\",\n\
+                                aliases = {\n\
+                                    Packages = \"@game/ReplicatedStorage/Packages\",\n\
+                                    TroveAlias = \"@Packages/Trove\",\n\
+                                    [\"my-shared\"] = \"./Shared\",\n\
+                                    LoopA = \"@LoopB\",\n\
+                                    LoopB = \"@LoopA\",\n\
+                                },\n\
+                            },\n\
+                        }\n"
+                        .into(),
+                    ),
+                ),
+        );
+
+        let script = dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("Main"),
+        );
+        let child = dom.insert(
+            script,
+            InstanceBuilder::new("ModuleScript")
+                .with_name("Child")
+                .with_property(
+                    "Source",
+                    Variant::String("local C = {}\nC.ChildFlag = true\nreturn C\n".into()),
+                ),
+        );
+
+        // Direct resolution checks: `@game/...`, `@self`, `@self/...`, aliases, renamed service, cycles.
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@game/ReplicatedStorage/Packages/Trove"),
+            Some(trove)
+        );
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@GAME\\ReplicatedStorage\\Packages\\Trove"),
+            Some(trove)
+        );
+        assert_eq!(
+            resolve_string_require_ref(&dom, script, "@game/ServerStorage/Secret"),
+            Some(secret)
+        );
+        assert_eq!(resolve_string_require_ref(&dom, script, "@self"), Some(script));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@self/Child"), Some(child));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@Packages/Trove"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@packages/Trove"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@TroveAlias"), Some(trove));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@my-shared/Util"), Some(util));
+        assert_eq!(resolve_string_require_ref(&dom, script, "@LoopA"), None);
+        assert_eq!(resolve_string_require_ref(&dom, script, "@Unknown/Foo"), None);
+
+        // Member completions through `@game/...`, `@self/...`, and `.config` aliases.
+        let m_game = complete_at(
+            "local Trove = require(\"@game/ReplicatedStorage/Packages/Trove\")\nTrove.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_game).contains(&"new"), "{:?}", labels(&m_game));
+
+        let m_alias = complete_at(
+            "local Trove = require(\"@Packages/Trove\")\nTrove.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_alias).contains(&"new"), "{:?}", labels(&m_alias));
+
+        let m_self = complete_at(
+            "local C = require(\"@self/Child\")\nC.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_self).contains(&"ChildFlag"), "{:?}", labels(&m_self));
+
+        let m_rel_alias = complete_at(
+            "local U = require(\"@my-shared/Util\")\nU.|",
+            Some(&dom),
+            Some(script),
+            &CFG,
+            false,
+        );
+        assert!(labels(&m_rel_alias).contains(&"clamp01"), "{:?}", labels(&m_rel_alias));
+
+        // Require path string completions: root prefixes include `@game/`, `@self/`, and config aliases,
+        // while excluding `.config` from sibling suggestions.
+        let p_root = complete_at("local x = require(\"|\")", Some(&dom), Some(script), &CFG, false);
+        let root_labels = labels(&p_root);
+        assert!(root_labels.contains(&"@game/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@self/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@Packages/"), "{root_labels:?}");
+        assert!(root_labels.contains(&"@my-shared/"), "{root_labels:?}");
+        assert!(!root_labels.contains(&"./.config"), "{root_labels:?}");
+
+        let p_game = complete_at("local x = require(\"@game/|\")", Some(&dom), Some(script), &CFG, false);
+        assert!(labels(&p_game).contains(&"ReplicatedStorage"), "{:?}", labels(&p_game));
+
+        let p_pkg = complete_at("local x = require(\"@Packages/|\")", Some(&dom), Some(script), &CFG, false);
+        assert!(labels(&p_pkg).contains(&"Trove"), "{:?}", labels(&p_pkg));
+
+        // `.luaurc` JSON config and `.config.luau` ModuleScript in subfolders.
+        let rc_folder = dom.insert(sss, InstanceBuilder::new("Folder").with_name("RcSub"));
+        dom.insert(
+            rc_folder,
+            InstanceBuilder::new("StringValue")
+                .with_name(".luaurc")
+                .with_property("Value", Variant::String(r#"{ "aliases": { "rcpkg": "@game/ReplicatedStorage/Packages" } }"#.into())),
+        );
+        let rc_script = dom.insert(rc_folder, InstanceBuilder::new("Script").with_name("RcMain"));
+        assert_eq!(
+            resolve_string_require_ref(&dom, rc_script, "@rcpkg/Trove"),
+            Some(trove)
+        );
     }
 }

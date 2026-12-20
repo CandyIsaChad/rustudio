@@ -215,6 +215,7 @@ impl Tab {
             Tab::AssetManager => "asset_manager",
             Tab::FileSync => "file_sync",
             Tab::Assistant => "assistant",
+            Tab::Generator => "material_generator",
             Tab::ControllerEmulator => "controller_emulator",
             Tab::Profiler => "microprofiler",
             Tab::Script(_) => "script",

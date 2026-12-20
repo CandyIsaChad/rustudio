@@ -6636,7 +6636,6 @@ fn dress_clothing_from_description(lua: &Lua, model: Ref, desc: Ref) -> mlua::Re
 /// own bounds. Meshes and embedded textures get `rbxtemp://rustudio/fbx/…`
 /// ids, so every copy of the parts (clones, the client's) draws them.
 pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
-    use rbx_dom_weak::types::{CFrame, Color3, Matrix3};
     // Parse once per asset; later loads reuse the meshes.
     static IMPORTED: std::sync::Mutex<
         Option<HashMap<u64, std::sync::Arc<Vec<rustudio_core::fbx::ImportNode>>>>,
@@ -6655,7 +6654,7 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
                     if let Some(g) = &node.mesh {
                         rustudio_core::assets::register_generated(
                             &format!("rbxtemp://rustudio/fbx/{id}/{i}"),
-                            rustudio_core::fbx::mesh_v2(g),
+                            rustudio_core::fbx::encode_mesh(g),
                         );
                     }
                     if let Some((_, tex)) = &node.texture {
@@ -6676,54 +6675,14 @@ pub fn load_fbx(lua: &Lua, id: u64, bytes: &[u8]) -> mlua::Result<Ref> {
         Ref::none(),
         InstanceBuilder::new("Model").with_name("Model"),
     );
-    let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
-    for (i, n) in nodes.iter().enumerate() {
-        let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
-        let r = match &n.mesh {
-            Some(g) => {
-                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-                for p in &g.positions {
-                    lo = lo.min(*p);
-                    hi = hi.max(*p);
-                }
-                let size = (hi - lo).max(Vec3::splat(0.001));
-                let centre = (hi + lo) * 0.5;
-                let color = n
-                    .color
-                    .unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
-                let mut b = InstanceBuilder::new("MeshPart")
-                    .with_name(n.name.clone())
-                    .with_property(
-                        "MeshId",
-                        Variant::ContentId(format!("rbxtemp://rustudio/fbx/{id}/{i}").into()),
-                    )
-                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
-                    .with_property("InitialSize", Vector3::new(size.x, size.y, size.z))
-                    .with_property("MeshSize", Vector3::new(size.x, size.y, size.z))
-                    .with_property(
-                        "CFrame",
-                        CFrame::new(
-                            Vector3::new(centre.x, centre.y, centre.z),
-                            Matrix3::identity(),
-                        ),
-                    )
-                    .with_property("Color", Color3::new(color[0], color[1], color[2]))
-                    .with_property("Anchored", true);
-                if n.texture.is_some() {
-                    b = b.with_property(
-                        "TextureID",
-                        Variant::ContentId(format!("rbxtemp://rustudio/fbx/{id}/{i}.tex").into()),
-                    );
-                }
-                dom.insert(parent, b)
-            }
-            None => dom.insert(
-                parent,
-                InstanceBuilder::new("Model").with_name(n.name.clone()),
-            ),
-        };
-        made.push(r);
-    }
+    rustudio_core::asset_import::populate_fbx_model(
+        dom,
+        model,
+        "Model",
+        &nodes,
+        |i, _| format!("rbxtemp://rustudio/fbx/{id}/{i}"),
+        |i, n| n.texture.as_ref().map(|_| format!("rbxtemp://rustudio/fbx/{id}/{i}.tex")),
+    );
     Ok(model)
 }
 

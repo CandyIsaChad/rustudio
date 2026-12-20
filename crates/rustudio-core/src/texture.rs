@@ -449,7 +449,12 @@ fn decode_bc1_color(b: &[u8], out: &mut [[u8; 4]; 16], allow_alpha: bool) {
     let c0 = u16::from_le_bytes([b[0], b[1]]);
     let c1 = u16::from_le_bytes([b[2], b[3]]);
     let (p0, p1) = (rgb565(c0), rgb565(c1));
-    let mix = |a: u8, b: u8, wa: u16, wb: u16| ((a as u16 * wa + b as u16 * wb) / (wa + wb)) as u8;
+    // Round 1/3 and 2/3 interpolants to nearest byte (matching hardware BC1
+    // decompression instead of biasing down by truncating integer division).
+    let mix = |a: u8, b: u8, wa: u16, wb: u16| {
+        let sum = wa + wb;
+        ((a as u16 * wa + b as u16 * wb + (sum - 1) / 2) / sum) as u8
+    };
     let mut pal = [
         [p0[0], p0[1], p0[2], 255],
         [p1[0], p1[1], p1[2], 255],
@@ -631,6 +636,22 @@ mod tests {
         assert_eq!(px(&out, 3, 1), [0, 0, 255, 255]);
         assert_eq!(px(&out, 1, 2), [170, 0, 85, 255]); // 2/3 red + 1/3 blue
         assert_eq!(px(&out, 2, 3), [85, 0, 170, 255]);
+    }
+
+    #[test]
+    fn bc1_thirds_round_to_nearest_like_hardware() {
+        // RGB565 endpoints (17, 31, 17) and (15, 32, 15): hardware BC1 evaluates
+        // (17/31 + 2*15/31)/3 = 47/93 (~128.87/255), which rounds to 129.
+        let c0 = (17u16 << 11) | (31u16 << 5) | 17u16;
+        let c1 = (15u16 << 11) | (32u16 << 5) | 15u16;
+        let out = decode(&fourcc(4, 4, b"DXT1", &bc1_block(c0, c1))).unwrap();
+        assert_eq!(px(&out, 0, 3), [129, 128, 129, 255]);
+
+        // RGB565 endpoints (16, 32, 16) and (15, 31, 15): 2/3*c0 + 1/3*c1 = 47/93 -> 129.
+        let c0 = (16u16 << 11) | (32u16 << 5) | 16u16;
+        let c1 = (15u16 << 11) | (31u16 << 5) | 15u16;
+        let out = decode(&fourcc(4, 4, b"DXT1", &bc1_block(c0, c1))).unwrap();
+        assert_eq!(px(&out, 0, 2), [129, 128, 129, 255]);
     }
 
     #[test]

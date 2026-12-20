@@ -80,7 +80,7 @@ pub enum Indicator {
 fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
     let mut out: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
     let mut ids: Vec<u64> = live.drafts.ids().collect();
-    ids.extend(live.script_commits.values().map(|(script, _, _, _)| *script));
+    ids.extend(live.live_scripting.script_commits.values().map(|c| c.server_id));
     ids.sort_unstable();
     ids.dedup();
     let mut found: Vec<(String, String)> = Vec::new();
@@ -90,7 +90,7 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
         if !matches!(inst.class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
             continue;
         }
-        let note = if live.script_commits.values().any(|(script, _, _, is_live_auto)| *script == id && !*is_live_auto) {
+        let note = if live.live_scripting.script_commits.values().any(|c| c.server_id == id && !c.is_live_auto) {
             "script commit not confirmed by the server yet"
         } else if let Some(d) = live.drafts.get(id) {
             if d.rejected {

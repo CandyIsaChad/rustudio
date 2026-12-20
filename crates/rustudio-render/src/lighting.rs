@@ -78,14 +78,15 @@ pub fn tone_curve_on(d: &Document) -> bool {
     !saved_technology(d).is_some_and(|t| mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
-/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
-/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+/// A Realistic light's linearised colour before Brightness: signed `|Color|^2.2`
+/// on the float channels directly so negative light colours subtract radiance.
 fn light_unit_color(v: Option<Variant>) -> Vec3 {
     let c = match v {
         Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
         v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
     };
-    c.max(Vec3::ZERO).powf(2.2)
+    let signed_gamma = |x: f32| if x == 0.0 { 0.0 } else { x.signum() * x.abs().powf(2.2) };
+    Vec3::new(signed_gamma(c.x), signed_gamma(c.y), signed_gamma(c.z))
 }
 
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
@@ -706,9 +707,13 @@ pub fn globals(
             // Studio's SSAOParams.xy: half the projection's diagonal.
             let f = 1.0 / (cam.fov_deg.to_radians() * 0.5).tan();
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+            let ao_intensity = f32_of(get("AmbientOcclusionIntensity"))
+                .filter(|v| v.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
             // (Off for an orthographic camera: the AO reconstructs a
             // perspective view.)
-            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { 1.0 }]
+            [0.5 * f / aspect, 0.5 * f, mech::NEAR, if cam.ortho.is_some() { 0.0 } else { ao_intensity }]
         },
         // Kept for layout compatibility; sky dimming uses sky_grad (c0/c1) in
         // sky_level for both default and custom skies, matching Studio.
@@ -2161,11 +2166,138 @@ mod light_color_tests {
         let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
         assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
         assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
-        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert!((c.z + 0.5f32.powf(2.2)).abs() < 1e-6, "negative channels preserve sign: {c}");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3(Color3::new(-1.0, 0.0, -1.0)))),
+            Vec3::new(-1.0, 0.0, -1.0)
+        );
         assert_eq!(
             light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
             Vec3::new(1.0, 0.0, 1.0)
         );
         assert_eq!(light_unit_color(None), Vec3::ONE);
+    }
+
+    #[test]
+    fn negative_spotlight_gets_shadow_slot_and_negative_radiance_in_realistic() {
+        use rbx_dom_weak::types::{CFrame, Color3, Enum, Matrix3, Vector3};
+        use rbx_dom_weak::{ustr, InstanceBuilder};
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0)),
+        );
+        let ws = d.insert(root, InstanceBuilder::new("Workspace"));
+        let part = d.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", Vector3::new(4.0, 1.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 14.0, 0.0), Matrix3::identity())),
+        );
+        let spot = d.insert(
+            part,
+            InstanceBuilder::new("SpotLight")
+                .with_property("Angle", 45.0f32)
+                .with_property("Brightness", 40.0f32)
+                .with_property("Color", Color3::new(-1.0, -1.0, -1.0))
+                .with_property("Enabled", true)
+                .with_property("Face", Enum::from_u32(4))
+                .with_property("Range", 18.0f32)
+                .with_property("Shadows", true),
+        );
+
+        let mut cam = Camera::default();
+        cam.pos = Vec3::new(0.0, 12.0, -11.5);
+        let all = |_: Vec3, _: f32| true;
+        let mut cache = LightCache::default();
+
+        // Low-detail / voxel mode quantizes light color to unsigned bytes and
+        // omits cube shadow slots.
+        let soft = cache.gather(&mut d, &cam, &all, true);
+        assert_eq!(soft.len(), 1);
+        assert_eq!(soft[0].color, [0.0, 0.0, 0.0, 1.0]);
+        assert!(soft[0].extra[3] < 0.0, "soft mode has no cube shadow slot");
+
+        // Switching to Realistic invalidates cached soft records, restores
+        // negative float radiance, and assigns a cube shadow slot so casters
+        // block the negative cone.
+        let realistic = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(realistic.len(), 1);
+        assert_eq!(realistic[0].color, [-40.0, -40.0, -40.0, 1.0]);
+        assert_eq!(realistic[0].extra[2], 1.0, "Shadows flag must stay set");
+        assert!(
+            realistic[0].extra[3] >= 0.0,
+            "negative SpotLight must receive a cube shadow slot, got {}",
+            realistic[0].extra[3]
+        );
+
+        // Live Brightness updates keep the negative unit color sign.
+        d.set_prop_live(spot, ustr("Brightness"), Variant::Float32(10.0));
+        let dimmed = cache.gather(&mut d, &cam, &all, false);
+        assert_eq!(dimmed.len(), 1);
+        assert_eq!(dimmed[0].color, [-10.0, -10.0, -10.0, 1.0]);
+        assert!(dimmed[0].extra[3] >= 0.0);
+    }
+
+    #[test]
+    fn realistic_hdr_fog_quantizes_sunlit_vs_shadowed_plastic_distinctly() {
+        use rbx_dom_weak::types::{Color3, Enum};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut d = Document::empty();
+        let root = d.dom.root_ref();
+        d.insert(
+            root,
+            InstanceBuilder::new("Lighting")
+                .with_name("Lighting")
+                .with_property("LightingStyle", Enum::from_u32(0))
+                .with_property("GlobalShadows", true)
+                .with_property("ClockTime", 12.0f32)
+                .with_property("GeographicLatitude", 0.0f32)
+                .with_property("Brightness", 0.49f32)
+                .with_property("Ambient", Color3::new(165.0 / 255.0, 136.0 / 255.0, 189.0 / 255.0))
+                .with_property("OutdoorAmbient", Color3::new(113.0 / 255.0, 113.0 / 255.0, 113.0 / 255.0))
+                .with_property("EnvironmentDiffuseScale", 0.0f32)
+                .with_property("EnvironmentSpecularScale", 0.0f32)
+                .with_property("FogStart", 1e9f32)
+                .with_property("FogEnd", 1e9f32)
+                .with_property("FogColor", Color3::new(500_000.0 / 255.0, 400_000.0 / 255.0, 100_000.0 / 255.0)),
+        );
+
+        let cam = Camera::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1860.0, 953.0));
+        let fl = globals(&d, &cam, rect, 0, true, &[Vec3::ZERO; 6], &[Vec3::ZERO; 6]);
+
+        let sun_dir = Vec3::from_slice(&fl.globals.sun_dir[..3]);
+        let lamp0 = Vec3::from_slice(&fl.globals.sun_color[..3]) * fl.globals.sun_dir[3];
+        let amb = Vec3::from_slice(&fl.globals.ambient[..3]);
+        let fog_c = Vec3::from_slice(&fl.globals.fog_color[..3]);
+        // Smooth Plastic surface diffuse atlas neutral texel (129/255 * 2)^2.
+        let plastic_neutral = (2.0 * (129.0f32 / 255.0)).powi(2);
+        let wall_albedo = sq([215, 197, 154]) * plastic_neutral;
+
+        let apply_fog = |c: Vec3| -> Vec3 {
+            // Identical to shader.wgsl apply_fog at visibility = 1.0.
+            let diff = c - fog_c;
+            fog_c + diff
+        };
+
+        let ndl_front = Vec3::NEG_Z.dot(sun_dir).max(0.0);
+        let lit_front = apply_fog(wall_albedo * (amb + lamp0 * ndl_front));
+        let shadowed_front = apply_fog(wall_albedo * amb);
+        let side_wall = apply_fog(wall_albedo * (amb + lamp0 * Vec3::X.dot(sun_dir).max(0.0)));
+
+        // Unshadowed front wall crosses the 0.375 red midpoint into the 0.50 bucket (diffuse-only blue is 0.234375 before specular).
+        assert_eq!(lit_front, Vec3::new(0.50, 0.25, 0.234375));
+        // Without the smooth Plastic neutral diffuse modulation, red stays below 0.375 and loses the sun-vs-shadow step.
+        let unmodulated_front = apply_fog(sq([215, 197, 154]) * (amb + lamp0 * ndl_front));
+        assert_eq!(unmodulated_front.x, 0.25);
+        // Shadowed front wall and unlit side wall drop one red bucket to 0.25 and blue to 0.203125.
+        assert_eq!(shadowed_front, Vec3::new(0.25, 0.25, 0.203125));
+        assert_eq!(side_wall, Vec3::new(0.25, 0.25, 0.203125));
     }
 }

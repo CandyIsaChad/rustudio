@@ -867,7 +867,7 @@ fn pass_of(p: &PartDraw) -> Option<Pass> {
 /// instance buffer (`blended` starts at `base`): parts with alpha at least
 /// `SHADOW_CASTER_MIN_ALPHA` (`Transparency <= 0.748`) cast in full. Plain
 /// parts go to the depth-only caster; `SurfaceAppearance` Transparency parts
-/// go to the alpha-tested caster. Decals and `ForceField` never cast.
+/// go to the alpha-tested caster. Decals never cast.
 fn blend_casters(
     blended: &[(f32, (usize, usize), InstanceRaw)],
     base: u32,
@@ -875,12 +875,10 @@ fn blend_casters(
     let mut plain: Vec<((usize, usize), u32, u32)> = Vec::new();
     let mut cutout: Vec<((usize, usize), u32, u32)> = Vec::new();
     for (i, (_, key, raw)) in blended.iter().enumerate() {
-        let force_field = (raw.extra[0] as u32 & 7) == 6;
         // Reject before planning cascades. The vertex shader masks these
         // too, but a nonempty run alone forces the sun atlas to refresh.
         if raw.extra[1] as u32 & NO_SHADOW_BIT != 0
             || raw.extra[3] == DECAL_TEX_MODE
-            || force_field
             || raw.color[3] < rustudio_core::mech::SHADOW_CASTER_MIN_ALPHA
         {
             continue;
@@ -2803,15 +2801,58 @@ mod caster_tests {
             part(0.25, 0.0, 0.0),            // Transparency 0.75: doesn't
             part(0.9, CUTOUT_TEX_MODE, 0.0), // SurfaceAppearance Transparency: cutout caster
             part(0.9, DECAL_TEX_MODE, 0.0),  // Decal: never casts
-            part(0.9, 0.0, 6.0),             // ForceField: never casts
+            part(0.9, 0.0, 6.0),             // ForceField (alpha >= 0.252): casts
+            part(2.0, 0.0, 6.0),             // ForceField (-inf transparency sentinel): casts
+            part(0.25, 0.0, 6.0),            // ForceField below cutoff: doesn't
         ];
         let (plain, cutout) = blend_casters(&blended, 100);
-        assert_eq!(plain, vec![((0, 0), 100, 102)]);
+        assert_eq!(plain, vec![((0, 0), 100, 102), ((0, 0), 105, 107)]);
         assert_eq!(cutout, vec![((0, 0), 103, 104)]);
         let src = shader_source_all();
         assert!(src.contains("const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252;"));
         assert!(src.contains("v.color.a < SHADOW_CASTER_MIN_ALPHA"));
         assert!(src.contains("* i.alpha < SHADOW_CASTER_MIN_ALPHA"));
+    }
+
+    #[test]
+    fn shows_keeps_near_invisible_cloak_and_reflectance_is_unclamped() {
+        let mut p = PartDraw {
+            xf: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            size: Vec3::ONE,
+            color: [1.0; 3],
+            alpha: 1.0 - 0.99999994f32,
+            mesh: MeshKind::Block,
+            material: 3.0,
+            placeholder: false,
+            reflectance: 666.0,
+            custom_mesh: None,
+            texture: None,
+            tex_mode: TexMode::None,
+            uvt: PartDraw::NO_UVT,
+            emissive: [0.0; 3],
+            tex_albedo: 1.0,
+            surfaces: 0,
+            material_id: 1568,
+            mat_layer: -1,
+            surface_tint: None,
+            cast_shadow: true,
+        };
+        assert!(shows(&p));
+        p.alpha = 0.0;
+        assert!(!shows(&p));
+        assert_eq!(material_reflectance(256, 666.0), 666.0);
+        assert_eq!(material_reflectance(272, 5.0), 5.0);
+        assert_eq!(material_reflectance(1568, 5.0), 5.0);
+        assert_eq!(material_reflectance(1088, 5.0), 0.0);
+        assert_eq!(material_reflectance(256, f32::NAN), 0.0);
+
+        // Glass with Transparency >= 1 (alpha <= 0) stays hidden unless highlighted.
+        p.alpha = -9.0;
+        assert!(!shows_for(&p, false));
+        assert!(shows_for(&p, true));
+        p.material_id = 256;
+        p.material = 0.0;
+        assert!(!shows_for(&p, true));
     }
 
     #[test]
@@ -2864,7 +2905,11 @@ mod transparent_order_tests {
 }
 
 fn shows(p: &PartDraw) -> bool {
-    p.alpha > 0.001
+    p.alpha > 0.0
+}
+
+fn shows_for(p: &PartDraw, highlighted_glass: bool) -> bool {
+    p.alpha > 0.0 || (highlighted_glass && p.material_id == 1568 && p.material == 3.0)
 }
 
 fn radius_of(p: &PartDraw) -> f32 {
@@ -3610,7 +3655,7 @@ impl MaterialArrays {
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
-        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
         let make = |label, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -3674,7 +3719,7 @@ impl MaterialArrays {
         param_layers: usize,
         params: Vec<[f32; 4]>,
     ) -> Result<Self, (Vec<[f32; 4]>, String)> {
-        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
         let params_bytes = bytemuck::cast_slice(&params);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -4670,11 +4715,9 @@ struct ViewportPipelines {
     transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     decal_depth_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    /// Decals and Textures (Studio's decal technique: on the face's own
-    /// plane, winning its depth test by a depth bias): their opaque-texel
-    /// depth [two-sided, cull back], and their colour [two-sided, cull back].
-    decal_depth_biased: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
-    decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    /// Decals and Textures: drawn one-sided (back-face culled) on the face's
+    /// plane, winning its depth test by a depth bias without writing depth.
+    decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// Decals on parts opaque_low draws, lit as that face (shader.wgsl
     /// shade_decal_low): [no shadow map, shadow map].
     decal_low: Option<[std::sync::OnceLock<wgpu::RenderPipeline>; 2]>,
@@ -4699,7 +4742,7 @@ struct ViewportPipelines {
     linear_terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent: std::sync::OnceLock<wgpu::RenderPipeline>,
     linear_transparent_culled: std::sync::OnceLock<wgpu::RenderPipeline>,
-    linear_decal_color: [std::sync::OnceLock<wgpu::RenderPipeline>; 2],
+    linear_decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
@@ -4999,8 +5042,7 @@ impl ViewportPipelines {
             transparent: std::sync::OnceLock::new(),
             decal_depth: std::sync::OnceLock::new(),
             decal_depth_culled: std::sync::OnceLock::new(),
-            decal_depth_biased: std::array::from_fn(|_| std::sync::OnceLock::new()),
-            decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            decal_color: std::sync::OnceLock::new(),
             decal_low: (samples == 1).then(|| std::array::from_fn(|_| std::sync::OnceLock::new())),
             lines,
             ssao_layout,
@@ -5021,7 +5063,7 @@ impl ViewportPipelines {
             linear_terrain: std::sync::OnceLock::new(),
             linear_transparent: std::sync::OnceLock::new(),
             linear_transparent_culled: std::sync::OnceLock::new(),
-            linear_decal_color: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            linear_decal_color: std::sync::OnceLock::new(),
             part_wireframe: std::sync::OnceLock::new(),
             terrain_wireframe: std::sync::OnceLock::new(),
         }
@@ -5463,19 +5505,10 @@ impl ViewportPipelines {
         })
     }
 
-    fn decal_depth_biased(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_depth_biased[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    fn decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_c(device, "decal opaque texel depth (biased)", "vs_part", "fs_decal_depth", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, true, wgpu::CompareFunction::GreaterEqual, None, &[], self.decal_bias())
-        })
-    }
-
-    fn decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
-            let buffers = part_vertex_buffers();
-            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, "decal colour", "vs_part", "fs_part_enc", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         })
     }
 
@@ -5484,7 +5517,7 @@ impl ViewportPipelines {
         Some(slots[shadowed].get_or_init(|| {
             let fs = if shadowed == 0 { "fs_decal_low_enc" } else { "fs_decal_low_shadowed_enc" };
             let buffers = part_vertex_buffers();
-            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, None, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
+            self.make_c(device, fs, "vs_decal_low", fs, &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), &[], self.decal_bias())
         }))
     }
 
@@ -5671,11 +5704,10 @@ impl ViewportPipelines {
         })
     }
 
-    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device, cull_back: usize) -> &wgpu::RenderPipeline {
-        self.linear_decal_color[cull_back].get_or_init(|| {
-            let cull = if cull_back == 0 { None } else { Some(wgpu::Face::Back) };
+    pub(crate) fn linear_decal_color(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.linear_decal_color.get_or_init(|| {
             let buffers = part_vertex_buffers();
-            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, cull, false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
+            self.make_linear(device, "decal colour linear", "vs_part", "fs_part", &buffers, wgpu::PrimitiveTopology::TriangleList, Some(wgpu::Face::Back), false, wgpu::CompareFunction::GreaterEqual, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), self.decal_bias())
         })
     }
 
@@ -5713,11 +5745,10 @@ impl ViewportPipelines {
         }
         let _ = self.decal_depth(device);
         let _ = self.decal_depth_culled(device);
+        let _ = self.decal_color(device);
+        let _ = self.linear_decal_color(device);
         for c in 0..2 {
-            let _ = self.decal_depth_biased(device, c);
-            let _ = self.decal_color(device, c);
             let _ = self.decal_low(device, c);
-            let _ = self.linear_decal_color(device, c);
         }
         if crate::gpu_health::oom_seen() {
             return;
@@ -5960,6 +5991,60 @@ pub(crate) fn single_sample_shader(source: String) -> String {
         .replace("textureLoad(ssao_depth_ms, p, sample)", "textureLoad(ssao_depth_ms, p, 0)")
 }
 
+/// Identifies one texture channel of a separate-map `SurfaceAppearance` GPU slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceChannel {
+    Color,
+    Emissive,
+    Normal,
+    Roughness,
+    Metalness,
+}
+
+/// CPU pixels and metadata for one native-resolution `SurfaceAppearance` map.
+pub struct SeparateMapInput<'a> {
+    pub key: Option<&'a str>,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+    pub editable: bool,
+}
+
+/// Per-channel update for [`Renderer::update_separate_surface_slot`]:
+/// `None` = channel unchanged; `Some(None)` = channel cleared to fallback;
+/// `Some(Some(inp))` = channel updated with new pixels.
+#[derive(Default)]
+pub struct SeparateSurfaceUpdates<'a> {
+    pub color: Option<SeparateMapInput<'a>>,
+    pub emissive: Option<Option<SeparateMapInput<'a>>>,
+    pub normal: Option<Option<SeparateMapInput<'a>>>,
+    pub roughness: Option<Option<SeparateMapInput<'a>>>,
+    pub metalness: Option<Option<SeparateMapInput<'a>>>,
+}
+
+struct ChannelTex {
+    key: Option<String>,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    mips: u32,
+    format: wgpu::TextureFormat,
+    bytes: usize,
+}
+
+/// Owned GPU textures for a separate-map `SurfaceAppearance` slot that contains
+/// at least one `EditableImage`, allowing changed channels to update in-place
+/// via `queue.write_texture` without touching or re-uploading unchanged maps.
+struct SurfaceSlot {
+    color: ChannelTex,
+    emissive: Option<ChannelTex>,
+    normal: Option<ChannelTex>,
+    roughness: Option<ChannelTex>,
+    metalness: Option<ChannelTex>,
+    tint_mask: bool,
+}
+
 pub struct Renderer {
     water_clock: crate::water::WaterClock,
     /// The viewport's passes per sample count (`sample_slot`), each built
@@ -6162,6 +6247,24 @@ pub struct Renderer {
     pub sky_size: u32,
     /// 1×1 black: the emissive mask of textures without one.
     black_view: wgpu::TextureView,
+    /// 1×1 flat tangent-space surface `[128, 128, 255, 0]`: shared fallback for
+    /// textures without a SurfaceAppearance normal/surface map.
+    flat_surface_view: wgpu::TextureView,
+    /// 1×1 marker bound to `roughness_tex`/`metalness_tex` on packed/plain
+    /// textures so `textureDimensions(roughness_tex).x == 1` distinguishes them
+    /// from separate-map SurfaceAppearances.
+    packed_marker_view: wgpu::TextureView,
+    /// 2×1 default roughness (1.0) bound when a separate-map SurfaceAppearance
+    /// has no RoughnessMap (Studio `Fallback_RoughnessMap`), signaling separate mode.
+    default_roughness_view: wgpu::TextureView,
+    /// 2×1 default metalness (0.0) bound when a separate-map SurfaceAppearance
+    /// has no MetalnessMap (Studio `Fallback_MetalnessMap`), signaling separate mode.
+    default_metalness_view: wgpu::TextureView,
+    /// True when the adapter has full fragment texture bindings (`!reduced && !tight`)
+    /// and `@group(1)` binds separate `roughness_tex` / `metalness_tex` views.
+    full_bindings: bool,
+    /// Per-slot owned channel textures for EditableImage separate-map SurfaceAppearances.
+    surface_slots: HashMap<u32, SurfaceSlot>,
     meshes: Vec<Mesh>,
     /// Recycled `meshes` indices (without `BUILTIN_MESHES`) freed when skinned
     /// parts are destroyed, so spawning/despawning skinned rigs in Play never
@@ -6209,6 +6312,8 @@ pub struct Renderer {
     per_frame: RefSet,
     /// Subset of `per_frame` items containing an opaque solid occluder candidate.
     dyn_occluders: RefSet,
+    /// Invisible Glass parts (`Transparency >= 1`) kept alive by an enabled `Highlight`.
+    highlighted_glass: RefSet,
     /// ViewportFrames' parts (vf_render.rs): never in the world's lists;
     /// each frame's items, and a generation bumped whenever one changes.
     vf: vf::Layers,
@@ -6256,6 +6361,7 @@ struct ExtraViewportScene {
     items_generation: u64,
     per_frame: RefSet,
     dyn_occluders: RefSet,
+    highlighted_glass: RefSet,
     st: StaticLayout,
     last_quiet_scan: Instant,
 }
@@ -6270,6 +6376,7 @@ impl ExtraViewportScene {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             st: StaticLayout::default(),
             last_quiet_scan: Instant::now(),
         }
@@ -6774,66 +6881,69 @@ impl Renderer {
                 resource: globals_buf.as_entire_binding(),
             }],
         });
+        let full_bindings = !reduced && !tight;
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let mut tex_layout_entries = vec![
+            tex_entry(0),
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            // SurfaceAppearance emissive mask (black = none).
+            tex_entry(2),
+            // SurfaceAppearance normal (separate mode) or packed normal+roughness+metalness.
+            tex_entry(3),
+        ];
+        if full_bindings {
+            // SurfaceAppearance separate RoughnessMap (binding 4) and MetalnessMap (binding 5).
+            tex_layout_entries.push(tex_entry(4));
+            tex_layout_entries.push(tex_entry(5));
+        }
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // SurfaceAppearance emissive mask (black = none).
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3, visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2, multisampled: false,
-                    }, count: None,
-                },
-            ],
+            entries: &tex_layout_entries,
         });
-        let black_view = device
-            .create_texture_with_data(
-                queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("no emission"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
+        let make_const_view = |label: &str, w: u32, data: &[u8]| {
+            device
+                .create_texture_with_data(
+                    queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: w,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
                     },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &[0, 0, 0, 255],
-            )
-            .create_view(&Default::default());
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    data,
+                )
+                .create_view(&Default::default())
+        };
+        let black_view = make_const_view("no emission", 1, &[0, 0, 0, 255]);
+        let flat_surface_view = make_const_view("flat surface", 1, &[128, 128, 255, 0]);
+        let packed_marker_view = make_const_view("packed pbr marker", 1, &[255, 255, 255, 255]);
+        let default_roughness_view =
+            make_const_view("default roughness", 2, &[255, 255, 255, 255, 255, 255, 255, 255]);
+        let default_metalness_view =
+            make_const_view("default metalness", 2, &[0, 0, 0, 255, 0, 0, 0, 255]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("texture"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -7281,6 +7391,12 @@ impl Renderer {
             mipgen: egui_wgpu::mipgen::MipGenerator::new(device),
             pending_mips: Vec::new(),
             black_view,
+            flat_surface_view,
+            packed_marker_view,
+            default_roughness_view,
+            default_metalness_view,
+            full_bindings,
+            surface_slots: HashMap::new(),
             instance_buf: Self::make_buf(
                 device,
                 "instances",
@@ -7293,6 +7409,7 @@ impl Renderer {
             items_generation: 0,
             per_frame: RefSet::default(),
             dyn_occluders: RefSet::default(),
+            highlighted_glass: RefSet::default(),
             vf: Default::default(),
             st: StaticLayout::default(),
             occlusion: crate::occlusion::OcclusionBuffer::new(),
@@ -7831,18 +7948,19 @@ impl Renderer {
                 }
             };
 
-            let (sw0, sh0, sp) = surface.unwrap_or((1, 1, &[128, 128, 255, 0]));
-            let (surface_tex, surface_bytes) = upload_rgba_or_chain(
-                "SurfaceAppearance normal roughness metalness",
-                sw0.max(1),
-                sh0.max(1),
-                sp,
-                wgpu::TextureFormat::Rgba8Unorm,
-                egui_wgpu::mipgen::MipMode::Linear,
-                &mut local_jobs,
-            );
-            uploaded += surface_bytes;
-            let surface_view = surface_tex.create_view(&Default::default());
+            let surface_view = surface.map(|(sw0, sh0, sp)| {
+                let (tex, bytes) = upload_rgba_or_chain(
+                    "SurfaceAppearance normal roughness metalness",
+                    sw0.max(1),
+                    sh0.max(1),
+                    sp,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    egui_wgpu::mipgen::MipMode::Linear,
+                    &mut local_jobs,
+                );
+                uploaded += bytes;
+                tex.create_view(&Default::default())
+            });
 
             let mask_view = mask.map(|(mw, mh, px)| {
                 let (tex, bytes) = upload_rgba_or_chain(
@@ -7874,27 +7992,14 @@ impl Renderer {
             );
             uploaded += albedo_bytes;
             let view = tex.create_view(&Default::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("part texture"),
-                layout: &self.tex_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(
-                            mask_view.as_ref().unwrap_or(&self.black_view),
-                        ),
-                    },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&surface_view) },
-                ],
-            });
+            let bg = self.make_part_tex_bg(
+                device,
+                &view,
+                mask_view.as_ref().unwrap_or(&self.black_view),
+                surface_view.as_ref().unwrap_or(&self.flat_surface_view),
+                &self.packed_marker_view,
+                &self.packed_marker_view,
+            );
 
             let val_err = crate::gpu_caps::pop_error_scope(val_scope);
             let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
@@ -7940,6 +8045,7 @@ impl Renderer {
         // An EditableImage texture re-uploaded: into its old slot (the old
         // bind group and its textures are freed), not a new one.
         if let Some(i) = reuse {
+            self.surface_slots.remove(&i);
             if let Some(slot) = self.textures.get_mut(i as usize) {
                 *slot = bg;
                 if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
@@ -7953,6 +8059,524 @@ impl Renderer {
         self.texture_slot_bytes.push(uploaded);
         self.texture_vram_bytes += uploaded;
         (self.textures.len() - 1) as u32
+    }
+
+    /// True when this adapter binds separate native-resolution RoughnessMap and
+    /// MetalnessMap textures for `SurfaceAppearance` (full-binding adapters).
+    pub fn supports_separate_surface_maps(&self) -> bool {
+        self.full_bindings
+    }
+
+    /// True when `slot` has retained per-channel GPU textures for incremental updates.
+    pub fn has_surface_slot(&self, slot: u32) -> bool {
+        self.surface_slots.contains_key(&slot)
+    }
+
+    /// True when `slot`'s retained `channel` already holds `key` on the GPU.
+    pub fn surface_slot_key_matches(&self, slot: u32, channel: SurfaceChannel, key: Option<&str>) -> bool {
+        let Some(ss) = self.surface_slots.get(&slot) else {
+            return false;
+        };
+        let held = match channel {
+            SurfaceChannel::Color => ss.color.key.as_deref(),
+            SurfaceChannel::Emissive => ss.emissive.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Normal => ss.normal.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Roughness => ss.roughness.as_ref().and_then(|c| c.key.as_deref()),
+            SurfaceChannel::Metalness => ss.metalness.as_ref().and_then(|c| c.key.as_deref()),
+        };
+        held == key
+    }
+
+    fn current_texture_max_dim(&self) -> u32 {
+        let mut max_dim = self.caps.initial_texture_max_dim();
+        if crate::gpu_health::oom_seen() {
+            max_dim = max_dim.min(128);
+        }
+        if !self.textures.is_empty() && self.texture_vram_budget < usize::MAX {
+            let used = self.texture_vram_bytes;
+            let budget = self.texture_vram_budget.max(1);
+            if used.saturating_mul(5) >= budget.saturating_mul(4) {
+                max_dim = max_dim.min(128);
+            } else if used.saturating_mul(2) >= budget {
+                max_dim = max_dim.min(256);
+            }
+        }
+        max_dim
+    }
+
+    fn make_part_tex_bg(
+        &self,
+        device: &wgpu::Device,
+        albedo: &wgpu::TextureView,
+        emissive: &wgpu::TextureView,
+        surface: &wgpu::TextureView,
+        roughness: &wgpu::TextureView,
+        metalness: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let mut entries = Vec::with_capacity(if self.full_bindings { 6 } else { 4 });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(albedo),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(&self.sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(emissive),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(surface),
+        });
+        if self.full_bindings {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(roughness),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(metalness),
+            });
+        }
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("part texture"),
+            layout: &self.tex_layout,
+            entries: &entries,
+        })
+    }
+
+    fn prepare_channel_pixels<'a>(
+        inp: &SeparateMapInput<'a>,
+        min_width_2: bool,
+        max_dim: u32,
+    ) -> (u32, u32, std::borrow::Cow<'a, [u8]>) {
+        let w0 = inp.width.max(1);
+        let h0 = inp.height.max(1);
+        let expect = (w0 as usize).saturating_mul(h0 as usize).saturating_mul(4);
+        if inp.rgba.len() != expect {
+            let w = if min_width_2 { 2 } else { 1 };
+            return (w, 1, std::borrow::Cow::Owned(vec![0u8; (w * 4) as usize]));
+        }
+        if min_width_2 && w0 == 1 {
+            // Expand 1×H explicit PBR map to 2×H so `textureDimensions(...).x > 1`
+            // cleanly distinguishes an active map from a 1×1 fallback without
+            // altering Repeat+Linear sampled values.
+            let mut out = Vec::with_capacity((h0 as usize) * 8);
+            for row in inp.rgba.chunks_exact(4) {
+                out.extend_from_slice(row);
+                out.extend_from_slice(row);
+            }
+            let (w, h, cow) = downscale_rgba_once(2, h0, &out, max_dim);
+            return (w, h, std::borrow::Cow::Owned(cow.into_owned()));
+        }
+        downscale_rgba_once(w0, h0, inp.rgba, max_dim)
+    }
+
+    fn upload_channel_tex(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        inp: &SeparateMapInput<'_>,
+        format: wgpu::TextureFormat,
+        mode: egui_wgpu::mipgen::MipMode,
+        min_width_2: bool,
+        max_dim: u32,
+        jobs: &mut Vec<egui_wgpu::mipgen::MipJob>,
+    ) -> ChannelTex {
+        let (w, h, cow) = Self::prepare_channel_pixels(inp, min_width_2, max_dim);
+        // EditableImage textures use a single mip level (mipLevels = 1) and are
+        // updated in place; static textures carry a full mip chain.
+        let levels = if inp.editable { 1 } else { mip_levels(w, h) };
+        let usage = if levels > 1 {
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+        } else {
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &cow,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        if levels > 1 {
+            jobs.push(egui_wgpu::mipgen::MipJob {
+                texture: texture.clone(),
+                array_layer: 0,
+                mode,
+                dirty: None,
+            });
+        }
+        let view = texture.create_view(&Default::default());
+        let bytes = mip_chain_bytes_rgba(w, h, levels);
+        ChannelTex {
+            key: inp.key.map(str::to_string),
+            texture,
+            view,
+            width: w,
+            height: h,
+            mips: levels,
+            format,
+            bytes,
+        }
+    }
+
+    fn flush_uploads_if_needed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, uploaded: usize) {
+        self.pending_upload_bytes += uploaded;
+        let upload_flush_limit = if cfg!(any(target_os = "ios", target_os = "android")) {
+            8 * 1024 * 1024
+        } else {
+            32 * 1024 * 1024
+        };
+        if self.pending_upload_bytes >= upload_flush_limit {
+            if self.pending_mips.is_empty() {
+                queue.submit(std::iter::empty());
+            } else {
+                self.flush_pending_mips(device, queue);
+            }
+            if cfg!(any(target_os = "ios", target_os = "android"))
+                || self.caps.is_low_vram()
+                || crate::gpu_health::oom_seen()
+            {
+                Self::poll_bounded_drain(device, "texture upload flush");
+            }
+            self.pending_upload_bytes = 0;
+        }
+    }
+
+    /// Uploads a `SurfaceAppearance` with separate native-resolution ColorMap,
+    /// EmissiveMask, NormalMap, RoughnessMap, and MetalnessMap GPU textures
+    /// (matching Studio's `DefaultUnifiedSurfaceAppearanceEditableImageFS`
+    /// without CPU resampling). When `retain_for_updates` is true, per-channel
+    /// textures are kept so subsequent EditableImage writes update only the
+    /// changed map in-place via [`Self::update_separate_surface_slot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_texture_separate_surface(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color: SeparateMapInput<'_>,
+        emissive: Option<SeparateMapInput<'_>>,
+        normal: Option<SeparateMapInput<'_>>,
+        roughness: Option<SeparateMapInput<'_>>,
+        metalness: Option<SeparateMapInput<'_>>,
+        retain_for_updates: bool,
+    ) -> u32 {
+        debug_assert!(self.full_bindings, "separate surface maps require full bindings");
+        let reuse = REUSE_TEXTURE_SLOT.with(|c| c.take());
+        let tint_mask = TINT_MASK_TEXTURE.with(|c| c.take());
+        let fallback_slot = reuse.filter(|&i| (i as usize) < self.textures.len()).unwrap_or(0);
+        if !self.textures.is_empty() && self.texture_vram_bytes >= self.texture_vram_budget {
+            if !self.texture_budget_warned {
+                self.texture_budget_warned = true;
+                log::warn!(
+                    target: "rustudio::gpu",
+                    "part texture VRAM budget reached ({} / {} MiB); falling back to solid colours for additional textures",
+                    self.texture_vram_bytes >> 20,
+                    self.texture_vram_budget >> 20,
+                );
+            }
+            return fallback_slot;
+        }
+        let mut max_dim = self.current_texture_max_dim();
+        let albedo_mode = if tint_mask {
+            egui_wgpu::mipgen::MipMode::Srgb
+        } else {
+            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+        };
+        let (bg, local_jobs, uploaded, slot_state) = loop {
+            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut local_jobs = Vec::new();
+            let c_tex = Self::upload_channel_tex(
+                device, queue, "part texture", &color,
+                wgpu::TextureFormat::Rgba8UnormSrgb, albedo_mode, false, max_dim, &mut local_jobs,
+            );
+            let e_tex = emissive.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "emissive mask", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, false, max_dim, &mut local_jobs,
+                )
+            });
+            let n_tex = normal.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance NormalMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let r_tex = roughness.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance RoughnessMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let m_tex = metalness.as_ref().map(|m| {
+                Self::upload_channel_tex(
+                    device, queue, "SurfaceAppearance MetalnessMap", m,
+                    wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true, max_dim, &mut local_jobs,
+                )
+            });
+            let uploaded = c_tex.bytes
+                + e_tex.as_ref().map_or(0, |t| t.bytes)
+                + n_tex.as_ref().map_or(0, |t| t.bytes)
+                + r_tex.as_ref().map_or(0, |t| t.bytes)
+                + m_tex.as_ref().map_or(0, |t| t.bytes);
+            let bg = self.make_part_tex_bg(
+                device,
+                &c_tex.view,
+                e_tex.as_ref().map_or(&self.black_view, |t| &t.view),
+                n_tex.as_ref().map_or(&self.flat_surface_view, |t| &t.view),
+                r_tex.as_ref().map_or(&self.default_roughness_view, |t| &t.view),
+                m_tex.as_ref().map_or(&self.default_metalness_view, |t| &t.view),
+            );
+            let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+            let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+            if let Some(err) = oom_err {
+                egui_wgpu::prewarm::disable_after_oom();
+                crate::gpu_health::mark_oom("SurfaceAppearance separate maps", &err.to_string());
+                if max_dim > 128 {
+                    max_dim = 128;
+                    continue;
+                }
+                return fallback_slot;
+            }
+            if let Some(err) = val_err {
+                log::warn!(target: "rustudio::gpu", "SurfaceAppearance separate texture upload failed: {err}");
+                return fallback_slot;
+            }
+            let slot_state = retain_for_updates.then_some(SurfaceSlot {
+                color: c_tex,
+                emissive: e_tex,
+                normal: n_tex,
+                roughness: r_tex,
+                metalness: m_tex,
+                tint_mask,
+            });
+            break (bg, local_jobs, uploaded, slot_state);
+        };
+
+        self.pending_mips.extend(local_jobs);
+        self.flush_uploads_if_needed(device, queue, uploaded);
+        let idx = if let Some(i) = reuse {
+            if let Some(slot) = self.textures.get_mut(i as usize) {
+                *slot = bg;
+                if let Some(old_bytes) = self.texture_slot_bytes.get_mut(i as usize) {
+                    self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + uploaded;
+                    *old_bytes = uploaded;
+                }
+                i
+            } else {
+                self.textures.push(bg);
+                self.texture_slot_bytes.push(uploaded);
+                self.texture_vram_bytes += uploaded;
+                (self.textures.len() - 1) as u32
+            }
+        } else {
+            self.textures.push(bg);
+            self.texture_slot_bytes.push(uploaded);
+            self.texture_vram_bytes += uploaded;
+            (self.textures.len() - 1) as u32
+        };
+        if let Some(state) = slot_state {
+            self.surface_slots.insert(idx, state);
+        } else {
+            self.surface_slots.remove(&idx);
+        }
+        idx
+    }
+
+    /// Updates only the changed channel(s) of an existing separate-map
+    /// `SurfaceAppearance` slot. When a changed channel keeps its GPU dimensions
+    /// and mip count, pixels are written in-place via `queue.write_texture`
+    /// with zero texture or bind-group reallocation.
+    pub fn update_separate_surface_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        updates: SeparateSurfaceUpdates<'_>,
+        tint_mask: bool,
+    ) -> bool {
+        if !self.full_bindings || !self.surface_slots.contains_key(&slot) || (slot as usize) >= self.textures.len() {
+            return false;
+        }
+        let max_dim = self.current_texture_max_dim();
+        let mut local_jobs = Vec::new();
+        let mut uploaded_bytes = 0usize;
+        let mut rebuilt_views = false;
+
+        let update_opt = |cur: &mut Option<ChannelTex>,
+                          upd: Option<Option<SeparateMapInput<'_>>>,
+                          label: &str,
+                          format: wgpu::TextureFormat,
+                          mode: egui_wgpu::mipgen::MipMode,
+                          min_w2: bool,
+                          jobs: &mut Vec<egui_wgpu::mipgen::MipJob>,
+                          uploaded: &mut usize,
+                          rebuilt: &mut bool| {
+            let Some(next) = upd else { return };
+            let Some(inp) = next else {
+                if cur.take().is_some() {
+                    *rebuilt = true;
+                }
+                return;
+            };
+            let (w, h, cow) = Self::prepare_channel_pixels(&inp, min_w2, max_dim);
+            let want_mips = if inp.editable { 1 } else { mip_levels(w, h) };
+            if let Some(ex) = cur.as_mut().filter(|e| {
+                e.width == w && e.height == h && e.mips == want_mips && e.format == format
+            }) {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &ex.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cow,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                ex.key = inp.key.map(str::to_string);
+                if want_mips > 1 {
+                    jobs.push(egui_wgpu::mipgen::MipJob {
+                        texture: ex.texture.clone(),
+                        array_layer: 0,
+                        mode,
+                        dirty: None,
+                    });
+                }
+                *uploaded += cow.len();
+            } else {
+                let fresh = Self::upload_channel_tex(
+                    device, queue, label, &inp, format, mode, min_w2, max_dim, jobs,
+                );
+                *uploaded += fresh.bytes;
+                *cur = Some(fresh);
+                *rebuilt = true;
+            }
+        };
+
+        let albedo_mode = if tint_mask {
+            egui_wgpu::mipgen::MipMode::Srgb
+        } else {
+            egui_wgpu::mipgen::MipMode::SrgbAlphaWeighted
+        };
+        let ss = self.surface_slots.get_mut(&slot).unwrap();
+        ss.tint_mask = tint_mask;
+        if let Some(inp) = updates.color {
+            let (w, h, cow) = Self::prepare_channel_pixels(&inp, false, max_dim);
+            let want_mips = if inp.editable { 1 } else { mip_levels(w, h) };
+            let fmt = wgpu::TextureFormat::Rgba8UnormSrgb;
+            if ss.color.width == w && ss.color.height == h && ss.color.mips == want_mips && ss.color.format == fmt {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &ss.color.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &cow,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                ss.color.key = inp.key.map(str::to_string);
+                if want_mips > 1 {
+                    local_jobs.push(egui_wgpu::mipgen::MipJob {
+                        texture: ss.color.texture.clone(),
+                        array_layer: 0,
+                        mode: albedo_mode,
+                        dirty: None,
+                    });
+                }
+                uploaded_bytes += cow.len();
+            } else {
+                let fresh = Self::upload_channel_tex(
+                    device, queue, "part texture", &inp, fmt, albedo_mode, false, max_dim, &mut local_jobs,
+                );
+                uploaded_bytes += fresh.bytes;
+                ss.color = fresh;
+                rebuilt_views = true;
+            }
+        }
+        update_opt(
+            &mut ss.emissive, updates.emissive, "emissive mask",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, false,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.normal, updates.normal, "SurfaceAppearance NormalMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.roughness, updates.roughness, "SurfaceAppearance RoughnessMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+        update_opt(
+            &mut ss.metalness, updates.metalness, "SurfaceAppearance MetalnessMap",
+            wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Linear, true,
+            &mut local_jobs, &mut uploaded_bytes, &mut rebuilt_views,
+        );
+
+        let total_slot_bytes = ss.color.bytes
+            + ss.emissive.as_ref().map_or(0, |t| t.bytes)
+            + ss.normal.as_ref().map_or(0, |t| t.bytes)
+            + ss.roughness.as_ref().map_or(0, |t| t.bytes)
+            + ss.metalness.as_ref().map_or(0, |t| t.bytes);
+
+        if rebuilt_views {
+            let ss = self.surface_slots.get(&slot).unwrap();
+            let bg = self.make_part_tex_bg(
+                device,
+                &ss.color.view,
+                ss.emissive.as_ref().map_or(&self.black_view, |t| &t.view),
+                ss.normal.as_ref().map_or(&self.flat_surface_view, |t| &t.view),
+                ss.roughness.as_ref().map_or(&self.default_roughness_view, |t| &t.view),
+                ss.metalness.as_ref().map_or(&self.default_metalness_view, |t| &t.view),
+            );
+            self.textures[slot as usize] = bg;
+        }
+        if let Some(old_bytes) = self.texture_slot_bytes.get_mut(slot as usize) {
+            self.texture_vram_bytes = self.texture_vram_bytes.saturating_sub(*old_bytes) + total_slot_bytes;
+            *old_bytes = total_slot_bytes;
+        }
+        self.pending_mips.extend(local_jobs);
+        if uploaded_bytes > 0 {
+            self.flush_uploads_if_needed(device, queue, uploaded_bytes);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9332,27 +9956,37 @@ impl Renderer {
             self.sun_tex_bg = None;
             return;
         }
+        let mut entries = Vec::with_capacity(if self.full_bindings { 6 } else { 4 });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(self.sun_tex_view.as_ref().unwrap_or(&self.black_view)),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 2,
+            resource: wgpu::BindingResource::TextureView(self.moon_tex_view.as_ref().unwrap_or(&self.black_view)),
+        });
+        entries.push(wgpu::BindGroupEntry {
+            binding: 3,
+            resource: wgpu::BindingResource::TextureView(&self.black_view),
+        });
+        if self.full_bindings {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&self.packed_marker_view),
+            });
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&self.packed_marker_view),
+            });
+        }
         self.sun_tex_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("celestial textures"),
             layout: &self.tex_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(self.sun_tex_view.as_ref().unwrap_or(&self.black_view)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sky_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(self.moon_tex_view.as_ref().unwrap_or(&self.black_view)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.black_view),
-                },
-            ],
+            entries: &entries,
         }));
     }
 
@@ -10177,6 +10811,7 @@ impl Renderer {
         std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
         std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
         std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+        std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
         std::mem::swap(&mut self.st, &mut scene.st);
         std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
         self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10199,6 +10834,7 @@ impl Renderer {
                 std::mem::swap(&mut self.items_generation, &mut scene.items_generation);
                 std::mem::swap(&mut self.per_frame, &mut scene.per_frame);
                 std::mem::swap(&mut self.dyn_occluders, &mut scene.dyn_occluders);
+                std::mem::swap(&mut self.highlighted_glass, &mut scene.highlighted_glass);
                 std::mem::swap(&mut self.st, &mut scene.st);
                 std::mem::swap(&mut self.last_quiet_scan, &mut scene.last_quiet_scan);
                 self.cull_scratch.per_frame_key = (u64::MAX, u64::MAX, u64::MAX, usize::MAX);
@@ -10302,8 +10938,10 @@ impl Renderer {
                 for d in &item.draws {
                     // (decals are skipped: the part's own shape is enough;
                     // invisible parts are skipped for Roblox Highlight instances
-                    // but included for editor selection/hover outlines)
-                    if (!h.include_invisible && d.alpha <= 0.0) || d.tex_mode == TexMode::Decal {
+                    // (except Glass parts kept alive by an enabled Highlight)
+                    // and included for editor selection/hover outlines.
+                    let hl_glass = d.material_id == 1568 && d.material == 3.0 && self.highlighted_glass.contains(r);
+                    if (!h.include_invisible && d.alpha <= 0.0 && !hl_glass) || d.tex_mode == TexMode::Decal {
                         continue;
                     }
                     let ms = mesh_slot(d);
@@ -10414,17 +11052,88 @@ impl Renderer {
         }
     }
 
-    /// 3D viewport adornments (collaborator camera gizmos, adorn.rs) drawn
-    /// onto the finished image, depth-tested against the scene's depth buffer.
-    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        if list.is_empty() {
+    fn adorn_lighting(&self) -> crate::adorn::AdornLighting {
+        if let Some(g) = self.vf.base {
+            let sun_dir = Vec3::new(g.sun_dir[0], g.sun_dir[1], g.sun_dir[2]).normalize_or(Vec3::Y);
+            let lamp0 = Vec3::new(g.sun_color[0], g.sun_color[1], g.sun_color[2]) * g.sun_dir[3];
+            let (fog_g, fog_c) = self.gui_fog;
+            let use_sky_env = g.fog[2] > 2.5 && g.atmos_glare[3] > 0.5 && g.params[3] > 0.5;
+            let top_lod = self.sky_tex.mip_level_count().saturating_sub(1) as f32;
+            let base_lod = (top_lod - (rustudio_core::mech::ATMOS_ENV_CUBE_LEVELS - 1.0)).max(0.0);
+            crate::adorn::AdornLighting {
+                sun_dir,
+                ambient: Vec3::new(g.low_ambient[0], g.low_ambient[1], g.low_ambient[2]),
+                lamp0,
+                lamp1: Vec3::new(g.lamp1[0], g.lamp1[1], g.lamp1[2]),
+                exposure: g.params[1].max(1e-4),
+                no_tone: g.params[2] >= 0.5,
+                fog: [fog_g[0], fog_g[1], fog_g[2], g.atmos_sky[3]],
+                fog_color: [fog_c[0], fog_c[1], fog_c[2], if use_sky_env { 1.0 } else { 0.0 }],
+                sky_lod: [base_lod, top_lod],
+            }
+        } else {
+            crate::adorn::AdornLighting::default()
+        }
+    }
+
+    /// Depth-tested 3D adornments drawn into the MSAA scene HDR target with
+    /// hardware depth test/write before world GUIs, ForceField, and post-processing.
+    pub fn draw_adorn_scene(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        if !self.post_due || !list.iter().any(|d| !d.always_on_top) {
             return;
         }
+        let lighting = self.adorn_lighting();
         let Some(t) = self.target.as_ref() else { return };
         let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| crate::adorn::AdornPass::new(&rs.device, &rs.queue, DISPLAY_FORMAT, t.samples))
+            crate::with_shader_stack(|| {
+                crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+            })
         });
-        pass.draw(&rs.device, &rs.queue, &t.depth, &t.display_view, self.last_view_proj, self.last_cam_pos, list);
+        let encoder = self.post_encoder.get_or_insert_with(|| begin_post_encoder(rs));
+        pass.draw_scene(
+            &rs.device,
+            &rs.queue,
+            encoder,
+            &t.msaa,
+            (t.samples > 1).then_some(&t.hdr_view),
+            &t.depth,
+            &self.sky_view,
+            &self.sky_sampler,
+            self.last_view_proj,
+            self.last_cam_pos,
+            lighting,
+            list,
+        );
+    }
+
+    /// Always-on-top 3D viewport adornments (editor gizmos, adorn.rs) drawn
+    /// over the tone-mapped display image after `finish_frame`.
+    pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
+        let has_overlay = list.iter().any(|d| d.always_on_top);
+        let has_any = !list.is_empty();
+        if !has_any {
+            return;
+        }
+        let lighting = self.adorn_lighting();
+        let Some(t) = self.target.as_ref() else { return };
+        if has_overlay {
+            let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| {
+                    crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
+                })
+            });
+            pass.draw_overlay(
+                &rs.device,
+                &rs.queue,
+                &t.display_view,
+                &self.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                self.last_cam_pos,
+                lighting,
+                list,
+            );
+        }
         if self.pixel_probe.is_recording() {
             let mut enc = rs.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pixel probe tap adorn"),
@@ -10494,7 +11203,6 @@ impl Renderer {
         self.material_uploads = 0;
         let max_dim = self.caps.limits.max_texture_dimension_2d.clamp(1, 8192);
         let size = [size[0].clamp(1, max_dim), size[1].clamp(1, max_dim)];
-        crate::gpu_timing::set_automatic(frame.quality.is_some());
         // (bench: the Automatic level averaged over the run, and the share of
         // frames per shading tier, as "ms per frame")
         if let Some(q) = frame.quality {
@@ -10917,11 +11625,12 @@ impl Renderer {
             scratch.per_frame_bounds.reserve(self.per_frame.len());
             for &r in &self.per_frame {
                 let Some(item) = self.items.get(&r) else { continue };
+                let hl_glass = self.highlighted_glass.contains(&r);
                 let mut center = Vec3::ZERO;
                 let mut radius = -1.0f32;
                 let mut flags = 0u8;
                 for d in &item.draws {
-                    if !shows(d) {
+                    if !shows_for(d, hl_glass) {
                         continue;
                     }
                     let dr = radius_of(d);
@@ -10961,13 +11670,14 @@ impl Renderer {
             let Some(item) = self.items.get(&r) else {
                 continue;
             };
+            let hl_glass = self.highlighted_glass.contains(&r);
             let solid_host = item.draws.first().is_none_or(|h| {
                 h.tex_mode != TexMode::Decal
-                    && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+                    && (!shows_for(h, hl_glass) || (h.alpha >= 0.999 && h.material_id != 1584))
             });
             for d in &item.draws {
                 let rad = radius_of(d);
-                if !shows(d) {
+                if !shows_for(d, hl_glass) {
                     continue;
                 }
                 let in_view = !occluded_whole && sphere_visible_rel(&planes, cam, d.xf.pos, rad);
@@ -12568,11 +13278,10 @@ impl Renderer {
                 // A Decal / Texture on a solid host is lit as the face under it is
                 // drawn (opaque_pipe): with opaque_low's light at a low profile,
                 // else with fs_part_enc's.
-                let surface_decal_pipe = frame
-                    .quality
-                    .filter(|profile| profile.detail() < 2.0)
-                    .and_then(|profile| viewport.decal_low(device, usize::from(profile.shadow_tile_divisor() != 0)))
-                    .unwrap_or_else(|| viewport.decal_color(device, 0));
+                let surface_decal_pipe = crate::quality::use_low_detail_path(frame.quality, globals.perf[0])
+                    .then(|| usize::from(frame.quality.map_or(frame.shadows, |profile| profile.shadow_tile_divisor() != 0)))
+                    .and_then(|shadowed| viewport.decal_low(device, shadowed))
+                    .unwrap_or_else(|| viewport.decal_color(device));
                 unbind();
                 pass.set_pipeline(surface_decal_pipe);
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
@@ -12667,7 +13376,7 @@ impl Renderer {
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
-                        viewport.decal_color(device, usize::from(self.culls_back(r.0 .0)))
+                        viewport.decal_color(device)
                     } else if self.culls_back(r.0 .0) {
                         viewport.transparent_culled(device)
                     } else {
@@ -12732,7 +13441,7 @@ impl Renderer {
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
-                        store: if last && samples > 1 { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store },
+                        store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -12907,16 +13616,17 @@ impl Renderer {
             } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
-            let low_opaque = frame.quality.filter(|profile| profile.detail() < 2.0 && viewport.has_opaque_low());
+            let low_opaque_shadowed = (crate::quality::use_low_detail_path(frame.quality, globals.perf[0])
+                && viewport.has_opaque_low())
+                .then(|| usize::from(frame.quality.map_or(frame.shadows, |profile| profile.shadow_tile_divisor() != 0)));
             static NO_PLAIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let no_debug_view = (viewport.plain_spec_enabled || viewport.opaque_plain.is_some()) && frame.globals.sky_rot[2] <= 0.5 && !*NO_PLAIN.get_or_init(|| std::env::var_os("RUSTUDIO_NO_PLAIN_PIPELINE").is_some());
             let plain_spec = if no_debug_view { viewport.plain_for(device, spec_mask(&globals)) } else { None };
             let opaque_pipe = |key: (usize, usize), instances: &[InstanceRaw]| {
                 let culls_back = self.culls_back(key.0);
-                if let Some(profile) = low_opaque.filter(|_| {
-                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3)
+                if let Some(shadowed) = low_opaque_shadowed.filter(|_| {
+                    instances.iter().all(|part| (part.extra[0] as u32 & 7) < 3 && part.extra[2] == 0.0)
                 }) {
-                    let shadowed = usize::from(profile.shadow_tile_divisor() != 0);
                     if let Some(p) = viewport.opaque_low(device, shadowed, usize::from(!culls_back)) {
                         return p;
                     }
@@ -12949,7 +13659,7 @@ impl Renderer {
             // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
             static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let mut bound = PipelineBinder::new();
-            if low_opaque.is_none()
+            if low_opaque_shadowed.is_none()
                 && self.caps.use_depth_prepass()
                 && !*NO_DEPTH_PREPASS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_DEPTH_PREPASS").is_some())
             {
@@ -12983,7 +13693,7 @@ impl Renderer {
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
             if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
-                let use_low = globals.perf[3] > 0.5 && globals.perf[0] < 1.5;
+                let use_low = crate::quality::use_low_detail_path(frame.quality, globals.perf[0]);
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
                 if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
                     let terrain = if use_low {
@@ -13100,21 +13810,6 @@ impl Renderer {
                     draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                 }
             }
-            if !surface_decal_runs.is_empty() || !blend_runs.is_empty() {
-                pass.set_vertex_buffer(1, self.instance_buf.slice(..));
-                if !surface_decal_runs.is_empty() {
-                    pass.set_pipeline(viewport.decal_depth_biased(device, 0));
-                    for r in &surface_decal_runs {
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-                for r in &blend_runs {
-                    if raw[r.1 as usize..r.2 as usize].iter().any(|part| part.extra[3] == DECAL_TEX_MODE) {
-                        pass.set_pipeline(viewport.decal_depth_biased(device, usize::from(self.culls_back(r.0.0))));
-                        draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
-                    }
-                }
-            }
             surface_decals(&mut pass, &mut calls);
             if !split {
                 see_through(&mut pass, &mut calls);
@@ -13169,14 +13864,15 @@ impl Renderer {
                 pass.set_bind_group(1, &target.ssao_bgs[0], &[]);
                 pass.draw(0..3, 0..1);
             }
-            let apply_pipe = if split {
+            let apply_pipe = if samples > 1 {
                 normal_viewport.ssao_apply_msaa(device)
             } else {
                 normal_viewport.ssao_apply(device)
             };
-            let apply_view = if split { &target.msaa } else { &target.hdr_view };
-            let apply_resolve = (split && samples > 1 && (snapshot || inspect_scene))
+            let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
+            let apply_resolve = (samples > 1 && (!split || snapshot || inspect_scene))
                 .then_some(&target.hdr_view);
+
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
                 ("ssao", normal_viewport.ssao_main(device), 1, &target.ssao_views[0], None, true),
                 ("ssao blur across", normal_viewport.ssao_blur_x(device), 2, &target.ssao_views[1], None, true),
@@ -14159,9 +14855,11 @@ impl Renderer {
             st,
             per_frame,
             dyn_occluders,
+            highlighted_glass,
             dynamic_caster_dirty,
             ..
         } = self;
+        let hl_glass = highlighted_glass.contains(&r);
         let push_caster_spheres = |dst: &mut Vec<(Vec3, f32)>, list: &[PartDraw]| {
             for d in list {
                 if d.cast_shadow && shows(d) && pass_of(d).is_some() {
@@ -14176,7 +14874,7 @@ impl Renderer {
                 && d.size.max_element() >= 5.0
                 && d.size.min_element() >= 0.4
         });
-        let static_ok = draws.iter().all(|d| !shows(d) || pass_of(d).is_some());
+        let static_ok = draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
         let Some(item) = items.get_mut(&r) else {
             push_caster_spheres(dynamic_caster_dirty, &draws);
             let item = items.entry(r).or_insert(Item {
@@ -14198,7 +14896,9 @@ impl Renderer {
             && item.draws.iter().zip(&draws).all(|(a, b)| near_xf(&a.xf, &b.xf) && a.size == b.size);
         let same_place = same_bounds
             && item.draws.iter().zip(&draws).all(|(a, b)| {
-                pass_of(a) == pass_of(b) && draw_key(a) == draw_key(b) && shows(a) == shows(b)
+                pass_of(a) == pass_of(b)
+                    && draw_key(a) == draw_key(b)
+                    && shows_for(a, hl_glass) == shows_for(b, hl_glass)
             });
         if !same_place {
             push_caster_spheres(dynamic_caster_dirty, &item.draws);
@@ -14293,13 +14993,36 @@ impl Renderer {
         }
         for r in &self.per_frame {
             let Some(item) = self.items.get_mut(r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(r);
             if item.state == ItemState::Dynamic
                 && item.moved.elapsed().as_secs_f32() >= rustudio_core::mech::DYNAMIC_SETTLE_S
-                && item.draws.iter().all(|d| !shows(d) || pass_of(d).is_some())
+                && item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some())
             {
                 item.state = ItemState::Pending;
                 self.st.join(*r, item);
             }
+        }
+    }
+
+    /// Updates the set of invisible (`Transparency >= 1`) Glass parts kept alive
+    /// in the refractive Glass pass because an enabled `Highlight` targets them.
+    pub fn set_highlighted_glass(&mut self, next: impl IntoIterator<Item = Ref>) {
+        let next: RefSet = next.into_iter().collect();
+        if next == self.highlighted_glass {
+            return;
+        }
+        let changed: Vec<Ref> = self
+            .highlighted_glass
+            .symmetric_difference(&next)
+            .copied()
+            .collect();
+        self.highlighted_glass = next;
+        self.items_generation = self.items_generation.wrapping_add(1);
+        for r in changed {
+            let Some(item) = self.items.get_mut(&r) else { continue };
+            let hl_glass = self.highlighted_glass.contains(&r);
+            let static_ok = item.draws.iter().all(|d| !shows_for(d, hl_glass) || pass_of(d).is_some());
+            update_item_slots(r, item, &mut self.st, &mut self.per_frame, false, true, static_ok);
         }
     }
 
@@ -14333,6 +15056,7 @@ impl Renderer {
         }
         self.per_frame.remove(&r);
         self.dyn_occluders.remove(&r);
+        self.highlighted_glass.remove(&r);
     }
 
     /// Moves an existing world draw item (e.g. Terrain water) from `old` to `new`
@@ -14354,6 +15078,9 @@ impl Renderer {
         }
         if self.dyn_occluders.remove(&old) {
             self.dyn_occluders.insert(new);
+        }
+        if self.highlighted_glass.remove(&old) {
+            self.highlighted_glass.insert(new);
         }
         self.items_generation = self.items_generation.wrapping_add(1);
         true
@@ -14406,6 +15133,13 @@ impl Renderer {
                 self.dyn_occluders.insert(nr);
             }
         }
+        let old_hl = std::mem::take(&mut self.highlighted_glass);
+        self.highlighted_glass.reserve(old_hl.len());
+        for r in old_hl {
+            if let Some(&nr) = surviving.get(&r) {
+                self.highlighted_glass.insert(nr);
+            }
+        }
         self.st.rekey_members(surviving);
     }
 
@@ -14427,6 +15161,7 @@ impl Renderer {
         }
         self.per_frame.clear();
         self.dyn_occluders.clear();
+        self.highlighted_glass.clear();
         self.st = StaticLayout::default();
         self.static_gen += 1;
         self.caster_gen += 1;
@@ -14494,6 +15229,7 @@ impl Renderer {
         self.mesh_gen = self.mesh_gen.wrapping_add(1);
 
         // Drop all uploaded part textures while preserving slot 0 (1x1 white).
+        self.surface_slots.clear();
         if self.textures.len() > 1 {
             self.textures.truncate(1);
         }
@@ -14695,7 +15431,7 @@ const NO_SHADOW_BIT: u32 = 1 << 19;
 // materials (including Metal) keep their texture-driven metalness/roughness.
 pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
     match material {
-        256 | 272 | 1568 => reflectance.clamp(0.0, 1.0),
+        256 | 272 | 1568 if reflectance.is_finite() => reflectance,
         _ => 0.0,
     }
 }
@@ -14742,8 +15478,12 @@ fn to_raw(p: &PartDraw) -> InstanceRaw {
         size: [p.size.x, p.size.y, p.size.z, 0.0],
         color: [
             p.color[0], p.color[1], p.color[2],
-            // scene::part_draw currently halves ForceField opacity.
-            if p.material_id == 1584 { (p.alpha * 2.0).min(1.0) } else { p.alpha },
+            // scene::part_draw halves finite ForceField opacity; values > 1.5 mark shadow-only -inf ForceField.
+            if p.material_id == 1584 {
+                if p.alpha > 1.5 { p.alpha } else { (p.alpha * 2.0).min(1.0) }
+            } else {
+                p.alpha
+            },
         ],
         // y: placeholder (bit 0), the six surfaces (3 bits each above it)
         // and NO_SHADOW_BIT (CastShadow false).
@@ -15732,10 +16472,113 @@ mod texture_budget_tests {
         let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rg8Unorm, egui_wgpu::mipgen::MipMode::Linear, &rg, 1);
         assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1, "linear rg8 wrong: {m:?}");
 
-        // 5. Squared on D2Array layer 1 (Studio gamma-2.0 albedo + linear alpha).
+        // 5. Squared on D2Array: verify both layer 0 and layer > 0, distinct layers
+        // in the same multi-mip D2Array texture (no cross-layer or 2D-unit bleed),
+        // and dynamic uniform buffer growth for layer >= 64.
         let sq = [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255];
-        let m = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
-        assert!(m[0].abs_diff(180) <= 2 && m[3].abs_diff(128) <= 1, "squared D2Array mip wrong: {m:?}");
+        let m0 = run_mip(&mut mipgen, 2, 2, 2, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m0[0].abs_diff(180) <= 2 && m0[3].abs_diff(128) <= 1, "squared D2Array layer 0 mip wrong: {m0:?}");
+        let m1 = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m1[0].abs_diff(180) <= 2 && m1[3].abs_diff(128) <= 1, "squared D2Array layer 1 mip wrong: {m1:?}");
+        let m65 = run_mip(&mut mipgen, 2, 2, 68, 65, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m65[0].abs_diff(180) <= 2 && m65[3].abs_diff(128) <= 1, "squared D2Array layer 65 mip wrong: {m65:?}");
+
+        // Multi-layer 4x4 D2Array with distinct per-layer colors: mip 1 (2x2) and mip 2 (1x1)
+        // must match each layer's own level-0 texels (and not layer 0 or a previously bound 2D texture).
+        let array_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mipgen d2array multi-layer test"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+            mip_level_count: 3,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let layer_colors: [[u8; 4]; 4] = [
+            [240, 20, 20, 255],
+            [20, 220, 40, 200],
+            [30, 50, 230, 150],
+            [210, 180, 40, 100],
+        ];
+        for (layer, color) in layer_colors.iter().enumerate() {
+            let level0: Vec<u8> = color.iter().copied().cycle().take(4 * 4 * 4).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &array_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level0,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * 4),
+                    rows_per_image: Some(4),
+                },
+                wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            );
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mipgen d2array multi") });
+        for layer in 0..4u32 {
+            mipgen.encode_layer(&device, &mut enc, &array_tex, layer, egui_wgpu::mipgen::MipMode::Squared, None, None);
+        }
+        queue.submit([enc.finish()]);
+        for (layer, expected) in layer_colors.iter().enumerate() {
+            for read_mip in [1u32, 2u32] {
+                let rw = 4 >> read_mip;
+                let rh = 4 >> read_mip;
+                let padded_bpr = 256u32;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mipgen d2array readback"),
+                    size: u64::from(padded_bpr * rh),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &array_tex,
+                        mip_level: read_mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(rh),
+                        },
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+                queue.submit([enc.finish()]);
+                let slice = buf.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let mapped = slice.get_mapped_range().unwrap();
+                for y in 0..rh as usize {
+                    let row = y * padded_bpr as usize;
+                    for x in 0..rw as usize {
+                        let px = &mapped[row + x * 4..row + x * 4 + 4];
+                        for c in 0..4 {
+                            assert!(
+                                px[c].abs_diff(expected[c]) <= 2,
+                                "D2Array layer {layer} mip {read_mip} ({x},{y}) expected {expected:?}, got {px:?}"
+                            );
+                        }
+                    }
+                }
+                drop(mapped);
+                buf.unmap();
+            }
+        }
 
         // 6. PremulSrgb (egui GUI): opaque B+W -> ~188; white + transparent -> [128,128,128,128].
         let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &bw, 1);
@@ -16040,6 +16883,29 @@ mod gles_shader_tests {
             ] {
                 check(&format!("forcefield:{entry} (ES {gles_ver})"), stage, &compile_gles(&ff_src, stage, entry, gles_ver));
             }
+            for (kind, mip_src, is_array) in [
+                ("mipgen_2d", egui_wgpu::mipgen::MIPGEN_2D_WGSL, false),
+                ("mipgen_array", egui_wgpu::mipgen::MIPGEN_ARRAY_WGSL, true),
+            ] {
+                check(&format!("{kind}:vs (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(mip_src, naga::ShaderStage::Vertex, "vs", gles_ver));
+                for entry in ["fs_linear", "fs_srgb", "fs_srgb_alpha", "fs_squared", "fs_premul_srgb", "fs_straight_srgb"] {
+                    let glsl = compile_gles(mip_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                    if is_array {
+                        assert!(glsl.contains("sampler2DArray"), "{kind}:{entry} (ES {gles_ver}) must bind sampler2DArray:\n{glsl}");
+                        assert!(!glsl.contains("sampler2D "), "{kind}:{entry} (ES {gles_ver}) must not bind sampler2D:\n{glsl}");
+                    }
+                    for line in glsl.lines() {
+                        let t = line.trim();
+                        if !t.starts_with("const ") {
+                            assert!(
+                                !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
+                                "{kind}:{entry} (ES {gles_ver}) emitted non-const vec array: {t}"
+                            );
+                        }
+                    }
+                    check(&format!("{kind}:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &glsl);
+                }
+            }
         }
     }
 
@@ -16134,5 +17000,133 @@ mod pipeline_binder_tests {
         let mut fresh_sets = 0;
         fresh.bind(&pipes[0], |_| fresh_sets += 1);
         assert_eq!(fresh_sets, 1);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod separate_surface_maps_tests {
+    use super::*;
+    use wgpu::naga;
+
+    #[test]
+    fn shader_wgsl_validates_with_separate_surface_bindings_in_all_modes() {
+        for (reduced, tight, storage_lights, full_mat) in [
+            (false, false, true, true),
+            (true, false, false, true),
+            (true, true, false, false),
+        ] {
+            let src = shader_source(reduced, tight, storage_lights, full_mat);
+            let full = !reduced && !tight;
+            assert_eq!(
+                src.contains("var roughness_tex: texture_2d<f32>"),
+                full,
+                "roughness_tex binding presence mismatch for reduced={reduced} tight={tight}"
+            );
+            assert_eq!(
+                src.contains("var metalness_tex: texture_2d<f32>"),
+                full,
+                "metalness_tex binding presence mismatch for reduced={reduced} tight={tight}"
+            );
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("WGSL parse failed (reduced={reduced} tight={tight}): {}", e.emit_to_string(&src)));
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("WGSL validation failed (reduced={reduced} tight={tight}): {e:?}"));
+        }
+    }
+
+    #[test]
+    fn separate_surface_slot_keeps_native_dims_mips_and_updates_in_place() {
+        let inst = wgpu::Instance::default();
+        let Some(adapter) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            return;
+        };
+        let limits = crate::gpu_caps::required_limits(&adapter.limits());
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("separate surface test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            memory_hints: Default::default(),
+            trace: Default::default(),
+            experimental_features: Default::default(),
+        })) else {
+            return;
+        };
+        let caps = crate::gpu_caps::GpuCaps::of_device(&device);
+        if caps.reduced_bindings() || caps.tight_bindings() {
+            return;
+        }
+        let mut renderer = Renderer::new(&device, &queue);
+        assert!(renderer.supports_separate_surface_maps());
+
+        let color_px = vec![160u8; 64 * 64 * 4];
+        let normal_px = vec![128u8; 16 * 16 * 4];
+        let rough_px = vec![64u8; 8 * 8 * 4];
+        let metal_px = vec![255u8; 1 * 1 * 4]; // 1×1 explicit map -> expands to 2×1
+
+        let slot = renderer.add_texture_separate_surface(
+            &device,
+            &queue,
+            SeparateMapInput { key: Some("color://1"), width: 64, height: 64, rgba: &color_px, editable: false },
+            None,
+            Some(SeparateMapInput { key: Some("rbxtemp://rustudio/editable/img/1@1"), width: 16, height: 16, rgba: &normal_px, editable: true }),
+            Some(SeparateMapInput { key: Some("rbxtemp://rustudio/editable/img/2@1"), width: 8, height: 8, rgba: &rough_px, editable: true }),
+            Some(SeparateMapInput { key: Some("metal://1"), width: 1, height: 1, rgba: &metal_px, editable: false }),
+            true,
+        );
+        assert!(renderer.has_surface_slot(slot));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Color, Some("color://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Normal, Some("rbxtemp://rustudio/editable/img/1@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://rustudio/editable/img/2@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Emissive, None));
+
+        // Verify native dimensions and Studio-matching mip counts (editable=1, static=full chain).
+        {
+            let ss = renderer.surface_slots.get(&slot).expect("retained slot");
+            assert_eq!((ss.color.width, ss.color.height), (64, 64));
+            assert_eq!(ss.color.mips, mip_levels(64, 64));
+            let n = ss.normal.as_ref().expect("normal");
+            assert_eq!((n.width, n.height, n.mips), (16, 16, 1));
+            let r = ss.roughness.as_ref().expect("roughness");
+            assert_eq!((r.width, r.height, r.mips), (8, 8, 1));
+            let m = ss.metalness.as_ref().expect("metalness");
+            assert_eq!((m.width, m.height), (2, 1));
+            assert_eq!(m.mips, mip_levels(2, 1));
+        }
+
+        // Flush initial mip jobs from static ColorMap / MetalnessMap.
+        renderer.flush_pending_mips(&device, &queue);
+        assert!(renderer.pending_mips.is_empty());
+
+        // In-place update of ONLY the editable NormalMap: same dims, zero mip jobs,
+        // unchanged Color/Roughness/Metalness keys preserved.
+        let normal_px2 = vec![200u8; 16 * 16 * 4];
+        let ok = renderer.update_separate_surface_slot(
+            &device,
+            &queue,
+            slot,
+            SeparateSurfaceUpdates {
+                normal: Some(Some(SeparateMapInput {
+                    key: Some("rbxtemp://rustudio/editable/img/1@2"),
+                    width: 16,
+                    height: 16,
+                    rgba: &normal_px2,
+                    editable: true,
+                })),
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(ok);
+        assert!(renderer.pending_mips.is_empty(), "editable in-place update must not queue mipgen");
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Color, Some("color://1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Normal, Some("rbxtemp://rustudio/editable/img/1@2")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Roughness, Some("rbxtemp://rustudio/editable/img/2@1")));
+        assert!(renderer.surface_slot_key_matches(slot, SurfaceChannel::Metalness, Some("metal://1")));
     }
 }

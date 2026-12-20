@@ -237,7 +237,13 @@ rapier3d = { path = "vendor/rapier3d" }
 # work on Android. And WindowExtWayland::set_max_frame_callbacks_in_flight
 # (src/platform_impl/linux/wayland/window/state.rs): a Wayland window may
 # begin a frame with two wl_surface.frame callbacks outstanding
-# (src/present_pacing.rs).
+# (src/present_pacing.rs). And Windows undecorated window framing
+# (src/platform_impl/windows_frame.rs, windows/{window_state,window,event_loop}.rs):
+# strip WS_CAPTION/WS_BORDER/WS_EX_WINDOWEDGE when undecorated (keeping snap and
+# resize styles), handle WM_NCCALCSIZE for both wParam == 0 and != 0 without the
+# top/bottom += 1 client-rect hack, defer initial apply_diff until GWL_USERDATA
+# is installed, and use DwmExtendFrameIntoClientArea / DWMWCP_ROUND for shadows
+# and Win11 rounded corners so no ~32px black top bar or click offset occurs.
 winit = { path = "vendor/winit" }
 
 # Fast rebuilds for test runs by agents and for local iteration: release

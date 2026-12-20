@@ -34,6 +34,29 @@ pub(crate) enum ToolExec {
         asset_type: Option<String>,
         parent_path: Option<String>,
     },
+    /// Runs Roblox `/generate_procedural_model` (`primitive-generations`) on background worker.
+    BgGenerateProceduralModel {
+        request: rustudio_account::generation::PrimitiveGenRequest,
+        fallback_name: Option<String>,
+    },
+    /// Runs Roblox `/generate_mesh` (`model-generations` + `asset-upload`) on background worker.
+    BgGenerateMesh {
+        request: rustudio_account::generation::ModelGenRequest,
+        target_box: Option<(glam::Vec3, glam::Vec3)>,
+    },
+    /// Runs Roblox `/generate_material` (`material-generation/v2/*`) on background worker.
+    BgGenerateMaterial {
+        request: rustudio_account::generation::MaterialGenRequest,
+        base_material: Option<String>,
+        material_pattern: Option<String>,
+        material_id: Option<String>,
+        apply_to_selection: bool,
+    },
+    /// Runs Roblox `/generate_texture` (`texture-generations`) on background worker.
+    BgGenerateTexture {
+        request: rustudio_account::generation::TextureGenRequest,
+        target_ref: Ref,
+    },
     /// Pauses for the user to answer interactive questions in the chat panel.
     AwaitUserQuestions { questions: Vec<AskQuestion> },
 }
@@ -63,7 +86,14 @@ impl ToolExec {
 pub fn is_mutating_tool(name: &str) -> bool {
     if matches!(
         name,
-        "execute_luau" | "multi_edit" | "insert_asset" | "start_stop_play"
+        "execute_luau"
+            | "multi_edit"
+            | "insert_asset"
+            | "start_stop_play"
+            | "generate_procedural_model"
+            | "generate_mesh"
+            | "generate_material"
+            | "generate_texture"
     ) {
         return true;
     }
@@ -106,7 +136,12 @@ pub fn byok_tool_definitions(plan_mode: bool, has_roblox_session: bool) -> Vec<T
         let include = match extra.name.as_str() {
             "multi_edit" | "update_plan" | "complete_todo_items" | "finalize_plan" | "ask_questions"
             | super::skills::TOOL_NAME => true,
-            "search_asset" | "insert_asset" => has_roblox_session,
+            "search_asset"
+            | "insert_asset"
+            | "generate_procedural_model"
+            | "generate_mesh"
+            | "generate_material"
+            | "generate_texture" => has_roblox_session,
             _ => false,
         };
         if include && seen.insert(extra.name.clone()) {
@@ -378,6 +413,7 @@ pub fn tool_definitions(plan_mode: bool) -> Vec<ToolDefinition> {
                 }),
             },
         ]);
+        tools.extend(super::gen_tools::generation_tool_definitions());
     }
 
     // Read-only, so Plan mode keeps it too.
@@ -474,6 +510,10 @@ pub(crate) fn execute_tool(ed: &mut Editor, ctx: &egui::Context, name: &str, arg
         "screen_capture" => exec_screen_capture(ed, ctx),
         "search_asset" => exec_search_asset(args),
         "insert_asset" => exec_insert_asset(args),
+        "generate_procedural_model" => exec_generate_procedural_model(ed, args),
+        "generate_mesh" => exec_generate_mesh(ed, args),
+        "generate_material" => exec_generate_material(ed, args),
+        "generate_texture" => exec_generate_texture(ed, args),
         "update_plan" => exec_update_plan(ed, args),
         "complete_todo_items" => exec_complete_todo_items(ed, args),
         "finalize_plan" => exec_finalize_plan(ed, args),
@@ -1100,6 +1140,151 @@ fn exec_insert_asset(args: &J) -> ToolExec {
         asset_name: str_arg(args, &["assetName"]).map(str::to_string),
         asset_type: str_arg(args, &["assetType"]).map(str::to_string),
         parent_path: str_arg(args, &["parentPath"]).map(str::to_string),
+    }
+}
+
+fn exec_generate_procedural_model(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["prompt", "textPrompt"]).unwrap_or("").trim().to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["attachedImageUri", "hintImage"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'prompt' (or an attached reference image) is required for generate_procedural_model.");
+    }
+    let seg = str_arg(args, &["segmentation"]).unwrap_or("auto");
+    let schema_definition = if seg.eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        gen_tools::parse_part_names(args)
+    };
+    let suggested_size = gen_tools::parse_suggested_size(args);
+    let fallback_name = str_arg(args, &["name"]).map(str::to_string);
+    ToolExec::BgGenerateProceduralModel {
+        request: rustudio_account::generation::PrimitiveGenRequest {
+            text_prompt: prompt,
+            image,
+            schema_definition,
+            suggested_size,
+            max_part_count: None,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        fallback_name,
+    }
+}
+
+fn exec_generate_mesh(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["textPrompt", "prompt"]).unwrap_or("").trim().to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["hintImage", "attachedImageUri"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'textPrompt' (or an attached reference image) is required for generate_mesh.");
+    }
+    let seg = str_arg(args, &["segmentation"]).unwrap_or("auto");
+    let schema_definition = if seg.eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        gen_tools::parse_part_names(args)
+    };
+    let predefined_schema = if !schema_definition.is_empty() {
+        None
+    } else if seg.eq_ignore_ascii_case("none") {
+        Some("Body1".to_string())
+    } else {
+        str_arg(args, &["predefinedSchema"]).map(str::to_string)
+    };
+    let target_box = gen_tools::selected_bounding_box(ed);
+    let suggested_size = target_box
+        .map(|(_, sz)| rustudio_account::generation::SuggestedSize {
+            x: sz.x,
+            y: sz.y,
+            z: sz.z,
+        })
+        .or_else(|| gen_tools::parse_suggested_size(args));
+    let max_triangle_count = args
+        .get("maxTriangles")
+        .or_else(|| args.get("maxTriangleCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| (n as u32).clamp(12, 20_000))
+        .or(Some(10_000));
+    let should_generate_texture = args
+        .get("shouldGenerateTexture")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let style_hint = str_arg(args, &["styleHint"]).map(str::to_string);
+
+    ToolExec::BgGenerateMesh {
+        request: rustudio_account::generation::ModelGenRequest {
+            text_prompt: prompt,
+            style_hint,
+            predefined_schema,
+            schema_definition,
+            suggested_size,
+            max_triangle_count,
+            should_generate_texture,
+            image,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        target_box,
+    }
+}
+
+fn exec_generate_material(ed: &Editor, args: &J) -> ToolExec {
+    let desc = str_arg(args, &["materialDescription", "prompt", "textPrompt"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if desc.is_empty() {
+        return ToolExec::err("Error: 'materialDescription' must be non-empty.");
+    }
+    let has_selected_parts = ed.game.doc.selection.iter().any(|&r| {
+        ed.game
+            .doc
+            .class_of(r)
+            .is_some_and(|c| rustudio_core::doc::is_a(&c, "BasePart") && c != "Terrain")
+    });
+    let apply_to_selection = args
+        .get("applyToSelection")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(has_selected_parts);
+    ToolExec::BgGenerateMaterial {
+        request: rustudio_account::generation::MaterialGenRequest {
+            text_prompt: desc,
+            samples: 4,
+            upload_sample_index: 0,
+        },
+        base_material: str_arg(args, &["baseMaterial"]).map(str::to_string),
+        material_pattern: str_arg(args, &["materialPattern"]).map(str::to_string),
+        material_id: str_arg(args, &["materialId", "name"]).map(str::to_string),
+        apply_to_selection,
+    }
+}
+
+fn exec_generate_texture(ed: &Editor, args: &J) -> ToolExec {
+    use super::gen_tools;
+    let prompt = str_arg(args, &["prompt", "textPrompt", "textureDescription"])
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let image = gen_tools::resolve_attached_image(ed, str_arg(args, &["attachedImageUri", "hintImage"]));
+    if prompt.is_empty() && image.is_none() {
+        return ToolExec::err("Error: 'prompt' (or an attached reference image) is required for generate_texture.");
+    }
+    let target_path = str_arg(args, &["targetPath", "path"]);
+    let (target_ref, glb_bytes, asset_id, _name) =
+        match gen_tools::extract_target_mesh_for_texture(ed, target_path) {
+            Ok(v) => v,
+            Err(e) => return ToolExec::err(e),
+        };
+    let model = str_arg(args, &["model"]).map(str::to_string);
+    ToolExec::BgGenerateTexture {
+        request: rustudio_account::generation::TextureGenRequest {
+            text_prompt: prompt,
+            glb_bytes,
+            asset_id,
+            image,
+            model,
+            context: gen_tools::editor_generation_context(ed),
+        },
+        target_ref,
     }
 }
 

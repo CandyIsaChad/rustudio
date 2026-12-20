@@ -320,3 +320,47 @@ test("buffers JSON POST bodies into ArrayBuffer before forwarding upstream", asy
   assert.equal(seenBody instanceof ArrayBuffer, true);
   assert.equal(new TextDecoder().decode(seenBody), payload);
 });
+
+test("allows unauthenticated presigned S3 GETs (stripping cookies) and rejects unsigned or POST S3", async () => {
+  let seenCookie = null;
+  const mockFetch = async (_url, init) => {
+    seenCookie = init.headers.get("Cookie");
+    return new Response("local m = {}", { status: 200 });
+  };
+
+  const ok = await handleRequest(
+    new Request(
+      "https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau?X-Amz-Signature=deadbeef",
+      {
+        headers: { Origin: "https://web.rustudio.org", "x-rbx-cookie": "should-never-leak" },
+      }
+    ),
+    ENV,
+    mockFetch
+  );
+  assert.equal(ok.status, 200);
+  assert.equal(seenCookie, null);
+
+  const unsigned = await handleRequest(
+    new Request("https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau", {
+      headers: { Origin: "https://web.rustudio.org" },
+    }),
+    ENV,
+    mockFetch
+  );
+  assert.equal(unsigned.status, 403);
+
+  const postS3 = await handleRequest(
+    new Request(
+      "https://web.rustudio.org/__rbx/roblox-gen.s3.us-east-1.amazonaws.com/out.luau?X-Amz-Signature=deadbeef",
+      {
+        method: "POST",
+        headers: { Origin: "https://web.rustudio.org" },
+        body: "nope",
+      }
+    ),
+    ENV,
+    mockFetch
+  );
+  assert.equal(postS3.status, 403);
+});

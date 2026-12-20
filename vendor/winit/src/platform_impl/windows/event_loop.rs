@@ -22,7 +22,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT,
+    SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -86,6 +87,7 @@ use crate::platform_impl::platform::window_state::{
 use crate::platform_impl::platform::{
     raw_input, util, wrap_device_id, Fullscreen, WindowId, DEVICE_ID,
 };
+use crate::platform_impl::windows_frame::{self, FrameRect};
 use crate::window::{
     CustomCursor as RootCustomCursor, CustomCursorSource, Theme, WindowId as RootWindowId,
 };
@@ -1161,39 +1163,54 @@ unsafe fn public_window_callback_inner(
     let callback = || match msg {
         WM_NCCALCSIZE => {
             let window_flags = userdata.window_state_lock().window_flags;
-            if wparam == 0 || window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
+            if window_flags.contains(WindowFlags::MARKER_DECORATIONS) {
                 result = ProcResult::DefWindowProc(wparam);
                 return;
             }
 
-            let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+            // rustudio: handle both wParam == 0 (*mut RECT) and wParam != 0
+            // (&mut NCCALCSIZE_PARAMS::rgrc[0]) identically, and keep rcClient == rcWindow
+            // when restored (native DWM drop shadow comes from DwmExtendFrameIntoClientArea
+            // in apply_diff instead of the old top += 1; bottom += 1; hack).
+            let target_rect = if wparam == 0 {
+                unsafe { &mut *(lparam as *mut RECT) }
+            } else {
+                let params = unsafe { &mut *(lparam as *mut NCCALCSIZE_PARAMS) };
+                &mut params.rgrc[0]
+            };
 
-            if util::is_maximized(window) {
-                // Limit the window size when maximized to the current monitor.
-                // Otherwise it would include the non-existent decorations.
-                //
-                // Use `MonitorFromRect` instead of `MonitorFromWindow` to select
-                // the correct monitor here.
-                // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/2549
-                let monitor = unsafe { MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL) };
-                if let Ok(monitor_info) = monitor::get_monitor_info(monitor) {
-                    params.rgrc[0] = monitor_info.monitorInfo.rcWork;
-                }
-            } else if window_flags.contains(WindowFlags::MARKER_UNDECORATED_SHADOW) {
-                // Extend the client area to cover the whole non-client area.
-                // https://docs.microsoft.com/en-us/windows/win32/winmsg/wm-nccalcsize#remarks
-                //
-                // HACK(msiglreith): To add the drop shadow we slightly tweak the non-client area.
-                // This leads to a small black 1px border on the top. Adding a margin manually
-                // on all 4 borders would result in the caption getting drawn by the DWM.
-                //
-                // Another option would be to allow the DWM to paint inside the client area.
-                // Unfortunately this results in janky resize behavior, where the compositor is
-                // ahead of the window surface. Currently, there seems no option to achieve this
-                // with the Windows API.
-                params.rgrc[0].top += 1;
-                params.rgrc[0].bottom += 1;
-            }
+            let is_fullscreen = window_flags.intersects(
+                WindowFlags::MARKER_EXCLUSIVE_FULLSCREEN | WindowFlags::MARKER_BORDERLESS_FULLSCREEN,
+            );
+            let is_maximized = !is_fullscreen && util::is_maximized(window);
+            let work_area = if is_maximized {
+                // Limit the window size when maximized to the current monitor work area.
+                // Use `MonitorFromRect` with `MONITOR_DEFAULTTONEAREST` so an off-edge
+                // proposed rect still resolves to the target monitor.
+                let monitor = unsafe { MonitorFromRect(target_rect, MONITOR_DEFAULTTONEAREST) };
+                monitor::get_monitor_info(monitor).ok().map(|info| {
+                    let r = info.monitorInfo.rcWork;
+                    FrameRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+                })
+            } else {
+                None
+            };
+
+            let calculated = windows_frame::calc_undecorated_client_rect(
+                FrameRect {
+                    left: target_rect.left,
+                    top: target_rect.top,
+                    right: target_rect.right,
+                    bottom: target_rect.bottom,
+                },
+                is_maximized,
+                is_fullscreen,
+                work_area,
+            );
+            target_rect.left = calculated.left;
+            target_rect.top = calculated.top;
+            target_rect.right = calculated.right;
+            target_rect.bottom = calculated.bottom;
 
             result = ProcResult::Value(0);
         },

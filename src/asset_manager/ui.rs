@@ -2143,11 +2143,28 @@ impl AssetManager {
         let mut local_imports: Vec<(usize, std::path::PathBuf, Option<Vec<u8>>)> = Vec::new();
         let groups = self.groups.as_ref().and_then(|r| r.as_ref().ok()).cloned().unwrap_or_default();
 
+        let screen = ctx.content_rect();
+        let safe = screen.shrink(12.0);
+        let def_size = Vec2::new(540.0, 380.0).min(safe.size().max(Vec2::new(280.0, 220.0)));
+        let def_pos = egui::pos2(
+            (screen.center().x - def_size.x * 0.5).max(safe.min.x),
+            (screen.center().y - def_size.y * 0.5).max(safe.min.y),
+        );
         egui::Window::new("Asset Manager — Bulk Import")
+            .id(egui::Id::new("asset_manager_bulk_import"))
+            .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(540.0, 380.0))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .movable(true)
+            .constrain_to(safe)
+            .default_size(def_size)
+            .default_pos(def_pos)
+            .frame(
+                egui::Frame::window(&ctx.global_style())
+                    .fill(theme::panel())
+                    .stroke(egui::Stroke::new(1.0, theme::divider()))
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {

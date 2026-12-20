@@ -1546,6 +1546,11 @@ impl Decoder {
                     }
                 }
                 RepOp::ChangeProperty { value, .. } => self.resolve_shared(value),
+                RepOp::Event { args, .. } => {
+                    for value in args {
+                        self.resolve_shared(value);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2858,6 +2863,48 @@ mod tests {
         assert!(matches!(&ops[0], RepOp::NewInstance { id: 7, props, .. }
             if props.contains(&("Source".into(), PropValue::CachedSharedString {hash: [0x55; 16], bytes: b"abc".to_vec()}))
                 && props.contains(&("Name".into(), PropValue::String("Code".into())))));
+    }
+
+    #[test]
+    fn event_invocation_resolves_inline_protected_string_argument() {
+        let mut dec = decoder();
+        let schema = dec.schema.as_mut().unwrap();
+        let ci = schema.classes.len() as u16;
+        schema.classes.push(SchemaClass {
+            name: "LiveScriptingService".into(),
+            props: Vec::new(),
+            events: vec![SchemaEvent {
+                name: "OpenedWithSource".into(),
+                arg_types: vec![0x0a, 0x06],
+            }],
+        });
+        let gi = schema.global_events.len() as u16;
+        schema.global_events.push((ci, 0));
+
+        let hash = [0x42; 16];
+        let mut body = vec![0x07, 1, 9, 0, 0, 0];
+        body.extend_from_slice(&gi.to_le_bytes());
+        body.push(2); // 0x0a Int32 zigzag(1) == 2
+        body.extend_from_slice(&hash);
+        // Inline shared string: <hash> 00 <len> <bytes>
+        body.extend_from_slice(&hash);
+        body.extend_from_slice(&[0, 12]);
+        body.extend_from_slice(b"return 12345");
+        body.push(0); // end of items
+        let ops = dec.decode_frame(0x83, &body);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert!(matches!(
+            &ops[0],
+            RepOp::Event { id: 9, name, args }
+            if name == "LiveScriptingService.OpenedWithSource"
+                && matches!(
+                    args.as_slice(),
+                    [
+                        PropValue::Int(1),
+                        PropValue::CachedSharedString { hash: h, bytes }
+                    ] if *h == [0x42; 16] && bytes == b"return 12345"
+                )
+        ));
     }
 
     #[test]

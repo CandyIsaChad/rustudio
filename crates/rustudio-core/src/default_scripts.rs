@@ -653,10 +653,21 @@ if player then
 			touchY = -dy / maxR
 		end
 
+		local function clearThumb()
+			thumbTouch = nil
+			touchX, touchY = 0, 0
+			knob.Position = UDim2.fromScale(0.5, 0.5)
+		end
+
 		outer.InputBegan:Connect(function(input)
 			if input.UserInputType == Enum.UserInputType.Touch and not thumbTouch and controlsEnabled then
 				thumbTouch = input
 				updateStick(input.Position)
+			end
+		end)
+		outer.InputEnded:Connect(function(input)
+			if input == thumbTouch then
+				clearThumb()
 			end
 		end)
 		UserInputService.InputChanged:Connect(function(input)
@@ -666,11 +677,19 @@ if player then
 				end
 			end
 		end)
+		UserInputService.TouchMoved:Connect(function(input)
+			if input == thumbTouch and controlsEnabled then
+				updateStick(input.Position)
+			end
+		end)
 		UserInputService.InputEnded:Connect(function(input)
 			if input == thumbTouch then
-				thumbTouch = nil
-				touchX, touchY = 0, 0
-				knob.Position = UDim2.fromScale(0.5, 0.5)
+				clearThumb()
+			end
+		end)
+		UserInputService.TouchEnded:Connect(function(input)
+			if input == thumbTouch then
+				clearThumb()
 			end
 		end)
 

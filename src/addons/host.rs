@@ -2479,19 +2479,34 @@ impl AddonHost {
         for (addon_id, full_id, title, width, height) in open_modals {
             let mut still_open = !esc_pressed;
             let mut hook_result: Option<(Result<(), LuaError>, bool)> = None;
+            let safe = screen.shrink(12.0);
+            let max_size = egui::vec2(
+                (screen.width() - 32.0).max(320.0),
+                (screen.height() - 32.0).max(240.0),
+            );
+            let def_size = egui::vec2(width, height).min(max_size);
+            let def_pos = egui::pos2(
+                (screen.center().x - def_size.x * 0.5).max(safe.min.x),
+                (screen.center().y - def_size.y * 0.5).max(safe.min.y),
+            );
             egui::Window::new(&title)
                 .id(egui::Id::new(("addon_modal", &full_id)))
                 .open(&mut still_open)
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(true)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_size(egui::vec2(width, height))
+                .movable(true)
+                .constrain_to(safe)
+                .default_pos(def_pos)
+                .default_size(def_size)
                 .min_size(egui::vec2(260.0, 140.0))
-                .max_size(egui::vec2(
-                    (screen.width() - 32.0).max(320.0),
-                    (screen.height() - 32.0).max(240.0),
-                ))
+                .max_size(max_size)
+                .frame(
+                    egui::Frame::window(&ctx.global_style())
+                        .fill(rustudio_engine::theme::panel())
+                        .stroke(egui::Stroke::new(1.0, rustudio_engine::theme::divider()))
+                        .inner_margin(egui::Margin::same(12)),
+                )
                 .show(ctx, |ui| {
                     let Some(inst) = self.instances.get(&addon_id) else {
                         return;
