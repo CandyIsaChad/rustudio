@@ -66,10 +66,13 @@ pub struct HumBody {
     pub seat_local: rp::Pose,
     /// Held by an Anchored HumanoidRootPart (`anchor_humanoid`).
     anchored: bool,
+    /// Simulated authoritatively by a remote owning client (`set_humanoid_remote_owned`):
+    /// kinematic position-based body preserving replicated velocities and touch detection.
+    pub remote_owned: bool,
     /// The root's pose and velocities after the last world tick (a level-2
     /// assembly moves on every 2nd tick only: `MidSolve`), kept so that a
     /// teleport or a velocity write shows at once. None = the body as it is.
-    shown: Option<(Xform, Vec3, Vec3)>,
+    pub(super) shown: Option<(Xform, Vec3, Vec3)>,
     /// The assembly's level (ticks per solve, assembly byte) and the
     /// ticks left before it may rise (`ARB_DEBOUNCE`).
     lvl: u8,
@@ -884,7 +887,7 @@ impl Physics {
                 eprintln!("HUMDBG   {name} {:?} doc {:.4}", p.mp.mass(), part_mass(doc, p.part).mass);
             }
         }
-        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
+        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, remote_owned: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
     }
 
     /// What a character's body depends on besides its pose: each part's
@@ -1038,6 +1041,8 @@ impl Physics {
         let vel = self.world.bodies.get(h.body).map(|b| (b.linvel(), b.angvel()));
         let seat = h.seat.map(|(s, _)| s);
         let grav_override = h.gravity_override;
+        let remote_owned = h.remote_owned;
+        let shown_saved = h.shown;
         let ctl = self.hums.by_model.get_mut(&model).and_then(|h| h.ctl.take());
         // The parts' poses relative to the root as the document has them,
         // at the body's own pose.
@@ -1049,7 +1054,15 @@ impl Physics {
         if let Some(h) = self.hums.by_model.get_mut(&model) {
             h.ctl = ctl;
             h.gravity_override = grav_override;
-            if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
+            if remote_owned {
+                h.remote_owned = true;
+                h.ctl = None;
+                h.shown = shown_saved;
+                if let Some(b) = self.world.bodies.get_mut(h.body) {
+                    b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+                    b.set_next_kinematic_position(*b.position());
+                }
+            } else if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
                 b.set_linvel(v, true);
                 b.set_angvel(w, true);
             }
@@ -1715,9 +1728,13 @@ impl Physics {
     /// `humanoid_root`.
     pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let (xf, v, w) = self.humanoid_root(model)?;
-        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+        let Some(hb) = self.hums.by_model.get(&model) else {
             return Some((xf, v, w));
         };
+        if hb.remote_owned {
+            return Some((xf, v, w));
+        }
+        let body = hb.body;
         let rot = glam::Quat::from_mat3(&xf.rot).normalize();
         match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
             Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
@@ -2113,6 +2130,11 @@ impl Physics {
     /// The root's world pose and velocities as the body is this tick.
     pub fn humanoid_root_now(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let h = self.hums.by_model.get(&model)?;
+        if h.remote_owned {
+            if let Some(s) = h.shown {
+                return Some(s);
+            }
+        }
         let b = self.world.bodies.get(h.body)?;
         let p = *b.position();
         let xf = xform(&p);
@@ -2124,7 +2146,84 @@ impl Physics {
     /// character: 53.0114 where the root part's own point moves at 52.9998).
     pub fn humanoid_com_velocity(&self, model: Ref) -> Option<Vec3> {
         let h = self.hums.by_model.get(&model)?;
+        if h.remote_owned {
+            return Some(h.shown.map_or(Vec3::ZERO, |(_, v, _)| v));
+        }
         Some(gv(self.world.bodies.get(h.body)?.linvel()))
+    }
+
+    /// Switches a character body between server-simulated dynamic mode and
+    /// remote-owned kinematic mode (replicated from an owning client).
+    /// In remote-owned mode the server skips gravity and Humanoid forces while
+    /// retaining replicated velocities, limb colliders, and touch queries.
+    pub fn set_humanoid_remote_owned(&mut self, model: Ref, remote: bool) {
+        let Some(hb) = self.hums.by_model.get_mut(&model) else { return };
+        if hb.remote_owned == remote {
+            return;
+        }
+        let body = hb.body;
+        let seat_joint = hb.seat.take().and_then(|(_, j)| j);
+        let anchored = hb.anchored;
+        if let Some(j) = seat_joint {
+            self.world.impulse_joints.remove(j, true);
+        }
+        if remote {
+            let cur_state = self.world.bodies.get(body).map(|b| {
+                let xf = xform(b.position());
+                (xf, gv(b.linvel()), gv(b.angvel()))
+            });
+            hb.remote_owned = true;
+            hb.ctl = None;
+            hb.hold = None;
+            if hb.shown.is_none() {
+                hb.shown = cur_state;
+            }
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                let pos = *b.position();
+                b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+                b.set_next_kinematic_position(pos);
+            }
+        } else {
+            let restored = hb.shown.take();
+            hb.remote_owned = false;
+            hb.hold = None;
+            if !anchored {
+                if let Some(b) = self.world.bodies.get_mut(body) {
+                    b.set_body_type(rp::RigidBodyType::Dynamic, true);
+                    if let Some((xf, v, w)) = restored {
+                        b.set_position(pose(&xf), true);
+                        b.set_linvel(rv(v), true);
+                        b.set_angvel(rv(w), true);
+                    }
+                }
+                self.reset_motion_history(body);
+            }
+        }
+    }
+
+    pub fn is_humanoid_remote_owned(&self, model: Ref) -> bool {
+        self.hums.by_model.get(&model).is_some_and(|h| h.remote_owned)
+    }
+
+    /// Applies a validated client-owned character root pose and velocities onto
+    /// a remote-owned kinematic character body and propagates collider transforms.
+    pub fn apply_remote_humanoid_pose(&mut self, model: Ref, root: &Xform, lin_vel: Vec3, ang_vel: Vec3) {
+        let Some(h) = self.hums.by_model.get_mut(&model) else { return };
+        let body = h.body;
+        let p = pose(root);
+        h.shown = Some((*root, lin_vel, ang_vel));
+        h.hold = None;
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            if !b.is_kinematic() {
+                b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+            }
+            b.set_position(p, true);
+            b.set_next_kinematic_position(p);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.broadphase_dirty = true;
     }
 
     /// The assembly's mass (AssemblyMass).
@@ -2768,7 +2867,7 @@ impl Physics {
     /// it go again. A seated character is the seat's.
     pub fn anchor_humanoid(&mut self, model: Ref, at: Option<Xform>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
-        if hb.seat.is_some() {
+        if hb.seat.is_some() || hb.remote_owned {
             return;
         }
         let body = hb.body;
@@ -2815,6 +2914,9 @@ impl Physics {
     /// another machine simulates, moved by its states).
     pub fn seat_humanoid(&mut self, model: Ref, seat: Option<(Ref, Xform)>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
+        if hb.remote_owned {
+            return;
+        }
         let body = hb.body;
         let had = hb.seat;
         match seat {
@@ -2986,6 +3088,44 @@ impl Physics {
         out
     }
 
+    /// Runs `humanoid_touching` at the current pose plus any intermediate swept
+    /// root positions (preventing high-speed tunneling through thin server parts
+    /// when a client steps multiple frames between 60 Hz host ticks).
+    pub fn humanoid_touching_at_positions(&mut self, model: Ref, extra_positions: &[Vec3]) -> HashSet<(Ref, Ref)> {
+        if extra_positions.is_empty() {
+            return self.humanoid_touching(model);
+        }
+        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+            return HashSet::default();
+        };
+        let Some(orig_pose) = self.world.bodies.get(body).map(|b| *b.position()) else {
+            return HashSet::default();
+        };
+        let mut out = HashSet::default();
+        for &pos in extra_positions {
+            if !pos.is_finite() {
+                continue;
+            }
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                let mut tmp = orig_pose;
+                tmp.translation = rv(pos);
+                b.set_position(tmp, false);
+            }
+            self.world
+                .bodies
+                .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+            out.extend(self.humanoid_touching(model));
+        }
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_position(orig_pose, false);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        out.extend(self.humanoid_touching(model));
+        out
+    }
+
     /// The character's active contacts with other assemblies: (world
     /// point, normal toward the character).
     fn humanoid_contacts(&self, model: Ref) -> Vec<(Vec3, Vec3)> {
@@ -3128,7 +3268,7 @@ impl Physics {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
-        if hb.anchored || hb.seat.is_some() {
+        if hb.anchored || hb.remote_owned || hb.seat.is_some() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(b) = self.world.bodies.get(hb.body) else { return (Vec3::ZERO, Vec3::ZERO) };
@@ -3247,7 +3387,7 @@ impl Physics {
         self.ghosts_follow();
         self.hums.mid.colliders.clear();
         let mut models = std::mem::take(&mut self.hums.force_models);
-        models.extend(self.hums.by_model.iter().filter_map(|(&model, hb)| hb.ctl.is_some().then_some(model)));
+        models.extend(self.hums.by_model.iter().filter_map(|(&model, hb)| (!hb.remote_owned && hb.ctl.is_some()).then_some(model)));
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;

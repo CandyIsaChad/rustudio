@@ -3205,6 +3205,10 @@ impl Physics {
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
         let grounded = held || group.iter().any(|r| info[r].1.anchored);
+        let doc_grounded = held
+            || group
+                .iter()
+                .any(|r| matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))));
         if filtered_out || grounded {
             // Anchored assembly: plain fixed colliders, never simulated.
             // Studio retains the last linear velocity on both the new root
@@ -3263,12 +3267,13 @@ impl Physics {
                         buoy: BuoyPart::NONE,
                     },
                 );
-                if sig.anchored {
+                let doc_anchored = matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true)));
+                if sig.anchored && doc_anchored {
                     self.read_conveyor(doc, *r, c, false);
                 } else {
-                    // An unanchored part can stay fixed in a filtered world.
+                    // An unanchored part can stay fixed in a filtered or external world.
                     self.anchored_vel.remove(r);
-                    if !grounded {
+                    if !doc_grounded {
                         if let Some(s) = &mut self.prediction_surfaces {
                             s.eligible.insert(*r);
                             self.read_conveyor(doc, *r, c, false);
@@ -5787,9 +5792,38 @@ impl Physics {
         });
     }
 
+    /// Enables moving-surface tracking for external unanchored parts (used by
+    /// client-side character simulation so standing on server-owned moving
+    /// platforms or boats transfers their linear/angular surface velocity).
+    pub fn enable_prediction_surfaces(&mut self) {
+        if self.prediction_surfaces.is_none() {
+            self.prediction_surfaces = Some(Box::default());
+        }
+    }
+
     /// The guest mirror omits stopped bodies and zero spins. Read its shared
-    /// angular state once per live frame, only when there is a moving surface.
+    /// angular state once per live frame, admitting newly-moving eligible
+    /// unanchored external surfaces as well as refreshing already-moving ones.
     pub fn refresh_guest_surfaces(&mut self, doc: u64, velocities: &HashMap<Ref, Vec3>) {
+        if let Some(s) = &mut self.prediction_surfaces {
+            if !s.eligible.is_empty() && !velocities.is_empty() {
+                for (&r, &v) in velocities {
+                    if v != Vec3::ZERO && s.eligible.contains(&r) && !s.moving.contains_key(&r) {
+                        if let Some(p) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
+                            let com = self
+                                .world
+                                .colliders
+                                .get(p.collider)
+                                .map_or(Vec3::ZERO, |c| gv(c.position().translation));
+                            s.moving.insert(r, (v, Vec3::ZERO, com));
+                            if let Some(sv) = &mut self.studio {
+                                sv.support_changed(p.collider);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.prediction_surfaces.as_ref().is_none_or(|s| s.moving.is_empty()) {
             return;
         }
@@ -6163,7 +6197,12 @@ impl Physics {
         }
         for h in self.hums.by_model.values() {
             let Some(b) = self.world.bodies.get(h.body) else { continue };
-            let (v, w, com) = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
+            let (v, w, com) = if h.remote_owned {
+                let (rv, rw) = h.shown.map_or((Vec3::ZERO, Vec3::ZERO), |(_, v, w)| (v, w));
+                (rv, rw, gv(b.center_of_mass()))
+            } else {
+                (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()))
+            };
             for part in &h.parts {
                 visit(part.part, v, w, com);
             }
@@ -6198,7 +6237,11 @@ impl Physics {
             let Some(b) = self.world.bodies.get(h.body) else {
                 continue;
             };
-            let v = gv(b.linvel());
+            let v = if h.remote_owned {
+                h.shown.map_or(Vec3::ZERO, |(_, v, _)| v)
+            } else {
+                gv(b.linvel())
+            };
             if v == Vec3::ZERO {
                 continue;
             }
@@ -7604,6 +7647,16 @@ impl Physics {
         // its angular velocity (AssemblyAngularVelocity was 0 while turning).
         for h in self.hums.by_model.values() {
             let Some(b) = self.world.bodies.get(h.body) else { continue };
+            if h.remote_owned {
+                let w = h.shown.map_or(Vec3::ZERO, |(_, _, w)| w);
+                if w != Vec3::ZERO {
+                    let com = gv(b.center_of_mass());
+                    for p in &h.parts {
+                        st.spin.insert(p.part, (w, com));
+                    }
+                }
+                continue;
+            }
             if !b.is_dynamic() {
                 continue;
             }
@@ -8706,6 +8759,13 @@ impl Physics {
                 let c = gv(b.center_of_mass());
                 return (gv(b.linvel()) + w.cross(at - c), w);
             }
+        }
+        if let Some(&(v, w, c)) = self
+            .prediction_surfaces
+            .as_ref()
+            .and_then(|s| s.moving.get(&part))
+        {
+            return (v + w.cross(at - c), w);
         }
         let inst = doc.dom.get_by_ref(part);
         let get_v3 = |key: rbx_dom_weak::Ustr| -> Option<Vec3> {
