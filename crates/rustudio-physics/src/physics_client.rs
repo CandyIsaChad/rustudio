@@ -969,7 +969,9 @@ impl ClientSim {
             p.set_spin(r, w, false);
         }
         for (r, v) in vel {
-            if !p.external.contains(r) && (!c2s.contains_key(r) || self.local_unanchored.contains(r)) {
+            if !p.external.contains(r)
+                && (!c2s.contains_key(r) || self.local_unanchored.contains(r) || self.delegated.contains(r))
+            {
                 p.set_velocity(*r, *v);
             }
         }
@@ -1019,7 +1021,9 @@ impl ClientSim {
             }
             let m = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
             for r in &a.parts {
-                if !p.external.contains(r) && (!c2s.contains_key(r) || self.local_unanchored.contains(r)) {
+                if !p.external.contains(r)
+                    && (!c2s.contains_key(r) || self.local_unanchored.contains(r) || self.delegated.contains(r))
+                {
                     out.insert(*r, m);
                 }
             }
@@ -1435,7 +1439,9 @@ impl ClientSim {
             p.set_spin(r, w, false);
         }
         for (r, v) in vel {
-            if !p.external.contains(r) && (!c2s.contains_key(r) || self.local_unanchored.contains(r)) {
+            if !p.external.contains(r)
+                && (!c2s.contains_key(r) || self.local_unanchored.contains(r) || self.delegated.contains(r))
+            {
                 p.set_velocity(*r, *v);
             }
         }

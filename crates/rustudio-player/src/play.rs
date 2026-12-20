@@ -10823,14 +10823,21 @@ impl Game {
                                 };
                                 writes.linear.push((r, v, base, additive));
                             }
-                            w.velocity_write_bases.retain(|r, _| client_hum_part(*r));
+                            w.velocity_write_bases.retain(|r, _| !mapped(*r));
                             writes.angular.extend(live::take_spin_sets_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, false)));
                             writes.angular.extend(live::take_spins_of(cd.id, mapped).into_iter().map(|(r, v)| (r, v, true)));
                         }
                     }
+                    if already_stepped {
+                        // `client_sim` already stepped between PreSimulation and PostSimulation
+                        // on this frame; preserve any Heartbeat / InputBegan / RenderStepped
+                        // velocity writes targeting the local character, delegated bodies, or
+                        // client-local parts for next frame's pre-PostSimulation step.
+                        return;
+                    }
                     let (keep, take) = std::mem::take(&mut w.velocity_requests)
                         .into_iter()
-                        .partition(|(r, _)| own.contains(r) || (already_stepped && client_hum_part(*r)));
+                        .partition(|(r, _)| own.contains(r));
                     w.velocity_requests = keep;
                     take
                 }
@@ -10839,7 +10846,6 @@ impl Game {
             if already_stepped {
                 return;
             }
-            let _ = &vel;
             // (Keep existing fallback block below when client_sim did not step in pre-sim.)
             let player = s.player;
             let owners = s.server.as_ref().and_then(|x| x.world.as_ref()).map(|w| &w.network_owners);
