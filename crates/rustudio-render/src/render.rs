@@ -3655,7 +3655,7 @@ impl MaterialArrays {
     }
 
     fn with_params(device: &wgpu::Device, size: u32, capacity: u32, param_layers: usize, params: Vec<[f32; 4]>) -> Self {
-        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
         let make = |label, format| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -3719,7 +3719,7 @@ impl MaterialArrays {
         param_layers: usize,
         params: Vec<[f32; 4]>,
     ) -> Result<Self, (Vec<[f32; 4]>, String)> {
-        let layers = if crate::gpu_caps::single_layer_arrays_break(device) { capacity.max(2) } else { capacity };
+        let layers = crate::gpu_caps::safe_d2_array_layers(device, capacity);
         let params_bytes = bytemuck::cast_slice(&params);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -15874,10 +15874,113 @@ mod texture_budget_tests {
         let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rg8Unorm, egui_wgpu::mipgen::MipMode::Linear, &rg, 1);
         assert!(m[0].abs_diff(128) <= 1 && m[1].abs_diff(128) <= 1, "linear rg8 wrong: {m:?}");
 
-        // 5. Squared on D2Array layer 1 (Studio gamma-2.0 albedo + linear alpha).
+        // 5. Squared on D2Array: verify both layer 0 and layer > 0, distinct layers
+        // in the same multi-mip D2Array texture (no cross-layer or 2D-unit bleed),
+        // and dynamic uniform buffer growth for layer >= 64.
         let sq = [0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255];
-        let m = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
-        assert!(m[0].abs_diff(180) <= 2 && m[3].abs_diff(128) <= 1, "squared D2Array mip wrong: {m:?}");
+        let m0 = run_mip(&mut mipgen, 2, 2, 2, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m0[0].abs_diff(180) <= 2 && m0[3].abs_diff(128) <= 1, "squared D2Array layer 0 mip wrong: {m0:?}");
+        let m1 = run_mip(&mut mipgen, 2, 2, 2, 1, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m1[0].abs_diff(180) <= 2 && m1[3].abs_diff(128) <= 1, "squared D2Array layer 1 mip wrong: {m1:?}");
+        let m65 = run_mip(&mut mipgen, 2, 2, 68, 65, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::Squared, &sq, 1);
+        assert!(m65[0].abs_diff(180) <= 2 && m65[3].abs_diff(128) <= 1, "squared D2Array layer 65 mip wrong: {m65:?}");
+
+        // Multi-layer 4x4 D2Array with distinct per-layer colors: mip 1 (2x2) and mip 2 (1x1)
+        // must match each layer's own level-0 texels (and not layer 0 or a previously bound 2D texture).
+        let array_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mipgen d2array multi-layer test"),
+            size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 4 },
+            mip_level_count: 3,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let layer_colors: [[u8; 4]; 4] = [
+            [240, 20, 20, 255],
+            [20, 220, 40, 200],
+            [30, 50, 230, 150],
+            [210, 180, 40, 100],
+        ];
+        for (layer, color) in layer_colors.iter().enumerate() {
+            let level0: Vec<u8> = color.iter().copied().cycle().take(4 * 4 * 4).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &array_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level0,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * 4),
+                    rows_per_image: Some(4),
+                },
+                wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            );
+        }
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mipgen d2array multi") });
+        for layer in 0..4u32 {
+            mipgen.encode_layer(&device, &mut enc, &array_tex, layer, egui_wgpu::mipgen::MipMode::Squared, None, None);
+        }
+        queue.submit([enc.finish()]);
+        for (layer, expected) in layer_colors.iter().enumerate() {
+            for read_mip in [1u32, 2u32] {
+                let rw = 4 >> read_mip;
+                let rh = 4 >> read_mip;
+                let padded_bpr = 256u32;
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("mipgen d2array readback"),
+                    size: u64::from(padded_bpr * rh),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                enc.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &array_tex,
+                        mip_level: read_mip,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buf,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(padded_bpr),
+                            rows_per_image: Some(rh),
+                        },
+                    },
+                    wgpu::Extent3d { width: rw, height: rh, depth_or_array_layers: 1 },
+                );
+                queue.submit([enc.finish()]);
+                let slice = buf.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let mapped = slice.get_mapped_range().unwrap();
+                for y in 0..rh as usize {
+                    let row = y * padded_bpr as usize;
+                    for x in 0..rw as usize {
+                        let px = &mapped[row + x * 4..row + x * 4 + 4];
+                        for c in 0..4 {
+                            assert!(
+                                px[c].abs_diff(expected[c]) <= 2,
+                                "D2Array layer {layer} mip {read_mip} ({x},{y}) expected {expected:?}, got {px:?}"
+                            );
+                        }
+                    }
+                }
+                drop(mapped);
+                buf.unmap();
+            }
+        }
 
         // 6. PremulSrgb (egui GUI): opaque B+W -> ~188; white + transparent -> [128,128,128,128].
         let m = run_mip(&mut mipgen, 2, 2, 1, 0, wgpu::TextureFormat::Rgba8Unorm, egui_wgpu::mipgen::MipMode::PremulSrgb, &bw, 1);
@@ -16181,6 +16284,29 @@ mod gles_shader_tests {
                 (naga::ShaderStage::Fragment, "fs_sparkle"),
             ] {
                 check(&format!("forcefield:{entry} (ES {gles_ver})"), stage, &compile_gles(&ff_src, stage, entry, gles_ver));
+            }
+            for (kind, mip_src, is_array) in [
+                ("mipgen_2d", egui_wgpu::mipgen::MIPGEN_2D_WGSL, false),
+                ("mipgen_array", egui_wgpu::mipgen::MIPGEN_ARRAY_WGSL, true),
+            ] {
+                check(&format!("{kind}:vs (ES {gles_ver})"), naga::ShaderStage::Vertex, &compile_gles(mip_src, naga::ShaderStage::Vertex, "vs", gles_ver));
+                for entry in ["fs_linear", "fs_srgb", "fs_srgb_alpha", "fs_squared", "fs_premul_srgb", "fs_straight_srgb"] {
+                    let glsl = compile_gles(mip_src, naga::ShaderStage::Fragment, entry, gles_ver);
+                    if is_array {
+                        assert!(glsl.contains("sampler2DArray"), "{kind}:{entry} (ES {gles_ver}) must bind sampler2DArray:\n{glsl}");
+                        assert!(!glsl.contains("sampler2D "), "{kind}:{entry} (ES {gles_ver}) must not bind sampler2D:\n{glsl}");
+                    }
+                    for line in glsl.lines() {
+                        let t = line.trim();
+                        if !t.starts_with("const ") {
+                            assert!(
+                                !t.contains("vec4[") && !t.contains("vec3[") && !t.contains("vec2["),
+                                "{kind}:{entry} (ES {gles_ver}) emitted non-const vec array: {t}"
+                            );
+                        }
+                    }
+                    check(&format!("{kind}:{entry} (ES {gles_ver})"), naga::ShaderStage::Fragment, &glsl);
+                }
             }
         }
     }

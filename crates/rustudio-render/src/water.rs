@@ -343,7 +343,7 @@ fn load_normals(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::TextureVie
     }
     if layers != FRAMES {
         // Flat: x, y at 0.5 (.wy), smooth.
-        layers = if crate::gpu_caps::single_layer_arrays_break(device) { 2 } else { 1 };
+        layers = crate::gpu_caps::safe_d2_array_layers(device, 1);
         data.clear();
         for _ in 0..layers {
             let flat = [0, 128, 128, 128].repeat((SIZE * SIZE) as usize);
