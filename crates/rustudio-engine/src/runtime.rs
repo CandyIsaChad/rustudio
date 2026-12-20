@@ -5610,16 +5610,45 @@ pub(crate) fn typed_write_direct(
     {
         return false;
     }
-    let ext_bypass = key == "CFrame"
-        && doc::is_a(class_u.as_str(), "BasePart")
-        && matches!(
-            val,
-            FastVal::CFrame(x)
-                if x.pos.is_finite()
-                    && x.rot.x_axis.is_finite()
-                    && x.rot.y_axis.is_finite()
-                    && x.rot.z_axis.is_finite()
-        );
+    let class = class_u.as_str();
+    let gui_ext_val: Option<Variant> = if route.ni_ext {
+        match (class, key, val) {
+            ("ImageLabel" | "ImageButton" | "ViewportFrame", "ImageTransparency", FastVal::Num(n))
+            | ("CanvasGroup", "GroupTransparency", FastVal::Num(n))
+                if n.is_finite() =>
+            {
+                Some(Variant::Float32((n as f32).clamp(0.0, 1.0)))
+            }
+            ("TextLabel" | "TextButton" | "TextBox", "TextSize", FastVal::Num(n)) if n.is_finite() => {
+                Some(Variant::Float32(roblox_i32(n).clamp(1, 100) as f32))
+            }
+            (_, "AnchorPoint", FastVal::Vec2(v))
+                if v.x.is_finite() && v.y.is_finite() && doc::is_a(class, "GuiObject") =>
+            {
+                Some(Variant::Vector2(Vector2::new(v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0))))
+            }
+            (_, "BorderSizePixel", FastVal::Num(n)) if n.is_finite() && doc::is_a(class, "GuiObject") => {
+                Some(Variant::Int32(roblox_i32(n).clamp(0, 100)))
+            }
+            (_, "ZIndex", FastVal::Num(n)) if n.is_finite() && doc::is_a(class, "GuiObject") => {
+                Some(Variant::Int32(roblox_i32(n)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let ext_bypass = gui_ext_val.is_some()
+        || (key == "CFrame"
+            && is_base_part
+            && matches!(
+                val,
+                FastVal::CFrame(x)
+                    if x.pos.is_finite()
+                        && x.rot.x_axis.is_finite()
+                        && x.rot.y_axis.is_finite()
+                        && x.rot.z_axis.is_finite()
+            ));
     if route.restricted
         || route.ni_domains != 0
         || (route.ni_ext && !ext_bypass)
@@ -5634,7 +5663,6 @@ pub(crate) fn typed_write_direct(
     {
         return false;
     }
-    let class = class_u.as_str();
     if route.set_part {
         let FastVal::Vec3(v) = val else { return false };
         if key != "Position"
@@ -5701,11 +5729,14 @@ pub(crate) fn typed_write_direct(
         }
         return false;
     }
-    let value = match (ty, val) {
-        (VariantType::Float32, FastVal::Num(n)) => {
-            let f = n as f32;
-            Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
-        }
+    let value = if let Some(v) = gui_ext_val {
+        v
+    } else {
+        match (ty, val) {
+            (VariantType::Float32, FastVal::Num(n)) => {
+                let f = n as f32;
+                Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
+            }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
         (VariantType::Int32, FastVal::Num(n)) => {
             let i = roblox_i32(n);
@@ -5735,10 +5766,11 @@ pub(crate) fn typed_write_direct(
             stored_color_for(class, canon, c3, uint8)
         }
         (VariantType::UDim, FastVal::UDim(x)) => Variant::UDim(UDim::new(x.scale, x.offset)),
-        (VariantType::UDim2, FastVal::UDim2(x)) => {
-            Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
+            (VariantType::UDim2, FastVal::UDim2(x)) => {
+                Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
+            }
+            _ => return false,
         }
-        _ => return false,
     };
     if inst.properties.get(&info.canon) == Some(&value)
         || (matches!(value, Variant::CFrame(_)) && w.d().prop_key(r, info.canon).as_ref() == Some(&value))
@@ -5749,25 +5781,24 @@ pub(crate) fn typed_write_direct(
         // Instances with unrelated listeners (e.g. Destroying, AbsoluteSize, Activated)
         // still take the fast path for plain non-twin properties when nobody listens to
         // Changed or GetPropertyChangedSignal(canon).
-        let twin_or_special = matches!(
-            canon,
-            "Color"
-                | "CustomPhysicalProperties"
-                | "PlaybackSpeed"
-                | "Character"
-                | "Size"
-                | "CFrame"
-                | "Material"
-                | "Massless"
-                | "Anchored"
-                | "Value"
-                | "TeamColor"
-                | "Neutral"
-                | "RobloxLocked"
-                | "WorldPivotData"
-                | "Scale"
-        ) || canon.ends_with("Content")
-            || doc::content_twin(canon).is_some();
+        let twin_or_special = match canon {
+            "Size" => is_base_part,
+            "Color" => is_base_part || doc::is_a(class, "GuiBase3d") || class == "SurfaceAppearance",
+            "Scale" => class == "Model",
+            "CustomPhysicalProperties"
+            | "PlaybackSpeed"
+            | "Character"
+            | "CFrame"
+            | "Material"
+            | "Massless"
+            | "Anchored"
+            | "Value"
+            | "TeamColor"
+            | "Neutral"
+            | "RobloxLocked"
+            | "WorldPivotData" => true,
+            _ => canon.ends_with("Content") || doc::content_twin(canon).is_some(),
+        };
         if twin_or_special {
             return false;
         }

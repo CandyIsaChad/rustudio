@@ -174,20 +174,42 @@ pub(super) struct ClientInputFrame {
     pub audible: bool,
 }
 
+/// True for interactive GUI events (clicks, presses, wheel scroll, touch,
+/// text edits, gamepad selection) and false for passive cursor hover events
+/// (`MouseMoved`, `MouseEnter`, `MouseLeave`, `GuiStateChanged`, and
+/// button-0 pointer movement `InputBegan`/`InputChanged`/`InputEnded`).
+fn is_urgent_gui_event(ev: &GuiEvent) -> bool {
+    match ev {
+        GuiEvent::GuiStateChanged(_) => false,
+        GuiEvent::Fire(_, "MouseMoved" | "MouseEnter" | "MouseLeave", _) => false,
+        GuiEvent::Fire(_, "InputBegan" | "InputChanged" | "InputEnded", args) => {
+            args.iter().any(|arg| match arg {
+                rustudio_engine::gui::GuiArg::Input { button, .. } => *button != 0,
+                rustudio_engine::gui::GuiArg::Touch { .. } => true,
+                _ => false,
+            })
+        }
+        _ => true,
+    }
+}
+
 impl ClientInputFrame {
     /// True only when this UI frame carries a fresh user interaction or edit
-    /// that warrants waking the client thread ahead of its regular 60 Hz tick.
+    /// that warrants waking the client thread ahead of its regular 60 Hz tick
+    /// or waiting to join the matching frame on `Main`. Plain ungrabbed cursor
+    /// hover (`mouse_moved` with zero locked `mouse_delta` and hover-only
+    /// `GuiEvent`s) is intentionally non-urgent so spam-hovering never stalls `Main`.
     pub(super) fn has_urgent_input(&self, prev_phys: &PhysicalKeys) -> bool {
         !self.key_taps.is_empty()
             || self.phys != *prev_phys
             || !self.events.clicks.is_empty()
             || !self.events.ray_clicks.is_empty()
             || !self.events.buttons.is_empty()
-            || !self.gui_events.is_empty()
+            || self.gui_events.iter().any(is_urgent_gui_event)
             || !self.mouse_buttons.is_empty()
             || !self.touch_input.is_empty()
             || !self.wheel.is_empty()
-            || self.mouse_moved
+            || self.mouse_delta != glam::Vec2::ZERO
             || !self.menu_events.is_empty()
             || !self.settings.is_empty()
             || self.reset
@@ -273,24 +295,35 @@ struct JoinTracker {
     last_sent_urgent: bool,
     last_sent_at: Option<Instant>,
     frame_period_ema: f32,
+    frame_jitter_ema: f32,
+    period_samples: u32,
     overrunning: bool,
     step_secs_ema: f32,
+    last_observed_published_frame: u64,
 }
 
 impl JoinTracker {
-    /// Minimum overrun enter threshold (8 ms, suited for 120+ Hz displays).
+    /// Minimum overrun enter threshold (8 ms, suited for 120+ Hz / unpaced displays).
     const OVERRUN_ENTER_MIN_SECS: f32 = 0.008;
-    /// Maximum overrun enter threshold (13 ms, suited for 60 Hz paced displays
+    /// Maximum overrun enter threshold (13 ms, suited for steady 60 Hz VSync displays
     /// where client steps of 8–11 ms still fit cleanly inside a 16.67 ms budget).
     const OVERRUN_ENTER_MAX_SECS: f32 = 0.013;
-    /// Frame period threshold (<= 75 Hz) treated as display-paced rather than unpaced.
-    const PACED_FRAME_PERIOD_SECS: f32 = 1.0 / 75.0;
+    /// Bounded ~60 Hz VSync cadence band (~54–64.5 Hz) and maximum jitter (2.5 ms).
+    /// Requiring both a tight band around 16.67 ms and low frame-to-frame jitter
+    /// prevents CPU-bound 73 FPS (13.7 ms), stalled 35 FPS (28.5 ms), or erratic
+    /// unpaced frames from being misclassified as 60 Hz VSync pacing.
+    const PACED_MIN_PERIOD_SECS: f32 = 1.0 / 64.5;
+    const PACED_MAX_PERIOD_SECS: f32 = 1.0 / 54.0;
+    const PACED_MAX_JITTER_SECS: f32 = 0.0025;
+    const PACED_MIN_SAMPLES: u32 = 4;
 
     fn overrun_enter_secs(&self) -> f32 {
         if self.frame_period_ema <= 0.0 {
             0.012
-        } else {
+        } else if self.is_paced_display() {
             (self.frame_period_ema * 0.72).clamp(Self::OVERRUN_ENTER_MIN_SECS, Self::OVERRUN_ENTER_MAX_SECS)
+        } else {
+            Self::OVERRUN_ENTER_MIN_SECS
         }
     }
 
@@ -299,7 +332,10 @@ impl JoinTracker {
     }
 
     fn is_paced_display(&self) -> bool {
-        self.frame_period_ema >= Self::PACED_FRAME_PERIOD_SECS
+        self.period_samples >= Self::PACED_MIN_SAMPLES
+            && self.frame_period_ema >= Self::PACED_MIN_PERIOD_SECS
+            && self.frame_period_ema <= Self::PACED_MAX_PERIOD_SECS
+            && self.frame_jitter_ema <= Self::PACED_MAX_JITTER_SECS
     }
 
     #[cfg(test)]
@@ -311,11 +347,15 @@ impl JoinTracker {
         if let Some(prev) = self.last_sent_at {
             let dt = now.saturating_duration_since(prev).as_secs_f32();
             if (0.002..=0.050).contains(&dt) {
-                self.frame_period_ema = if self.frame_period_ema == 0.0 {
-                    dt
+                if self.frame_period_ema == 0.0 {
+                    self.frame_period_ema = dt;
+                    self.frame_jitter_ema = 0.0;
                 } else {
-                    self.frame_period_ema * 0.85 + dt * 0.15
-                };
+                    let jitter = (dt - self.frame_period_ema).abs();
+                    self.frame_period_ema = self.frame_period_ema * 0.85 + dt * 0.15;
+                    self.frame_jitter_ema = self.frame_jitter_ema * 0.85 + jitter * 0.15;
+                }
+                self.period_samples = self.period_samples.saturating_add(1);
             }
         }
         self.last_sent_at = Some(now);
@@ -357,8 +397,16 @@ impl JoinTracker {
         Vec<rustudio_core::terrain::LodMesh>,
     )> {
         let mut mb = mailbox.lock().ok()?;
-        let urgent_override = self.last_sent_urgent && self.step_secs_ema < 0.015;
-        let need_target_frame = mb.frames.is_empty() || self.last_sent_urgent;
+        let budget_secs = wait_budget.as_secs_f32();
+        let enter_secs = self.overrun_enter_secs();
+        // Only wait for an urgent target frame when the worker's step time
+        // actually fits inside the join budget; never block `Main` for a
+        // guaranteed timeout when `client_step` averages 12–15 ms.
+        let step_fits_budget = self.step_secs_ema <= 0.0 || self.step_secs_ema < budget_secs;
+        let urgent_override =
+            self.last_sent_urgent && self.step_secs_ema < budget_secs.min(enter_secs);
+        let wait_for_urgent = self.last_sent_urgent && !self.overrunning && step_fits_budget;
+        let need_target_frame = mb.frames.is_empty() || wait_for_urgent;
         let should_wait = !wait_budget.is_zero()
             && mb.joined
             && mb.disconnected.is_none()
@@ -368,7 +416,7 @@ impl JoinTracker {
             && mb.published_frame < self.last_sent_frame;
         if should_wait {
             let deadline = Instant::now() + wait_budget;
-            while (mb.frames.is_empty() || self.last_sent_urgent)
+            while (mb.frames.is_empty() || wait_for_urgent)
                 && mb.disconnected.is_none()
                 && mb.published_frame < self.last_sent_frame
             {
@@ -382,14 +430,19 @@ impl JoinTracker {
                 };
                 mb = guard;
                 if timeout.timed_out() {
-                    if mb.frames.is_empty() && mb.published_frame < self.last_sent_frame {
+                    if mb.published_frame < self.last_sent_frame {
                         self.overrunning = true;
                     }
                     break;
                 }
             }
         }
-        if mb.last_step_secs > 0.0 {
+        let observed_new_step = mb.published_frame > self.last_observed_published_frame
+            || (!mb.frames.is_empty() && self.step_secs_ema == 0.0);
+        if mb.published_frame > self.last_observed_published_frame {
+            self.last_observed_published_frame = mb.published_frame;
+        }
+        if mb.last_step_secs > 0.0 && observed_new_step {
             self.step_secs_ema = if self.step_secs_ema == 0.0 {
                 mb.last_step_secs
             } else {
@@ -1563,5 +1616,121 @@ mod tests {
             "9.0 ms client steps must trip overrun on 144 Hz unpaced display"
         );
         assert!(!tracker.is_paced_display());
+    }
+
+    #[test]
+    fn hover_only_input_is_not_urgent_while_interactive_inputs_stay_urgent() {
+        let phys = PhysicalKeys::default();
+        let mut hover = input_frame(phys.clone());
+        hover.mouse_moved = true;
+        hover.gui_events.push(GuiEvent::Fire(
+            Ref::none(),
+            "MouseMoved",
+            vec![rustudio_engine::gui::GuiArg::Num(10.0), rustudio_engine::gui::GuiArg::Num(20.0)],
+        ));
+        hover.gui_events.push(GuiEvent::Fire(Ref::none(), "MouseEnter", vec![]));
+        hover.gui_events.push(GuiEvent::Fire(Ref::none(), "MouseLeave", vec![]));
+        hover.gui_events.push(GuiEvent::GuiStateChanged(Ref::none()));
+        hover.gui_events.push(GuiEvent::Fire(
+            Ref::none(),
+            "InputChanged",
+            vec![rustudio_engine::gui::GuiArg::Input {
+                button: 0,
+                began: false,
+                x: 10.0,
+                y: 20.0,
+            }],
+        ));
+        assert!(
+            !hover.has_urgent_input(&phys),
+            "plain cursor hover and hover-only GuiEvents must not be urgent"
+        );
+
+        let mut look = input_frame(phys.clone());
+        look.mouse_delta = glam::Vec2::new(4.0, -2.0);
+        assert!(look.has_urgent_input(&phys), "locked mouse-look delta must be urgent");
+
+        let mut click = input_frame(phys.clone());
+        click.gui_events.push(GuiEvent::Fire(Ref::none(), "MouseButton1Down", vec![]));
+        assert!(click.has_urgent_input(&phys), "GUI button press must be urgent");
+
+        let mut wheel_gui = input_frame(phys.clone());
+        wheel_gui.gui_events.push(GuiEvent::Fire(
+            Ref::none(),
+            "InputChanged",
+            vec![rustudio_engine::gui::GuiArg::Input {
+                button: 3,
+                began: false,
+                x: 10.0,
+                y: 20.0,
+            }],
+        ));
+        assert!(wheel_gui.has_urgent_input(&phys), "wheel InputChanged must be urgent");
+
+        let mut key = input_frame(phys.clone());
+        key.key_taps.push((egui::Key::Space, false));
+        assert!(key.has_urgent_input(&phys), "key tap must be urgent");
+    }
+
+    #[test]
+    fn cpu_bound_and_stalled_frames_do_not_trigger_paced_11ms_death_spiral() {
+        let mailbox = Arc::new(Mutex::new(ClientMailbox {
+            joined: true,
+            ..Default::default()
+        }));
+        let ready = Arc::new(Condvar::new());
+        let mut tracker = JoinTracker::default();
+        let mut t = Instant::now();
+
+        // 73 FPS CPU-bound frames (13.7 ms) with 13.5 ms client steps must NOT
+        // be misclassified as 60 Hz VSync pacing and must trip overrun.
+        for f in 1..=16u64 {
+            tracker.note_sent_at(f, false, t);
+            t += Duration::from_micros(13_700);
+            {
+                let mut mb = mailbox.lock().unwrap();
+                mb.published_frame = f;
+                mb.last_step_secs = 0.0135;
+                mb.frames.push(dummy_published_frame(1));
+            }
+            let _ = tracker.drain(&mailbox, &ready, tracker.join_budget(true));
+        }
+        assert!(!tracker.is_paced_display(), "73 FPS CPU-bound frames must not look like 60 Hz VSync");
+        assert!(tracker.overrunning, "13.5 ms steps must stay in overrun");
+
+        // Even on an urgent frame while slow, Main must NOT block for a guaranteed
+        // timeout — and must immediately drain an already-ready published frame.
+        {
+            let mut mb = mailbox.lock().unwrap();
+            mb.frames.push(dummy_published_frame(1));
+        }
+        tracker.note_sent_at(17, true, t);
+        let budget = tracker.join_budget(true);
+        assert_eq!(budget, CLIENT_PACED_JOIN_BUDGET, "unpaced urgent budget must not escalate to 11 ms");
+        let t0 = Instant::now();
+        let (frames, ..) = tracker.drain(&mailbox, &ready, budget).unwrap();
+        assert_eq!(frames.len(), 1, "already-ready published frame must drain immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(2),
+            "overrunning slow client must not block Main on urgent frame (waited {:?})",
+            t0.elapsed()
+        );
+
+        // Stalled 35 FPS frames (28.5 ms) must also never look like 60 Hz VSync.
+        for f in 18..=36u64 {
+            t += Duration::from_micros(28_500);
+            tracker.note_sent_at(f, false, t);
+        }
+        assert!(!tracker.is_paced_display(), "35 FPS stalled frames must not look like 60 Hz VSync");
+
+        // Erratic CPU-bound frames alternating 12 ms / 22 ms (mean 17 ms, high jitter)
+        // must also not be mistaken for steady 60 Hz VSync.
+        let mut jittery = JoinTracker::default();
+        let mut tj = Instant::now();
+        for f in 1..=24u64 {
+            jittery.note_sent_at(f, false, tj);
+            tj += Duration::from_millis(if f % 2 == 0 { 12 } else { 22 });
+        }
+        assert!(!jittery.is_paced_display(), "jittery 12/22 ms frames must not look like 60 Hz VSync");
     }
 }
