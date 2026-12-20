@@ -2651,3 +2651,162 @@ kfs:Destroy()
     assert_eq!(seq.name, "Runni");
     assert_eq!(seq.children().len(), 2, "both keyframes must survive upload snapshot");
 }
+
+#[test]
+fn unload_cancels_wait_for_child_before_create_button_on_stale_toolbar() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    let id = h
+        .load(source(
+            "WaitToolbar",
+            r#"
+            local tb = plugin:CreateToolbar("WaitBar")
+            local target = workspace:WaitForChild("LaterPart")
+            tb:CreateButton("Btn", "Tip", "", "Btn")
+            print("created_after_wait", target.Name)
+            "#,
+        ))
+        .unwrap();
+    frames(&mut h, &mut doc, 1);
+    // Add the awaited child and unload the plugin before the legacy queue
+    // resumes WaitForChild: the unloaded plugin's WaitForChild coroutine must
+    // be cancelled so it never calls CreateButton on its unloaded toolbar.
+    let ws = doc.workspace().unwrap();
+    doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("LaterPart"));
+    h.unload(id);
+    frames(&mut h, &mut doc, 4);
+    let out = lines(&mut h);
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "unloaded WaitForChild thread touched stale toolbar: {out:#?}"
+    );
+    assert!(
+        out.iter().all(|l| !l.contains("created_after_wait")),
+        "unloaded plugin resumed after WaitForChild: {out:#?}"
+    );
+}
+
+#[test]
+fn place_switch_with_pending_unload_and_load_never_double_loads_or_errors() {
+    temp_data();
+    let mut doc1 = Document::new_place();
+    let mut h = PluginHost::default();
+    let p_keep = h
+        .load(source(
+            "StepSwitch",
+            r#"
+            print("stepswitch_loaded")
+            local tb = plugin:CreateToolbar("StepBar")
+            local w = plugin:CreateDockWidgetPluginGui("StepW", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 100, 100))
+            tb:CreateButton("StepBtn", "Tip", "", "Step")
+            "#,
+        ))
+        .unwrap();
+    let p_old = h
+        .load(source(
+            "DragifyOld",
+            r#"
+            print("dragify_old_loaded")
+            local tb = plugin:CreateToolbar("DragifyBar")
+            local _ = workspace:WaitForChild("NeverThere", 1)
+            tb:CreateButton("DragBtn", "Tip", "", "Drag")
+            "#,
+        ))
+        .unwrap();
+    frames(&mut h, &mut doc1, 3);
+    let _ = lines(&mut h);
+
+    // Simulate a cloud update/reconcile queuing unload(old) + load(new) right
+    // as Auto-Recovery or Open from Roblox switches to a new Document.
+    h.unload(p_old);
+    let p_new = h
+        .load(source(
+            "DragifyNew",
+            r#"
+            print("dragify_new_loaded")
+            local tb = plugin:CreateToolbar("DragifyBar")
+            local w = plugin:CreateDockWidgetPluginGui("DragW", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 100, 100))
+            tb:CreateButton("DragBtn", "Tip", "", "Drag")
+            print("dragify_ready", w.ClassName)
+            "#,
+        ))
+        .unwrap();
+    // Also queue a duplicate reload of p_keep to ensure commands deduplicate.
+    h.reload(p_keep);
+
+    let mut doc2 = Document::new_place();
+    frames(&mut h, &mut doc2, 4);
+    let out = lines(&mut h);
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "stepswitch_loaded").count(),
+        1,
+        "plugin must load exactly once in new place: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "dragify_old_loaded").count(),
+        0,
+        "unloaded plugin must not load into new place: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.as_str() == "dragify_new_loaded").count(),
+        1,
+        "replacement plugin must load exactly once: {out:#?}"
+    );
+    assert!(has(&out, "dragify_ready DockWidgetPluginGui"), "{out:#?}");
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded") && !l.contains("Cannot create more than one button")),
+        "unexpected toolbar lifecycle error: {out:#?}"
+    );
+    assert!(h.loaded().iter().any(|p| p.id == p_new && p.errors.is_empty()));
+}
+
+#[test]
+fn toolbar_create_button_after_widget_yield_survives_reload_and_place_switch() {
+    temp_data();
+    let mut doc1 = Document::new_place();
+    let mut h = PluginHost::default();
+    let id = h
+        .load(source(
+            "CharacterLoader",
+            r#"
+            print("charloader_start")
+            local tb = plugin:CreateToolbar("Load Character")
+            local w = plugin:CreateDockWidgetPluginGuiAsync("CharLoader", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, false, false, 200, 200))
+            task.wait(0.1)
+            local btn = tb:CreateButton("LoadChar", "Load", "", "Load")
+            print("charloader_ok", btn.ClassName, w.ClassName)
+            "#,
+        ))
+        .unwrap();
+    // Tick once so the plugin is mid-yield between CreateToolbar and CreateButton,
+    // then reload it before the wait completes.
+    frames(&mut h, &mut doc1, 1);
+    let _ = lines(&mut h);
+    h.reload(id);
+    frames(&mut h, &mut doc1, 12);
+    let out = lines(&mut h);
+    assert!(
+        out.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "stale yielded toolbar thread errored after reload: {out:#?}"
+    );
+    assert_eq!(
+        out.iter().filter(|l| l.starts_with("charloader_ok")).count(),
+        1,
+        "reloaded plugin should finish cleanly once: {out:#?}"
+    );
+
+    // Switch places mid-session and ensure it cleanly rebinds without errors.
+    let mut doc2 = Document::new_place();
+    frames(&mut h, &mut doc2, 12);
+    let out2 = lines(&mut h);
+    assert!(
+        out2.iter().all(|l| !l.contains("This PluginToolbar's plugin is not loaded")),
+        "toolbar error after place switch: {out2:#?}"
+    );
+    assert_eq!(
+        out2.iter().filter(|l| l.starts_with("charloader_ok")).count(),
+        1,
+        "plugin should rebind cleanly once in new place: {out2:#?}"
+    );
+}

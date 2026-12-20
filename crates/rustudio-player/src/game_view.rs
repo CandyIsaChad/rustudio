@@ -201,10 +201,11 @@ fn mesh_texture_uvt(tiling: Option<[f32; 4]>, w: f32, h: f32) -> [f32; 4] {
 }
 
 /// A SurfaceAppearance's composite, made on an asset worker
-/// (TextureCache::composite): its colour map `base`; NormalMap xy,
-/// RoughnessMap and MetalnessMap (`maps` 0..3, absent ones flat) packed
-/// into one `w` × `h` map (`pack_surface_maps`) with its data mip chain;
-/// the emissive mask (`maps` 3).
+/// (TextureCache::composite) for reduced/tight adapters without separate PBR
+/// texture bindings: its colour map `base`; NormalMap xy, RoughnessMap and
+/// MetalnessMap (`maps` 0..3, absent ones flat) packed into one `w` × `h` map
+/// (`pack_surface_maps`) with bilinear resampling when dimensions differ;
+/// and the emissive mask (`maps` 3).
 fn surface_composite(
     base: rustudio_core::texture::Rgba,
     maps: &[Option<std::sync::Arc<rustudio_core::texture::Rgba>>],
@@ -216,6 +217,342 @@ fn surface_composite(
     c.mask = maps.get(3).cloned().flatten();
     c.packed = Some((w, h, packed));
     c
+}
+
+fn is_editable_uri(id: &str) -> bool {
+    id.starts_with(rustudio_core::editable_source::IMG_PREFIX)
+}
+
+/// Resolves a loose / EditableImage SurfaceAppearance texture slot (with or
+/// without ColorMap) for both main parts and layered garments.
+///
+/// On full-binding adapters (`renderer.supports_separate_surface_maps()`),
+/// ColorMap, EmissiveMask, NormalMap, RoughnessMap, and MetalnessMap stay at
+/// their own native GPU texture resolutions (matching Roblox Studio's
+/// `DefaultUnifiedSurfaceAppearanceEditableImageFS`) with in-place per-channel
+/// updates when EditableImage maps mutate. On reduced/tight adapters, falls
+/// back to bilinearly resampled `pack_surface_maps`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_surface_appearance(
+    color_id: Option<&str>,
+    ids: &[Option<String>],
+    key: &str,
+    tex_kind: rustudio_render::render::TexMode,
+    textures: &mut rustudio_core::assets::TextureCache,
+    dir: Option<&std::path::Path>,
+    assets: &mut rustudio_core::assets::AssetStore,
+    renderer: &mut rustudio_render::render::Renderer,
+    device: &egui_wgpu::wgpu::Device,
+    queue: &egui_wgpu::wgpu::Queue,
+    tex_wait: &mut Vec<String>,
+) -> (Option<u32>, bool) {
+    use rustudio_core::assets::{Composite, SeparateSurfaceMaps};
+    use rustudio_render::render::{SeparateMapInput, SeparateSurfaceUpdates, SurfaceChannel, TexMode};
+
+    if let Some(index) = textures.composite_index(key) {
+        return (Some(index), false);
+    }
+
+    let normal_id = ids.first().and_then(|o| o.as_deref());
+    let roughness_id = ids.get(1).and_then(|o| o.as_deref());
+    let metalness_id = ids.get(2).and_then(|o| o.as_deref());
+    let emissive_id = ids.get(3).and_then(|o| o.as_deref());
+
+    if renderer.supports_separate_surface_maps() {
+        // Fast path: existing EditableImage slot -> only fetch and upload the
+        // channel(s) whose key actually changed (in-place `write_texture` when
+        // dimensions match; zero re-reads or re-uploads of unchanged maps).
+        if let Some(slot) = textures
+            .editable_composite_slot(key)
+            .filter(|&s| renderer.has_surface_slot(s))
+        {
+            let mut waiting = false;
+            let mut fetched_keys: Vec<String> = Vec::new();
+            let color_upd = if renderer.surface_slot_key_matches(slot, SurfaceChannel::Color, color_id) {
+                None
+            } else if let Some(cid) = color_id {
+                textures.want_pixels(cid);
+                let p = textures.fetch_pixels(cid, dir, assets);
+                if p.is_none() && !textures.failed(cid) {
+                    tex_wait.push(cid.to_string());
+                    waiting = true;
+                }
+                if !is_editable_uri(cid) {
+                    fetched_keys.push(cid.to_string());
+                }
+                p.map(|img| (Some(cid), img))
+            } else {
+                Some((
+                    None,
+                    std::sync::Arc::new(rustudio_core::texture::Rgba {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0, 0, 0, 0],
+                    }),
+                ))
+            };
+            let mut fetch_opt = |ch: SurfaceChannel, id: Option<&str>| -> Option<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> {
+                if renderer.surface_slot_key_matches(slot, ch, id) {
+                    return None;
+                }
+                let Some(id) = id else {
+                    return Some(None);
+                };
+                textures.want_pixels(id);
+                let p = textures.fetch_pixels(id, dir, assets);
+                if p.is_none() && !textures.failed(id) {
+                    tex_wait.push(id.to_string());
+                    waiting = true;
+                }
+                if !is_editable_uri(id) {
+                    fetched_keys.push(id.to_string());
+                }
+                Some(p)
+            };
+            let normal_upd = fetch_opt(SurfaceChannel::Normal, normal_id);
+            let roughness_upd = fetch_opt(SurfaceChannel::Roughness, roughness_id);
+            let metalness_upd = fetch_opt(SurfaceChannel::Metalness, metalness_id);
+            let emissive_upd = fetch_opt(SurfaceChannel::Emissive, emissive_id);
+            drop(fetch_opt);
+
+            if waiting {
+                return (Some(slot), true);
+            }
+            fn make_inp<'a>(
+                key: Option<&'a str>,
+                img: &'a rustudio_core::texture::Rgba,
+            ) -> SeparateMapInput<'a> {
+                SeparateMapInput {
+                    key,
+                    width: img.width,
+                    height: img.height,
+                    rgba: &img.pixels,
+                    editable: key.is_some_and(is_editable_uri),
+                }
+            }
+            let updates = SeparateSurfaceUpdates {
+                color: color_upd.as_ref().map(|(id, img)| make_inp(*id, img)),
+                emissive: emissive_upd
+                    .as_ref()
+                    .map(|o| o.as_ref().map(|img| make_inp(emissive_id, img))),
+                normal: normal_upd
+                    .as_ref()
+                    .map(|o| o.as_ref().map(|img| make_inp(normal_id, img))),
+                roughness: roughness_upd
+                    .as_ref()
+                    .map(|o| o.as_ref().map(|img| make_inp(roughness_id, img))),
+                metalness: metalness_upd
+                    .as_ref()
+                    .map(|o| o.as_ref().map(|img| make_inp(metalness_id, img))),
+            };
+            if renderer.update_separate_surface_slot(
+                device,
+                queue,
+                slot,
+                updates,
+                tex_kind == TexMode::TintMask,
+            ) {
+                if !fetched_keys.is_empty() {
+                    textures.release_pixels(fetched_keys.iter().map(|s| s.as_str()));
+                }
+                textures.record_editable_composite(key, slot);
+                return (Some(slot), false);
+            }
+        }
+
+        // First-time separate-map upload (zero CPU packing/resampling).
+        if let Some(cid) = color_id {
+            textures.want_pixels(cid);
+        }
+        for id in ids.iter().flatten() {
+            textures.want_pixels(id);
+        }
+        let base = if let Some(cid) = color_id {
+            let b = textures.fetch_pixels(cid, dir, assets);
+            if b.is_none() && !textures.failed(cid) {
+                tex_wait.push(cid.to_string());
+            }
+            b
+        } else {
+            Some(std::sync::Arc::new(rustudio_core::texture::Rgba {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 0],
+            }))
+        };
+        let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> =
+            Vec::with_capacity(ids.len());
+        let mut maps_waiting = false;
+        for id in ids {
+            if let Some(id) = id {
+                let p = textures.fetch_pixels(id, dir, assets);
+                if p.is_none() && !textures.failed(id) {
+                    tex_wait.push(id.clone());
+                    maps_waiting = true;
+                }
+                px.push(p);
+            } else {
+                px.push(None);
+            }
+        }
+        let Some(base) = base else {
+            return (None, false);
+        };
+        if maps_waiting || (color_id.is_none() && px.iter().all(Option::is_none)) {
+            return (None, false);
+        }
+        let has_editable = color_id.is_some_and(is_editable_uri)
+            || ids.iter().flatten().any(|id| is_editable_uri(id));
+        let color_key = color_id.map(str::to_string);
+        let emissive_key = emissive_id.map(str::to_string);
+        let normal_key = normal_id.map(str::to_string);
+        let roughness_key = roughness_id.map(str::to_string);
+        let metalness_key = metalness_id.map(str::to_string);
+        let inputs: Vec<&str> = color_id
+            .into_iter()
+            .chain(ids.iter().flatten().map(|i| i.as_str()))
+            .collect();
+        let composed = textures.composite(
+            key,
+            &inputs,
+            move || {
+                let mut c = Composite::new(std::sync::Arc::unwrap_or_clone(base));
+                c.mask = px.get(3).cloned().flatten();
+                c.separate = Some(SeparateSurfaceMaps {
+                    color_key,
+                    emissive_key,
+                    normal_key,
+                    normal: px.first().cloned().flatten(),
+                    roughness_key,
+                    roughness: px.get(1).cloned().flatten(),
+                    metalness_key,
+                    metalness: px.get(2).cloned().flatten(),
+                    has_editable,
+                });
+                Some(c)
+            },
+            &mut |c, slot| {
+                rustudio_render::render::reuse_texture_slot(slot);
+                rustudio_render::render::tint_mask_texture(tex_kind == TexMode::TintMask);
+                let sep = c.separate.as_ref().expect("separate maps");
+                fn make_inp<'a>(
+                    key: Option<&'a str>,
+                    img: &'a rustudio_core::texture::Rgba,
+                ) -> SeparateMapInput<'a> {
+                    SeparateMapInput {
+                        key,
+                        width: img.width,
+                        height: img.height,
+                        rgba: &img.pixels,
+                        editable: key.is_some_and(is_editable_uri),
+                    }
+                }
+                renderer.add_texture_separate_surface(
+                    device,
+                    queue,
+                    make_inp(sep.color_key.as_deref(), &c.image),
+                    c.mask
+                        .as_ref()
+                        .map(|m| make_inp(sep.emissive_key.as_deref(), m)),
+                    sep.normal
+                        .as_ref()
+                        .map(|m| make_inp(sep.normal_key.as_deref(), m)),
+                    sep.roughness
+                        .as_ref()
+                        .map(|m| make_inp(sep.roughness_key.as_deref(), m)),
+                    sep.metalness
+                        .as_ref()
+                        .map(|m| make_inp(sep.metalness_key.as_deref(), m)),
+                    sep.has_editable,
+                )
+            },
+        );
+        if !composed.pending() {
+            textures.release_pixels(inputs);
+        }
+        return (composed.index(), composed.pending());
+    }
+
+    // Reduced/tight binding fallback (OpenGL / WebGL2 / PowerVR): bilinearly
+    // packed into a single RGBA8 surface_tex.
+    if let Some(cid) = color_id {
+        textures.want_pixels(cid);
+    }
+    for id in ids.iter().flatten() {
+        textures.want_pixels(id);
+    }
+    let base = if let Some(cid) = color_id {
+        let b = textures.fetch_pixels(cid, dir, assets);
+        if b.is_none() && !textures.failed(cid) {
+            tex_wait.push(cid.to_string());
+        }
+        b
+    } else {
+        Some(std::sync::Arc::new(rustudio_core::texture::Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 0],
+        }))
+    };
+    let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> =
+        Vec::with_capacity(ids.len());
+    let mut maps_waiting = false;
+    for id in ids {
+        if let Some(id) = id {
+            let p = textures.fetch_pixels(id, dir, assets);
+            if p.is_none() && !textures.failed(id) {
+                tex_wait.push(id.clone());
+                maps_waiting = true;
+            }
+            px.push(p);
+        } else {
+            px.push(None);
+        }
+    }
+    let Some(base) = base else {
+        return (None, false);
+    };
+    if maps_waiting || (color_id.is_none() && px.iter().all(Option::is_none)) {
+        return (None, false);
+    }
+    let (w, h) = if color_id.is_some() && base.width >= 64 && base.height >= 64 {
+        (base.width, base.height)
+    } else {
+        let (mw, mh) = px
+            .iter()
+            .take(3)
+            .flatten()
+            .fold((base.width.max(2), base.height.max(2)), |(w, h), im| {
+                (w.max(im.width), h.max(im.height))
+            });
+        (mw.min(1024), mh.min(1024))
+    };
+    let inputs: Vec<&str> = color_id
+        .into_iter()
+        .chain(ids.iter().flatten().map(|i| i.as_str()))
+        .collect();
+    let composed = textures.composite(
+        key,
+        &inputs,
+        move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
+        &mut |c, slot| {
+            rustudio_render::render::reuse_texture_slot(slot);
+            rustudio_render::render::tint_mask_texture(tex_kind == TexMode::TintMask);
+            renderer.add_texture_surface(
+                device,
+                queue,
+                c.image.width,
+                c.image.height,
+                &c.image.pixels,
+                c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
+                c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())),
+            )
+        },
+    );
+    if !composed.pending() {
+        textures.release_pixels(inputs);
+    }
+    (composed.index(), composed.pending())
 }
 
 /// A right-drag camera look in progress: the cursor is hidden and grabbed.
@@ -1467,9 +1804,25 @@ impl Game {
                 let shown = rustudio_engine::runtime::editable::shown_mesh(sp.r);
                 let mesh_id = shown.as_deref().or(hsr_id.as_deref()).unwrap_or(&asset.id);
                 rustudio_engine::runtime::editable::live_user(mesh_id, sp.r);
-                let got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
+                let mut active_mesh_id = mesh_id.to_string();
+                let mut got = meshes.live(mesh_id, &mut |v| renderer.add_mesh_vertices(&device, v)).or_else(|| {
                     meshes.get_colored(mesh_id, asset.vertex_colors, dir, assets, &mut |p| renderer.add_mesh_prepared(&device, p))
                 });
+                // If a PartOperation's cloud AssetId/Content failed to download
+                // or parse (e.g. private/offline Studio union), fall back to
+                // re-solving its embedded ChildData2 / ChildData.
+                if got.is_none()
+                    && matches!(meshes.state(&asset.id), Some(Err(_)))
+                    && self.doc.class_of(sp.r).is_some_and(|c| rustudio_core::doc::is_a(c.as_str(), "PartOperation"))
+                {
+                    if let Some(fallback) = rustudio_core::mesh::union_mesh_from_child_data(&self.doc, sp.r) {
+                        active_mesh_id = fallback.id;
+                        got = meshes.get_colored(&active_mesh_id, fallback.vertex_colors, dir, assets, &mut |p| {
+                            renderer.add_mesh_prepared(&device, p)
+                        });
+                    }
+                }
+                let mesh_id = active_mesh_id.as_str();
                 drop(sd);
                 if let Some(m) = got {
                     waiting = false;
@@ -1580,7 +1933,7 @@ impl Game {
                     // Place B), not a striped box. A pending one is redone when
                     // its mesh can get further (`wait_ids`).
                     waiting = false;
-                    if !matches!(meshes.state(&asset.id), Some(Err(_))) {
+                    if !matches!(meshes.state(mesh_id), Some(Err(_))) {
                         mesh_wait = Some(mesh_id.to_string());
                     }
                     d.alpha = 0.0;
@@ -1652,6 +2005,7 @@ impl Game {
                                                 mips: None,
                                                 mask: None,
                                                 packed: None,
+                                                separate: None,
                                             },
                                         };
                                         c.packed = Some((pw, ph, pixels.surface.clone()));
@@ -1706,70 +2060,24 @@ impl Game {
                     _ => None,
                 };
                 if let Some((ids, key)) = surface {
-                    if let Some(index) = textures.composite_index(&key) {
+                    let (idx, pend) = resolve_surface_appearance(
+                        Some(tid.as_str()),
+                        &ids,
+                        &key,
+                        sp.tex_kind,
+                        textures,
+                        dir,
+                        assets,
+                        renderer,
+                        &device,
+                        &queue,
+                        &mut tex_wait,
+                    );
+                    waiting |= pend;
+                    if let Some(index) = idx {
                         d.texture = Some(index);
                         d.tex_mode = sp.tex_kind;
                         if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                    } else {
-                        textures.want_pixels(tid);
-                        for id in ids.iter().flatten() {
-                            textures.want_pixels(id);
-                        }
-                        let base = textures.fetch_pixels(tid, dir, assets);
-                        if base.is_none() && !textures.failed(tid) {
-                            tex_wait.push(tid.clone());
-                        }
-                        let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
-                        let mut maps_waiting = false;
-                        for id in &ids {
-                            if let Some(id) = id {
-                                let p = textures.fetch_pixels(id, dir, assets);
-                                if p.is_none() && !textures.failed(id) {
-                                    tex_wait.push(id.clone());
-                                    maps_waiting = true;
-                                }
-                                px.push(p);
-                            } else {
-                                px.push(None);
-                            }
-                        }
-                        if let Some(base) = base {
-                            if !maps_waiting {
-                                let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                    (base.width, base.height)
-                                } else {
-                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                    (mw.min(512), mh.min(512))
-                                };
-                                // The colour map with its packed normal /
-                                // roughness / metalness map and emissive mask,
-                                // made on an asset worker (`surface_composite`)
-                                // and uploaded within the frame's texture budget.
-                                let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
-                                let composed = textures.composite(
-                                    &key,
-                                    &inputs,
-                                    move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
-                                    &mut |c, slot| {
-                                        rustudio_render::render::reuse_texture_slot(slot);
-                                        rustudio_render::render::tint_mask_texture(sp.tex_kind == rustudio_render::render::TexMode::TintMask);
-                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                                    },
-                                );
-                                waiting |= composed.pending();
-                                // (held until it is made: a redo meanwhile finds it composing)
-                                if !composed.pending() {
-                                    textures.release_pixels(inputs);
-                                }
-                                if let Some(index) = composed.index() {
-                                    d.texture = Some(index);
-                                    d.tex_mode = sp.tex_kind;
-                                }
-                                if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                            }
-                        }
                     }
                 } else if let (Some(key), Some((mask_id, strength))) = (emissive_key, &sp.emissive) {
                     if let Some(index) = textures.composite_index(&key) {
@@ -1850,58 +2158,25 @@ impl Game {
                 let mut ids: Vec<Option<String>> = sa_maps.map(|m| m.to_vec()).unwrap_or_else(|| vec![None, None, None]);
                 ids.push(sp.emissive.as_ref().map(|(id, _)| id.clone()));
                 let key = format!("surface-only|{ids:?}");
-                if let Some(index) = textures.composite_index(&key) {
+                let (idx, pend) = resolve_surface_appearance(
+                    None,
+                    &ids,
+                    &key,
+                    TexMode::Over,
+                    textures,
+                    dir,
+                    assets,
+                    renderer,
+                    &device,
+                    &queue,
+                    &mut tex_wait,
+                );
+                waiting |= pend;
+                if let Some(index) = idx {
                     d.texture = Some(index);
                     d.tex_mode = TexMode::Over;
                     d.surface_tint = Some([1.0, 1.0, 1.0]);
                     if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                } else {
-                    for id in ids.iter().flatten() {
-                        textures.want_pixels(id);
-                    }
-                    let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
-                    let mut maps_waiting = false;
-                    for id in &ids {
-                        if let Some(id) = id {
-                            let p = textures.fetch_pixels(id, dir, assets);
-                            if p.is_none() && !textures.failed(id) {
-                                tex_wait.push(id.clone());
-                                maps_waiting = true;
-                            }
-                            px.push(p);
-                        } else {
-                            px.push(None);
-                        }
-                    }
-                    if !maps_waiting && px.iter().any(Option::is_some) {
-                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                        let (w, h) = (mw.min(512), mh.min(512));
-                        let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
-                        let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
-                        // (made on an asset worker, uploaded within the
-                        // frame's texture budget: TextureCache::composite)
-                        let composed = textures.composite(
-                            &key,
-                            &inputs,
-                            move || Some(surface_composite(blank, &px, w, h)),
-                            &mut |c, slot| {
-                                rustudio_render::render::reuse_texture_slot(slot);
-                                renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                    c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                    c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                            },
-                        );
-                        waiting |= composed.pending();
-                        if !composed.pending() {
-                            textures.release_pixels(inputs);
-                        }
-                        if let Some(index) = composed.index() {
-                            d.texture = Some(index);
-                            d.tex_mode = TexMode::Over;
-                            d.surface_tint = Some([1.0, 1.0, 1.0]);
-                        }
-                        if let Some((_, strength)) = &sp.emissive { d.emissive = *strength; }
-                    }
                 }
             }
             drop(sd_tex);
@@ -2511,59 +2786,24 @@ impl Game {
                                     _ => None,
                                 };
                                 if let Some((ids, key)) = surface {
-                                    if let Some(index) = textures.composite_index(&key) {
+                                    let (idx, pend) = resolve_surface_appearance(
+                                        Some(tid.as_str()),
+                                        &ids,
+                                        &key,
+                                        hsp.tex_kind,
+                                        textures,
+                                        dir,
+                                        assets,
+                                        renderer,
+                                        &device,
+                                        &queue,
+                                        &mut tex_wait,
+                                    );
+                                    waiting |= pend;
+                                    if let Some(index) = idx {
                                         g.texture = Some(index);
                                         g.tex_mode = hsp.tex_kind;
                                         if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                    } else {
-                                        textures.want_pixels(tid);
-                                        for id in ids.iter().flatten() { textures.want_pixels(id); }
-                                        let base = textures.fetch_pixels(tid, dir, assets);
-                                        if base.is_none() && !textures.failed(tid) { tex_wait.push(tid.clone()); }
-                                        let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
-                                        let mut maps_waiting = false;
-                                        for id in &ids {
-                                            if let Some(id) = id {
-                                                let p = textures.fetch_pixels(id, dir, assets);
-                                                if p.is_none() && !textures.failed(id) {
-                                                    tex_wait.push(id.clone());
-                                                    maps_waiting = true;
-                                                }
-                                                px.push(p);
-                                            } else {
-                                                px.push(None);
-                                            }
-                                        }
-                                        if let Some(base) = base {
-                                            if !maps_waiting {
-                                                let (w, h) = if base.width >= 64 && base.height >= 64 {
-                                                    (base.width, base.height)
-                                                } else {
-                                                    let (mw, mh) = px.iter().take(3).flatten().fold((base.width.max(2), base.height.max(2)), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                                    (mw.min(512), mh.min(512))
-                                                };
-                                                let inputs: Vec<&str> = std::iter::once(tid.as_str()).chain(ids.iter().flatten().map(|i| i.as_str())).collect();
-                                                let composed = textures.composite(
-                                                    &key,
-                                                    &inputs,
-                                                    move || Some(surface_composite(std::sync::Arc::unwrap_or_clone(base), &px, w, h)),
-                                                    &mut |c, slot| {
-                                                        rustudio_render::render::reuse_texture_slot(slot);
-                                                        rustudio_render::render::tint_mask_texture(hsp.tex_kind == rustudio_render::render::TexMode::TintMask);
-                                                        renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                                            c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                                            c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                                                    },
-                                                );
-                                                waiting |= composed.pending();
-                                                if !composed.pending() { textures.release_pixels(inputs); }
-                                                if let Some(index) = composed.index() {
-                                                    g.texture = Some(index);
-                                                    g.tex_mode = hsp.tex_kind;
-                                                }
-                                                if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                            }
-                                        }
                                     }
                                 } else if let (Some(key), Some((mask_id, strength))) = (emissive_key, &hsp.emissive) {
                                     if let Some(index) = textures.composite_index(&key) {
@@ -2631,52 +2871,25 @@ impl Game {
                                 let mut ids: Vec<Option<String>> = g_sa_maps.map(|m| m.to_vec()).unwrap_or_else(|| vec![None, None, None]);
                                 ids.push(hsp.emissive.as_ref().map(|(id, _)| id.clone()));
                                 let key = format!("surface-only|{ids:?}");
-                                if let Some(index) = textures.composite_index(&key) {
+                                let (idx, pend) = resolve_surface_appearance(
+                                    None,
+                                    &ids,
+                                    &key,
+                                    TexMode::Over,
+                                    textures,
+                                    dir,
+                                    assets,
+                                    renderer,
+                                    &device,
+                                    &queue,
+                                    &mut tex_wait,
+                                );
+                                waiting |= pend;
+                                if let Some(index) = idx {
                                     g.texture = Some(index);
                                     g.tex_mode = TexMode::Over;
                                     g.surface_tint = Some([1.0, 1.0, 1.0]);
                                     if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                } else {
-                                    for id in ids.iter().flatten() { textures.want_pixels(id); }
-                                    let mut px: Vec<Option<std::sync::Arc<rustudio_core::texture::Rgba>>> = Vec::with_capacity(ids.len());
-                                    let mut maps_waiting = false;
-                                    for id in &ids {
-                                        if let Some(id) = id {
-                                            let p = textures.fetch_pixels(id, dir, assets);
-                                            if p.is_none() && !textures.failed(id) {
-                                                tex_wait.push(id.clone());
-                                                maps_waiting = true;
-                                            }
-                                            px.push(p);
-                                        } else {
-                                            px.push(None);
-                                        }
-                                    }
-                                    if !maps_waiting && px.iter().any(Option::is_some) {
-                                        let (mw, mh) = px.iter().take(3).flatten().fold((2u32, 2u32), |(w, h), im| (w.max(im.width), h.max(im.height)));
-                                        let (w, h) = (mw.min(512), mh.min(512));
-                                        let blank = rustudio_core::texture::Rgba { width: 1, height: 1, pixels: vec![0, 0, 0, 0] };
-                                        let inputs: Vec<&str> = ids.iter().flatten().map(|i| i.as_str()).collect();
-                                        let composed = textures.composite(
-                                            &key,
-                                            &inputs,
-                                            move || Some(surface_composite(blank, &px, w, h)),
-                                            &mut |c, slot| {
-                                                rustudio_render::render::reuse_texture_slot(slot);
-                                                renderer.add_texture_surface(&device, &queue, c.image.width, c.image.height, &c.image.pixels,
-                                                    c.mask.as_ref().map(|m| (m.width, m.height, m.pixels.as_slice())),
-                                                    c.packed.as_ref().map(|(w, h, p)| (*w, *h, p.as_slice())))
-                                            },
-                                        );
-                                        waiting |= composed.pending();
-                                        if !composed.pending() { textures.release_pixels(inputs); }
-                                        if let Some(index) = composed.index() {
-                                            g.texture = Some(index);
-                                            g.tex_mode = TexMode::Over;
-                                            g.surface_tint = Some([1.0, 1.0, 1.0]);
-                                        }
-                                        if let Some((_, strength)) = &hsp.emissive { g.emissive = *strength; }
-                                    }
                                 }
                             }
                             extra.push(g);
@@ -3497,33 +3710,43 @@ impl Game {
         }
     }
 
-    fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+    fn quality_selection(&self) -> rustudio_render::quality::QualitySelection {
+        use rustudio_core::rustudio_settings as rs;
+        let frm = rs::studio_enum("RenderSettings", "FrameRateManager", rustudio_render::quality::FRM_AUTOMATIC);
+        let auto_frm = rs::studio_num("RenderSettings", "AutoFRMLevel", 21.0)
+            .round()
+            .clamp(1.0, 21.0) as u8;
+        let rustudio_auto = rs::performance_value("quality") == "automatic";
+        let auto_level = self.automatic_quality.profile().level();
+        let platform_cap = rustudio_render::quality::max_auto_level();
         if self.is_playing() {
-            let prof = if let Some(level) = rustudio_engine::gui::share().saved_quality {
-                Some(match level {
-                    0 => self.automatic_quality.profile(),
-                    1..=9 => rustudio_render::quality::Profile::at(level * 2),
-                    _ => rustudio_render::quality::Profile::at(21),
-                })
-            } else {
-                (rustudio_core::rustudio_settings::performance_value("quality") == "automatic")
-                    .then(|| self.automatic_quality.profile())
-            };
-            return rustudio_render::quality::cap_profile(prof, rustudio_render::quality::max_auto_level());
+            rustudio_render::quality::resolve_play_quality(
+                rustudio_engine::gui::share().saved_quality,
+                frm,
+                auto_frm,
+                rustudio_auto,
+                auto_level,
+                platform_cap,
+            )
+        } else {
+            let edit_q = rs::studio_enum(
+                "RenderSettings",
+                "EditQualityLevel",
+                rustudio_render::quality::QUALITY_LEVEL_MAX,
+            );
+            rustudio_render::quality::resolve_editor_quality(
+                edit_q,
+                frm,
+                auto_frm,
+                rustudio_auto,
+                auto_level,
+                platform_cap,
+            )
         }
-        let frm_mode = rustudio_core::rustudio_settings::studio_num("RenderSettings", "FrameRateManager", 0.0) as u32;
-        let auto_frm_cap = (rustudio_core::rustudio_settings::studio_num("RenderSettings", "AutoFRMLevel", 21.0).round() as i32)
-            .clamp(1, 21) as u8;
-        let edit_override = rustudio_core::rustudio_settings::editor_quality_override();
-        let auto_mode = rustudio_core::rustudio_settings::performance_value("quality") == "automatic";
-        resolve_editor_quality_profile(
-            self.automatic_quality.profile(),
-            auto_frm_cap,
-            frm_mode,
-            edit_override,
-            auto_mode,
-            rustudio_render::quality::max_auto_level(),
-        )
+    }
+
+    pub(crate) fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+        self.quality_selection().profile
     }
 
     pub fn preparing_editor_viewport(&mut self) -> bool {
@@ -3587,22 +3810,31 @@ impl Game {
         } else if let Some(s) = self.play.as_mut() {
             s.bg_server_accum_s = 0.0;
         }
-        let quality_start = (!bg_server)
-            .then(|| self.quality_profile().map(|_| rustudio_core::time::Instant::now()))
-            .flatten();
+        let quality_sel = self.quality_selection();
+        let observe_auto = !bg_server && quality_sel.observe_auto;
+        rustudio_render::gpu_timing::set_automatic(observe_auto);
+        let draw_start = (!bg_server).then(rustudio_core::time::Instant::now);
+        let quality_start = draw_start.filter(|_| observe_auto);
         if let Some(now) = quality_start {
             let gpu_ms = rustudio_render::gpu_timing::last_scene_ms();
             if let Some((last, was_playing)) = self.quality_frame_at.replace((now, playing)) {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
-                    let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                    let sample_ms = if playing { ms.min(500.0) } else { ms };
+                    let render_ms = rustudio_render::quality::effective_render_ms(
+                        sample_ms,
+                        gpu_ms,
+                        self.quality_cpu_ms,
+                        self.quality_frame_cpu_ms,
+                        cfg!(any(target_os = "ios", target_os = "android")),
+                    );
                     let doc = &self.doc;
                     self.automatic_quality.enter_place(doc.id, || match &doc.cloud {
                         Some(cloud) if cloud.place_id != 0 => Some(format!("place:{}", cloud.place_id)),
                         // (canonical: the same file opened from another folder is the same place)
                         _ => doc.path.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()),
                     });
-                    self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
+                    self.automatic_quality.observe_with_cap(sample_ms, render_ms, quality_sel.auto_cap);
                 }
             }
         } else if !bg_server {
@@ -3750,7 +3982,7 @@ impl Game {
             _ => None,
         };
         drop(vp_render);
-        if let Some(start) = quality_start {
+        if let Some(start) = draw_start {
             self.quality_cpu_ms = start.elapsed().as_secs_f32() * 1_000.0;
         }
         rustudio_engine::gui::share().blur_detail = quality.map(|p| p.detail() as u8);
@@ -3999,60 +4231,66 @@ impl Game {
                     self.gui.clear_pointer_hover();
                 }
                 let t = ctx.input(|i| i.time);
-                let mut gui_touches = Vec::with_capacity(real_touches.len());
-                let mut resolved = Vec::with_capacity(real_touches.len());
+                let gpos_to_win = |gpos: Pos2| -> Pos2 {
+                    match &device {
+                        Some(v) => v.to_window(egui::pos2(
+                            gpos.x + v.safe.left,
+                            gpos.y + mech::GUI_TOP_INSET + v.safe.top,
+                        )),
+                        None => egui::pos2(
+                            gui_rect.left() + gpos.x,
+                            gui_rect.top() + gpos.y + mech::GUI_TOP_INSET,
+                        ),
+                    }
+                };
+                let resolved = self
+                    .multi_touch
+                    .resolve_batch(&real_touches, is_game_layer, gpos_to_win);
+                let mut gui_touches = Vec::with_capacity(resolved.len());
                 let mut hotbar_claimed: std::collections::HashSet<u32> =
                     std::collections::HashSet::new();
-                for (tid, phase, pos) in &real_touches {
-                    if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
-                        continue;
-                    }
-                    if let Some(id) = self.multi_touch.resolve_id(*tid, *phase) {
-                        let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                        let claimed_by_hotbar = match phase {
-                            egui::TouchPhase::Start => {
-                                if let Some(slot) = slot_hit {
-                                    self.hotbar_touch_slot.insert(id, (slot, *pos));
-                                    true
-                                } else {
-                                    false
-                                }
+                for &(_tid, phase, pos, id) in &resolved {
+                    let slot_hit = hotbar_rects.iter().position(|r| r.contains(pos));
+                    let claimed_by_hotbar = match phase {
+                        egui::TouchPhase::Start => {
+                            if let Some(slot) = slot_hit {
+                                self.hotbar_touch_slot.insert(id, (slot, pos));
+                                true
+                            } else {
+                                false
                             }
-                            egui::TouchPhase::Move => {
-                                if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
-                                    entry.1 = *pos;
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::End => {
-                                if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
-                                    if slot_hit == Some(start_slot) {
-                                        self.pending_hotbar_touch_slots.push(start_slot);
-                                    } else if let Some(end_slot) = slot_hit {
-                                        self.pending_hotbar_slot_moves.push((start_slot, end_slot));
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            egui::TouchPhase::Cancel => {
-                                self.hotbar_touch_slot.remove(&id).is_some()
-                            }
-                        };
-                        if claimed_by_hotbar {
-                            hotbar_claimed.insert(id);
-                        } else {
-                            let phase_u8 = match phase {
-                                egui::TouchPhase::Start => 0u8,
-                                egui::TouchPhase::Move => 1u8,
-                                egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                            };
-                            gui_touches.push((id, phase_u8, *pos));
                         }
-                        resolved.push((*tid, *phase, *pos, id));
+                        egui::TouchPhase::Move => {
+                            if let Some(entry) = self.hotbar_touch_slot.get_mut(&id) {
+                                entry.1 = pos;
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        egui::TouchPhase::End => {
+                            if let Some((start_slot, _)) = self.hotbar_touch_slot.remove(&id) {
+                                if slot_hit == Some(start_slot) {
+                                    self.pending_hotbar_touch_slots.push(start_slot);
+                                } else if let Some(end_slot) = slot_hit {
+                                    self.pending_hotbar_slot_moves.push((start_slot, end_slot));
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        egui::TouchPhase::Cancel => self.hotbar_touch_slot.remove(&id).is_some(),
+                    };
+                    if claimed_by_hotbar {
+                        hotbar_claimed.insert(id);
+                    } else {
+                        let phase_u8 = match phase {
+                            egui::TouchPhase::Start => 0u8,
+                            egui::TouchPhase::Move => 1u8,
+                            egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                        };
+                        gui_touches.push((id, phase_u8, pos));
                     }
                 }
                 let gui_hits = self.gui.input_touches(&ctx, gui_rect, &gui_touches);
@@ -4069,7 +4307,7 @@ impl Game {
                 for (tid, phase, win_pos, id) in resolved {
                     let xy = self.view_xy(win_pos);
                     let gpos = egui::pos2(xy[0], xy[1] - mech::GUI_TOP_INSET);
-                    let events = self.multi_touch.feed(tid, phase, gpos, t);
+                    let events = self.multi_touch.feed_with_id(tid, phase, gpos, t, id);
                     let mut ended_gpe: Option<bool> = None;
                     for e in events {
                         use crate::touch::TouchEvent as T;
@@ -5379,7 +5617,11 @@ impl Game {
         }
         let planes = rustudio_render::render::frustum(self.cam.view_proj(rect));
         let lt_gather = rustudio_core::bench::scope("lt_gather");
-        let voxel_lights = quality.is_some_and(|profile| profile.detail() < 2.0);
+        let effective_detail = quality.map_or_else(
+            rustudio_render::quality::manual_detail_value,
+            |profile| profile.detail(),
+        );
+        let voxel_lights = rustudio_render::quality::use_low_detail_path(quality, effective_detail);
         let mut lights = self.lighting.lights.gather(&mut self.doc, &self.cam, &|c, r| {
             rustudio_render::render::sphere_visible(&planes, c, r)
         }, voxel_lights);
@@ -5435,9 +5677,10 @@ impl Game {
             fl.globals.bloom[1] = -1.0;
             fl.postfx.bloom_allowed = false;
         }
+        let skip_lightocc = voxel_lights || fl.globals.perf[0] < 1.5;
         if sync_grids {
             fl.globals.lightgrid = self.sync_lightgrid(&lights, fl.sun_true, grid_sun, voxel_lights);
-            fl.globals.lightocc = if voxel_lights { [0.0; 4] } else {
+            fl.globals.lightocc = if skip_lightocc { [0.0; 4] } else {
                 let _s = rustudio_core::bench::scope("lt_occ");
                 self.sync_lightocc(&lights)
             };
@@ -5446,7 +5689,7 @@ impl Game {
                 Some(o) => [o[0] as f32, o[1] as f32, o[2] as f32, mech::LIGHTGRID_NORMAL_OFFSET],
                 None => [0.0; 4],
             };
-            fl.globals.lightocc = if voxel_lights {
+            fl.globals.lightocc = if skip_lightocc {
                 [0.0; 4]
             } else {
                 match self.lighting.lightocc_shown {
@@ -6264,7 +6507,7 @@ impl Game {
         let modal_open = ctx.memory(|m| m.top_modal_layer()).is_some()
             || egui::Popup::is_any_open(&ctx)
             || ctx.data(|d| d.get_temp::<bool>(egui::Id::new("rustudio_modal_open")).unwrap_or(false));
-        let allow_mouse = !self.touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
+        let allow_mouse = !self.client_touch_mode() || rustudio_engine::mouse_lock::virtual_mouse_active();
         let on_main_window = ctx.viewport_id() == egui::ViewportId::ROOT;
         // This frame's key presses (not the ones still queued for the client).
         let mut taps: Vec<egui::Key> = Vec::new();
@@ -6895,6 +7138,8 @@ impl Game {
         let mut touch_hotbar_slots: Vec<usize> = Vec::new();
         let mut touch_hotbar_moves: Vec<(usize, usize)> = Vec::new();
 
+        let emu_touch_id = (touch_mode && !vm_active && !use_multi_touch)
+            .then(|| self.touch.pointer_id(ctx.input(|i| i.modifiers.alt)));
         let prev_detail = {
             let mut sh = rustudio_engine::gui::share();
             std::mem::replace(&mut sh.blur_detail, quality.map(|p| p.detail() as u8))
@@ -6912,7 +7157,7 @@ impl Game {
                 win.gui.device = native_safe
                     .map(|_| rustudio_engine::gui::DeviceFrame { screen: rect, scale: 1.0 });
                 win.gui.pointer_map = None;
-                win.gui.touch_id = None;
+                win.gui.touch_id = emu_touch_id;
                 win.gui.hide_core_gui = !*show_core_gui;
                 win.gui.topbar_chat = Some(win.chat_on);
                 win.gui.topbar_inset = win.topbar_inset;
@@ -7052,57 +7297,54 @@ impl Game {
                                 && touch_targets_game_viewport(rect, vp_layer, modal_open, ctx.layer_id_at(pos), pos)
                         };
                         let t = ctx.input(|i| i.time);
-                        let mut gui_touches = Vec::with_capacity(real_touches.len());
-                        let mut resolved = Vec::with_capacity(real_touches.len());
+                        let gpos_to_win = |gpos: Pos2| {
+                            egui::pos2(gui_rect.left() + gpos.x, gui_rect.top() + gpos.y + mech::GUI_TOP_INSET)
+                        };
+                        let resolved = multi_touch.resolve_batch(&real_touches, is_game_layer, gpos_to_win);
+                        let mut gui_touches = Vec::with_capacity(resolved.len());
                         let mut hotbar_claimed: std::collections::HashSet<u32> = std::collections::HashSet::new();
-                        for (tid, phase, pos) in &real_touches {
-                            if matches!(phase, egui::TouchPhase::Start) && !is_game_layer(*pos) {
-                                continue;
-                            }
-                            if let Some(id) = multi_touch.resolve_id(*tid, *phase) {
-                                let slot_hit = hotbar_rects.iter().position(|r| r.contains(*pos));
-                                let claimed_by_hotbar = match phase {
-                                    egui::TouchPhase::Start => {
-                                        if let Some(slot) = slot_hit {
-                                            hotbar_touch_slot.insert(id, (slot, *pos));
-                                            true
-                                        } else {
-                                            false
-                                        }
+                        for &(_tid, phase, pos, id) in &resolved {
+                            let slot_hit = hotbar_rects.iter().position(|r| r.contains(pos));
+                            let claimed_by_hotbar = match phase {
+                                egui::TouchPhase::Start => {
+                                    if let Some(slot) = slot_hit {
+                                        hotbar_touch_slot.insert(id, (slot, pos));
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    egui::TouchPhase::Move => {
-                                        if let Some(entry) = hotbar_touch_slot.get_mut(&id) {
-                                            entry.1 = *pos;
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    egui::TouchPhase::End => {
-                                        if let Some((start_slot, _)) = hotbar_touch_slot.remove(&id) {
-                                            if slot_hit == Some(start_slot) {
-                                                touch_hotbar_slots.push(start_slot);
-                                            } else if let Some(end_slot) = slot_hit {
-                                                touch_hotbar_moves.push((start_slot, end_slot));
-                                            }
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    }
-                                    egui::TouchPhase::Cancel => hotbar_touch_slot.remove(&id).is_some(),
-                                };
-                                if claimed_by_hotbar {
-                                    hotbar_claimed.insert(id);
-                                } else {
-                                    let phase_u8 = match phase {
-                                        egui::TouchPhase::Start => 0u8,
-                                        egui::TouchPhase::Move => 1u8,
-                                        egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
-                                    };
-                                    gui_touches.push((id, phase_u8, *pos));
                                 }
-                                resolved.push((*tid, *phase, *pos, id));
+                                egui::TouchPhase::Move => {
+                                    if let Some(entry) = hotbar_touch_slot.get_mut(&id) {
+                                        entry.1 = pos;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                egui::TouchPhase::End => {
+                                    if let Some((start_slot, _)) = hotbar_touch_slot.remove(&id) {
+                                        if slot_hit == Some(start_slot) {
+                                            touch_hotbar_slots.push(start_slot);
+                                        } else if let Some(end_slot) = slot_hit {
+                                            touch_hotbar_moves.push((start_slot, end_slot));
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                egui::TouchPhase::Cancel => hotbar_touch_slot.remove(&id).is_some(),
+                            };
+                            if claimed_by_hotbar {
+                                hotbar_claimed.insert(id);
+                            } else {
+                                let phase_u8 = match phase {
+                                    egui::TouchPhase::Start => 0u8,
+                                    egui::TouchPhase::Move => 1u8,
+                                    egui::TouchPhase::End | egui::TouchPhase::Cancel => 2u8,
+                                };
+                                gui_touches.push((id, phase_u8, pos));
                             }
                         }
                         let gui_hits = win.gui.input_touches(&ctx, gui_rect, &gui_touches);
@@ -7121,7 +7363,7 @@ impl Game {
                                 win_pos.x - gui_rect.left(),
                                 win_pos.y - gui_rect.top() - mech::GUI_TOP_INSET,
                             );
-                            let events = multi_touch.feed(tid, phase, gpos, t);
+                            let events = multi_touch.feed_with_id(tid, phase, gpos, t, id);
                             let mut ended_gpe: Option<bool> = None;
                             for e in events {
                                 use crate::touch::TouchEvent as T;
@@ -7716,8 +7958,9 @@ impl Game {
 }
 
 /// Packs SurfaceAppearance NormalMap (RG), RoughnessMap (B), and MetalnessMap (A)
-/// into a single `w x h` RGBA8 buffer with a zero-division fast path when a map
-/// already matches `(w, h)`.
+/// into a single `w x h` RGBA8 buffer for reduced/tight binding adapters, with a
+/// direct copy fast path when dimensions match and texel-center-aligned bilinear
+/// resampling (wrap addressing matching `AddressMode::Repeat`) when dimensions differ.
 fn pack_surface_maps(
     w: u32,
     h: u32,
@@ -7731,7 +7974,7 @@ fn pack_surface_maps(
     for (k, map) in maps.iter().take(3).enumerate() {
         let Some(im) = map else { continue };
         let (iw, ih) = (im.width as usize, im.height as usize);
-        if iw == 0 || ih == 0 {
+        if iw == 0 || ih == 0 || im.pixels.len() < iw * ih * 4 {
             continue;
         }
         if iw == w as usize && ih == h as usize {
@@ -7748,21 +7991,64 @@ fn pack_surface_maps(
             }
         } else {
             let (wu, hu) = (w as usize, h as usize);
-            let x_lut: Vec<usize> = (0..wu).map(|x| (x * iw / wu) * 4).collect();
+            let iwi = iw as isize;
+            let ihi = ih as isize;
+            let scale_x = iw as f32 / wu as f32;
+            let scale_y = ih as f32 / hu as f32;
+            let x_lut: Vec<(usize, usize, f32)> = (0..wu)
+                .map(|x| {
+                    let sx = (x as f32 + 0.5) * scale_x - 0.5;
+                    let x0 = sx.floor() as isize;
+                    let fx = sx - x0 as f32;
+                    let ix0 = x0.rem_euclid(iwi) as usize * 4;
+                    let ix1 = (x0 + 1).rem_euclid(iwi) as usize * 4;
+                    (ix0, ix1, fx)
+                })
+                .collect();
+            let row_stride = iw * 4;
+            let bilerp = |p00: u8, p10: u8, p01: u8, p11: u8, fx: f32, fy: f32| -> u8 {
+                let top = p00 as f32 + (p10 as f32 - p00 as f32) * fx;
+                let bot = p01 as f32 + (p11 as f32 - p01 as f32) * fx;
+                (top + (bot - top) * fy + 0.5).clamp(0.0, 255.0) as u8
+            };
             for y in 0..hu {
-                let row_src = (y * ih / hu) * iw * 4;
+                let sy = (y as f32 + 0.5) * scale_y - 0.5;
+                let y0 = sy.floor() as isize;
+                let fy = sy - y0 as f32;
+                let row0 = y0.rem_euclid(ihi) as usize * row_stride;
+                let row1 = (y0 + 1).rem_euclid(ihi) as usize * row_stride;
                 let row_dst = y * wu * 4;
                 if k == 0 {
-                    for (x, &sx) in x_lut.iter().enumerate() {
-                        let q = row_src + sx;
+                    for (x, &(ix0, ix1, fx)) in x_lut.iter().enumerate() {
                         let at = row_dst + x * 4;
-                        packed[at] = im.pixels[q];
-                        packed[at + 1] = im.pixels[q + 1];
+                        packed[at] = bilerp(
+                            im.pixels[row0 + ix0],
+                            im.pixels[row0 + ix1],
+                            im.pixels[row1 + ix0],
+                            im.pixels[row1 + ix1],
+                            fx,
+                            fy,
+                        );
+                        packed[at + 1] = bilerp(
+                            im.pixels[row0 + ix0 + 1],
+                            im.pixels[row0 + ix1 + 1],
+                            im.pixels[row1 + ix0 + 1],
+                            im.pixels[row1 + ix1 + 1],
+                            fx,
+                            fy,
+                        );
                     }
                 } else {
                     let ch = 1 + k;
-                    for (x, &sx) in x_lut.iter().enumerate() {
-                        packed[row_dst + x * 4 + ch] = im.pixels[row_src + sx];
+                    for (x, &(ix0, ix1, fx)) in x_lut.iter().enumerate() {
+                        packed[row_dst + x * 4 + ch] = bilerp(
+                            im.pixels[row0 + ix0],
+                            im.pixels[row0 + ix1],
+                            im.pixels[row1 + ix0],
+                            im.pixels[row1 + ix1],
+                            fx,
+                            fy,
+                        );
                     }
                 }
             }
@@ -8247,37 +8533,6 @@ fn debounce_viewport_resize(
     (cur, Some(settle))
 }
 
-fn resolve_editor_quality_profile(
-    auto_profile: rustudio_render::quality::Profile,
-    auto_frm_cap: u8,
-    frm_mode: u32,
-    edit_override: Option<u8>,
-    auto_mode: bool,
-    platform_auto_cap: u8,
-) -> Option<rustudio_render::quality::Profile> {
-    let auto_capped = || {
-        let p = rustudio_render::quality::Profile::at(auto_profile.level().min(auto_frm_cap.clamp(1, 21)));
-        rustudio_render::quality::cap_profile(Some(p), platform_auto_cap)
-    };
-    match frm_mode {
-        // FrameRateManager = On: always drive quality via automatic FRM.
-        1 => auto_capped(),
-        // FrameRateManager = Off: disable FRM; keep explicit fixed EditQualityLevel if set.
-        2 => match edit_override {
-            Some(lvl @ 1..=21) => Some(rustudio_render::quality::Profile::at(lvl)),
-            _ => None,
-        },
-        // FrameRateManager = Automatic: honor explicit EditQualityLevel (0 = Automatic, 1..=21 = fixed),
-        // falling back to rustudio's own Graphics quality setting when untouched.
-        _ => match edit_override {
-            Some(0) => auto_capped(),
-            Some(lvl) => Some(rustudio_render::quality::Profile::at(lvl)),
-            None if auto_mode => auto_capped(),
-            None => None,
-        },
-    }
-}
-
 #[cfg(test)]
 mod decal_tests {
     use super::*;
@@ -8564,55 +8819,6 @@ mod decal_tests {
     }
 
     #[test]
-    fn resolve_editor_quality_profile_respects_edit_level_frm_and_manual_mode() {
-        use rustudio_render::quality::Profile;
-
-        let auto = Profile::at(12);
-        // Default Automatic mode without override uses FRM capped by AutoFRMLevel and platform cap.
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, None, true, 21).map(Profile::level),
-            Some(12)
-        );
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 8, 0, None, true, 21).map(Profile::level),
-            Some(8)
-        );
-        // Manual mode without EditQualityLevel override returns None (uses rustudio manual knobs).
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, None, false, 21).map(Profile::level),
-            None
-        );
-        // Explicit EditQualityLevel 1..=21 overrides Automatic without platform auto-cap.
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(21), true, 10).map(Profile::level),
-            Some(21)
-        );
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(5), true, 10).map(Profile::level),
-            Some(5)
-        );
-        // Explicit EditQualityLevel Automatic (0) re-enables FRM with caps.
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 0, Some(0), false, 10).map(Profile::level),
-            Some(10)
-        );
-        // FrameRateManager = On (1) forces FRM even when manual override was set.
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 9, 1, Some(21), false, 21).map(Profile::level),
-            Some(9)
-        );
-        // FrameRateManager = Off (2) disables FRM; fixed EditQualityLevel stays fixed, Automatic falls back to Manual.
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 2, Some(15), true, 21).map(Profile::level),
-            Some(15)
-        );
-        assert_eq!(
-            super::resolve_editor_quality_profile(auto, 21, 2, Some(0), true, 21).map(Profile::level),
-            None
-        );
-    }
-
-    #[test]
     fn debounce_viewport_resize_reuses_target_while_dragging_and_settles_once() {
         let t0 = rustudio_core::time::Instant::now();
         let settle = std::time::Duration::from_millis(100);
@@ -8727,4 +8933,68 @@ mod decal_tests {
         assert!(win.pending_mouse_delta.x > 0.0 && win.pending_mouse_delta.y < 0.0);
         assert!(win.pending_mouse_moved);
     }
+
+    #[test]
+    fn pack_surface_maps_bilinear_upsamples_mismatched_dimensions_smoothly() {
+        use std::sync::Arc;
+        use rustudio_core::texture::Rgba;
+
+        // 4×1 horizontal normal gradient (R: 0, 85, 170, 255; G: 128) upsampled to 16×4.
+        let normal = Arc::new(Rgba {
+            width: 4,
+            height: 1,
+            pixels: vec![
+                0, 128, 255, 255,
+                85, 128, 255, 255,
+                170, 128, 255, 255,
+                255, 128, 255, 255,
+            ],
+        });
+        // 2×2 roughness map (top 0, bottom 200) upsampled to 16×4.
+        let rough = Arc::new(Rgba {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                0, 0, 0, 255, 0, 0, 0, 255,
+                200, 200, 200, 255, 200, 200, 200, 255,
+            ],
+        });
+        // Equal-size metalness map (16×4 constant 220).
+        let metal = Arc::new(Rgba {
+            width: 16,
+            height: 4,
+            pixels: vec![220u8; 16 * 4 * 4],
+        });
+        let packed = pack_surface_maps(16, 4, &[Some(normal.clone()), Some(rough), Some(metal)]);
+
+        // Between source texel centers x=2 (u=2.5/16 -> sx=0.125) and x=13 (sx=2.875),
+        // bilinear filtering must produce strictly intermediate values rather than
+        // 4-pixel-wide constant nearest-neighbor steps.
+        let row0_r: Vec<u8> = (0..16).map(|x| packed[x * 4]).collect();
+        for w in row0_r[2..14].windows(2) {
+            assert!(
+                w[1] > w[0],
+                "expected smooth monotonic bilinear ramp across mismatched normal map, got {row0_r:?}"
+            );
+        }
+        // Green channel stays constant 128; metalness (A) exact fast-path 220.
+        for x in 0..16 {
+            assert_eq!(packed[x * 4 + 1], 128);
+            assert_eq!(packed[x * 4 + 3], 220);
+        }
+        // Roughness (B) interpolates smoothly vertically between rows 0..3.
+        let col0_rough: Vec<u8> = (0..4).map(|y| packed[(y * 16) * 4 + 2]).collect();
+        assert!(
+            col0_rough[1] < col0_rough[2] && col0_rough[1] > 0 && col0_rough[2] < 200,
+            "expected bilinear vertical interpolation for mismatched roughness map, got {col0_rough:?}"
+        );
+
+        // Equal-size fast path preserves exact bytes and defaults for absent maps.
+        let eq = pack_surface_maps(4, 1, &[Some(normal), None, None]);
+        assert_eq!(eq[0..4], [0, 128, 255, 0]);
+        assert_eq!(eq[4..8], [85, 128, 255, 0]);
+        assert_eq!(eq[8..12], [170, 128, 255, 0]);
+        assert_eq!(eq[12..16], [255, 128, 255, 0]);
+    }
+
 }

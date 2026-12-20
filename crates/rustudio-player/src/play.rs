@@ -10482,18 +10482,57 @@ impl Game {
             };
             use crate::touch::TouchEvent as TE;
             let has_touch = !touch_input.is_empty();
-            let mut t_began = Vec::new();
-            let mut t_moved = Vec::new();
-            let mut t_ended = Vec::new();
-            for (e, gpe) in &touch_input {
+            let mut t_pre_ended: Vec<(TE, bool)> = Vec::new();
+            let mut pre_ended_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut began_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            let mut t_began: Vec<(TE, bool)> = Vec::new();
+            let mut t_moved: Vec<(TE, bool)> = Vec::new();
+            let mut t_ended: Vec<(TE, bool)> = Vec::new();
+            let mut moved_idx_by_id: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+            for (e, gpe) in touch_input {
                 match e {
-                    TE::Began { .. } => t_began.push((e, *gpe)),
-                    TE::Moved { .. }
-                    | TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
+                    TE::Began { id, .. } => {
+                        began_ids.insert(id);
+                        t_began.push((e, gpe));
+                    }
+                    TE::Moved { id, pos, delta } => {
+                        // Coalesce multiple `Moved` samples for the same finger that arrived across
+                        // high-refresh UI frames before this client tick: summing `delta` and keeping
+                        // the latest `pos` prevents the second sample from clobbering the shared
+                        // `InputObject.Delta` before deferred `InputChanged` / `TouchMoved` run.
+                        if let Some(&idx) = moved_idx_by_id.get(&id) {
+                            if let TE::Moved { pos: prev_pos, delta: prev_delta, .. } = &mut t_moved[idx].0 {
+                                *prev_pos = pos;
+                                *prev_delta += delta;
+                            }
+                        } else {
+                            moved_idx_by_id.insert(id, t_moved.len());
+                            t_moved.push((TE::Moved { id, pos, delta }, gpe));
+                        }
+                    }
+                    TE::LongPress { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                     | TE::Pan { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                     | TE::Pinch { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. }
                     | TE::Rotate { state: crate::touch::GestureState::Begin | crate::touch::GestureState::Change, .. } => {
-                        t_moved.push((e, *gpe));
+                        t_moved.push((e, gpe));
+                    }
+                    TE::Ended { id, .. } if t_began.is_empty() && !began_ids.contains(&id) => {
+                        // Preserve chronological order when a previous finger lifts (or is
+                        // cancelled) BEFORE a new finger starts in the same tick (e.g. fast
+                        // re-touch on Android reusing pointer_id=0), so DynamicThumbstick /
+                        // CameraInput release the old InputObject before evaluating the new Begin.
+                        pre_ended_ids.insert(id);
+                        t_pre_ended.push((e, gpe));
+                    }
+                    TE::Tap { .. }
+                    | TE::Swipe { .. }
+                    | TE::LongPress { state: crate::touch::GestureState::End, .. }
+                    | TE::Pan { state: crate::touch::GestureState::End, .. }
+                    | TE::Pinch { state: crate::touch::GestureState::End, .. }
+                    | TE::Rotate { state: crate::touch::GestureState::End, .. }
+                        if t_began.is_empty() && !t_pre_ended.is_empty() =>
+                    {
+                        t_pre_ended.push((e, gpe));
                     }
                     TE::Ended { .. }
                     | TE::Tap { .. }
@@ -10502,15 +10541,12 @@ impl Game {
                     | TE::Pan { state: crate::touch::GestureState::End, .. }
                     | TE::Pinch { state: crate::touch::GestureState::End, .. }
                     | TE::Rotate { state: crate::touch::GestureState::End, .. } => {
-                        t_ended.push((e, *gpe));
+                        t_ended.push((e, gpe));
                     }
                 }
             }
-            let multi_phase = (if t_began.is_empty() { 0 } else { 1 }
-                + if t_moved.is_empty() { 0 } else { 1 }
-                + if t_ended.is_empty() { 0 } else { 1 })
-                > 1;
             if has_touch {
+                let mut g_pre_ended = Vec::new();
                 let mut g_began = Vec::new();
                 let mut g_moved = Vec::new();
                 let mut g_ended = Vec::new();
@@ -10522,12 +10558,33 @@ impl Game {
                         GuiEvent::Fire(_, "InputChanged" | "MouseMoved", _) => {
                             g_moved.push(ev_gui);
                         }
-                        GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", _) => {
-                            g_ended.push(ev_gui);
+                        GuiEvent::Fire(_, "InputEnded" | "MouseButton1Up" | "MouseButton2Up" | "MouseButton1Click" | "MouseButton2Click" | "Activated" | "FocusLost", args) => {
+                            let is_pre = args.iter().any(|a| {
+                                matches!(a, rustudio_engine::gui::GuiArg::Touch { id, .. } if pre_ended_ids.contains(id))
+                            });
+                            if is_pre {
+                                g_pre_ended.push(ev_gui);
+                            } else {
+                                g_ended.push(ev_gui);
+                            }
                         }
                         _ => g_began.push(ev_gui),
                     }
                 }
+                let had_g_pre_ended = !g_pre_ended.is_empty();
+                if had_g_pre_ended {
+                    max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_pre_ended, gui_service));
+                }
+                for (e, gpe) in &t_pre_ended {
+                    fire_touch_event(rt, e, *gpe);
+                }
+                let had_g_moved = !g_moved.is_empty();
+                let has_after_pre_ended = !t_began.is_empty() || !g_began.is_empty() || !t_moved.is_empty() || had_g_moved || !t_ended.is_empty() || !g_ended.is_empty();
+                if has_after_pre_ended && (!t_pre_ended.is_empty() || had_g_pre_ended) {
+                    rt.dispatch();
+                }
+                let has_after_began = !t_moved.is_empty() || had_g_moved || !t_ended.is_empty() || !g_ended.is_empty();
+                let has_after_moved = !t_ended.is_empty() || !g_ended.is_empty();
                 for (e, gpe) in &t_began {
                     fire_touch_event(rt, e, *gpe);
                 }
@@ -10535,16 +10592,16 @@ impl Game {
                 if !g_began.is_empty() {
                     max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_began, gui_service));
                 }
-                if multi_phase && (!t_began.is_empty()) {
+                if has_after_began && !t_began.is_empty() {
                     rt.dispatch();
                 }
                 for (e, gpe) in &t_moved {
                     fire_touch_event(rt, e, *gpe);
                 }
-                if !g_moved.is_empty() {
+                if had_g_moved {
                     max_tb_seq = max_tb_seq.max(game::fire_gui_events(rt, g_moved, gui_service));
                 }
-                if multi_phase && !t_moved.is_empty() && !t_ended.is_empty() {
+                if has_after_moved && (!t_moved.is_empty() || had_g_moved) {
                     rt.dispatch();
                 }
                 if !g_ended.is_empty() {
@@ -12738,6 +12795,265 @@ mod client_start_order_tests {
         ]);
         run_frame(&mut game, vec![]);
         check_pointer(&mut game, cam_win2);
+    }
+
+    #[test]
+    fn mobile_scrolling_frame_touch_drag_over_child_button_scrolls_without_camera_or_click() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut game = pad_game(Some("iphone_14"));
+        let ctx = egui::Context::default();
+        let rect = game.viewport_rect;
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        assert_eq!(
+            game.run_luau(
+                Side::Client,
+                r#"
+                local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+                local sg = Instance.new("ScreenGui")
+                sg.Name = "ScrollTestGui"
+                sg.DisplayOrder = 0
+                sg.Parent = pg
+                local sf = Instance.new("ScrollingFrame")
+                sf.Name = "List"
+                sf.Size = UDim2.fromOffset(220, 200)
+                sf.Position = UDim2.fromOffset(40, 80)
+                sf.CanvasSize = UDim2.fromOffset(220, 900)
+                sf.ScrollBarThickness = 0
+                sf.Parent = sg
+                _G.clicks = 0
+                local btn = Instance.new("TextButton")
+                btn.Name = "RowBtn"
+                btn.Size = UDim2.fromOffset(200, 120)
+                btn.Position = UDim2.fromOffset(10, 10)
+                btn.Text = "Row"
+                btn.Parent = sf
+                btn.Activated:Connect(function() _G.clicks += 1 end)
+                btn.MouseButton1Click:Connect(function() _G.clicks += 1 end)
+                _G.sf = sf
+                _G.btn = btn
+                "#,
+            ),
+            None
+        );
+        for _ in 0..5 {
+            run_frame(&mut game, vec![]);
+        }
+        let btn_center = client_string(
+            &mut game,
+            r#"
+            local ap, as = _G.btn.AbsolutePosition, _G.btn.AbsoluteSize
+            _G.out = string.format("%.1f,%.1f", ap.X + as.X * 0.5, ap.Y + as.Y * 0.5)
+            "#,
+        );
+        let parts: Vec<f32> = btn_center.split(',').filter_map(|s| s.parse().ok()).collect();
+        assert_eq!(parts.len(), 2, "RowBtn layout missing: {btn_center}");
+        let v = game.device.as_ref().unwrap().clone();
+        let to_win = |gx: f32, gy: f32| {
+            v.to_window(egui::pos2(
+                gx + v.safe.left,
+                gy + v.safe.top + rustudio_core::mech::GUI_TOP_INSET,
+            ))
+        };
+        let p0 = to_win(parts[0], parts[1]);
+        let p1 = to_win(parts[0], parts[1] - 30.0);
+        let p2 = to_win(parts[0], parts[1] - 75.0);
+        let mk_touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let cam_before = client_string(
+            &mut game,
+            r#"
+            local lv = workspace.CurrentCamera.CFrame.LookVector
+            _G.out = string.format("%.3f,%.3f,%.3f", lv.X, lv.Y, lv.Z)
+            "#,
+        );
+        game.log.clear();
+
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Start, p0)]);
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Move, p1)]);
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Move, p2)]);
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::End, p2)]);
+        for _ in 0..3 {
+            run_frame(&mut game, vec![]);
+        }
+
+        let cp_y: f32 = client_string(&mut game, r#"_G.out = tostring(_G.sf.CanvasPosition.Y)"#)
+            .parse()
+            .unwrap_or(0.0);
+        let clicks: i32 = client_string(&mut game, r#"_G.out = tostring(_G.clicks)"#)
+            .parse()
+            .unwrap_or(-1);
+        let cam_after = client_string(
+            &mut game,
+            r#"
+            local lv = workspace.CurrentCamera.CFrame.LookVector
+            _G.out = string.format("%.3f,%.3f,%.3f", lv.X, lv.Y, lv.Z)
+            "#,
+        );
+        let errors: Vec<_> = game
+            .log
+            .iter()
+            .filter(|l| l.level == rustudio_core::log::Level::Error)
+            .map(|l| l.text.clone())
+            .collect();
+        assert!(errors.is_empty(), "ScrollingFrame drag must not trigger Lua errors (e.g. CameraInput assert): {errors:?}");
+        assert!(cp_y > 50.0, "ScrollingFrame.CanvasPosition.Y must scroll on touch drag over child button, got {cp_y}");
+        assert_eq!(clicks, 0, "dragging to scroll ScrollingFrame must not fire child button click");
+        assert_eq!(cam_before, cam_after, "ScrollingFrame touch drag must not rotate camera");
+    }
+
+    #[test]
+    fn mobile_dynamic_thumbstick_re_touch_and_multitouch_camera_stay_synced() {
+        let _touch_guard = crate::game::TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if rustudio_core::default_scripts::studio_dir().is_none() {
+            return;
+        }
+        let mut game = pad_game(Some("iphone_14"));
+        let ctx = egui::Context::default();
+        let rect = game.viewport_rect;
+        let run_frame = |game: &mut Game, events: Vec<egui::Event>| {
+            let raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                let painter = ui.painter_at(rect);
+                let gui_took = game.draw_view_gui(ui.ctx(), &painter, rect, &resp, true);
+                game.finish_view_gui(ui.ctx(), rect, 1.0 / 60.0);
+                game.game_viewport(ui, rect, &resp, gui_took);
+            })
+            .textures_delta
+            .clear();
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        };
+        for _ in 0..8 {
+            run_frame(&mut game, vec![]);
+        }
+        let dt_rect_str = client_string(
+            &mut game,
+            r#"
+            local p = game:GetService("Players").LocalPlayer
+            local dt = p.PlayerGui:FindFirstChild("DynamicThumbstickFrame", true)
+            if dt then
+                local ap, as = dt.AbsolutePosition, dt.AbsoluteSize
+                _G.out = string.format("%.1f,%.1f,%.1f,%.1f", ap.X, ap.Y, as.X, as.Y)
+            else
+                _G.out = "NONE"
+            end
+            "#,
+        );
+        let nums: Vec<f32> = dt_rect_str.split(',').filter_map(|s| s.parse().ok()).collect();
+        assert_eq!(nums.len(), 4, "DynamicThumbstickFrame missing: {dt_rect_str}");
+        let v = game.device.as_ref().unwrap().clone();
+        let to_win = |gx: f32, gy: f32| {
+            v.to_window(egui::pos2(
+                gx + v.safe.left,
+                gy + v.safe.top + rustudio_core::mech::GUI_TOP_INSET,
+            ))
+        };
+        // Anchor point well inside DynamicThumbstickFrame (not negative safeInset margin).
+        let base_gx = nums[0].max(0.0) + 70.0;
+        let base_gy = nums[1].max(0.0) + nums[3] * 0.5;
+        let thumb_a0 = to_win(base_gx, base_gy);
+        let thumb_a1 = to_win(base_gx + 45.0, base_gy - 35.0);
+        // Re-touch at a shifted position using the SAME Android pointer_id (0) in the same frame as End!
+        let thumb_b0 = to_win(base_gx + 80.0, base_gy + 20.0);
+        let thumb_b1 = to_win(base_gx + 80.0, base_gy - 40.0);
+        let cam0 = rect.center() + egui::vec2(120.0, 0.0);
+        let cam1 = cam0 + egui::vec2(55.0, 0.0);
+        let mk_touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let move_mag = |game: &mut Game| -> f32 {
+            client_string(
+                game,
+                r#"
+                local c = game:GetService("Players").LocalPlayer.Character
+                local h = c and c:FindFirstChildOfClass("Humanoid")
+                _G.out = tostring(h and h.MoveDirection.Magnitude or 0)
+                "#,
+            )
+            .parse()
+            .unwrap_or(0.0)
+        };
+        game.log.clear();
+
+        // 1. Touch & drag DynamicThumbstick with pointer_id 0 while dragging camera with pointer_id 1.
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Start, thumb_a0)]);
+        run_frame(
+            &mut game,
+            vec![
+                mk_touch(0, egui::TouchPhase::Move, thumb_a1),
+                mk_touch(1, egui::TouchPhase::Start, cam0),
+            ],
+        );
+        run_frame(
+            &mut game,
+            vec![
+                mk_touch(0, egui::TouchPhase::Move, thumb_a1),
+                mk_touch(1, egui::TouchPhase::Move, cam1),
+            ],
+        );
+        let mag1 = move_mag(&mut game);
+        assert!(mag1 > 0.5, "DynamicThumbstick drag must drive Humanoid.MoveDirection, got {mag1}");
+
+        // 2. Same-frame End + Start on Android pointer_id 0 at a NEW position while camera finger lifts.
+        run_frame(
+            &mut game,
+            vec![
+                mk_touch(0, egui::TouchPhase::End, thumb_a1),
+                mk_touch(0, egui::TouchPhase::Start, thumb_b0),
+                mk_touch(1, egui::TouchPhase::End, cam1),
+            ],
+        );
+        // Drag straight up from thumb_b0: must move cleanly and NOT desync to thumb_a0.
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Move, thumb_b1)]);
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::Move, thumb_b1)]);
+        let mag2 = move_mag(&mut game);
+        assert!(mag2 > 0.5, "re-touched DynamicThumbstick on reused OS id must still move, got {mag2}");
+
+        // 3. Release finger 0 -> MoveDirection must drop back to 0 (never stuck).
+        run_frame(&mut game, vec![mk_touch(0, egui::TouchPhase::End, thumb_b1)]);
+        for _ in 0..3 {
+            run_frame(&mut game, vec![]);
+        }
+        let mag_end = move_mag(&mut game);
+        assert!(mag_end < 0.05, "released DynamicThumbstick must stop moving, got {mag_end}");
+        let errors: Vec<_> = game
+            .log
+            .iter()
+            .filter(|l| l.level == rustudio_core::log::Level::Error)
+            .map(|l| l.text.clone())
+            .collect();
+        assert!(errors.is_empty(), "DynamicThumbstick multi-touch must not emit Lua errors: {errors:?}");
     }
 
     #[test]

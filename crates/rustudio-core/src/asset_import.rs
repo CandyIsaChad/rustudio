@@ -259,6 +259,33 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
                     return build_keyframe_sequence_dom(stem, &clip);
                 }
             }
+            // Skeleton-only FBX (no meshes and no animations): still import
+            // its Bone hierarchy under a RootPart instead of failing.
+            if let Ok(n) = &mesh_res {
+                if n.iter().any(|x| x.kind == fbx::NodeKind::Bone) {
+                    let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+                    let root = dom.root_ref();
+                    let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
+                    populate_fbx_model(
+                        &mut dom,
+                        model,
+                        stem,
+                        n,
+                        |i, g| register_uri(&format!("fbx_{i}.mesh"), fbx::encode_mesh(g)),
+                        |i, n| {
+                            n.texture.as_ref().and_then(|(tex_name, data)| {
+                                if !data.is_empty() {
+                                    Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
+                                } else {
+                                    read_sibling(src, tex_name)
+                                        .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
+                                }
+                            })
+                        },
+                    );
+                    return Ok(dom);
+                }
+            }
             return Err(match mesh_res {
                 Ok(_) => "FBX file contains no meshes or animations".into(),
                 Err(e) => e,
@@ -269,42 +296,23 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
     let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
-    let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
-
-    for (i, n) in nodes.iter().enumerate() {
-        let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
-        let r = match &n.mesh {
-            Some(g) => {
-                let mesh_uri = register_uri(&format!("fbx_{i}.mesh"), fbx::mesh_v2(g));
-                let tex_uri = n.texture.as_ref().and_then(|(tex_name, data)| {
-                    if !data.is_empty() {
-                        Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
-                    } else {
-                        read_sibling(src, tex_name)
-                            .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
-                    }
-                });
-                let (centre, size) = bounds_of(&g.positions);
-                let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
-                let name = if n.name.is_empty() {
-                    format!("{stem}_{i}")
+    populate_fbx_model(
+        &mut dom,
+        model,
+        stem,
+        &nodes,
+        |i, g| register_uri(&format!("fbx_{i}.mesh"), fbx::encode_mesh(g)),
+        |i, n| {
+            n.texture.as_ref().and_then(|(tex_name, data)| {
+                if !data.is_empty() {
+                    Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
                 } else {
-                    n.name.clone()
-                };
-                let b = mesh_part_builder(&name, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0);
-                dom.insert(parent, b)
-            }
-            None => dom.insert(
-                parent,
-                InstanceBuilder::new("Model").with_name(if n.name.is_empty() {
-                    format!("Group_{i}")
-                } else {
-                    n.name.clone()
-                }),
-            ),
-        };
-        made.push(r);
-    }
+                    read_sibling(src, tex_name)
+                        .map(|b| register_uri(&format!("fbx_{i}.tex"), b))
+                }
+            })
+        },
+    );
     // If the FBX also carries animation tracks, attach a KeyframeSequence under
     // AnimSaves so the Animation Editor can load it straight away.
     if let Ok(clip) = fbx_anim::read(bytes, true) {
@@ -314,6 +322,261 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
         }
     }
     Ok(dom)
+}
+
+/// Populates `model` in `dom` from parsed FBX `nodes`, turning mesh nodes into
+/// `MeshPart`s (skinned v4.00 when skin clusters exist), skeleton/limb nodes
+/// into `Bone` instances with exact rest-pose `CFrame`s parented under their
+/// host `MeshPart` (or fallback `RootPart`), adding `WeldConstraint`s for
+/// multi-mesh skinned rigs sharing one skeleton, and keeping non-bone empty
+/// group nodes as `Model`s.
+pub fn populate_fbx_model<FM, FT>(
+    dom: &mut WeakDom,
+    model: Ref,
+    stem: &str,
+    nodes: &[fbx::ImportNode],
+    mut mesh_uri_for: FM,
+    mut tex_uri_for: FT,
+) where
+    FM: FnMut(usize, &fbx::Geometry) -> String,
+    FT: FnMut(usize, &fbx::ImportNode) -> Option<String>,
+{
+    use std::collections::HashSet;
+    use crate::math::Xform;
+
+    let count = nodes.len();
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (i, n) in nodes.iter().enumerate() {
+        if let Some(p) = n.parent {
+            if p < count {
+                children_of[p].push(i);
+            }
+        }
+    }
+
+    // Bottom-up: detect which Group nodes are pure armature containers (have
+    // bone descendants and no kept non-bone Group children) so Blender's
+    // `Armature` Null wrapper doesn't leave an empty Model behind.
+    let mut has_bone_desc = vec![false; count];
+    let mut elided_group = vec![false; count];
+    for i in (0..count).rev() {
+        if nodes[i].kind == fbx::NodeKind::Bone {
+            has_bone_desc[i] = true;
+        }
+        for &c in &children_of[i] {
+            if has_bone_desc[c] {
+                has_bone_desc[i] = true;
+            }
+        }
+        if nodes[i].kind == fbx::NodeKind::Group && has_bone_desc[i] {
+            let only_bones_meshes_or_elided = children_of[i].iter().all(|&c| {
+                nodes[c].kind != fbx::NodeKind::Group || elided_group[c]
+            });
+            elided_group[i] = only_bones_meshes_or_elided;
+        }
+    }
+
+    let mut made: Vec<Option<Ref>> = vec![None; count];
+    let mut mesh_centres: Vec<Option<Vec3>> = vec![None; count];
+
+    // Pass 1: create MeshParts and kept non-bone Model groups.
+    for (i, n) in nodes.iter().enumerate() {
+        if n.kind == fbx::NodeKind::Bone || elided_group[i] {
+            continue;
+        }
+        let mut p = n.parent;
+        let parent_ref = loop {
+            match p {
+                Some(pi) if pi < count => {
+                    if let Some(r) = made[pi] {
+                        break r;
+                    }
+                    p = nodes[pi].parent;
+                }
+                _ => break model,
+            }
+        };
+        let r = match &n.mesh {
+            Some(g) => {
+                let mesh_uri = mesh_uri_for(i, g);
+                let tex_uri = tex_uri_for(i, n);
+                let (centre, size) = bounds_of(&g.positions);
+                let color = n.color.unwrap_or([163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]);
+                let name = if n.name.is_empty() {
+                    format!("{stem}_{i}")
+                } else {
+                    n.name.clone()
+                };
+                let b = mesh_part_builder(&name, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0);
+                mesh_centres[i] = Some(centre);
+                dom.insert(parent_ref, b)
+            }
+            None => dom.insert(
+                parent_ref,
+                InstanceBuilder::new("Model").with_name(if n.name.is_empty() {
+                    format!("Group_{i}")
+                } else {
+                    n.name.clone()
+                }),
+            ),
+        };
+        made[i] = Some(r);
+    }
+
+    // Helper: nearest Bone ancestor of a bone node (skipping any intervening non-bone).
+    let bone_parent = |i: usize| -> Option<usize> {
+        let mut p = nodes[i].parent;
+        while let Some(pi) = p {
+            if pi >= count {
+                break;
+            }
+            if nodes[pi].kind == fbx::NodeKind::Bone {
+                return Some(pi);
+            }
+            p = nodes[pi].parent;
+        }
+        None
+    };
+
+    // Map each bone to its root bone index.
+    let mut bone_root: Vec<Option<usize>> = vec![None; count];
+    let mut root_bone_names: HashMap<usize, HashSet<String>> = HashMap::new();
+    for i in 0..count {
+        if nodes[i].kind != fbx::NodeKind::Bone {
+            continue;
+        }
+        let rb = match bone_parent(i) {
+            Some(pb) => bone_root[pb].unwrap_or(pb),
+            None => i,
+        };
+        bone_root[i] = Some(rb);
+        let bname = if nodes[i].name.is_empty() {
+            format!("Bone_{i}")
+        } else {
+            nodes[i].name.clone()
+        };
+        root_bone_names.entry(rb).or_default().insert(bname);
+    }
+
+    // Pass 2: pick a host MeshPart (or fallback RootPart) for each root bone.
+    let first_mesh = (0..count).find(|&i| nodes[i].mesh.is_some() && made[i].is_some());
+    let mut fallback_root_part: Option<(Ref, Vec3)> = None;
+    let mut root_bone_host: HashMap<usize, (Ref, Vec3)> = HashMap::new();
+
+    for (&rb, names) in &root_bone_names {
+        let skin_host = (0..count).find(|&mi| {
+            made[mi].is_some()
+                && nodes[mi]
+                    .mesh
+                    .as_ref()
+                    .and_then(|g| g.skin.as_ref())
+                    .is_some_and(|s| s.bones.iter().any(|b| names.contains(&b.name)))
+        });
+        let anc_mesh = {
+            let mut p = nodes[rb].parent;
+            let mut found = None;
+            while let Some(pi) = p {
+                if pi >= count {
+                    break;
+                }
+                if nodes[pi].mesh.is_some() && made[pi].is_some() {
+                    found = Some(pi);
+                    break;
+                }
+                p = nodes[pi].parent;
+            }
+            found
+        };
+        let host = if let Some(mi) = skin_host.or(anc_mesh).or(first_mesh) {
+            (made[mi].unwrap(), mesh_centres[mi].unwrap_or(Vec3::ZERO))
+        } else {
+            *fallback_root_part.get_or_insert_with(|| {
+                let pos = nodes[rb].world_pos;
+                let r = dom.insert(
+                    model,
+                    InstanceBuilder::new("Part")
+                        .with_name("RootPart")
+                        .with_property("Size", Variant::Vector3(Vector3::new(1.0, 1.0, 1.0)))
+                        .with_property(
+                            "CFrame",
+                            Variant::CFrame(CFrame::new(
+                                Vector3::new(pos.x, pos.y, pos.z),
+                                Matrix3::identity(),
+                            )),
+                        )
+                        .with_property("Transparency", Variant::Float32(1.0))
+                        .with_property("CanCollide", Variant::Bool(false))
+                        .with_property("Anchored", Variant::Bool(true)),
+                );
+                (r, pos)
+            })
+        };
+        root_bone_host.insert(rb, host);
+    }
+
+    // Pass 3: create Bone instances in parent-before-child order with rest-pose CFrames.
+    let mut bone_name_host: HashMap<String, Ref> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if n.kind != fbx::NodeKind::Bone {
+            continue;
+        }
+        let (parent_ref, parent_xf) = match bone_parent(i) {
+            Some(pb) => (
+                made[pb].unwrap(),
+                Xform { pos: nodes[pb].world_pos, rot: nodes[pb].world_rot },
+            ),
+            None => {
+                let (href, hcentre) = root_bone_host[&i];
+                (href, Xform { pos: hcentre, rot: Mat3::IDENTITY })
+            }
+        };
+        let inv_rot = parent_xf.rot.transpose();
+        let local_xf = Xform {
+            pos: inv_rot * (n.world_pos - parent_xf.pos),
+            rot: inv_rot * n.world_rot,
+        };
+        let name = if n.name.is_empty() {
+            format!("Bone_{i}")
+        } else {
+            n.name.clone()
+        };
+        let r = dom.insert(
+            parent_ref,
+            InstanceBuilder::new("Bone")
+                .with_name(name.clone())
+                .with_property("CFrame", Variant::CFrame(local_xf.to_cframe())),
+        );
+        made[i] = Some(r);
+        if let Some(rb) = bone_root[i] {
+            if let Some(&(href, _)) = root_bone_host.get(&rb) {
+                bone_name_host.entry(name).or_insert(href);
+            }
+        }
+    }
+
+    // Pass 4: weld sibling skinned MeshParts that share a skeleton hosted on
+    // another part so skin.rs joins them in one assembly.
+    let mut welded: HashSet<(Ref, Ref)> = HashSet::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let (Some(part_ref), Some(skin)) = (made[i], n.mesh.as_ref().and_then(|g| g.skin.as_ref())) else {
+            continue;
+        };
+        for sb in &skin.bones {
+            let Some(&host_ref) = bone_name_host.get(&sb.name) else {
+                continue;
+            };
+            if host_ref != part_ref && welded.insert((host_ref, part_ref)) {
+                dom.insert(
+                    part_ref,
+                    InstanceBuilder::new("WeldConstraint")
+                        .with_name("WeldConstraint")
+                        .with_property("Part0", Variant::Ref(host_ref))
+                        .with_property("Part1", Variant::Ref(part_ref))
+                        .with_property("Enabled", Variant::Bool(true)),
+                );
+            }
+        }
+    }
 }
 
 fn build_keyframe_sequence_dom(stem: &str, clip: &fbx_anim::Clip) -> Result<WeakDom, String> {
@@ -798,7 +1061,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                         };
                         out_prims.push(PrimOut {
                             name: prim_name,
-                            geom: fbx::Geometry { positions, normals, uvs },
+                            geom: fbx::Geometry { positions, normals, uvs, skin: None },
                             color,
                             // glTF 2.0 OPAQUE (also the default) ignores
                             // baseColorFactor.a, even when it is zero.
@@ -2645,5 +2908,104 @@ mod tests {
         let disk_dom = import_local_file(&tmp.join("scene.gltf"), TargetKind::Workspace).unwrap();
         assert!(disk_dom.descendants().any(|i| i.class == "MeshPart"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_fbx_rig_creates_bones_with_hierarchy_transforms_and_skinning() {
+        let bytes = fbx::sample_rigged(false);
+        let dom = import_local_bytes("Hero.fbx", &bytes, None, TargetKind::Workspace)
+            .expect("import rigged FBX");
+        let by_name = |name: &str| {
+            dom.descendants()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("missing instance {name}"))
+        };
+
+        // Skeleton nodes must be Bone instances, never Models.
+        let body = by_name("Body");
+        let hips = by_name("Hips");
+        let spine = by_name("Spine");
+        let head = by_name("Head");
+        assert_eq!(body.class, "MeshPart");
+        assert_eq!(hips.class, "Bone");
+        assert_eq!(spine.class, "Bone");
+        assert_eq!(head.class, "Bone");
+
+        // Parent hierarchy: Body (MeshPart) -> Hips -> Spine -> Head.
+        assert_eq!(hips.parent(), body.referent());
+        assert_eq!(spine.parent(), hips.referent());
+        assert_eq!(head.parent(), spine.referent());
+
+        // Armature Null container is elided (no empty Model("Armature")),
+        // while non-bone group Props stays a Model holding Crate.
+        assert!(dom.descendants().all(|i| i.name != "Armature"));
+        let props = by_name("Props");
+        let crate_part = by_name("Crate");
+        assert_eq!(props.class, "Model");
+        assert_eq!(crate_part.class, "MeshPart");
+        assert_eq!(crate_part.parent(), props.referent());
+
+        // Verify Body's generated mesh is skinned v4.00 and every Bone's composed
+        // world CFrame equals its SkinBone bind pose (zero rest-pose drift).
+        let mesh_uri = doc::content_string(body.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let mesh_bytes = assets::generated(&mesh_uri).expect("registered Body mesh");
+        let parsed = mesh::parse(&mesh_bytes).expect("parse Body mesh");
+        let skin = parsed.skin.expect("Body mesh has Skin");
+
+        let xf_of = |inst: &rbx_dom_weak::Instance| -> crate::math::Xform {
+            match inst.properties.get(&"CFrame".into()) {
+                Some(Variant::CFrame(cf)) => crate::math::Xform::from_cframe(cf),
+                other => panic!("expected CFrame on {}, got {other:?}", inst.name),
+            }
+        };
+        let mul = |a: crate::math::Xform, b: crate::math::Xform| crate::math::Xform {
+            pos: a.pos + a.rot * b.pos,
+            rot: a.rot * b.rot,
+        };
+        let body_w = xf_of(body);
+        let hips_w = mul(body_w, xf_of(hips));
+        let spine_w = mul(hips_w, xf_of(spine));
+        let head_w = mul(spine_w, xf_of(head));
+
+        for (w, sb) in [(hips_w, &skin.bones[0]), (spine_w, &skin.bones[1]), (head_w, &skin.bones[2])] {
+            assert!(
+                (w.pos - sb.pos).length() < 1e-4,
+                "{}: bone world pos {:?} != skin bind pos {:?}",
+                sb.name, w.pos, sb.pos
+            );
+            assert!(
+                w.rot.abs_diff_eq(sb.rot, 1e-4),
+                "{}: bone world rot {:?} != skin bind rot {:?}",
+                sb.name, w.rot, sb.rot
+            );
+        }
+    }
+
+    #[test]
+    fn import_fbx_multi_mesh_rig_welds_shared_skeleton() {
+        let bytes = fbx::sample_rigged(true);
+        let dom = import_local_bytes("Knight.fbx", &bytes, None, TargetKind::Workspace)
+            .expect("import multi-mesh rigged FBX");
+        let body = dom.descendants().find(|i| i.name == "Body").expect("Body");
+        let armor = dom.descendants().find(|i| i.name == "Armor").expect("Armor");
+        let hips = dom.descendants().find(|i| i.name == "Hips").expect("Hips");
+        assert_eq!(body.class, "MeshPart");
+        assert_eq!(armor.class, "MeshPart");
+        assert_eq!(hips.class, "Bone");
+        assert_eq!(hips.parent(), body.referent());
+
+        // Armor shares the skeleton hosted on Body and must be welded to Body.
+        let weld = dom
+            .descendants_of(armor.referent())
+            .find(|i| i.class == "WeldConstraint")
+            .expect("WeldConstraint under Armor");
+        assert_eq!(weld.properties.get(&"Part0".into()), Some(&Variant::Ref(body.referent())));
+        assert_eq!(weld.properties.get(&"Part1".into()), Some(&Variant::Ref(armor.referent())));
+        assert_eq!(weld.properties.get(&"Enabled".into()), Some(&Variant::Bool(true)));
+
+        // Armor's own mesh must also carry valid v4.00 skinning data.
+        let armor_uri = doc::content_string(armor.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let armor_mesh = mesh::parse(&assets::generated(&armor_uri).unwrap()).unwrap();
+        assert!(armor_mesh.skin.is_some());
     }
 }

@@ -784,6 +784,7 @@ impl Editor {
 
         let mut picked: Option<MaterialKey> = None;
         let mut open_material_manager = false;
+        let mut open_material_generator = false;
 
         egui::Popup::from_toggle_button_response(&resp)
             .id(popup_id)
@@ -1293,7 +1294,7 @@ impl Editor {
                 let (sep_bot, _) = ui.allocate_exact_size(Vec2::new(POPUP_INNER_W + outer_pad * 2.0, 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_bot, 0.0, theme::divider());
 
-                // ── 4. Footer: Material Manager button ──
+                // ── 4. Footer: Material Manager & Material Generator buttons ──
                 egui::Frame::NONE
                     .inner_margin(egui::Margin {
                         left: outer_pad as i8,
@@ -1302,45 +1303,67 @@ impl Editor {
                         bottom: 8,
                     })
                     .show(ui, |ui| {
-                        let (btn_r, btn_resp) =
-                            ui.allocate_exact_size(Vec2::new(POPUP_INNER_W, 28.0), Sense::click());
-                        let bg = if btn_resp.hovered() {
-                            theme::hover_bg()
-                        } else {
-                            theme::panel_alt()
-                        };
-                        let p = ui.painter();
-                        p.rect_filled(btn_r, CornerRadius::same(4), bg);
-                        p.rect_stroke(btn_r, CornerRadius::same(4), Stroke::new(1.0, theme::divider()), StrokeKind::Inside);
+                        ui.horizontal(|ui| {
+                            let gap = 6.0;
+                            let half_w = (POPUP_INNER_W - gap) * 0.5;
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for (icon, text, tip, is_gen) in [
+                                ("texture", "Material Manager", "Open Material Manager", false),
+                                ("palette", "Generator", "Open AI Material Generator", true),
+                            ] {
+                                let (btn_r, btn_resp) =
+                                    ui.allocate_exact_size(Vec2::new(half_w, 28.0), Sense::click());
+                                let bg = if btn_resp.hovered() {
+                                    theme::hover_bg()
+                                } else {
+                                    theme::panel_alt()
+                                };
+                                let p = ui.painter();
+                                p.rect_filled(btn_r, CornerRadius::same(4), bg);
+                                p.rect_stroke(
+                                    btn_r,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, theme::divider()),
+                                    StrokeKind::Inside,
+                                );
 
-                        let label = p.layout_no_wrap(
-                            "Material Manager".to_owned(),
-                            FontId::proportional(12.0),
-                            theme::text(),
-                        );
-                        let icon_w = 15.0;
-                        let icon_gap = 6.0;
-                        let total_w = icon_w + icon_gap + label.size().x;
-                        let start_x = btn_r.center().x - total_w * 0.5;
-                        let icon_rect = Rect::from_center_size(
-                            Pos2::new(start_x + icon_w * 0.5, btn_r.center().y),
-                            Vec2::splat(icon_w),
-                        );
-                        ti::paint(p, icon_rect, "texture", theme::text());
-                        p.galley(
-                            Pos2::new(start_x + icon_w + icon_gap, btn_r.center().y - label.size().y * 0.5),
-                            label,
-                            theme::text(),
-                        );
+                                let label = p.layout_no_wrap(
+                                    text.to_owned(),
+                                    FontId::proportional(11.5),
+                                    theme::text(),
+                                );
+                                let icon_w = 14.0;
+                                let icon_gap = 5.0;
+                                let total_w = icon_w + icon_gap + label.size().x;
+                                let start_x = btn_r.center().x - total_w * 0.5;
+                                let icon_rect = Rect::from_center_size(
+                                    Pos2::new(start_x + icon_w * 0.5, btn_r.center().y),
+                                    Vec2::splat(icon_w),
+                                );
+                                ti::paint(p, icon_rect, icon, theme::text());
+                                p.galley(
+                                    Pos2::new(
+                                        start_x + icon_w + icon_gap,
+                                        btn_r.center().y - label.size().y * 0.5,
+                                    ),
+                                    label,
+                                    theme::text(),
+                                );
 
-                        if btn_resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Open Material Manager")
-                            .clicked()
-                        {
-                            open_material_manager = true;
-                            ui.close();
-                        }
+                                if btn_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    if is_gen {
+                                        open_material_generator = true;
+                                    } else {
+                                        open_material_manager = true;
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
             });
 
@@ -1369,6 +1392,8 @@ impl Editor {
 
         if open_material_manager {
             *act = Some("material_manager".to_owned());
+        } else if open_material_generator {
+            *act = Some("material_generator".to_owned());
         }
 
         ctx.data_mut(|d| d.insert_temp(state_id, state));

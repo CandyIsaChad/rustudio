@@ -45,6 +45,7 @@ pub enum SavedTab {
     AssetManager,
     FileSync,
     Assistant,
+    Generator,
     Profiler,
     /// A dockable programmable addon panel keyed by `"{addon_id}:{panel_id}"`.
     Addon(String),
@@ -65,6 +66,7 @@ impl SavedTab {
             Tab::AssetManager => SavedTab::AssetManager,
             Tab::FileSync => SavedTab::FileSync,
             Tab::Assistant => SavedTab::Assistant,
+            Tab::Generator => SavedTab::Generator,
             Tab::Profiler => SavedTab::Profiler,
             Tab::Addon(id) => SavedTab::Addon((*id).to_string()),
             // (the Controller Emulator starts closed: the controller is off;
@@ -90,6 +92,7 @@ impl SavedTab {
             SavedTab::AssetManager => Tab::AssetManager,
             SavedTab::FileSync => Tab::FileSync,
             SavedTab::Assistant => Tab::Assistant,
+            SavedTab::Generator => Tab::Generator,
             SavedTab::Profiler => Tab::Profiler,
             SavedTab::Addon(id) => Tab::Addon(crate::addons::intern_panel_id(id)),
         })

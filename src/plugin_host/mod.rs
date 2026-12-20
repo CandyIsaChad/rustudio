@@ -526,6 +526,12 @@ impl PluginHost {
         self.cmds.push(Cmd::Reload(id));
     }
 
+    /// True when `id` is registered and has no pending unload queued.
+    pub fn has_live_spec(&self, id: PluginId) -> bool {
+        self.specs.iter().any(|s| s.id == id)
+            && !self.cmds.iter().any(|c| matches!(c, Cmd::Unload(u) if *u == id))
+    }
+
     pub fn loaded(&self) -> Vec<PluginInfo> {
         let mut out: Vec<PluginInfo> = self
             .specs
@@ -1061,12 +1067,60 @@ impl PluginHost {
             for s in &mut self.specs {
                 s.running = false;
             }
-            // A plugin already queued (a place open re-registers the
-            // built-ins with their own Load) starts once, not twice: a second
-            // start under the same id finds its toolbar and fails with
-            // "Cannot create more than one button".
-            let queued: std::collections::HashSet<PluginId> = self
-                .cmds
+            // Reconcile pending commands against the fresh document before
+            // rebuilding the load list:
+            // - Pending `Unload`s drop their specs immediately so an unloaded
+            //   plugin is never loaded into the new place just to be unloaded
+            //   immediately after (which caused duplicate load logs and stale
+            //   toolbar callbacks).
+            // - VM-specific `Fire`/`Deactivate` triggers targeted the old VM's
+            //   Refs and are discarded.
+            // - Duplicate `Load`/`Wake`/`Reload` entries for the same PluginId
+            //   collapse into a single start so a plugin never double-loads.
+            let mut kept_cmds: Vec<Cmd> = Vec::new();
+            let mut unloaded: std::collections::HashSet<PluginId> = std::collections::HashSet::new();
+            let mut queued_action: std::collections::HashMap<PluginId, usize> = std::collections::HashMap::new();
+            for c in std::mem::take(&mut self.cmds) {
+                match c {
+                    Cmd::Unload(id) => {
+                        if self.specs.iter().any(|s| s.id == id && s.deferred.is_some()) {
+                            self.deferred_rev = self.deferred_rev.wrapping_add(1);
+                        }
+                        self.specs.retain(|s| s.id != id);
+                        unloaded.insert(id);
+                        queued_action.remove(&id);
+                    }
+                    Cmd::Load(id) | Cmd::Wake(id) => {
+                        if unloaded.contains(&id) {
+                            continue;
+                        }
+                        if !queued_action.contains_key(&id) {
+                            queued_action.insert(id, kept_cmds.len());
+                            kept_cmds.push(c);
+                        }
+                    }
+                    Cmd::Reload(id) => {
+                        if unloaded.contains(&id) {
+                            continue;
+                        }
+                        if let Some(&idx) = queued_action.get(&id) {
+                            kept_cmds[idx] = Cmd::Reload(id);
+                        } else {
+                            queued_action.insert(id, kept_cmds.len());
+                            kept_cmds.push(Cmd::Reload(id));
+                        }
+                    }
+                    Cmd::Trigger(Trigger::Fire(..) | Trigger::Deactivate(..)) => {}
+                    Cmd::Trigger(t) => kept_cmds.push(Cmd::Trigger(t)),
+                }
+            }
+            if !unloaded.is_empty() {
+                kept_cmds.retain(|c| match c {
+                    Cmd::Load(id) | Cmd::Wake(id) | Cmd::Reload(id) => !unloaded.contains(id),
+                    _ => true,
+                });
+            }
+            let queued: std::collections::HashSet<PluginId> = kept_cmds
                 .iter()
                 .filter_map(|c| match c {
                     Cmd::Load(id) | Cmd::Wake(id) | Cmd::Reload(id) => Some(*id),
@@ -1076,7 +1130,7 @@ impl PluginHost {
             let ids: Vec<PluginId> =
                 self.specs.iter().filter(|s| s.deferred.is_none() && !queued.contains(&s.id)).map(|s| s.id).collect();
             let mut cmds: Vec<Cmd> = ids.into_iter().map(Cmd::Load).collect();
-            cmds.append(&mut self.cmds);
+            cmds.append(&mut kept_cmds);
             self.cmds = cmds;
             if self.cmds.is_empty() && self.specs.iter().all(|s| s.deferred.is_some()) {
                 return;
@@ -1491,6 +1545,9 @@ fn new_vm(mode: RunMode) -> Result<(Runtime, World), String> {
 
 /// Loads one spec into the entered edit VM; true when it started.
 fn run_load(rt: &Runtime, specs: &mut [Spec], id: PluginId, log: &mut Vec<(Level, String)>) -> bool {
+    if vm::is_loaded(&rt.lua, id) {
+        return false;
+    }
     let Some(s) = specs.iter_mut().find(|s| s.id == id) else { return false };
     let res = if s.source.is_builtin() {
         // Move built-in plugin DOMs straight into the edit document rather than

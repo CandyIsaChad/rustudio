@@ -496,9 +496,10 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                         && args.iter().any(|a| {
                             matches!(
                                 a,
-                                GuiArg::Touch { state: 2, .. } | GuiArg::Input { button: 1, began: false, .. }
+                                GuiArg::Touch { state: 2 | 3, .. } | GuiArg::Input { button: 1, began: false, .. }
                             )
                         }));
+
                 if !has_side_effects && !rt.hears_event(r, name) {
                     continue;
                 }
@@ -548,7 +549,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                         }
                         // (the finger's own InputObject, shared with UserInputService's Touch events)
                         GuiArg::Touch { id, state, x, y } => {
-                            let st = ["Begin", "Change", "End"][(*state as usize).min(2)];
+                            let st = ["Begin", "Change", "End", "Cancel"][(*state as usize).min(3)];
                             lua.globals()
                                 .get::<mlua::Function>("__rs_touch_object")
                                 .and_then(|f| f.call::<Value>((*id, st, *x, *y)))
@@ -578,7 +579,7 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                     && args.iter().any(|a| {
                         matches!(
                             a,
-                            GuiArg::Touch { state: 2, .. } | GuiArg::Input { button: 1, began: false, .. }
+                            GuiArg::Touch { state: 2 | 3, .. } | GuiArg::Input { button: 1, began: false, .. }
                         )
                     })
                 {

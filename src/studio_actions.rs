@@ -436,6 +436,9 @@ impl Editor {
             "panel_bytecode" => (true, open("Bytecode")),
             a if a.starts_with("open_script:") || a.starts_with("bytecode_mode:") => (true, None),
             "panel_assistant" => (true, open("AI Assistant")),
+            "panel_generator" | "material_generator" => (true, open("Material Generator")),
+            "generate_mesh" => (true, Some(self.generator.mesh_popover_open)),
+            "generate_texture" => (true, Some(self.generator.tex_popover_open)),
             "insert_object" => (true, None),
             "reset_layout" => (true, None),
             "dock_all" => (!self.ui.popped.is_empty(), None),
@@ -1213,6 +1216,12 @@ impl Editor {
                 self.bytecode_panel.selected_fn = None;
             }
             "panel_assistant" => self.ui.panel_requests.push((Tab::Assistant, None)),
+            "panel_generator" => self.ui.panel_requests.push((Tab::Generator, None)),
+            "material_generator" => {
+                self.open_generator_tab(crate::generator_panel::GeneratorTab::Material);
+            }
+            "generate_mesh" => self.toggle_mesh_generator_popover(),
+            "generate_texture" => self.toggle_texture_generator_popover(),
             "insert_object" => {
                 let parent = self.insert_parent();
                 let at = ctx.content_rect().center() - Vec2::new(120.0, 200.0);

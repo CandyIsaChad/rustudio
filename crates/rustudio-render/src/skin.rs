@@ -2018,6 +2018,56 @@ mod tests {
         let shaded = (nrm[0] / to_part).normalize();
         assert!((shaded - Vec3::Y).length() < 1e-5, "expected +Y normal, got {shaded:?}");
     }
+
+    #[test]
+    fn imported_fbx_rig_is_at_rest_and_deforms_when_bone_transforms() {
+        let bytes = rustudio_core::fbx::sample_rigged(false);
+        let dom = rustudio_core::asset_import::import_local_bytes(
+            "Hero.fbx",
+            &bytes,
+            None,
+            rustudio_core::asset_import::TargetKind::Workspace,
+        )
+        .expect("import rigged FBX");
+        let mut doc = Document::from_play_dom(dom, "fbx-skin".into());
+        let body_r = doc
+            .dom
+            .descendants()
+            .find(|i| i.class == "MeshPart" && i.name == "Body")
+            .expect("Body MeshPart")
+            .referent();
+        let head_r = doc
+            .dom
+            .descendants()
+            .find(|i| i.class == "Bone" && i.name == "Head")
+            .expect("Head Bone")
+            .referent();
+        let mesh_id = rustudio_core::doc::content_string(doc.prop(body_r, "MeshId")).unwrap();
+        let mesh_bytes = rustudio_core::assets::generated(&mesh_id).expect("generated skinned mesh");
+        let base = super::base(&mesh_id, &mesh_bytes).expect("skin::base parses imported v4.00 mesh");
+        assert!(base.whole);
+        assert_eq!(base.skin.bones.len(), 3);
+
+        // At rest: all bones match their bind poses, so matrices() returns None (no deformation).
+        let scale = scale_of(&doc, body_r, &base);
+        assert!(
+            matrices(&doc, body_r, &base, scale).is_none(),
+            "imported FBX rig should be at exact rest pose"
+        );
+
+        // Rotating Head.Transform produces a non-identity skinning matrix for bone 2 ("Head").
+        let rot = Xform { pos: Vec3::ZERO, rot: Mat3::from_rotation_x(0.5) };
+        doc.dom
+            .get_by_ref_mut(head_r)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("Transform"), Variant::CFrame(rot.to_cframe()));
+        doc.revision += 1;
+        let mats = matrices(&doc, body_r, &base, scale).expect("Head.Transform must deform mesh");
+        assert!(mats[0].rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
+        assert!(mats[1].rot.abs_diff_eq(Mat3::IDENTITY, 1e-4));
+        assert!(!mats[2].rot.abs_diff_eq(Mat3::IDENTITY, 1e-3));
+    }
 }
 
 #[cfg(test)]

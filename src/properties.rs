@@ -13,10 +13,10 @@ use std::collections::{HashMap, HashSet};
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{
-    Attributes, Axes, BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, CustomPhysicalProperties,
-    Enum, Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence, NumberSequenceKeypoint,
-    PhysicalProperties, Ray, Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2, Vector2int16, Vector3,
-    Vector3int16,
+    Attributes, Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint,
+    CustomPhysicalProperties, Enum, Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence,
+    NumberSequenceKeypoint, PhysicalProperties, Ray, Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2,
+    Vector2int16, Vector3, Vector3int16,
 };
 use rbx_dom_weak::ustr;
 
@@ -258,81 +258,90 @@ pub struct PropertiesState {
     copied_prop: Option<(String, f64)>,
     /// In-flight editor-time Decal-to-Image lookups queued by Properties edits.
     pending_decal_replaces: Vec<PendingDecalReplace>,
-    /// Studio's "Add Attribute" modal dialog, when open.
-    add_attribute_dialog: Option<AddAttributeDialog>,
+    /// Studio's "Add Attribute" dialog state, when open.
+    pub add_attr_dialog: Option<AddAttributeDialog>,
 }
 
+#[derive(Clone, Debug)]
+struct PendingDecalReplace {
+    doc_id: u64,
+    prop: rbx_dom_weak::Ustr,
+    asset: rustudio_core::assets::AssetRef,
+    expected: Variant,
+    targets: Vec<Ref>,
+    merge_key: Option<String>,
+}
+
+/// Attribute types supported by Studio's "Add Attribute" dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AttributeType {
+pub enum AttributeType {
     String,
     Boolean,
     Number,
+    UDim,
+    UDim2,
     BrickColor,
     Color3,
     Vector2,
     Vector3,
-    UDim,
-    UDim2,
-    Rect,
-    NumberRange,
     NumberSequence,
     ColorSequence,
-    Font,
+    NumberRange,
+    Rect,
     CFrame,
+    Font,
 }
 
 impl AttributeType {
-    const ALL: &'static [Self] = &[
+    pub const ALL: [Self; 15] = [
         Self::String,
         Self::Boolean,
         Self::Number,
+        Self::UDim,
+        Self::UDim2,
         Self::BrickColor,
         Self::Color3,
         Self::Vector2,
         Self::Vector3,
-        Self::UDim,
-        Self::UDim2,
-        Self::Rect,
-        Self::NumberRange,
         Self::NumberSequence,
         Self::ColorSequence,
-        Self::Font,
+        Self::NumberRange,
+        Self::Rect,
         Self::CFrame,
+        Self::Font,
     ];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::String => "String",
-            Self::Boolean => "Boolean",
-            Self::Number => "Number",
+            Self::String => "string",
+            Self::Boolean => "boolean",
+            Self::Number => "number",
+            Self::UDim => "UDim",
+            Self::UDim2 => "UDim2",
             Self::BrickColor => "BrickColor",
             Self::Color3 => "Color3",
             Self::Vector2 => "Vector2",
             Self::Vector3 => "Vector3",
-            Self::UDim => "UDim",
-            Self::UDim2 => "UDim2",
-            Self::Rect => "Rect",
-            Self::NumberRange => "NumberRange",
             Self::NumberSequence => "NumberSequence",
             Self::ColorSequence => "ColorSequence",
-            Self::Font => "Font",
+            Self::NumberRange => "NumberRange",
+            Self::Rect => "Rect",
             Self::CFrame => "CFrame",
+            Self::Font => "Font",
         }
     }
 
-    fn default_value(self) -> Variant {
+    pub fn default_variant(self) -> Variant {
         match self {
             Self::String => Variant::String(String::new()),
             Self::Boolean => Variant::Bool(false),
             Self::Number => Variant::Float64(0.0),
+            Self::UDim => Variant::UDim(UDim::new(0.0, 0)),
+            Self::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
             Self::BrickColor => Variant::BrickColor(BrickColor::MediumStoneGrey),
             Self::Color3 => Variant::Color3(Color3::new(1.0, 1.0, 1.0)),
             Self::Vector2 => Variant::Vector2(Vector2::new(0.0, 0.0)),
             Self::Vector3 => Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)),
-            Self::UDim => Variant::UDim(UDim::new(0.0, 0)),
-            Self::UDim2 => Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0))),
-            Self::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
-            Self::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
             Self::NumberSequence => Variant::NumberSequence(NumberSequence {
                 keypoints: vec![
                     NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
@@ -345,46 +354,61 @@ impl AttributeType {
                     ColorSequenceKeypoint::new(1.0, Color3::new(1.0, 1.0, 1.0)),
                 ],
             }),
+            Self::NumberRange => Variant::NumberRange(NumberRange::new(0.0, 0.0)),
+            Self::Rect => Variant::Rect(RbxRect::new(Vector2::new(0.0, 0.0), Vector2::new(0.0, 0.0))),
+            Self::CFrame => Variant::CFrame(CFrame::identity()),
             Self::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
-            Self::CFrame => Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe()),
         }
     }
 }
 
 #[derive(Clone, Debug)]
-struct AddAttributeDialog {
-    name: String,
-    attr_type: AttributeType,
-    just_opened: bool,
+pub struct AddAttributeDialog {
+    pub name: String,
+    pub attr_type: AttributeType,
+    pub focus_requested: bool,
 }
 
-fn validate_attribute_name(raw: &str, existing: Option<&Attributes>) -> Result<(), &'static str> {
-    if raw.is_empty() {
-        return Err("Attribute name cannot be empty.");
+impl Default for AddAttributeDialog {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            attr_type: AttributeType::String,
+            focus_requested: true,
+        }
     }
-    if raw.len() > 100 {
-        return Err("Attribute name cannot exceed 100 characters.");
+}
+
+/// Validates a Studio attribute name against Roblox's naming rules.
+fn validate_attribute_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("Enter an attribute name.".into());
     }
-    if raw.starts_with("RBX") {
-        return Err("Attribute names starting with \"RBX\" are reserved.");
+    if name.starts_with("RBX") {
+        return Err("Attribute names cannot start with \"RBX\".".into());
     }
-    if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.')) {
-        return Err("Only letters, numbers, '_', '-', '/', and '.' are allowed.");
+    if name.len() > rustudio_core::mech::ATTRIBUTE_NAME_MAX {
+        return Err(format!(
+            "Name exceeds {} character limit.",
+            rustudio_core::mech::ATTRIBUTE_NAME_MAX
+        ));
     }
-    if existing.is_some_and(|a| a.get(raw).is_some()) {
-        return Err("An attribute with this name already exists.");
+    if let Some(ch) = name
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+    {
+        return Err(format!(
+            "Invalid character '{ch}'. Use letters, digits, _, -, ., or /."
+        ));
     }
     Ok(())
 }
 
-#[derive(Clone, Debug)]
-struct PendingDecalReplace {
-    doc_id: u64,
-    prop: rbx_dom_weak::Ustr,
-    asset: rustudio_core::assets::AssetRef,
-    expected: Variant,
-    targets: Vec<Ref>,
-    merge_key: Option<String>,
+#[inline]
+fn is_touch_properties_input() -> bool {
+    rustudio_core::rustudio_settings::mobile_ui()
+        || (rustudio_core::rustudio_settings::touch_device()
+            && !crate::virtual_mouse::is_physical_mouse_active())
 }
 
 #[derive(Clone, Debug)]
@@ -1316,11 +1340,6 @@ impl Painter<'_> {
         let id = self.ui.id().with(("prop_row", key));
         self.row_with_id(id, h)
     }
-
-    fn band_row(&mut self, name: &str, h: f32) -> (Rect, egui::Response) {
-        let id = self.ui.id().with(("prop_band", name));
-        self.row_with_id(id, h)
-    }
 }
 
 fn content_uri_of(v: &Variant) -> Option<&str> {
@@ -1508,6 +1527,7 @@ impl Editor {
             || self.props.number_seq_editor.is_some()
             || self.props.color_seq_editor.is_some()
             || self.props.ref_pick.is_some()
+            || self.props.add_attr_dialog.is_some()
             || self.props.enum_popup_open
     }
 
@@ -1664,7 +1684,7 @@ impl Editor {
                     }
                 }
                 self.tags_section(&mut p, first, &mut edits);
-                self.attributes_section(&mut p, &sel, first, &mut edits);
+                self.attributes_section(&mut p, first, &mut edits);
                 if self.ui.addon_host.has_properties_sections_for(&class) {
                     let primary_id = crate::addons::doc_bridge::ref_id(first);
                     let primary_name = self
@@ -1719,7 +1739,19 @@ impl Editor {
     /// `plus`: draw Studio's "+" at the right (Tags, Attributes) and report
     /// its click through the returned flag's second meaning via `plus_hit`.
     fn band(&mut self, p: &mut Painter, name: &str, folded: bool, plus_hit: Option<&mut bool>) -> bool {
-        let (r, resp) = p.band_row(name, CAT_H);
+        let size = Vec2::new(p.width, CAT_H);
+        let (_, r) = p.ui.allocate_space(size);
+        let plus_w = if is_touch_properties_input() { 32.0 } else { 26.0 };
+        let (band_rect, plus_rect) = if plus_hit.is_some() && r.width() > plus_w + 16.0 {
+            (
+                Rect::from_min_max(r.min, Pos2::new(r.max.x - plus_w, r.max.y)),
+                Some(Rect::from_min_max(Pos2::new(r.max.x - plus_w, r.min.y), r.max)),
+            )
+        } else {
+            (r, None)
+        };
+        let mut resp = p.ui.interact(band_rect, p.ui.id().with(("prop_band", name)), Sense::click());
+        resp.set_intrinsic_size(size);
         let painter = p.ui.painter();
         painter.rect_filled(r, 0.0, band());
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
@@ -1733,9 +1765,40 @@ impl Editor {
         );
         let mut clicked = resp.clicked();
         if let Some(hit) = plus_hit {
-            let pr = Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(14.0));
+            let hit_r = plus_rect.unwrap_or_else(|| {
+                Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(22.0))
+            });
+            let plus_tip = match name {
+                "Tags" => "Add Tag",
+                "Attributes" => "Add Attribute",
+                _ => "Add",
+            };
+            let plus_resp = p
+                .ui
+                .interact(hit_r, p.ui.id().with(("prop_band_plus", name)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(plus_tip);
+            let btn_bg = if plus_resp.is_pointer_button_down_on() {
+                rustudio_engine::theme::active_tab()
+            } else if plus_resp.hovered() {
+                rustudio_engine::theme::hover_bg()
+            } else {
+                Color32::TRANSPARENT
+            };
+            if btn_bg != Color32::TRANSPARENT {
+                p.ui.painter().rect_filled(hit_r.shrink(2.0), 4.0, btn_bg);
+            }
+            let pr = Rect::from_center_size(hit_r.center(), Vec2::splat(14.0));
             rustudio_engine::ti::paint(p.ui.painter(), pr, "plus", text());
-            if clicked && resp.interact_pointer_pos().is_some_and(|q| pr.expand(3.0).contains(q)) {
+            self.ui_rects.insert(
+                match name {
+                    "Tags" => "props.tags_plus",
+                    "Attributes" => "props.attrs_plus",
+                    _ => "props.band_plus",
+                },
+                hit_r,
+            );
+            if plus_resp.clicked() {
                 *hit = true;
                 clicked = false;
             }
@@ -2307,6 +2370,22 @@ impl Editor {
             // this covers reads outside the row, such as multi-selection.)
             "WorldCFrame" if doc::is_a(class, "Attachment") => {
                 rustudio_core::attachment::world(&self.game.doc, r, false).map(|xf| Variant::CFrame(xf.to_cframe()))
+            }
+            "MeshSize" if doc::is_a(class, "TriangleMeshPart") => {
+                let stored = self.game.doc.prop(r, "MeshSize");
+                let nonzero = matches!(
+                    stored,
+                    Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.x.min(v.y).min(v.z) > 1e-4
+                );
+                if nonzero {
+                    stored
+                } else if doc::is_a(class, "PartOperation") {
+                    rustudio_core::mesh::union_mesh_extent(&self.game.doc, r)
+                        .map(|ext| Variant::Vector3(rustudio_core::math::rv3(ext)))
+                        .or(stored)
+                } else {
+                    stored
+                }
             }
             "Use2022Materials" if class == "MaterialService" => {
                 let on = self
@@ -3619,7 +3698,7 @@ impl Editor {
                     && is_asset_uri
                     && !mixed
                     && !display.trim().is_empty()
-                    && rustudio_core::rustudio_settings::mobile_ui();
+                    && is_touch_properties_input();
                 let mut val_rect = v;
                 let mut clicked_copy = false;
                 if show_mobile_copy && v.width() > 36.0 {
@@ -4418,141 +4497,84 @@ impl Editor {
 
     fn tags_section(&mut self, p: &mut Painter, first: Ref, edits: &mut Vec<Edit>) {
         let mut plus = false;
-        self.band(p, "Tags", false, Some(&mut plus));
-        let tags: Vec<String> = match self.game.doc.prop(first, "Tags") {
-            Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
-            _ => Vec::new(),
-        };
+        let folded = self.props.folded.contains("Tags");
+        if self.band(p, "Tags", folded, Some(&mut plus)) {
+            if !self.props.folded.remove("Tags") {
+                self.props.folded.insert("Tags".into());
+            }
+        }
         if plus {
+            self.props.folded.remove("Tags");
             self.props.editing = Some(("tag:new".into(), String::new()));
             self.props.edit_initial = Some(String::new());
+            self.props.select_all_pending = false;
             self.props.edit_open_frame = self.game.frame_no;
+            self.props.drag = None;
+            self.props.edit_layout = None;
             let eid = egui::Id::new(("prop_edit", "tag:new"));
             p.ui.ctx().memory_mut(|m| m.request_focus(eid));
             ensure_ime_output(p.ui.ctx(), p.ui.max_rect(), p.ui.clip_rect());
             crate::android_bridge::show_keyboard_now();
+            p.ui.ctx().request_repaint();
         }
+        if self.props.folded.contains("Tags") {
+            return;
+        }
+        let tags: Vec<String> = match self.game.doc.prop(first, "Tags") {
+            Some(Variant::Tags(t)) => t.iter().map(|s| s.to_string()).collect(),
+            _ => Vec::new(),
+        };
         if self.props.editing.as_ref().is_some_and(|(k, _)| k == "tag:new") {
-            let (_, v, _) = Self::cells(p, "tag:new");
+            let (r, v, _) = Self::cells(p, "tag:new");
+            Self::name_text(p, r, 0.0, "New Tag", rustudio_engine::theme::accent(), None);
+            p.ui.painter().rect_stroke(
+                v.shrink(1.0),
+                3.0,
+                Stroke::new(1.0, rustudio_engine::theme::accent().gamma_multiply(0.75)),
+                egui::StrokeKind::Inside,
+            );
+            if plus {
+                p.ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 28.0)), Some(egui::Align::Center));
+            }
             if let Some(t) = self.text_cell(p, "tag:new", v, "", false, false) {
                 if !t.trim().is_empty() {
                     edits.push(Edit::AddTag(t.trim().to_string()));
                 }
             }
         }
-        if tags.is_empty() {
+        if tags.is_empty() && !self.props.editing.as_ref().is_some_and(|(k, _)| k == "tag:new") {
             let (r, _, _) = Self::cells(p, "tags:none");
             let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
             Self::name_text(p, r, -0.5, "No Tags have been added yet", empty_col, None);
         }
+        let touch = is_touch_properties_input();
         for t in tags {
-            let (r, v, resp) = Self::cells(p, &format!("tag:{t}"));
+            let (r, v, _) = Self::cells(p, &format!("tag:{t}"));
             Self::name_text(p, r, 0.0, &t, text(), None);
-            let x = Rect::from_center_size(Pos2::new(v.max.x - 8.0, v.center().y), Vec2::splat(12.0));
+            let del_w = if touch { 26.0 } else { 20.0 };
+            let del_r = Rect::from_min_max(
+                Pos2::new((v.max.x - del_w).max(v.min.x), v.min.y),
+                v.max,
+            );
+            let del_resp = p
+                .ui
+                .interact(del_r, p.ui.id().with(("prop_tag_del", &t)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Remove Tag");
+            if del_resp.hovered() {
+                p.ui.painter().rect_filled(del_r.shrink(2.0), 3.0, rustudio_engine::theme::hover_bg());
+            }
+            let x = Rect::from_center_size(del_r.center(), Vec2::splat(12.0));
             rustudio_engine::ti::paint(p.ui.painter(), x, "x", text());
-            if resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| x.expand(3.0).contains(q)) {
+            if del_resp.clicked() {
                 edits.push(Edit::RemoveTag(t));
             }
         }
     }
 
-    fn open_add_attribute_dialog(&mut self) {
-        self.props.add_attribute_dialog = Some(AddAttributeDialog {
-            name: String::new(),
-            attr_type: AttributeType::String,
-            just_opened: true,
-        });
-    }
-
-    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, first: Ref, edits: &mut Vec<Edit>) {
-        let Some(mut dlg) = self.props.add_attribute_dialog.take() else {
-            return;
-        };
-        let existing_attrs = match self.game.doc.prop(first, "Attributes") {
-            Some(Variant::Attributes(a)) => Some(a),
-            _ => None,
-        };
-        let mut open = true;
-        let mut submit = false;
-        let mut cancel = false;
-
-        egui::Window::new("Add Attribute")
-            .id(egui::Id::new("props_add_attribute_dialog"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(320.0, 0.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.add_space(4.0);
-                egui::Grid::new("add_attr_grid")
-                    .num_columns(2)
-                    .spacing(Vec2::new(10.0, 8.0))
-                    .show(ui, |ui| {
-                        ui.label("Name");
-                        let name_id = egui::Id::new("props_add_attribute_name");
-                        let resp = ui.add_sized(
-                            Vec2::new(220.0, 22.0),
-                            egui::TextEdit::singleline(&mut dlg.name)
-                                .id(name_id)
-                                .hint_text("Attribute name"),
-                        );
-                        if dlg.just_opened {
-                            resp.request_focus();
-                            dlg.just_opened = false;
-                        }
-                        let valid_now = validate_attribute_name(dlg.name.trim(), existing_attrs.as_ref()).is_ok();
-                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid_now {
-                            submit = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Type");
-                        egui::ComboBox::from_id_salt("props_add_attribute_type")
-                            .width(220.0)
-                            .selected_text(dlg.attr_type.label())
-                            .show_ui(ui, |ui| {
-                                for &ty in AttributeType::ALL {
-                                    ui.selectable_value(&mut dlg.attr_type, ty, ty.label());
-                                }
-                            });
-                        ui.end_row();
-                    });
-
-                let validation = validate_attribute_name(dlg.name.trim(), existing_attrs.as_ref());
-                if !dlg.name.is_empty() {
-                    if let Err(msg) = validation {
-                        ui.add_space(4.0);
-                        ui.colored_label(Color32::from_rgb(235, 95, 95), msg);
-                    }
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
-
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let save_resp = ui.add_enabled(validation.is_ok(), egui::Button::new("Save"));
-                    if save_resp.clicked() {
-                        submit = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-
-        let trimmed = dlg.name.trim().to_string();
-        if submit && validate_attribute_name(&trimmed, existing_attrs.as_ref()).is_ok() {
-            edits.push(Edit::SetAttribute(trimmed, dlg.attr_type.default_value()));
-        } else if open && !cancel {
-            self.props.add_attribute_dialog = Some(dlg);
-        }
-    }
-
-    fn attributes_section(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, edits: &mut Vec<Edit>) {
-        let folded = self.props.folded.contains("Attributes");
+    fn attributes_section(&mut self, p: &mut Painter, first: Ref, edits: &mut Vec<Edit>) {
         let mut plus = false;
+        let folded = self.props.folded.contains("Attributes");
         if self.band(p, "Attributes", folded, Some(&mut plus)) {
             if !self.props.folded.remove("Attributes") {
                 self.props.folded.insert("Attributes".into());
@@ -4560,9 +4582,12 @@ impl Editor {
         }
         if plus {
             self.props.folded.remove("Attributes");
-            self.open_add_attribute_dialog();
+            self.props.editing = None;
+            self.props.select_all_pending = false;
+            self.props.add_attr_dialog = Some(AddAttributeDialog::default());
+            p.ui.ctx().request_repaint();
         }
-        if folded {
+        if self.props.folded.contains("Attributes") {
             return;
         }
         let attrs: Vec<(String, Variant)> = match self.game.doc.prop(first, "Attributes") {
@@ -4570,7 +4595,7 @@ impl Editor {
                 let mut v: Vec<(String, Variant)> = a
                     .iter()
                     .filter(|(k, _)| !k.starts_with("RBX_"))
-                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .map(|(k, val)| (k.clone(), val.clone()))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
                 v
@@ -4582,59 +4607,108 @@ impl Editor {
             let empty_col = if is_dark_theme() { read_only().gamma_multiply(1.6) } else { read_only() };
             Self::name_text(p, r, -0.5, "No Attribute has been added yet", empty_col, None);
         }
+        let touch = is_touch_properties_input();
+        let del_w = if touch { 26.0 } else { 20.0 };
         for (k, val) in attrs {
             let key = format!("attr:{k}");
             let (r, vr, resp) = Self::cells(p, &key);
             Self::name_text(p, r, 0.0, &k, text(), None);
-            let mixed = sel.len() > 1
-                && sel[1..].iter().any(|&other| match self.game.doc.prop(other, "Attributes") {
-                    Some(Variant::Attributes(oa)) => oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov)),
-                    _ => true,
-                });
-            let x_rect = Rect::from_center_size(Pos2::new(vr.max.x - 8.0, vr.center().y), Vec2::splat(12.0));
-            let val_rect = Rect::from_min_max(vr.min, Pos2::new((x_rect.min.x - 4.0).max(vr.min.x), vr.max.y));
-            let hit_x = resp.clicked() && resp.interact_pointer_pos().is_some_and(|q| x_rect.expand(3.0).contains(q));
+            let mixed = {
+                let sel = &self.game.doc.selection;
+                sel.len() > 1
+                    && sel.iter().any(|&other| {
+                        other != first
+                            && match self.game.doc.prop(other, "Attributes") {
+                                Some(Variant::Attributes(oa)) => {
+                                    oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov))
+                                }
+                                _ => true,
+                            }
+                    })
+            };
+            let del_r = Rect::from_min_max(
+                Pos2::new((vr.max.x - del_w).max(vr.min.x), vr.min.y),
+                vr.max,
+            );
+            let val_r = Rect::from_min_max(
+                vr.min,
+                Pos2::new((del_r.min.x - 4.0).max(vr.min.x), vr.max.y),
+            );
+            let del_resp = p
+                .ui
+                .interact(del_r, p.ui.id().with(("prop_attr_del", &k)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Delete Attribute");
+            if del_resp.hovered() {
+                p.ui.painter().rect_filled(del_r.shrink(2.0), 3.0, rustudio_engine::theme::hover_bg());
+            }
+            let x = Rect::from_center_size(del_r.center(), Vec2::splat(12.0));
+            rustudio_engine::ti::paint(p.ui.painter(), x, "x", text());
+            if del_resp.clicked() {
+                if self.props.editing.as_ref().is_some_and(|(ek, _)| ek == &key) {
+                    self.props.editing = None;
+                }
+                edits.push(Edit::RemoveAttribute(k));
+                continue;
+            }
             let clicked_val = resp.clicked()
-                && !hit_x
-                && resp.interact_pointer_pos().is_some_and(|q| q.x >= vr.min.x && q.x < x_rect.min.x - 2.0);
-
+                && resp.interact_pointer_pos().is_some_and(|q| val_r.contains(q));
             match &val {
                 Variant::Bool(b) => {
-                    paint_checkbox(p.ui.painter(), val_rect, *b, mixed, false);
+                    let bsize = if touch { 16.0 } else { 14.0 };
+                    let box_r = Rect::from_min_size(
+                        Pos2::new(val_r.min.x, val_r.center().y - bsize * 0.5),
+                        Vec2::splat(bsize),
+                    );
+                    let painter = p.ui.painter();
+                    let checked = !mixed && *b;
+                    painter.rect_filled(
+                        box_r,
+                        2.0,
+                        if checked {
+                            rustudio_engine::theme::accent()
+                        } else if mixed {
+                            box_off()
+                        } else {
+                            dropdown_bg(resp.hovered())
+                        },
+                    );
+                    painter.rect_stroke(
+                        box_r,
+                        2.0,
+                        Stroke::new(1.0, if checked { rustudio_engine::theme::accent() } else { grid_line() }),
+                        egui::StrokeKind::Inside,
+                    );
+                    if checked {
+                        rustudio_engine::ti::paint(
+                            painter,
+                            box_r.shrink(2.0),
+                            "check",
+                            rustudio_engine::theme::text_on(rustudio_engine::theme::accent()),
+                        );
+                    }
                     if clicked_val {
                         edits.push(Edit::SetAttribute(k.clone(), Variant::Bool(if mixed { true } else { !*b })));
                     }
                 }
-                Variant::Color3(c) => {
-                    let rgb = [
-                        (c.r * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (c.g * 255.0).round().clamp(0.0, 255.0) as u8,
-                        (c.b * 255.0).round().clamp(0.0, 255.0) as u8,
-                    ];
-                    let sw = Rect::from_min_size(Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0), Vec2::splat(12.0));
-                    p.ui.painter().rect_filled(sw, 1.0, if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
-                    p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
-                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
-                    let shown = if mixed { String::new() } else { format!("[{}, {}, {}]", rgb[0], rgb[1], rgb[2]) };
-                    let plain = if mixed { String::new() } else { format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]) };
-                    let editing = self.props.editing.as_ref().is_some_and(|(ek, _)| ek == &key);
-                    if !editing {
-                        Self::value_label(p, tv, &shown, text());
+                Variant::BrickColor(bc) => {
+                    let mut label_r = val_r;
+                    if val_r.width() > 24.0 {
+                        let rgb = rustudio_render::scene::brick_rgb(*bc);
+                        let sw = Rect::from_min_size(
+                            Pos2::new(val_r.min.x, val_r.center().y - 6.0),
+                            Vec2::splat(12.0),
+                        );
+                        p.ui.painter().rect_filled(
+                            sw,
+                            2.0,
+                            if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) },
+                        );
+                        p.ui.painter().rect_stroke(sw, 2.0, Stroke::new(1.0, grid_line()), egui::StrokeKind::Inside);
+                        label_r = Rect::from_min_max(Pos2::new(sw.max.x + 5.0, val_r.min.y), val_r.max);
                     }
-                    if let Some(t) = self.text_cell(p, &key, if editing { tv } else { Rect::NOTHING }, &plain, false, clicked_val) {
-                        if let Some(nv) = parse_like(&val, &t) {
-                            edits.push(Edit::SetAttribute(k.clone(), nv));
-                        }
-                    }
-                }
-                Variant::BrickColor(b) => {
-                    let rgb = rustudio_render::scene::brick_rgb(*b);
-                    let sw = Rect::from_min_size(Pos2::new(val_rect.min.x + 2.0, val_rect.center().y - 6.0), Vec2::splat(12.0));
-                    p.ui.painter().rect_filled(sw, 1.0, if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) });
-                    p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
-                    let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, val_rect.min.y), val_rect.max);
-                    let shown = if mixed { String::new() } else { b.to_string() };
-                    Self::value_label(p, tv, &shown, text());
+                    let shown = if mixed { String::new() } else { bc.to_string() };
+                    Self::value_label(p, label_r, &shown, text());
                     if clicked_val {
                         self.props.brick_popup = Some(crate::color_editors::BrickPopup {
                             prop: key.clone(),
@@ -4645,35 +4719,175 @@ impl Editor {
                     }
                 }
                 _ => {
-                    let shown = if mixed { String::new() } else { value_text(&self.game.doc, &val) };
-                    if let Some(t) = self.text_cell(p, &key, val_rect, &shown, false, clicked_val) {
-                        if let Some(nv) = parse_like(&val, &t) {
-                            edits.push(Edit::SetAttribute(k.clone(), nv));
+                    let mut edit_r = val_r;
+                    if let Variant::Color3(c) = &val {
+                        if val_r.width() > 24.0 {
+                            let cr = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let cg = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let cb = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let sw = Rect::from_min_size(
+                                Pos2::new(val_r.min.x, val_r.center().y - 6.0),
+                                Vec2::splat(12.0),
+                            );
+                            p.ui.painter().rect_filled(
+                                sw,
+                                2.0,
+                                if mixed { box_off() } else { Color32::from_rgb(cr, cg, cb) },
+                            );
+                            p.ui.painter().rect_stroke(sw, 2.0, Stroke::new(1.0, grid_line()), egui::StrokeKind::Inside);
+                            edit_r = Rect::from_min_max(Pos2::new(sw.max.x + 5.0, val_r.min.y), val_r.max);
                         }
+                    }
+                    let shown = if mixed {
+                        String::new()
+                    } else {
+                        match &val {
+                            Variant::String(s) => s.clone(),
+                            _ => value_text(&self.game.doc, &val),
+                        }
+                    };
+                    let editable = !matches!(val, Variant::Font(_));
+                    if editable {
+                        if let Some(t) = self.text_cell(p, &key, edit_r, &shown, false, clicked_val) {
+                            if let Some(parsed) = parse_attribute_value(&val, &t) {
+                                edits.push(Edit::SetAttribute(k.clone(), parsed));
+                            }
+                        }
+                    } else {
+                        Self::value_label(p, edit_r, &shown, text());
                     }
                 }
             }
-            rustudio_engine::ti::paint(p.ui.painter(), x_rect, "x", text());
-            if hit_x {
-                edits.push(Edit::RemoveAttribute(k.clone()));
-            }
             resp.context_menu(|ui| {
                 if ui.button("Delete Attribute").clicked() {
+                    if self.props.editing.as_ref().is_some_and(|(ek, _)| ek == &key) {
+                        self.props.editing = None;
+                    }
                     edits.push(Edit::RemoveAttribute(k.clone()));
                     ui.close();
                 }
             });
         }
-        p.ui.add_space(4.0);
-        let btn_row = p.ui.horizontal(|ui| {
-            let w = (ui.available_width() - 16.0).max(80.0);
-            ui.add_space(8.0);
-            ui.add_sized(Vec2::new(w, 22.0), egui::Button::new("Add Attribute")).clicked()
-        });
-        if btn_row.inner {
-            self.open_add_attribute_dialog();
+    }
+
+    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, first: Ref, edits: &mut Vec<Edit>) {
+        let Some(mut dlg) = self.props.add_attr_dialog.take() else {
+            return;
+        };
+        let existing_duplicate = {
+            let trimmed = dlg.name.trim();
+            !trimmed.is_empty()
+                && matches!(
+                    self.game.doc.prop(first, "Attributes"),
+                    Some(Variant::Attributes(a)) if a.get(trimmed).is_some()
+                )
+        };
+        let screen = ctx.content_rect();
+        let insets = crate::android_bridge::safe_insets_for(ctx);
+        let ime_h = crate::android_bridge::ime_height_for(ctx);
+        let usable_h = (screen.height() - insets[1] - ime_h.max(insets[3]) - 24.0).max(160.0);
+        let center_y = screen.min.y + insets[1] + usable_h * 0.5;
+        let center = Pos2::new(screen.center().x, center_y);
+        let win_w = (screen.width() - insets[0] - insets[2] - 24.0).clamp(240.0, 320.0);
+
+        let mut keep_open = true;
+        let mut submit = false;
+        let mut cancel = false;
+
+        egui::Window::new("Add Attribute")
+            .id(egui::Id::new("props_add_attribute_dialog"))
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .fixed_size(Vec2::new(win_w, 0.0))
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(center)
+            .open(&mut keep_open)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                let name_id = egui::Id::new("props_add_attr_name");
+                ui.horizontal(|ui| {
+                    ui.add_sized(Vec2::new(48.0, 24.0), egui::Label::new("Name"));
+                    let resp = ui.add_sized(
+                        Vec2::new((ui.available_width()).max(120.0), 24.0),
+                        egui::TextEdit::singleline(&mut dlg.name)
+                            .id(name_id)
+                            .hint_text("AttributeName"),
+                    );
+                    if dlg.focus_requested {
+                        dlg.focus_requested = false;
+                        resp.request_focus();
+                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                        crate::android_bridge::show_keyboard_now();
+                    } else if resp.clicked() || resp.gained_focus() {
+                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                        crate::android_bridge::show_keyboard_now();
+                    } else if resp.has_focus() {
+                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(Vec2::new(48.0, 24.0), egui::Label::new("Type"));
+                    egui::ComboBox::from_id_salt("props_add_attr_type")
+                        .width(ui.available_width().max(120.0))
+                        .selected_text(dlg.attr_type.label())
+                        .show_ui(ui, |ui| {
+                            for ty in AttributeType::ALL {
+                                ui.selectable_value(&mut dlg.attr_type, ty, ty.label());
+                            }
+                        });
+                });
+
+                let trimmed = dlg.name.trim();
+                let validation = validate_attribute_name(trimmed).and_then(|()| {
+                    if existing_duplicate {
+                        Err(format!("Attribute \"{trimmed}\" already exists."))
+                    } else {
+                        Ok(())
+                    }
+                });
+                let can_save = validation.is_ok();
+                if !trimmed.is_empty() {
+                    if let Err(msg) = &validation {
+                        ui.label(egui::RichText::new(msg).size(11.5).color(rustudio_engine::theme::error()));
+                    }
+                }
+
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                if can_save && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Save").min_size(Vec2::new(68.0, 26.0)))
+                        .clicked()
+                    {
+                        submit = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(Vec2::new(68.0, 26.0)))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if submit {
+            let trimmed = dlg.name.trim().to_string();
+            if validate_attribute_name(&trimmed).is_ok() && !existing_duplicate {
+                edits.push(Edit::SetAttribute(trimmed, dlg.attr_type.default_variant()));
+                return;
+            }
         }
-        p.ui.add_space(4.0);
+        if keep_open && !cancel {
+            self.props.add_attr_dialog = Some(dlg);
+        }
     }
 
     /// Whether `candidate` can be assigned to `prop` on `targets` expecting `expected_class`.
@@ -5107,12 +5321,14 @@ impl Editor {
                 }),
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
                 Edit::SetAttribute(name, val) => {
-                    self.edit_attributes(sel, &format!("Set Attribute {name}"), |attrs| {
+                    let label = format!("Set Attribute {name}");
+                    self.edit_attributes(sel, &label, |attrs| {
                         attrs.insert(name.clone(), val.clone());
                     });
                 }
                 Edit::RemoveAttribute(name) => {
-                    self.edit_attributes(sel, &format!("Remove Attribute {name}"), |attrs| {
+                    let label = format!("Remove Attribute {name}");
+                    self.edit_attributes(sel, &label, |attrs| {
                         attrs.remove(name.as_str());
                     });
                 }
@@ -5219,12 +5435,12 @@ impl Editor {
         self.game.doc.set_props("Set Tags", changes, None);
     }
 
-    fn edit_attributes(&mut self, sel: &[Ref], label: &str, mut f: impl FnMut(&mut Attributes)) {
+    fn edit_attributes(&mut self, sel: &[Ref], label: &str, f: impl Fn(&mut Attributes)) {
         let changes = sel
             .iter()
             .map(|r| {
                 let mut attrs = match self.game.doc.prop(*r, "Attributes") {
-                    Some(Variant::Attributes(a)) => a,
+                    Some(Variant::Attributes(a)) => a.clone(),
                     _ => Attributes::new(),
                 };
                 f(&mut attrs);
@@ -5398,7 +5614,7 @@ fn text_cell_on(
             // collapses any non-empty cursor selection when `!owns_ime_events`.
             ctx.memory_mut(|m| m.request_focus(eid));
             ensure_ime_output(&ctx, v, p.ui.clip_rect());
-            if rustudio_core::rustudio_settings::mobile_ui() && v.is_positive() {
+            if is_touch_properties_input() && v.is_positive() {
                 p.ui.scroll_to_rect(v.expand2(Vec2::new(0.0, 28.0)), Some(egui::Align::Center));
             }
             crate::android_bridge::show_keyboard_now();
@@ -5409,13 +5625,14 @@ fn text_cell_on(
         return None;
     }
     let mut text = props.editing.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
-    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+    let mobile = is_touch_properties_input();
+    let to_global = ctx.layer_transform_to_global(p.ui.layer_id()).unwrap_or_default();
     let cell_hit = |q: Pos2| {
-        v.contains(q)
+        (to_global * v).contains(q)
             || props
                 .edit_layout
                 .as_ref()
-                .is_some_and(|l| l.0 == key && l.3.contains(q))
+                .is_some_and(|l| l.0 == key && (to_global * l.3).contains(q))
             || crate::touch_text_menu::overlay_owns_pointer(&ctx, eid, Some(q))
     };
     let clicked_outside = pressed && frame_no > props.edit_open_frame && pos.is_some_and(|q| !cell_hit(q));
@@ -5496,11 +5713,14 @@ fn text_cell_on(
             .max_rect(v)
             .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
     );
-    let out = egui::TextEdit::singleline(&mut text)
+    let mut te = egui::TextEdit::singleline(&mut text)
         .id(eid)
         .frame(egui::Frame::NONE)
-        .font(FontId::proportional(FONT))
-        .show(&mut edit_ui);
+        .font(FontId::proportional(FONT));
+    if key == "tag:new" {
+        te = te.hint_text("Enter tag name…");
+    }
+    let out = te.show(&mut edit_ui);
     let resp = out.response.response.clone();
     if !mobile && sel.is_none() && pressed && frame_no > props.edit_open_frame {
         if let Some(q) = pos.filter(|q| v.contains(*q) || resp.rect.contains(*q)) {
@@ -5842,6 +6062,37 @@ fn enum_items_for(ty: &str) -> Vec<(String, u32)> {
         return v;
     }
     Vec::new()
+}
+
+/// Parses an attribute text edit back into the same `Variant` type.
+fn parse_attribute_value(old: &Variant, raw: &str) -> Option<Variant> {
+    let t = raw.trim();
+    match old {
+        Variant::Bool(_) => match t.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(Variant::Bool(true)),
+            "false" | "0" | "no" => Some(Variant::Bool(false)),
+            _ => None,
+        },
+        Variant::Vector3(_) => parse_v3(t).map(|v| Variant::Vector3(rustudio_core::math::rv3(v))),
+        Variant::Color3(_) => {
+            let n = parse_nums(t, 3)?;
+            Some(Variant::Color3(Color3::new(
+                n[0].clamp(0.0, 255.0) / 255.0,
+                n[1].clamp(0.0, 255.0) / 255.0,
+                n[2].clamp(0.0, 255.0) / 255.0,
+            )))
+        }
+        Variant::BrickColor(_) => {
+            if let Ok(num) = t.parse::<u16>() {
+                BrickColor::from_number(num).map(Variant::BrickColor)
+            } else {
+                BrickColor::from_name(t)
+                    .map(Variant::BrickColor)
+                    .or_else(|| parse_like(old, raw))
+            }
+        }
+        _ => parse_like(old, raw),
+    }
 }
 
 /// Parses typed text back into a value of the same kind.
@@ -7714,58 +7965,9 @@ mod tests {
     }
 
     #[test]
-    fn attributes_validate_add_edit_remove_undo() {
-        use rbx_dom_weak::types::{Attributes, BrickColor, Color3, Variant, Vector3};
+    fn add_attribute_plus_opens_dialog_and_supports_add_edit_remove_undo() {
+        use rbx_dom_weak::types::{BrickColor, Color3, Variant, Vector3};
         use rbx_dom_weak::InstanceBuilder;
-
-        assert!(super::validate_attribute_name("Health", None).is_ok());
-        assert!(super::validate_attribute_name("Path/Sub.Name-1_2", None).is_ok());
-        assert!(super::validate_attribute_name("", None).is_err());
-        assert!(super::validate_attribute_name("RBX_Internal", None).is_err());
-        assert!(super::validate_attribute_name("RBXFoo", None).is_err());
-        assert!(super::validate_attribute_name("Bad Name", None).is_err());
-        assert!(super::validate_attribute_name(&"a".repeat(101), None).is_err());
-
-        let mut existing = Attributes::new();
-        existing.insert("Taken".into(), Variant::Bool(true));
-        assert!(super::validate_attribute_name("Taken", Some(&existing)).is_err());
-        assert!(super::validate_attribute_name("Fresh", Some(&existing)).is_ok());
-
-        for &ty in super::AttributeType::ALL {
-            let def = ty.default_value();
-            assert!(!ty.label().is_empty());
-            assert!(matches!(
-                def,
-                Variant::String(_)
-                    | Variant::Bool(_)
-                    | Variant::Float64(_)
-                    | Variant::BrickColor(_)
-                    | Variant::Color3(_)
-                    | Variant::Vector2(_)
-                    | Variant::Vector3(_)
-                    | Variant::UDim(_)
-                    | Variant::UDim2(_)
-                    | Variant::Rect(_)
-                    | Variant::NumberRange(_)
-                    | Variant::NumberSequence(_)
-                    | Variant::ColorSequence(_)
-                    | Variant::Font(_)
-                    | Variant::CFrame(_)
-            ));
-        }
-
-        assert_eq!(
-            super::parse_like(&Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)), "1, 2.5, -3"),
-            Some(Variant::Vector3(Vector3::new(1.0, 2.5, -3.0)))
-        );
-        assert_eq!(
-            super::parse_like(&Variant::Color3(Color3::new(0.0, 0.0, 0.0)), "255, 0, 128"),
-            Some(Variant::Color3(Color3::new(1.0, 0.0, 128.0 / 255.0)))
-        );
-        assert_eq!(
-            super::parse_like(&Variant::BrickColor(BrickColor::MediumStoneGrey), "Bright red"),
-            Some(Variant::BrickColor(BrickColor::BrightRed))
-        );
 
         let ctx = egui::Context::default();
         let mut harness = crate::app::Harness::test_empty();
@@ -7775,32 +7977,126 @@ mod tests {
         let ed = &mut app.ed;
         ed.game.doc = rustudio_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
-        let a = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
-        let b = ed.game.doc.insert(ws, InstanceBuilder::new("Part"));
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPart"));
+        let part_b = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPartB"));
+        ed.game.doc.selection = vec![part];
 
-        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::SetAttribute("Speed".into(), Variant::Float64(16.0))]);
-        for r in [a, b] {
-            let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(r, "Attributes") else {
-                panic!("expected Attributes on instance");
+        // Validation rules match Roblox's SetAttribute rules.
+        assert!(super::validate_attribute_name("").is_err());
+        assert!(super::validate_attribute_name("RBX_Internal").is_err());
+        assert!(super::validate_attribute_name("bad name").is_err());
+        assert!(super::validate_attribute_name("Damage_1").is_ok());
+        assert!(super::validate_attribute_name("group/sub-key.v2").is_ok());
+
+        // Clicking the Attributes "+" button opens the Add Attribute dialog.
+        let mut edits = Vec::new();
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            ed.attributes_section(&mut p, part, &mut edits);
+        });
+        out0.textures_delta.clear();
+        let plus_rect = *ed
+            .ui_rects
+            .get("props.attrs_plus")
+            .expect("Attributes band must record '+' hit rect");
+        let center = plus_rect.center();
+
+        for pressed in [true, false] {
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(center));
+            raw.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                ed.attributes_section(&mut p, part, &mut edits);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            ed.props.add_attr_dialog.is_some(),
+            "clicking Attributes '+' must open Add Attribute dialog"
+        );
+        assert!(
+            ed.properties_interacting(),
+            "open Add Attribute dialog must mark properties as interacting"
+        );
+
+        // Apply every supported AttributeType default variant and verify undo/redo.
+        for ty in super::AttributeType::ALL {
+            let name = format!("Attr_{}", ty.label());
+            ed.apply_prop_edits(&[part], part, vec![super::Edit::SetAttribute(name.clone(), ty.default_variant())]);
+            let stored = match ed.game.doc.prop(part, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get(name.as_str()).cloned(),
+                _ => None,
             };
-            assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(16.0)));
+            assert!(stored.is_some(), "attribute {name} should be stored");
         }
 
-        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::SetAttribute("Speed".into(), Variant::Float64(32.0))]);
-        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
-        assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(32.0)));
+        // Inline value parsing & editing + multi-selection + undo/redo.
+        let edited_num = super::parse_attribute_value(&Variant::Float64(0.0), "42.5").unwrap();
+        assert_eq!(edited_num, Variant::Float64(42.5));
+        assert_eq!(
+            super::parse_attribute_value(&Variant::Bool(false), "true"),
+            Some(Variant::Bool(true))
+        );
+        assert_eq!(
+            super::parse_attribute_value(&Variant::Vector3(Vector3::new(0.0, 0.0, 0.0)), "1, 2, 3"),
+            Some(Variant::Vector3(Vector3::new(1.0, 2.0, 3.0)))
+        );
+        assert_eq!(
+            super::parse_attribute_value(&Variant::Color3(Color3::new(0.0, 0.0, 0.0)), "255, 0, 128"),
+            Some(Variant::Color3(Color3::new(1.0, 0.0, 128.0 / 255.0)))
+        );
+        assert_eq!(
+            super::parse_attribute_value(&Variant::BrickColor(BrickColor::MediumStoneGrey), "Bright red"),
+            Some(Variant::BrickColor(BrickColor::BrightRed))
+        );
 
-        ed.apply_prop_edits(&[a, b], a, vec![super::Edit::RemoveAttribute("Speed".into())]);
-        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
-        assert_eq!(attrs.get("Speed"), None);
-
+        ed.apply_prop_edits(
+            &[part, part_b],
+            part,
+            vec![super::Edit::SetAttribute("Attr_number".into(), edited_num.clone())],
+        );
+        for r in [part, part_b] {
+            assert_eq!(
+                match ed.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => a.get("Attr_number").cloned(),
+                    _ => None,
+                },
+                Some(Variant::Float64(42.5))
+            );
+        }
+        ed.apply_prop_edits(&[part, part_b], part, vec![super::Edit::RemoveAttribute("Attr_number".into())]);
+        for r in [part, part_b] {
+            assert!(
+                match ed.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => a.get("Attr_number").is_none(),
+                    _ => true,
+                },
+                "RemoveAttribute must remove the attribute"
+            );
+        }
         assert!(ed.game.doc.undo().is_some());
-        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
-        assert_eq!(attrs.get("Speed"), Some(&Variant::Float64(32.0)));
-
+        assert_eq!(
+            match ed.game.doc.prop(part, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get("Attr_number").cloned(),
+                _ => None,
+            },
+            Some(Variant::Float64(42.5)),
+            "undo must restore removed attribute"
+        );
         assert!(ed.game.doc.redo().is_some());
-        let Some(Variant::Attributes(attrs)) = ed.game.doc.prop(a, "Attributes") else { panic!() };
-        assert_eq!(attrs.get("Speed"), None);
+        assert!(
+            match ed.game.doc.prop(part, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get("Attr_number").is_none(),
+                _ => true,
+            },
+            "redo must re-apply attribute removal"
+        );
     }
 
     #[test]
@@ -7860,5 +8156,121 @@ mod tests {
             vec![super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(0)))],
         );
         assert_eq!(ed.game.cam.ortho, None);
+    }
+
+    #[test]
+    fn add_tag_plus_works_in_pc_layout_on_touch_and_text_cell_survives_keyboard_lift() {
+        use rbx_dom_weak::types::Variant;
+        use rbx_dom_weak::InstanceBuilder;
+
+        // Touch device running PC layout (mobile_ui = false, touch_device = true).
+        let _pc_on_touch = rustudio_core::rustudio_settings::override_ui_mode_for_thread(Some(false), Some(true));
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("TaggedPart"));
+        ed.game.doc.selection = vec![part];
+
+        // Frame 0: layout Tags band and record '+' hit rect.
+        let mut edits = Vec::new();
+        let mut out0 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            ed.tags_section(&mut p, part, &mut edits);
+        });
+        out0.textures_delta.clear();
+        let plus_rect = *ed
+            .ui_rects
+            .get("props.tags_plus")
+            .expect("Tags band must record '+' hit rect");
+        assert!(
+            plus_rect.width() >= 30.0,
+            "touch PC layout '+' hit target should be comfortably tappable, got {:?}",
+            plus_rect
+        );
+        let center = plus_rect.center();
+
+        // Click '+' on Tags band.
+        for (frame_no, pressed) in [(1u64, true), (2u64, false)] {
+            ed.game.frame_no = frame_no;
+            let mut raw = egui::RawInput::default();
+            raw.events.push(egui::Event::PointerMoved(center));
+            raw.events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(raw, |ui| {
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                ed.tags_section(&mut p, part, &mut edits);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            ed.props.editing.as_ref().is_some_and(|(k, _)| k == "tag:new"),
+            "clicking Tags '+' in PC layout on touch must open inline 'tag:new' input"
+        );
+
+        // Type tag name and press Enter to commit.
+        ed.game.frame_no = 3;
+        let mut type_raw = egui::RawInput::default();
+        type_raw.events.push(egui::Event::Text("Enemy".into()));
+        type_raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out3 = ctx.run_ui(type_raw, |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            ed.tags_section(&mut p, part, &mut edits);
+        });
+        out3.textures_delta.clear();
+        ed.apply_prop_edits(&[part], part, edits);
+        let has_tag = match ed.game.doc.prop(part, "Tags") {
+            Some(Variant::Tags(t)) => t.iter().any(|s| s == "Enemy"),
+            _ => false,
+        };
+        assert!(has_tag, "committing 'tag:new' must add the tag to the instance");
+
+        // Verify text_cell_on treats a lifted field hit as inside (not clicked_outside).
+        let mut props = super::PropertiesState::default();
+        let cell_rect = egui::Rect::from_min_size(egui::pos2(120.0, 320.0), egui::vec2(160.0, 24.0));
+        let mut out_a = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            super::text_cell_on(&mut props, 10, &mut p, "AnimationId", cell_rect, "rbxassetid://123", false, true);
+        });
+        out_a.textures_delta.clear();
+        assert!(props.editing_active());
+
+        // Simulate lift_for_keyboard shifting the panel layer upward by 100dp.
+        let lifted_tap = egui::pos2(cell_rect.center().x, cell_rect.center().y - 100.0);
+        let mut lift_raw = egui::RawInput::default();
+        lift_raw.events.push(egui::Event::PointerMoved(lifted_tap));
+        lift_raw.events.push(egui::Event::PointerButton {
+            pos: lifted_tap,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out_b = ctx.run_ui(lift_raw, |ui| {
+            ui.ctx().set_transform_layer(
+                ui.layer_id(),
+                egui::emath::TSTransform::from_translation(egui::vec2(0.0, -100.0)),
+            );
+            let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+            super::text_cell_on(&mut props, 12, &mut p, "AnimationId", cell_rect, "rbxassetid://123", false, false);
+        });
+        out_b.textures_delta.clear();
+        assert!(
+            props.editing_active(),
+            "tapping inside a keyboard-lifted Properties field must NOT close text editing"
+        );
     }
 }

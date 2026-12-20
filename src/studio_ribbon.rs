@@ -1652,6 +1652,10 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
+                    let mat_gen_on = self.ui.panels_open.contains("Material Generator");
+                    self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
+                    self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
+                    self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
                     self.group_button(ui, a);
                     self.lock_button(ui, a);
@@ -3226,5 +3230,71 @@ mod tests {
                 "unimplemented action {action:?} should say 'not in rustudio yet', got: {tip:?}"
             );
         }
+    }
+
+    #[test]
+    fn ribbon_tab_strip_add_button_reserves_width_and_opens_studio_import() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0))),
+            ..Default::default()
+        };
+        let mut tabs_only_w = 0.0;
+        let mut total_w = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, _, a, b) = super::measure_ribbon_tabs(ui, &ed.ui.custom_tabs);
+            tabs_only_w = a;
+            total_w = b;
+            egui::Panel::top("testbar_with_plus").show(ui, |ui| {
+                ed.studio_top_row(ui);
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            ((total_w - tabs_only_w) - 32.0).abs() < 0.01,
+            "ribbon tab measurement should reserve exact '+' width ({tabs_only_w} vs {total_w})"
+        );
+        let plus_rect = ctx
+            .read_response(egui::Id::new("ribbon_tab_add"))
+            .expect("implemented ribbon '+' button must be rendered")
+            .rect;
+        let center = plus_rect.center();
+        for pressed in [true, false] {
+            let click = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(click, |ui| {
+                egui::Panel::top("testbar_with_plus").show(ui, |ui| {
+                    ed.studio_top_row(ui);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            ed.ui.studio_import.open,
+            "clicking ribbon '+' must open the Import Roblox Studio Settings dialog"
+        );
     }
 }

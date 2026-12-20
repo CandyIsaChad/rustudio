@@ -4912,21 +4912,39 @@ fn loose_pixels_limit() -> usize {
     LOOSE_PIXELS_BYTES
 }
 
+/// Separate native-resolution PBR maps for a SurfaceAppearance (NormalMap,
+/// RoughnessMap, MetalnessMap) bound directly as individual GPU textures on
+/// full-binding adapters, matching Roblox Studio's
+/// `DefaultUnifiedSurfaceAppearanceEditableImageFS` without CPU resampling.
+pub struct SeparateSurfaceMaps {
+    pub color_key: Option<String>,
+    pub emissive_key: Option<String>,
+    pub normal_key: Option<String>,
+    pub normal: Option<Arc<Rgba>>,
+    pub roughness_key: Option<String>,
+    pub roughness: Option<Arc<Rgba>>,
+    pub metalness_key: Option<String>,
+    pub metalness: Option<Arc<Rgba>>,
+    pub has_editable: bool,
+}
+
 /// A composite made on the asset workers ([`TextureCache::composite`]):
 /// the image and its sRGB mip chain and, for a SurfaceAppearance, its
-/// emissive mask and packed normal / roughness / metalness map (width,
-/// height, level 0 and its data mip chain: `texture::data_mip_chain`).
+/// emissive mask and either packed normal / roughness / metalness map (width,
+/// height, level 0 and its data mip chain: `texture::data_mip_chain`) or
+/// separate native-resolution maps (`separate`).
 pub struct Composite {
     pub image: Rgba,
     pub mips: Option<Vec<u8>>,
     pub mask: Option<Arc<Rgba>>,
     pub packed: Option<(u32, u32, Vec<u8>)>,
+    pub separate: Option<SeparateSurfaceMaps>,
 }
 
 impl Composite {
     /// A plain composite image (mips are generated on the GPU at upload).
     pub fn new(image: Rgba) -> Self {
-        Composite { mips: None, image, mask: None, packed: None }
+        Composite { mips: None, image, mask: None, packed: None, separate: None }
     }
 }
 
@@ -5416,6 +5434,21 @@ impl TextureCache {
         self.editable_composites.get(&base).filter(|(full, _)| full == key).map(|(_, i)| *i)
     }
 
+    /// The existing GPU slot for an EditableImage composite (regardless of
+    /// generation), so callers can update only changed channels in-place.
+    pub fn editable_composite_slot(&self, key: &str) -> Option<u32> {
+        let base = crate::editable_source::strip_generations(key)?;
+        self.editable_composites.get(&base).map(|(_, i)| *i)
+    }
+
+    /// Records the updated generation key for an EditableImage composite that
+    /// was refreshed in-place in `slot`.
+    pub fn record_editable_composite(&mut self, key: &str, slot: u32) {
+        if let Some(base) = crate::editable_source::strip_generations(key) {
+            self.editable_composites.insert(base, (key.to_string(), slot));
+        }
+    }
+
     /// A composite made from `inputs` (asset ids) by `build` on the asset
     /// workers, then uploaded within this frame's texture budget: Pending
     /// until then (the part is redone when it arrives, `poll_decoded`).
@@ -5487,9 +5520,15 @@ impl TextureCache {
 
     fn upload_composite(&mut self, mut c: Composite, reuse: Option<u32>, upload: &mut CompositeUpload) -> u32 {
         let t0 = crate::time::Instant::now();
+        let sep_bytes = c.separate.as_ref().map_or(0, |s| {
+            s.normal.as_ref().map_or(0, |m| m.pixels.len())
+                + s.roughness.as_ref().map_or(0, |m| m.pixels.len())
+                + s.metalness.as_ref().map_or(0, |m| m.pixels.len())
+        });
         self.upload_bytes += c.mips.as_ref().map_or(c.image.pixels.len(), |m| m.len())
             + c.packed.as_ref().map_or(0, |p| p.2.len())
-            + c.mask.as_ref().map_or(0, |m| m.pixels.len());
+            + c.mask.as_ref().map_or(0, |m| m.pixels.len())
+            + sep_bytes;
         let mips = c.mips.take();
         let i = crate::texture::with_mips(&c.image.pixels, mips, || upload(&c, reuse));
         self.upload_ms += t0.elapsed().as_secs_f32() * 1000.0;

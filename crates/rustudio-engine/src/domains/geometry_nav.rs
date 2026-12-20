@@ -1942,6 +1942,20 @@ pub fn due_parked(lua: &Lua) -> Vec<mlua::Thread> {
     due
 }
 
+/// Drops parked pathfinding waiter threads whose owning script has been stopped.
+pub fn retain_parked(lua: &Lua, mut keep: impl FnMut(&mlua::Thread) -> bool) {
+    let parked = match lua.app_data_mut::<Jobs>() {
+        Some(mut j) if !j.parked.is_empty() => std::mem::take(&mut j.parked),
+        _ => return,
+    };
+    let kept: Vec<_> = parked.into_iter().filter(|(_, th)| keep(th)).collect();
+    if let Some(mut j) = lua.app_data_mut::<Jobs>() {
+        let mut newly_parked = std::mem::take(&mut j.parked);
+        j.parked = kept;
+        j.parked.append(&mut newly_parked);
+    }
+}
+
 fn jobs<R>(lua: &Lua, f: impl FnOnce(&mut Jobs) -> R) -> R {
     if lua.app_data_ref::<Jobs>().is_none() {
         lua.set_app_data(Jobs::default());

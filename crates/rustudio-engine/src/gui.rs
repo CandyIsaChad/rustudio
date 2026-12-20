@@ -4562,12 +4562,18 @@ impl Gui {
                 Some(Variant::Vector2(v)) => [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0)],
                 _ => [0.0, 0.0],
             };
+            let interactable = bool_v(rustudio_core::ukey!("Interactable"), true);
+            let active_default = matches!(
+                class,
+                GuiClass::TextButton | GuiClass::ImageButton | GuiClass::ScrollingFrame
+            ) || (interactable && class == GuiClass::TextBox);
             (
                 bool_v(rustudio_core::ukey!("Visible"), true),
                 bool_v(rustudio_core::ukey!("ClipsDescendants"), false),
-                bool_v(rustudio_core::ukey!("Interactable"), true),
-                bool_v(rustudio_core::ukey!("Active"), false),
+                interactable,
+                bool_v(rustudio_core::ukey!("Active"), active_default),
                 bool_v(rustudio_core::ukey!("Draggable"), false),
+
                 f32_v(rustudio_core::ukey!("ZIndex"), 1.0) as i32,
                 enum_v(rustudio_core::ukey!("AutomaticSize"), 0),
                 enum_v(rustudio_core::ukey!("SizeConstraint"), 0),

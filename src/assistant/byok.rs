@@ -740,7 +740,7 @@ pub fn build_byok_system_prompt(plan_mode: bool) -> String {
     let mode_guidance = if plan_mode {
         "You are currently in PLAN mode (read-only). Inspect the place thoroughly using read tools, ask clarifying questions with `ask_questions` if needed, and present a clear implementation plan using `finalize_plan` (and `update_plan`). Do not attempt mutating actions."
     } else {
-        "You are in AGENT mode with FULL Rustudio MCP tool access. You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), manage Team Create drafts, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`)."
+        "You are in AGENT mode with FULL Rustudio MCP tool access. You can inspect the DataModel, read/grep/edit scripts (`multi_edit` or `set_source`), create/modify/clone/move/delete instances (`create_instance`, `set_properties`, `clone_instance`, `move_instance`, `delete_instances`), run Luau in Edit/Server/Client (`run_luau`), start/stop Play & Run sessions (`play`, `stop`), move the camera (`set_camera`), capture viewport screenshots (`screenshot`), read Output logs (`read_output`), run live MicroProfiler captures (`capture_profile`), manage Team Create drafts, and (when signed in to Roblox) search/insert Creator Store assets (`search_asset`, `insert_asset`) as well as generate 3D assets directly with Roblox AI (`generate_procedural_model`, `generate_mesh`, `generate_material`, `generate_texture`)."
     };
     format!(
         "You are an expert Roblox game development AI assistant embedded inside Rustudio (a native Roblox Studio editor).\n\
@@ -1483,11 +1483,15 @@ fn build_gemini_body(
         let decls: Vec<J> = tools
             .iter()
             .map(|t| {
-                json!({
+                let mut decl = json!({
                     "name": t.name,
                     "description": t.description,
-                    "parameters": sanitize_gemini_schema(&t.input_schema)
-                })
+                });
+                let params = sanitize_gemini_schema(&t.input_schema);
+                if !is_empty_gemini_object(&params) {
+                    decl["parameters"] = params;
+                }
+                decl
             })
             .collect();
         body["tools"] = json!([{ "functionDeclarations": decls }]);
@@ -1495,53 +1499,326 @@ fn build_gemini_body(
     body
 }
 
-/// Normalizes JSON Schema for Gemini's strict OpenAPI 3.0 subset (no `oneOf`, no type arrays).
+fn normalize_gemini_type(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "string" => Some("string"),
+        "number" => Some("number"),
+        "integer" => Some("integer"),
+        "boolean" => Some("boolean"),
+        "array" => Some("array"),
+        "object" => Some("object"),
+        _ => None,
+    }
+}
+
+fn infer_gemini_type_from_values(values: &[J]) -> &'static str {
+    if values.is_empty() {
+        return "string";
+    }
+    if values.iter().all(J::is_string) {
+        "string"
+    } else if values.iter().all(|v| v.is_i64() || v.is_u64()) {
+        "integer"
+    } else if values.iter().all(J::is_number) {
+        "number"
+    } else if values.iter().all(J::is_boolean) {
+        "boolean"
+    } else if values.iter().all(J::is_array) {
+        "array"
+    } else if values.iter().all(J::is_object) {
+        "object"
+    } else {
+        "string"
+    }
+}
+
+fn format_schema_value(v: &J) -> String {
+    match v {
+        J::String(s) => s.clone(),
+        J::Number(n) => n.to_string(),
+        J::Bool(b) => b.to_string(),
+        J::Null => "null".into(),
+        other => other.to_string(),
+    }
+}
+
+fn contains_value_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = haystack[idx..]
+            .chars()
+            .next()
+            .map_or(haystack.len(), |c| idx + c.len_utf8());
+    }
+    false
+}
+
+fn append_allowed_values_note(description: &mut Option<String>, values: &[J]) {
+    if values.is_empty() {
+        return;
+    }
+    let formatted: Vec<String> = values.iter().map(format_schema_value).collect();
+    if let Some(desc) = description.as_deref() {
+        if formatted.iter().all(|v| contains_value_token(desc, v)) {
+            return;
+        }
+    }
+    let note = if formatted.len() == 1 {
+        format!("Allowed value: {}.", formatted[0])
+    } else {
+        format!("Allowed values: {}.", formatted.join(", "))
+    };
+    let merged = match description.as_deref().map(str::trim_end) {
+        Some(d) if !d.is_empty() => {
+            if d.ends_with('.') || d.ends_with('!') || d.ends_with('?') {
+                format!("{d} {note}")
+            } else {
+                format!("{d}. {note}")
+            }
+        }
+        _ => note,
+    };
+    *description = Some(merged);
+}
+
+fn is_empty_gemini_object(schema: &J) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    let is_obj_or_untyped = match map.get("type").and_then(|v| v.as_str()) {
+        Some(t) => t.eq_ignore_ascii_case("object"),
+        None => true,
+    };
+    if !is_obj_or_untyped {
+        return false;
+    }
+    match map.get("properties") {
+        None => true,
+        Some(J::Object(props)) => props.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Normalizes JSON Schema for Gemini's strict OpenAPI 3.0 `Schema` subset
+/// (`google.ai.generativelanguage.v1beta.Schema`):
+/// - Unwraps `oneOf` / `anyOf` and union `type` arrays.
+/// - Strips unsupported JSON Schema keywords (`additionalProperties`, `$schema`, `default`,
+///   `const`, `minimum`, `maximum`, etc.) via an explicit allowlist.
+/// - Guarantees `enum` only appears on `string` schemas with non-empty string elements
+///   (Gemini REST API rejects non-string `enum` values with HTTP 400); non-string enums
+///   are stripped and their allowed values are preserved in `description`.
+/// - Strips empty `properties` / `required` on objects and ensures `array` schemas have `items`.
 pub fn sanitize_gemini_schema(v: &J) -> J {
     match v {
         J::Object(map) => {
-            if let Some(one_of) = map.get("oneOf").and_then(|x| x.as_array()) {
-                if let Some(first) = one_of.first() {
-                    return sanitize_gemini_schema(first);
-                }
-            }
-            let mut out = serde_json::Map::new();
-            for (k, val) in map {
-                if matches!(
-                    k.as_str(),
-                    "additionalProperties" | "$schema" | "minimum" | "maximum" | "oneOf" | "anyOf"
-                ) {
-                    continue;
-                }
-                if k == "type" {
-                    if let Some(arr) = val.as_array() {
-                        let first = arr
-                            .iter()
-                            .filter_map(|x| x.as_str())
-                            .find(|s| *s != "null")
-                            .unwrap_or("string");
-                        out.insert("type".into(), json!(first));
-                        continue;
-                    }
-                }
-                if k == "properties" {
-                    if let Some(pm) = val.as_object() {
-                        let mut clean_props = serde_json::Map::new();
-                        for (pk, pv) in pm {
-                            clean_props.insert(pk.clone(), sanitize_gemini_schema(pv));
+            if let Some(variants) = map
+                .get("oneOf")
+                .or_else(|| map.get("anyOf"))
+                .and_then(|x| x.as_array())
+            {
+                if !variants.is_empty() {
+                    let has_null = variants.iter().any(|b| {
+                        b.get("type")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(|s| s.eq_ignore_ascii_case("null"))
+                    });
+                    let chosen = variants
+                        .iter()
+                        .find(|b| {
+                            !b.get("type")
+                                .and_then(|t| t.as_str())
+                                .is_some_and(|s| s.eq_ignore_ascii_case("null"))
+                        })
+                        .unwrap_or(&variants[0]);
+                    let mut branch = sanitize_gemini_schema(chosen);
+                    if let Some(bobj) = branch.as_object_mut() {
+                        if !bobj.contains_key("description") {
+                            if let Some(desc) = map.get("description").and_then(|d| d.as_str()) {
+                                if !desc.is_empty() {
+                                    bobj.insert("description".into(), json!(desc));
+                                }
+                            }
                         }
-                        out.insert(k.clone(), J::Object(clean_props));
-                        continue;
+                        if has_null && !bobj.contains_key("nullable") {
+                            bobj.insert("nullable".into(), json!(true));
+                        }
+                    }
+                    return branch;
+                }
+            }
+
+            let mut nullable = map.get("nullable").and_then(|b| b.as_bool());
+            let mut resolved_type: Option<&'static str> = match map.get("type") {
+                Some(J::String(s)) => {
+                    if s.eq_ignore_ascii_case("null") {
+                        nullable = Some(true);
+                        Some("string")
+                    } else {
+                        normalize_gemini_type(s)
                     }
                 }
-                if k == "items" {
-                    out.insert(k.clone(), sanitize_gemini_schema(val));
-                    continue;
+                Some(J::Array(arr)) => {
+                    if arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .any(|s| s.eq_ignore_ascii_case("null"))
+                    {
+                        nullable = Some(true);
+                    }
+                    let first = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .filter(|s| !s.eq_ignore_ascii_case("null"))
+                        .find_map(normalize_gemini_type)
+                        .unwrap_or("string");
+                    Some(first)
                 }
-                out.insert(k.clone(), val.clone());
+                _ => None,
+            };
+
+            let mut description = map
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(str::to_string);
+            let format = map
+                .get("format")
+                .and_then(|f| f.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let clean_props = map
+                .get("properties")
+                .and_then(|p| p.as_object())
+                .map(|pm| {
+                    let mut out_props = serde_json::Map::new();
+                    for (pk, pv) in pm {
+                        out_props.insert(pk.clone(), sanitize_gemini_schema(pv));
+                    }
+                    out_props
+                })
+                .filter(|pm| !pm.is_empty());
+
+            let clean_items = map.get("items").map(sanitize_gemini_schema);
+
+            // Gemini Schema.enum is `repeated string` and only valid on STRING schemas.
+            let mut clean_enum: Option<Vec<J>> = None;
+            if let Some(ev) = map.get("enum") {
+                if let Some(arr) = ev.as_array() {
+                    let all_strings = !arr.is_empty() && arr.iter().all(J::is_string);
+                    if resolved_type.is_none() {
+                        if all_strings {
+                            resolved_type = Some("string");
+                            clean_enum = Some(arr.clone());
+                        } else {
+                            resolved_type = Some(infer_gemini_type_from_values(arr));
+                            append_allowed_values_note(&mut description, arr);
+                        }
+                    } else if resolved_type == Some("string") && all_strings {
+                        clean_enum = Some(arr.clone());
+                    } else {
+                        append_allowed_values_note(&mut description, arr);
+                    }
+                }
+            } else if let Some(cv) = map.get("const") {
+                if cv.is_string() && matches!(resolved_type, None | Some("string")) {
+                    resolved_type = Some("string");
+                    clean_enum = Some(vec![cv.clone()]);
+                } else {
+                    if resolved_type.is_none() {
+                        resolved_type =
+                            Some(infer_gemini_type_from_values(std::slice::from_ref(cv)));
+                    }
+                    append_allowed_values_note(&mut description, std::slice::from_ref(cv));
+                }
             }
-            if !out.contains_key("type") && out.contains_key("enum") {
-                out.insert("type".into(), json!("string"));
+
+            if resolved_type.is_none() {
+                if clean_props.is_some() {
+                    resolved_type = Some("object");
+                } else if clean_items.is_some() {
+                    resolved_type = Some("array");
+                }
             }
+
+            let mut out = serde_json::Map::new();
+            if let Some(ty) = resolved_type {
+                out.insert("type".into(), json!(ty));
+            }
+            if let Some(fmt) = format {
+                if matches!(resolved_type, Some("string" | "integer" | "number")) {
+                    out.insert("format".into(), json!(fmt));
+                }
+            }
+            if let Some(desc) = description {
+                if !desc.is_empty() {
+                    out.insert("description".into(), json!(desc));
+                }
+            }
+            if let Some(n) = nullable {
+                out.insert("nullable".into(), json!(n));
+            }
+
+            match resolved_type {
+                Some("string") => {
+                    if let Some(en) = clean_enum {
+                        out.insert("enum".into(), J::Array(en));
+                    }
+                    for k in ["minLength", "maxLength"] {
+                        if let Some(val) = map.get(k).filter(|v| v.is_i64() || v.is_u64()) {
+                            out.insert(k.into(), val.clone());
+                        }
+                    }
+                    if let Some(pat) = map.get("pattern").and_then(|v| v.as_str()) {
+                        out.insert("pattern".into(), json!(pat));
+                    }
+                }
+                Some("array") => {
+                    out.insert(
+                        "items".into(),
+                        clean_items.unwrap_or_else(|| json!({ "type": "string" })),
+                    );
+                    for k in ["minItems", "maxItems"] {
+                        if let Some(val) = map.get(k).filter(|v| v.is_i64() || v.is_u64()) {
+                            out.insert(k.into(), val.clone());
+                        }
+                    }
+                }
+                Some("object") => {
+                    if let Some(props) = clean_props {
+                        if let Some(req) = map.get("required").and_then(|r| r.as_array()) {
+                            let mut seen = HashSet::new();
+                            let clean_req: Vec<J> = req
+                                .iter()
+                                .filter_map(|r| r.as_str())
+                                .filter(|name| props.contains_key(*name) && seen.insert(*name))
+                                .map(|name| json!(name))
+                                .collect();
+                            if !clean_req.is_empty() {
+                                out.insert("required".into(), J::Array(clean_req));
+                            }
+                        }
+                        out.insert("properties".into(), J::Object(props));
+                    }
+                }
+                _ => {}
+            }
+
             J::Object(out)
         }
         other => other.clone(),
@@ -2864,6 +3141,413 @@ mod tests {
         let clean = sanitize_gemini_schema(&raw);
         assert_eq!(clean["properties"]["plugin"]["type"], "string");
         assert_eq!(clean["properties"]["files"]["items"]["type"], "string");
+    }
+
+    fn assert_valid_gemini_schema(schema: &J, path: &str) {
+        const ALLOWED_KEYS: &[&str] = &[
+            "type",
+            "format",
+            "description",
+            "nullable",
+            "enum",
+            "items",
+            "minItems",
+            "maxItems",
+            "minLength",
+            "maxLength",
+            "pattern",
+            "properties",
+            "required",
+        ];
+        const VALID_TYPES: &[&str] = &[
+            "string", "number", "integer", "boolean", "array", "object",
+        ];
+
+        let obj = schema
+            .as_object()
+            .unwrap_or_else(|| panic!("{path}: schema must be a JSON object, got {schema}"));
+
+        for k in obj.keys() {
+            assert!(
+                ALLOWED_KEYS.contains(&k.as_str()),
+                "{path}: disallowed Gemini Schema key {k:?} in {schema}"
+            );
+        }
+
+        let ty = obj.get("type").map(|v| {
+            let s = v
+                .as_str()
+                .unwrap_or_else(|| panic!("{path}: `type` must be a string, got {v}"));
+            assert!(
+                VALID_TYPES.contains(&s),
+                "{path}: invalid Gemini `type` {s:?}"
+            );
+            s
+        });
+
+        if let Some(ev) = obj.get("enum") {
+            assert_eq!(
+                ty,
+                Some("string"),
+                "{path}: `enum` is only valid on `string` type, got type={ty:?} in {schema}"
+            );
+            let arr = ev
+                .as_array()
+                .unwrap_or_else(|| panic!("{path}: `enum` must be an array, got {ev}"));
+            assert!(!arr.is_empty(), "{path}: `enum` must not be empty");
+            for (i, item) in arr.iter().enumerate() {
+                assert!(
+                    item.is_string(),
+                    "{path}.enum[{i}]: Gemini `enum` element must be a JSON string, got {item}"
+                );
+            }
+        }
+
+        if let Some(props_val) = obj.get("properties") {
+            assert_eq!(
+                ty,
+                Some("object"),
+                "{path}: `properties` is only valid on `object` type"
+            );
+            let props = props_val
+                .as_object()
+                .unwrap_or_else(|| panic!("{path}: `properties` must be an object"));
+            assert!(
+                !props.is_empty(),
+                "{path}: `properties` must not be empty on `object` schema"
+            );
+            for (pk, pv) in props {
+                assert_valid_gemini_schema(pv, &format!("{path}.properties.{pk}"));
+            }
+            if let Some(req_val) = obj.get("required") {
+                let req = req_val
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{path}: `required` must be an array"));
+                assert!(!req.is_empty(), "{path}: `required` must not be empty");
+                for r in req {
+                    let name = r
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{path}: `required` entry must be string"));
+                    assert!(
+                        props.contains_key(name),
+                        "{path}: required property {name:?} missing from properties"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                !obj.contains_key("required"),
+                "{path}: `required` cannot appear without non-empty `properties`"
+            );
+        }
+
+        if ty == Some("array") {
+            let items = obj
+                .get("items")
+                .unwrap_or_else(|| panic!("{path}: `array` schema must include `items`"));
+            assert_valid_gemini_schema(items, &format!("{path}.items"));
+        } else {
+            assert!(
+                !obj.contains_key("items"),
+                "{path}: `items` is only valid on `array` type"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_gemini_schema_strips_non_string_enums_and_preserves_allowed_values() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "enum": [10, 25, 50, 100],
+                    "description": "Page size (default 50)"
+                },
+                "limit_already_described": {
+                    "type": "integer",
+                    "enum": [10, 25, 50, 100],
+                    "description": "Page size: 10, 25, 50, or 100 (default 50)"
+                },
+                "scale": {
+                    "type": "number",
+                    "enum": [0.5, 1.0, 2.0]
+                },
+                "flag": {
+                    "type": "boolean",
+                    "enum": [true]
+                },
+                "mixed_on_string": {
+                    "type": "string",
+                    "enum": ["auto", 10, 25],
+                    "description": "Mode."
+                },
+                "untyped_ints": {
+                    "enum": [1, 2, 3]
+                },
+                "untyped_strings": {
+                    "enum": ["Asc", "Desc"]
+                },
+                "upper_string_enum": {
+                    "type": "STRING",
+                    "enum": ["Edit", "Server"]
+                },
+                "empty_enum": {
+                    "type": "string",
+                    "enum": []
+                },
+                "string_values_on_int": {
+                    "type": "integer",
+                    "enum": ["10", "25"]
+                }
+            }
+        });
+
+        let clean = sanitize_gemini_schema(&raw);
+        assert_valid_gemini_schema(&clean, "root");
+
+        // Integer enum stripped, type kept, allowed values appended to description.
+        assert_eq!(clean["properties"]["limit"]["type"], "integer");
+        assert!(clean["properties"]["limit"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["limit"]["description"],
+            "Page size (default 50). Allowed values: 10, 25, 50, 100."
+        );
+
+        // Already-described values are not duplicated.
+        assert!(clean["properties"]["limit_already_described"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["limit_already_described"]["description"],
+            "Page size: 10, 25, 50, or 100 (default 50)"
+        );
+
+        // Number and boolean enums stripped with descriptions added.
+        assert_eq!(clean["properties"]["scale"]["type"], "number");
+        assert!(clean["properties"]["scale"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["scale"]["description"],
+            "Allowed values: 0.5, 1.0, 2.0."
+        );
+
+        assert_eq!(clean["properties"]["flag"]["type"], "boolean");
+        assert!(clean["properties"]["flag"].get("enum").is_none());
+        assert_eq!(clean["properties"]["flag"]["description"], "Allowed value: true.");
+
+        // Mixed enum on string stripped; existing period respected.
+        assert_eq!(clean["properties"]["mixed_on_string"]["type"], "string");
+        assert!(clean["properties"]["mixed_on_string"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["mixed_on_string"]["description"],
+            "Mode. Allowed values: auto, 10, 25."
+        );
+
+        // Untyped integer enum infers integer and strips enum.
+        assert_eq!(clean["properties"]["untyped_ints"]["type"], "integer");
+        assert!(clean["properties"]["untyped_ints"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["untyped_ints"]["description"],
+            "Allowed values: 1, 2, 3."
+        );
+
+        // Valid string enums (untyped or uppercase type) are preserved.
+        assert_eq!(clean["properties"]["untyped_strings"]["type"], "string");
+        assert_eq!(
+            clean["properties"]["untyped_strings"]["enum"],
+            json!(["Asc", "Desc"])
+        );
+        assert_eq!(clean["properties"]["upper_string_enum"]["type"], "string");
+        assert_eq!(
+            clean["properties"]["upper_string_enum"]["enum"],
+            json!(["Edit", "Server"])
+        );
+
+        // Empty enum and string-typed enum on integer are stripped.
+        assert!(clean["properties"]["empty_enum"].get("enum").is_none());
+        assert!(clean["properties"]["string_values_on_int"].get("enum").is_none());
+    }
+
+    #[test]
+    fn sanitize_gemini_schema_handles_unsupported_keywords_const_anyof_and_empty_objects() {
+        let raw = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Test",
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "mode": {
+                    "const": "strict",
+                    "default": "strict"
+                },
+                "version": {
+                    "const": 2,
+                    "description": "Protocol version"
+                },
+                "nullable_anyof": {
+                    "description": "Optional label",
+                    "anyOf": [
+                        { "type": "null" },
+                        { "type": "string", "default": "hi" }
+                    ]
+                },
+                "bare_array": {
+                    "type": "array"
+                },
+                "empty_nested": {
+                    "type": "object",
+                    "properties": {},
+                    "required": []
+                }
+            },
+            "required": ["mode", "nonexistent_prop"]
+        });
+
+        let clean = sanitize_gemini_schema(&raw);
+        assert_valid_gemini_schema(&clean, "root");
+
+        assert!(clean.get("$schema").is_none());
+        assert!(clean.get("title").is_none());
+        assert!(clean.get("additionalProperties").is_none());
+        assert_eq!(clean["required"], json!(["mode"]));
+
+        // String const becomes single-element string enum; default stripped.
+        assert_eq!(clean["properties"]["mode"]["type"], "string");
+        assert_eq!(clean["properties"]["mode"]["enum"], json!(["strict"]));
+        assert!(clean["properties"]["mode"].get("const").is_none());
+        assert!(clean["properties"]["mode"].get("default").is_none());
+
+        // Non-string const infers integer and notes allowed value in description.
+        assert_eq!(clean["properties"]["version"]["type"], "integer");
+        assert!(clean["properties"]["version"].get("const").is_none());
+        assert!(clean["properties"]["version"].get("enum").is_none());
+        assert_eq!(
+            clean["properties"]["version"]["description"],
+            "Protocol version. Allowed value: 2."
+        );
+
+        // anyOf picks non-null branch, preserves parent description & nullable.
+        assert_eq!(clean["properties"]["nullable_anyof"]["type"], "string");
+        assert_eq!(clean["properties"]["nullable_anyof"]["nullable"], true);
+        assert_eq!(
+            clean["properties"]["nullable_anyof"]["description"],
+            "Optional label"
+        );
+        assert!(clean["properties"]["nullable_anyof"].get("default").is_none());
+
+        // Array without items receives fallback items schema.
+        assert_eq!(clean["properties"]["bare_array"]["items"]["type"], "string");
+
+        // Empty nested object strips empty properties & required.
+        assert_eq!(clean["properties"]["empty_nested"]["type"], "object");
+        assert!(clean["properties"]["empty_nested"].get("properties").is_none());
+        assert!(clean["properties"]["empty_nested"].get("required").is_none());
+    }
+
+    #[test]
+    fn gemini_function_declarations_valid_for_all_registered_tools() {
+        let msgs = vec![ApiMessage {
+            role: "user".into(),
+            content: vec![ContentBlock::Text {
+                text: "List tools".into(),
+            }],
+        }];
+
+        let sample_skill = super::super::skills::Skill {
+            name: "sample-skill".into(),
+            description: "Sample skill description".into(),
+            path: std::path::PathBuf::from("/tmp/sample-skill/SKILL.md"),
+        };
+        let mut all_tool_sets: Vec<(&str, Vec<ToolDefinition>)> = vec![
+            (
+                "byok_agent",
+                super::super::tools::byok_tool_definitions(false, true),
+            ),
+            (
+                "byok_plan",
+                super::super::tools::byok_tool_definitions(true, true),
+            ),
+            (
+                "assistant_agent",
+                super::super::tools::tool_definitions(false),
+            ),
+            (
+                "assistant_plan",
+                super::super::tools::tool_definitions(true),
+            ),
+        ];
+        if let Some(skill_tool) = super::super::skills::tool_definition(&[sample_skill]) {
+            all_tool_sets.push(("skill_tool", vec![skill_tool]));
+        }
+        // Also verify a synthetic tool with an integer enum (regression guard for future tools).
+        all_tool_sets.push((
+            "synthetic_int_enum",
+            vec![ToolDefinition {
+                name: "synthetic_paged".into(),
+                description: "Synthetic paged tool".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "enum": [10, 25, 50, 100],
+                            "description": "Page size (default 50)"
+                        }
+                    }
+                }),
+            }],
+        ));
+
+        for (set_name, tools) in all_tool_sets {
+            assert!(!tools.is_empty(), "{set_name}: expected non-empty tools");
+            let body = build_gemini_body(
+                "gemini-2.5-flash",
+                "You are helpful.",
+                &msgs,
+                &tools,
+                ReasoningEffort::Auto,
+            );
+            let decls = body["tools"][0]["functionDeclarations"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{set_name}: missing functionDeclarations"));
+            assert_eq!(decls.len(), tools.len(), "{set_name}: decl count mismatch");
+
+            for (idx, decl) in decls.iter().enumerate() {
+                let name = decl["name"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{set_name}[{idx}]: missing name"));
+                assert!(!name.is_empty(), "{set_name}[{idx}]: empty name");
+                assert!(
+                    decl["description"].as_str().is_some_and(|d| !d.is_empty()),
+                    "{set_name}.{name}: missing description"
+                );
+                if let Some(params) = decl.get("parameters") {
+                    assert_eq!(
+                        params.get("type").and_then(|v| v.as_str()),
+                        Some("object"),
+                        "{set_name}.{name}: top-level parameters must be object"
+                    );
+                    assert!(
+                        params
+                            .get("properties")
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|p| !p.is_empty()),
+                        "{set_name}.{name}: top-level parameters must have non-empty properties (otherwise omit parameters)"
+                    );
+                    assert_valid_gemini_schema(params, &format!("{set_name}.{name}.parameters"));
+                }
+            }
+
+            // Parameterless tools in BYOK agent mode (e.g. session_info, undo, stop) omit `parameters`.
+            if set_name == "byok_agent" {
+                let session_info = decls
+                    .iter()
+                    .find(|d| d["name"] == "session_info")
+                    .expect("byok_agent must include session_info");
+                assert!(
+                    session_info.get("parameters").is_none(),
+                    "parameterless tool `session_info` should omit `parameters`"
+                );
+            }
+        }
     }
 
     #[test]

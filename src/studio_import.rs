@@ -1075,14 +1075,22 @@ impl crate::app::Editor {
         let mut new_selected = self.ui.studio_import.selected;
         let mut clear_custom = false;
 
-        egui::Window::new("Import Roblox Studio Settings")
+        let screen = ctx.content_rect();
+        let touch = rustudio_core::rustudio_settings::touch_device();
+        let mut win = egui::Window::new("Import Roblox Studio Settings")
             .id(egui::Id::new("import_studio_settings_dialog"))
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .constrain_to(screen.shrink(12.0))
             .fixed_size(egui::vec2(480.0, 0.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
+            .open(&mut open);
+        win = if touch {
+            win.anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        } else {
+            win.pivot(egui::Align2::CENTER_CENTER).default_pos(screen.center())
+        };
+        win.show(ctx, |ui| {
+
                 ui.label(
                     egui::RichText::new(
                         "Import editor preferences, theme, snapping, and custom Studio tool tabs. Cookies and login tokens are never read.",

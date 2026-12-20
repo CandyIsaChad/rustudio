@@ -308,7 +308,7 @@ fn builtin_signature(name: &str) -> Option<(&'static [&'static str], &'static st
         "debug.traceback" => (&["message: string?", "level: number?"], "string"),
         "pcall" => (&["f: (...any) -> ...any", "...: any"], "(boolean, ...any)"),
         "xpcall" => (&["f: (...any) -> ...any", "err: (any) -> any", "...: any"], "(boolean, ...any)"),
-        "require" => (&["module: ModuleScript | number"], "any"),
+        "require" => (&["module: ModuleScript | string | number"], "any"),
         "print" => (&["...: any"], "()"),
         "warn" => (&["...: any"], "()"),
         "error" => (&["message: any", "level: number?"], "never"),

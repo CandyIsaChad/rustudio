@@ -313,20 +313,65 @@
   z-index: 7;
   display: none;
   flex-direction: column;
-  min-width: 200px;
-  max-width: 340px;
-  max-height: 210px;
   overflow-y: auto;
-  border-radius: 6px;
-  background: var(--rsw-popup-bg, #25272e);
-  border: 1px solid var(--rsw-border, rgba(255,255,255,0.16));
-  box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+  overflow-x: hidden;
+  border-radius: 0;
+  background: var(--rsw-ac-bg, #191a1f);
+  border: 1px solid var(--rsw-ac-border, #666666);
+  box-shadow: none;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  color: var(--rsw-text, #e6edf3);
-  padding: 3px;
+  font-size: var(--rsw-font-px, 13px);
+  color: var(--rsw-ac-text, #ffffff);
+  padding: 0;
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rsw-ac-sb-handle, #bcbec8) var(--rsw-ac-sb-bg, #191a1f);
+}
+.rsw-se-ac::-webkit-scrollbar,
+.rsw-se-ac-doc::-webkit-scrollbar {
+  width: 1ex;
+  background: var(--rsw-ac-sb-bg, #191a1f);
+}
+.rsw-se-ac::-webkit-scrollbar-thumb,
+.rsw-se-ac-doc::-webkit-scrollbar-thumb {
+  background: var(--rsw-ac-sb-handle, #bcbec8);
+  border-radius: 0.375ex;
+  border: 1px solid var(--rsw-ac-sb-bg, #191a1f);
 }
 .rsw-se-ac.rsw-open { display: flex; }
+.rsw-se-ac-doc {
+  position: absolute;
+  z-index: 7;
+  display: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-radius: 0;
+  background: var(--rsw-ac-bg, #191a1f);
+  border: 1px solid var(--rsw-ac-border, #666666);
+  box-shadow: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: var(--rsw-font-px, 13px);
+  line-height: 1.3;
+  color: var(--rsw-ac-text, #ffffff);
+  padding: 5px 8px;
+  box-sizing: border-box;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rsw-ac-sb-handle, #bcbec8) var(--rsw-ac-sb-bg, #191a1f);
+}
+.rsw-se-ac-doc.rsw-open { display: block; }
+.rsw-se-ac-doc-sep {
+  height: 1px;
+  background: var(--rsw-ac-border, #666666);
+  margin: 4px 0;
+}
+.rsw-se-ac-doc-dep {
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: max(10px, calc(var(--rsw-font-px, 13px) - 1px));
+  font-style: italic;
+  color: var(--rsw-ac-sec-text, #6a6f81);
+}
 .rsw-se-message {
   position: absolute;
   z-index: 6;
@@ -348,40 +393,39 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 7px;
-  border-radius: 4px;
+  gap: 3px;
+  padding: 0 2px 0 3px;
+  border-radius: 0;
   cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
+  box-sizing: border-box;
+  background: var(--rsw-ac-bg, #191a1f);
+  color: var(--rsw-ac-text, #ffffff);
 }
 .rsw-se-ac-item.rsw-sel {
-  background: rgba(79, 143, 247, 0.34);
+  background: var(--rsw-ac-sel-bg, #0027b8);
+  color: var(--rsw-ac-sel-text, #ffffff);
 }
 .rsw-se-ac-kind {
   flex: 0 0 auto;
-  width: 16px;
-  text-align: center;
-  font-size: 10px;
-  font-weight: 700;
-  opacity: 0.8;
-  border-radius: 3px;
-  background: rgba(255,255,255,0.08);
-  padding: 1px 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+.rsw-se-ac-kind svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 .rsw-se-ac-label {
   flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.rsw-se-ac-detail {
-  flex: 0 1 auto;
-  opacity: 0.62;
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 130px;
+.rsw-se-ac-item.rsw-dep .rsw-se-ac-label {
+  text-decoration: line-through;
 }
 `;
     document.head.appendChild(style);
@@ -690,9 +734,11 @@
       </div>
     `;
 
-    // Floating Autocomplete popup (rendered inside overlay, driven by Rustudio's Luau engine).
+    // Floating Autocomplete popup + attached Studio doc flyout.
     const acPopup = document.createElement("div");
     acPopup.className = "rsw-se-ac";
+    const acDoc = document.createElement("div");
+    acDoc.className = "rsw-se-ac-doc";
 
     const zoomWrap = document.createElement("div");
     zoomWrap.className = "rsw-se-zoom-wrap";
@@ -702,6 +748,7 @@
     stage.appendChild(ta);
     stage.appendChild(findBar);
     stage.appendChild(acPopup);
+    stage.appendChild(acDoc);
     const message = document.createElement("div");
     message.className = "rsw-se-message";
     message.setAttribute("role", "tooltip");
@@ -765,6 +812,7 @@
     let acItems = [];
     let acSelected = 0;
     let acOpen = false;
+    let acShowDoc = true;
     let findCaseSensitive = false;
     let findMatches = [];
     let findMatchIdx = -1;
@@ -949,50 +997,108 @@
       return { x, y };
     };
 
+    const acKindSvg = (kind) => {
+      switch (kind) {
+        case "keyword":
+          return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="5.5" r="2.8"/><path d="M8.5 7.5L3 13m2-2l1.6 1.6M3.8 12.2l1.4 1.4"/></svg>';
+        case "function":
+          return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5.5 2.5C3.5 4.8 3.5 11.2 5.5 13.5M10.5 2.5C12.5 4.8 12.5 11.2 10.5 13.5"/></svg>';
+        case "event":
+          return '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><path d="M5.6 5.2a4 4 0 0 0 0 5.6M10.4 5.2a4 4 0 0 1 0 5.6M3.5 3.3a6.8 6.8 0 0 0 0 9.4M12.5 3.3a6.8 6.8 0 0 1 0 9.4"/></svg>';
+        case "enum":
+          return '<svg viewBox="0 0 16 16" fill="currentColor"><circle cx="2.7" cy="4" r="1.1"/><rect x="5" y="3.2" width="8.5" height="1.6" rx="0.4"/><circle cx="2.7" cy="8" r="1.1"/><rect x="5" y="7.2" width="8.5" height="1.6" rx="0.4"/><circle cx="2.7" cy="12" r="1.1"/><rect x="5" y="11.2" width="8.5" height="1.6" rx="0.4"/></svg>';
+        case "snippet":
+          return '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="2" y="3" width="4.5" height="2" rx="0.8" opacity="0.55"/><rect x="8" y="3" width="6" height="2" rx="0.8" opacity="0.55"/><rect x="2" y="7" width="8" height="2" rx="0.8"/><rect x="11.5" y="7" width="2.5" height="2" rx="0.8" opacity="0.55"/><rect x="2" y="11" width="3" height="2" rx="0.8" opacity="0.55"/><rect x="6.5" y="11" width="7.5" height="2" rx="0.8" opacity="0.55"/></svg>';
+        default:
+          return '<svg viewBox="0 0 16 16" fill="currentColor"><rect x="4.5" y="3.2" width="9" height="1.6" rx="0.4"/><rect x="4.5" y="7.2" width="9" height="1.6" rx="0.4"/><circle cx="2.6" cy="12" r="1.1"/><rect x="4.5" y="11.2" width="9" height="1.6" rx="0.4"/></svg>';
+      }
+    };
+
     const positionAutocomplete = () => {
       if (!acOpen || acItems.length === 0) return;
       const { x, y } = measureCaretStagePos();
       const sw = stage.clientWidth || 300;
       const sh = stage.clientHeight || 200;
-      const pw = Math.min(340, Math.max(200, acPopup.offsetWidth || 240));
-      acPopup.style.maxHeight = Math.max(24, Math.min(210, sh - 8)) + "px";
-      const ph = Math.min(sh - 8, 210, acPopup.offsetHeight || Math.min(acItems.length, 8) * 24 + 8);
-      const left = Math.max(4, Math.min(sw - pw - 4, x));
-      let top = y + lineHeightPx + 2;
-      if (top + ph > sh - 4 && y - ph - 2 >= 4) {
-        top = y - ph - 2;
+      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const visibleRows = Math.min(acItems.length, 5, Math.max(1, Math.floor((sh - 10) / rowH)));
+      const pw = Math.min(Math.max(120, sw - 8), Math.round(20 * fontSizePx) + 2);
+      const ph = visibleRows * rowH + 2;
+      acPopup.style.width = `${pw}px`;
+      acPopup.style.maxHeight = `${ph}px`;
+      acPopup.style.height = `${ph}px`;
+      const left = Math.max(4, Math.min(sw - pw - 4, Math.round(x)));
+      let placedBelow = true;
+      let top = Math.round(y + lineHeightPx);
+      if (top + ph > sh - 4 && y - ph >= 4) {
+        top = Math.round(y - ph);
+        placedBelow = false;
       }
       top = Math.max(4, Math.min(sh - ph - 4, top));
-      acPopup.style.left = `${Math.round(left)}px`;
-      acPopup.style.top = `${Math.round(top)}px`;
+      acPopup.style.left = `${left}px`;
+      acPopup.style.top = `${top}px`;
+
+      if (acDoc.classList.contains("rsw-open")) {
+        const rightAvail = (sw - 4) - (left + pw - 1);
+        const leftAvail = (left + 1) - 4;
+        const maxDocW = Math.round(50 * fontSizePx);
+        acDoc.style.maxWidth = `${Math.max(90, Math.min(maxDocW, Math.max(rightAvail, leftAvail)))}px`;
+        acDoc.style.maxHeight = `${Math.max(32, Math.min(sh - 8, 8 * (fontSizePx + 4) + 12))}px`;
+        const dw = Math.min(maxDocW, acDoc.offsetWidth || 160);
+        const dh = acDoc.offsetHeight || rowH + 10;
+        let docLeft = null;
+        if (dw <= rightAvail) {
+          docLeft = left + pw - 1;
+        } else if (dw <= leftAvail) {
+          docLeft = left + 1 - dw;
+        } else if (rightAvail >= leftAvail && rightAvail >= 90) {
+          acDoc.style.maxWidth = `${Math.floor(rightAvail)}px`;
+          docLeft = left + pw - 1;
+        } else if (leftAvail >= 90) {
+          const w = Math.floor(leftAvail);
+          acDoc.style.maxWidth = `${w}px`;
+          docLeft = left + 1 - w;
+        }
+        if (docLeft === null) {
+          acDoc.classList.remove("rsw-open");
+        } else {
+          const docTop = placedBelow
+            ? Math.min(top, Math.max(4, sh - dh - 4))
+            : Math.max(4, top + ph - dh);
+          acDoc.style.left = `${Math.round(docLeft)}px`;
+          acDoc.style.top = `${Math.round(docTop)}px`;
+        }
+      }
     };
 
     const renderAutocomplete = () => {
       if (!acOpen || acItems.length === 0) {
         acPopup.classList.remove("rsw-open");
+        acDoc.classList.remove("rsw-open");
         return;
       }
       message.hidden = true;
+      const rowH = Math.max(14, Math.round(fontSizePx + 2.6));
+      const iconPx = Math.max(10, Math.min(rowH - 2, Math.round(fontSizePx)));
       const frag = document.createDocumentFragment();
       for (let idx = 0; idx < acItems.length; idx++) {
         const it = acItems[idx];
         const row = document.createElement("div");
-        row.className = "rsw-se-ac-item" + (idx === acSelected ? " rsw-sel" : "");
+        row.className = "rsw-se-ac-item"
+          + (idx === acSelected ? " rsw-sel" : "")
+          + (it.deprecated ? " rsw-dep" : "");
+        row.style.height = `${rowH}px`;
+        row.style.lineHeight = `${rowH}px`;
         row.dataset.idx = String(idx);
         const kind = document.createElement("span");
         kind.className = "rsw-se-ac-kind";
-        kind.textContent = it.kind || "·";
+        kind.style.width = `${iconPx}px`;
+        kind.style.height = `${iconPx}px`;
+        kind.innerHTML = acKindSvg(it.kind);
         const label = document.createElement("span");
         label.className = "rsw-se-ac-label";
         label.textContent = it.label || "";
         row.appendChild(kind);
         row.appendChild(label);
-        if (it.detail) {
-          const det = document.createElement("span");
-          det.className = "rsw-se-ac-detail";
-          det.textContent = it.detail;
-          row.appendChild(det);
-        }
         row.addEventListener("pointerdown", (e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -1003,6 +1109,32 @@
       acPopup.innerHTML = "";
       acPopup.appendChild(frag);
       acPopup.classList.add("rsw-open");
+
+      const selItem = acItems[acSelected];
+      const detail = selItem && selItem.detail ? String(selItem.detail).trim() : "";
+      if (acShowDoc && selItem && (detail || selItem.deprecated)) {
+        acDoc.innerHTML = "";
+        if (detail) {
+          const sig = document.createElement("div");
+          sig.textContent = detail;
+          acDoc.appendChild(sig);
+        }
+        if (selItem.deprecated) {
+          if (detail) {
+            const sep = document.createElement("div");
+            sep.className = "rsw-se-ac-doc-sep";
+            acDoc.appendChild(sep);
+          }
+          const dep = document.createElement("div");
+          dep.className = "rsw-se-ac-doc-dep";
+          dep.textContent = "Deprecated";
+          acDoc.appendChild(dep);
+        }
+        acDoc.classList.add("rsw-open");
+      } else {
+        acDoc.classList.remove("rsw-open");
+      }
+
       positionAutocomplete();
       const selEl = acPopup.children[acSelected];
       if (selEl && selEl.scrollIntoView) {
@@ -1734,6 +1866,7 @@
         if (nextAcSig !== lastAcSig) {
           lastAcSig = nextAcSig;
           acOpen = !!cfg.acOpen;
+          acShowDoc = cfg.acShowDoc !== false;
           if (!acOpen || switched) explicitSelection = false;
           acSelected = cfg.acSelected | 0;
           acItems = Array.isArray(cfg.acItems) ? cfg.acItems : [];

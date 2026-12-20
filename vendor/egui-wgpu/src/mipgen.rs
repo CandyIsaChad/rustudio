@@ -90,9 +90,9 @@ pub fn is_straight_alpha(id: epaint::TextureId) -> bool {
         .map_or(false, |set| set.contains(&id))
 }
 
-const MIPGEN_WGSL: &str = r#"
-@group(0) @binding(0) var src: texture_2d<f32>;
-
+macro_rules! mipgen_common_wgsl {
+    () => {
+        r#"
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -141,7 +141,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_linear(pos: vec4<f32>) -> vec4<f32> {
-    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let src_size = src_dims();
     let dst_size = max(src_size / 2, vec2<i32>(1));
     let dst = vec2<i32>(pos.xy);
     let tx = axis_taps(dst.x, src_size.x, dst_size.x);
@@ -151,7 +151,7 @@ fn sample_linear(pos: vec4<f32>) -> vec4<f32> {
         let wy = ty.w[j];
         let sy = ty.idx[j];
         for (var i = 0; i < tx.count; i++) {
-            acc += textureLoad(src, vec2<i32>(tx.idx[i], sy), 0) * (tx.w[i] * wy);
+            acc += load_src(vec2<i32>(tx.idx[i], sy)) * (tx.w[i] * wy);
         }
     }
     return acc;
@@ -169,7 +169,7 @@ fn fs_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_srgb_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let src_size = src_dims();
     let dst_size = max(src_size / 2, vec2<i32>(1));
     let dst = vec2<i32>(pos.xy);
     let tx = axis_taps(dst.x, src_size.x, dst_size.x);
@@ -182,7 +182,7 @@ fn fs_srgb_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let sy = ty.idx[j];
         for (var i = 0; i < tx.count; i++) {
             let w = tx.w[i] * wy;
-            let c = textureLoad(src, vec2<i32>(tx.idx[i], sy), 0);
+            let c = load_src(vec2<i32>(tx.idx[i], sy));
             let wa = w * c.a;
             a_sum += wa;
             rgb_w += c.rgb * wa;
@@ -195,7 +195,7 @@ fn fs_srgb_alpha(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_squared(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let src_size = src_dims();
     let dst_size = max(src_size / 2, vec2<i32>(1));
     let dst = vec2<i32>(pos.xy);
     let tx = axis_taps(dst.x, src_size.x, dst_size.x);
@@ -207,7 +207,7 @@ fn fs_squared(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let sy = ty.idx[j];
         for (var i = 0; i < tx.count; i++) {
             let w = tx.w[i] * wy;
-            let c = textureLoad(src, vec2<i32>(tx.idx[i], sy), 0);
+            let c = load_src(vec2<i32>(tx.idx[i], sy));
             rgb2 += c.rgb * c.rgb * w;
             a_sum += c.a * w;
         }
@@ -217,7 +217,7 @@ fn fs_squared(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_premul_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let src_size = src_dims();
     let dst_size = max(src_size / 2, vec2<i32>(1));
     let dst = vec2<i32>(pos.xy);
     let tx = axis_taps(dst.x, src_size.x, dst_size.x);
@@ -229,7 +229,7 @@ fn fs_premul_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let sy = ty.idx[j];
         for (var i = 0; i < tx.count; i++) {
             let w = tx.w[i] * wy;
-            let c = textureLoad(src, vec2<i32>(tx.idx[i], sy), 0);
+            let c = load_src(vec2<i32>(tx.idx[i], sy));
             let straight = select(vec3<f32>(0.0), clamp(c.rgb / max(c.a, 1e-6), vec3<f32>(0.0), vec3<f32>(1.0)), c.a > 1e-6);
             let lin = srgb_to_linear(straight);
             let wa = w * c.a;
@@ -244,7 +244,7 @@ fn fs_premul_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_straight_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let src_size = vec2<i32>(textureDimensions(src, 0));
+    let src_size = src_dims();
     let dst_size = max(src_size / 2, vec2<i32>(1));
     let dst = vec2<i32>(pos.xy);
     let tx = axis_taps(dst.x, src_size.x, dst_size.x);
@@ -257,7 +257,7 @@ fn fs_straight_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
         let sy = ty.idx[j];
         for (var i = 0; i < tx.count; i++) {
             let w = tx.w[i] * wy;
-            let c = textureLoad(src, vec2<i32>(tx.idx[i], sy), 0);
+            let c = load_src(vec2<i32>(tx.idx[i], sy));
             let lin = srgb_to_linear(c.rgb);
             let wa = w * c.a;
             a_sum += wa;
@@ -268,7 +268,51 @@ fn fs_straight_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32>
     let out_lin = select(rgb_unw, rgb_w / max(a_sum, 1e-6), a_sum > 1e-6);
     return vec4<f32>(linear_to_srgb(out_lin), a_sum);
 }
-"#;
+"#
+    };
+}
+
+/// WGSL source for single-layer `D2` mipmap generation.
+pub const MIPGEN_2D_WGSL: &str = concat!(
+    r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+
+fn src_dims() -> vec2<i32> {
+    return vec2<i32>(textureDimensions(src, 0));
+}
+
+fn load_src(xy: vec2<i32>) -> vec4<f32> {
+    return textureLoad(src, xy, 0);
+}
+"#,
+    mipgen_common_wgsl!(),
+);
+
+/// WGSL source for `D2Array` mipmap generation.
+///
+/// Samples `texture_2d_array<f32>` at `base_array_layer = 0` with the target
+/// layer index supplied via uniform buffer, avoiding sampled `D2` views of
+/// `D2Array` textures (which `wgpu-hal/gles` cannot bind, especially for
+/// `base_array_layer > 0`).
+pub const MIPGEN_ARRAY_WGSL: &str = concat!(
+    r#"
+struct MipArrayParams {
+    layer: vec4<u32>,
+}
+
+@group(0) @binding(0) var src: texture_2d_array<f32>;
+@group(0) @binding(1) var<uniform> params: MipArrayParams;
+
+fn src_dims() -> vec2<i32> {
+    return vec2<i32>(textureDimensions(src, 0));
+}
+
+fn load_src(xy: vec2<i32>) -> vec4<f32> {
+    return textureLoad(src, xy, i32(params.layer.x), 0);
+}
+"#,
+    mipgen_common_wgsl!(),
+);
 
 /// Propagates a dirty rectangle `[left, top, right, bottom]` from one mip level
 /// to the next, accounting for up to 3-tap NPOT polyphase footprints.
@@ -290,21 +334,29 @@ fn next_dirty_rect(rect: [u32; 4], src_size: [u32; 2], dst_size: [u32; 2]) -> [u
     [l, t, r, b]
 }
 
-/// Reusable GPU mipmap generator with lazily cached per-`(format, mode)` pipelines.
+/// Reusable GPU mipmap generator with lazily cached per-`(format, mode, is_array)` pipelines.
 pub struct MipGenerator {
-    shader: wgpu::ShaderModule,
-    bgl: wgpu::BindGroupLayout,
-    layout: wgpu::PipelineLayout,
-    pipelines: HashMap<(wgpu::TextureFormat, MipMode), wgpu::RenderPipeline>,
+    shader_2d: wgpu::ShaderModule,
+    bgl_2d: wgpu::BindGroupLayout,
+    layout_2d: wgpu::PipelineLayout,
+    shader_array: wgpu::ShaderModule,
+    bgl_array: wgpu::BindGroupLayout,
+    layout_array: wgpu::PipelineLayout,
+    /// Lazily allocated uniform buffer storing `[layer, 0, 0, 0]` at byte
+    /// offset `layer * uniform_stride` for `D2Array` mipgen passes.
+    array_layer_buf: Option<wgpu::Buffer>,
+    array_layer_cap: u32,
+    uniform_stride: u32,
+    pipelines: HashMap<(wgpu::TextureFormat, MipMode, bool), wgpu::RenderPipeline>,
 }
 
 impl MipGenerator {
     pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let shader_2d = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rustudio gpu mipgen"),
-            source: wgpu::ShaderSource::Wgsl(MIPGEN_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(MIPGEN_2D_WGSL.into()),
         });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let bgl_2d = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rustudio gpu mipgen"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -317,17 +369,91 @@ impl MipGenerator {
                 count: None,
             }],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let layout_2d = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("rustudio gpu mipgen"),
-            bind_group_layouts: &[Some(&bgl)],
+            bind_group_layouts: &[Some(&bgl_2d)],
             immediate_size: 0,
         });
+
+        let shader_array = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rustudio gpu mipgen array"),
+            source: wgpu::ShaderSource::Wgsl(MIPGEN_ARRAY_WGSL.into()),
+        });
+        let bgl_array = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rustudio gpu mipgen array"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout_array = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rustudio gpu mipgen array"),
+            bind_group_layouts: &[Some(&bgl_array)],
+            immediate_size: 0,
+        });
+        let uniform_stride = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(16);
+
         Self {
-            shader,
-            bgl,
-            layout,
+            shader_2d,
+            bgl_2d,
+            layout_2d,
+            shader_array,
+            bgl_array,
+            layout_array,
+            array_layer_buf: None,
+            array_layer_cap: 0,
+            uniform_stride,
             pipelines: HashMap::new(),
         }
+    }
+
+    fn ensure_array_layer_buf(&mut self, device: &wgpu::Device, layer: u32) -> bool {
+        if self.array_layer_buf.is_some() && layer < self.array_layer_cap {
+            return true;
+        }
+        let new_cap = (layer + 1).next_power_of_two().max(64);
+        let stride = self.uniform_stride as usize;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rustudio gpu mipgen array layers"),
+            size: u64::from(new_cap) * u64::from(self.uniform_stride),
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        let Ok(mut mapped) = buf.get_mapped_range_mut(..) else {
+            return false;
+        };
+        for i in 0..new_cap {
+            let off = i as usize * stride;
+            let mut slot = [0u8; 16];
+            slot[0..4].copy_from_slice(&i.to_le_bytes());
+            mapped.slice(off..off + 16).copy_from_slice(&slot);
+        }
+        drop(mapped);
+        buf.unmap();
+        self.array_layer_buf = Some(buf);
+        self.array_layer_cap = new_cap;
+        true
     }
 
     fn pipeline(
@@ -335,14 +461,28 @@ impl MipGenerator {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         mode: MipMode,
+        is_array: bool,
         cache: Option<&wgpu::PipelineCache>,
     ) -> &wgpu::RenderPipeline {
-        let key = (format, mode);
-        let shader = &self.shader;
-        let layout = &self.layout;
+        let key = (format, mode, is_array);
+        let shader = if is_array {
+            &self.shader_array
+        } else {
+            &self.shader_2d
+        };
+        let layout = if is_array {
+            &self.layout_array
+        } else {
+            &self.layout_2d
+        };
+        let label = if is_array {
+            "rustudio gpu mipgen array"
+        } else {
+            "rustudio gpu mipgen"
+        };
         self.pipelines.entry(key).or_insert_with(|| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("rustudio gpu mipgen"),
+                label: Some(label),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: shader,
@@ -406,22 +546,29 @@ impl MipGenerator {
             return;
         }
         let size = texture.size();
+        if array_layer >= size.depth_or_array_layers {
+            debug_assert!(
+                array_layer < size.depth_or_array_layers,
+                "mipgen array_layer {array_layer} out of range for texture with {} layers",
+                size.depth_or_array_layers
+            );
+            return;
+        }
         let format = texture.format();
-        // Ensure the pipeline exists before borrowing `self.bgl`.
-        let _ = self.pipeline(device, format, mode, cache);
-        let pipeline = &self.pipelines[&(format, mode)];
-        let bgl = &self.bgl;
-
-        let level_view = |level: u32| {
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2),
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                base_array_layer: array_layer,
-                array_layer_count: Some(1),
-                ..Default::default()
-            })
+        let is_array = size.depth_or_array_layers > 1;
+        if is_array && !self.ensure_array_layer_buf(device, array_layer) {
+            return;
+        }
+        // Ensure the pipeline exists before borrowing layout/buffer fields.
+        let _ = self.pipeline(device, format, mode, is_array, cache);
+        let pipeline = &self.pipelines[&(format, mode, is_array)];
+        let bgl = if is_array {
+            &self.bgl_array
+        } else {
+            &self.bgl_2d
         };
+        let layer_buf = self.array_layer_buf.as_ref();
+        let uniform_stride = self.uniform_stride;
 
         let mut src_size = [size.width.max(1), size.height.max(1)];
         for l in 1..levels {
@@ -429,16 +576,69 @@ impl MipGenerator {
             dirty = dirty.map(|r| next_dirty_rect(r, src_size, dst_size));
             src_size = dst_size;
 
-            let src_view = level_view(l - 1);
-            let dst_view = level_view(l);
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rustudio gpu mipgen"),
-                layout: bgl,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src_view),
-                }],
+            let src_view = if is_array {
+                // Sample the texture as a full D2Array (base_array_layer = 0)
+                // so wgpu-hal/gles binds GL_TEXTURE_2D_ARRAY cleanly without
+                // creating a sampled D2 view or a non-zero base_array_layer.
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    base_mip_level: l - 1,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: None,
+                    ..Default::default()
+                })
+            } else {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_mip_level: l - 1,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                })
+            };
+            // Render attachments always target a single 2D mip/layer slice;
+            // wgpu-hal/gles attaches it via glFramebufferTextureLayer for
+            // GL_TEXTURE_2D_ARRAY textures.
+            let dst_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: l,
+                mip_level_count: Some(1),
+                base_array_layer: array_layer,
+                array_layer_count: Some(1),
+                ..Default::default()
             });
+            let bg = if is_array {
+                let buf = layer_buf.expect("array layer uniform buffer ensured");
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rustudio gpu mipgen array"),
+                    layout: bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&src_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: buf,
+                                offset: u64::from(array_layer) * u64::from(uniform_stride),
+                                size: wgpu::BufferSize::new(16),
+                            }),
+                        },
+                    ],
+                })
+            } else {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("rustudio gpu mipgen"),
+                    layout: bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    }],
+                })
+            };
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rustudio gpu mipgen"),
@@ -488,5 +688,13 @@ mod tests {
         assert_eq!(next_dirty_rect([2, 2, 4, 4], [8, 8], [4, 4]), [1, 1, 2, 2]);
         // Clamps down to 1x1 cleanly.
         assert_eq!(next_dirty_rect([0, 0, 2, 2], [2, 2], [1, 1]), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn array_shader_samples_texture_2d_array_only() {
+        assert!(MIPGEN_2D_WGSL.contains("var src: texture_2d<f32>;"));
+        assert!(!MIPGEN_2D_WGSL.contains("texture_2d_array"));
+        assert!(MIPGEN_ARRAY_WGSL.contains("var src: texture_2d_array<f32>;"));
+        assert!(!MIPGEN_ARRAY_WGSL.contains("texture_2d<f32>"));
     }
 }

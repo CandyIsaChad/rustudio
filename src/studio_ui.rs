@@ -584,6 +584,8 @@ pub const WINDOW: &[M] = &[
         I("Collision Groups", "", "collision_groups"),
         I("Material", "", "material_manager"),
         I("Material Generator", "", "material_generator"),
+        I("Generate Mesh", "", "generate_mesh"),
+        I("Generate Texture", "", "generate_texture"),
         I("Terrain", "", "terrain_editor"),
     ]),
     Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),

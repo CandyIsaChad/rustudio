@@ -5374,6 +5374,7 @@ impl Walk<'_, '_> {
             .flatten();
         let active = node.active;
         let draggable = interactable && active && node.draggable;
+
         let scroll_vpos = if scrolling { enum_u32(eff_prop(d, r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
         let scroll_th = if scrolling {
             num(d, r, "ScrollBarThickness", 12.0) * me.scale
@@ -5402,7 +5403,11 @@ impl Walk<'_, '_> {
                 corner: clamp_corner_radii(rect, corner_arr),
                 button: interactable && is_button,
                 textbox,
-                sink: (interactable && (is_button || textbox)) || active,
+                sink: if is_button || textbox {
+                    interactable && active
+                } else {
+                    active
+                },
                 scrolling: scrolling_enabled,
                 scroll_left: scroll_vpos == 1,
                 scroll_thickness: scroll_th,

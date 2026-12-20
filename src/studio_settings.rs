@@ -124,11 +124,11 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("PhysicsSettings", "AllowSleep"),
     ("PhysicsSettings", "AreAnchorsShown"),
     ("RenderSettings", "EditQualityLevel"),
-    ("RenderSettings", "FrameRateManager"),
     ("RenderSettings", "AutoFRMLevel"),
     ("RenderSettings", "MeshPartDetailLevel"),
     ("RenderSettings", "ShowBoundingBoxes"),
     ("RenderSettings", "GraphicsMode"),
+    ("RenderSettings", "FrameRateManager"),
 ];
 
 pub fn has_effect(d: &Def) -> bool {
@@ -268,9 +268,12 @@ pub fn install_hooks() {
         Some(Val::Bool(b)) => Some(b),
         _ => None,
     });
+    rustudio_core::rustudio_settings::install_studio_enum(|class, prop| match get(class, prop) {
+        Some(Val::Enum(v)) => Some(v),
+        _ => None,
+    });
     rustudio_core::rustudio_settings::install_studio_num(|class, prop| match get(class, prop) {
-        Some(Val::Num(n)) => Some(n),
-        Some(Val::Enum(e)) => Some(f64::from(e)),
+        Some(Val::Num(n)) if n.is_finite() => Some(n),
         _ => None,
     });
 }
@@ -424,52 +427,20 @@ pub fn reset_all() {
     if prev_graphics_mode != GRAPHICS_MODE_AUTOMATIC {
         crate::native_loop::clear_android_graphics_startup_marker();
     }
-    rustudio_core::rustudio_settings::set_editor_quality_override(None);
     apply_all();
 }
 
 /// Pushes a value into the engine parts that keep their own copy.
 fn apply(i: usize) {
-    apply_inner(i, false);
-}
-
-fn apply_inner(i: usize, startup: bool) {
     let d = &DEFS[i];
-    match (d.class, d.prop) {
-        ("Studio", "Main Volume") => {
-            rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
-        }
-        ("RenderSettings", "EditQualityLevel") => {
-            if let Some(Val::Enum(level)) = get(d.class, d.prop) {
-                if !startup || Val::Enum(level) != d.default_val() {
-                    rustudio_core::rustudio_settings::set_editor_quality_override(Some(level.min(21) as u8));
-                }
-            }
-        }
-        ("RenderSettings", "FrameRateManager") => {
-            if !startup {
-                if let Some(Val::Enum(mode)) = get(d.class, d.prop) {
-                    if mode == 1 {
-                        // FrameRateManager = On: let automatic FRM drive quality.
-                        rustudio_core::rustudio_settings::set_editor_quality_override(Some(0));
-                    } else if mode == 2 {
-                        // FrameRateManager = Off: honor EditQualityLevel without FRM throttling.
-                        let lvl = match get("RenderSettings", "EditQualityLevel") {
-                            Some(Val::Enum(v)) => v.min(21) as u8,
-                            _ => 21,
-                        };
-                        rustudio_core::rustudio_settings::set_editor_quality_override(Some(lvl));
-                    }
-                }
-            }
-        }
-        _ => {}
+    if (d.class, d.prop) == ("Studio", "Main Volume") {
+        rustudio_engine::audio::set_studio_main(num("Studio", "Main Volume", 1.0) as f32);
     }
 }
 
 fn apply_all() {
     for i in 0..DEFS.len() {
-        apply_inner(i, true);
+        apply(i);
     }
 }
 
@@ -1424,10 +1395,13 @@ impl Dialog {
             }
             if o.key == "resolution" && !self.collapsed.contains(&(self.page, o.cat)) {
                 // Each row lists its Low, Medium, and High values. Frame pacing is independent.
+                // Keep SSAO off in mobile presets (matching mobile Quick Settings) so picking
+                // Medium/High on iOS/Android doesn't accidentally enable HBAO on mobile GPUs.
+                let mobile_ssao = cfg!(any(target_os = "ios", target_os = "android"));
                 let qualities = [
                     ("resolution", ["50", "75", "100"]),
                     ("detail", ["low", "medium", "high"]),
-                    ("ssao", ["off", "on", "on"]),
+                    ("ssao", if mobile_ssao { ["off", "off", "off"] } else { ["off", "on", "on"] }),
                     ("shadows", ["reduced", "reduced", "full"]),
                     ("grass", ["reduced", "reduced", "full"]),
                     ("bloom", ["off", "on", "on"]),
@@ -1445,7 +1419,6 @@ impl Dialog {
                         .show_ui(ui, |ui| {
                             for (level, label) in labels.iter().enumerate() {
                                 if ui.selectable_label(selected == Some(level), *label).clicked() {
-                                    rs::set_editor_quality_override(None);
                                     rs::set_choice("quality", "manual", "manual");
                                     for (key, values) in qualities {
                                         let option = rs::opt(key);
@@ -1726,19 +1699,15 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
-                        if o.key == "quality" {
-                            rs::set_editor_quality_override(None);
-                        } else if matches!(
+                        if matches!(
                             o.key,
                             "resolution" | "detail" | "ssao" | "shadows" | "grass" | "bloom" | "idle"
-                        ) {
-                            rs::set_editor_quality_override(None);
-                            if rs::performance_value("quality") == "automatic"
-                                && rs::overridden_by(rs::opt("quality")).is_none()
-                            {
-                                rs::set_choice("quality", "manual", "manual");
-                            }
+                        ) && rs::performance_value("quality") == "automatic"
+                            && rs::overridden_by(rs::opt("quality")).is_none()
+                        {
+                            rs::set_choice("quality", "manual", "manual");
                         }
+
                         if o.key == "rotation_lock" {
                             crate::android_bridge::set_orientation(rs::rotation_lock_mode());
                             rs::flush();
@@ -2390,8 +2359,11 @@ mod tests {
     /// command bar, RobloxScript ones refused, writes reaching the store and
     /// firing Changed, read-only and QFont members refused, game scripts
     /// kept out of settings() altogether.
+    static STORE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn luau_settings_reads_and_writes_the_store() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use rustudio_engine::runtime::security::{with_main_identity, COMMAND, GAME};
         let rt = crate::studio_hooks::new_runtime().unwrap();
         let mut w = rustudio_engine::runtime::World::new(rustudio_core::doc::Document::new_place(), rustudio_engine::runtime::RunMode::Run);
@@ -2545,5 +2517,31 @@ mod tests {
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "windows"), Some(Backends::DX12));
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "android"), None);
         assert_eq!(graphics_mode_backends(GRAPHICS_MODE_DIRECT3D11, "linux"), None);
+    }
+
+    #[test]
+    fn render_quality_settings_have_effect_and_bridge_to_core() {
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        install_hooks();
+        for prop in ["EditQualityLevel", "FrameRateManager", "AutoFRMLevel"] {
+            let d = &DEFS[index("RenderSettings", prop).unwrap()];
+            assert!(has_effect(d), "RenderSettings.{prop} should have effect");
+        }
+        let prev_eq = get("RenderSettings", "EditQualityLevel").unwrap();
+        let prev_frm = get("RenderSettings", "FrameRateManager").unwrap();
+        let prev_auto = get("RenderSettings", "AutoFRMLevel").unwrap();
+
+        set("RenderSettings", "EditQualityLevel", Val::Enum(1));
+        set("RenderSettings", "FrameRateManager", Val::Enum(2));
+        set("RenderSettings", "AutoFRMLevel", Val::Num(4.0));
+
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "EditQualityLevel", 21), 1);
+        assert_eq!(rustudio_core::rustudio_settings::studio_enum("RenderSettings", "FrameRateManager", 0), 2);
+        assert_eq!(rustudio_core::rustudio_settings::studio_num("RenderSettings", "AutoFRMLevel", 21.0), 4.0);
+
+        // Restore previous values so parallel tests see defaults.
+        set("RenderSettings", "EditQualityLevel", prev_eq);
+        set("RenderSettings", "FrameRateManager", prev_frm);
+        set("RenderSettings", "AutoFRMLevel", prev_auto);
     }
 }

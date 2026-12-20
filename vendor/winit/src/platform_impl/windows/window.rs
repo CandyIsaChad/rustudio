@@ -1150,8 +1150,11 @@ impl InitData<'_> {
                 self.attributes.preferred_theme,
             );
             let window_state = Arc::new(Mutex::new(window_state));
-            WindowState::set_window_flags(window_state.lock().unwrap(), window, |f| {
-                *f = self.window_flags
+            // rustudio: populate flags in-place during WM_NCCREATE because GWL_USERDATA
+            // is not stored until on_nccreate() returns; defer apply_diff() (which sends
+            // SWP_FRAMECHANGED / WM_NCCALCSIZE) to on_create().
+            window_state.lock().unwrap().set_window_flags_in_place(|f| {
+                *f = self.window_flags;
             });
             window_state
         };
@@ -1227,6 +1230,10 @@ impl InitData<'_> {
 
     pub unsafe fn on_create(&mut self) {
         let win = self.window.as_mut().expect("failed window creation");
+
+        // rustudio: apply initial window flags now that GWL_USERDATA is installed, so
+        // SWP_FRAMECHANGED / WM_NCCALCSIZE and DWM shadow/corner setup run against live state.
+        WindowFlags::empty().apply_diff(win.hwnd(), self.window_flags);
 
         // making the window transparent
         if self.attributes.transparent && !self.attributes.platform_specific.no_redirection_bitmap {

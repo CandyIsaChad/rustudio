@@ -341,6 +341,8 @@ const ANY_KEY: &[(&str, &str)] = &[
     ("assets_cloud", "MaterialImportData"),
     ("assets_cloud", "BaseImportData"),
     ("assets_cloud", "RootImportData"),
+    // ProceduralModel.GenerationError
+    ("world", "ProceduralModel"),
 ];
 
 /// Which domains' prop_get can answer `class.key` (a bit per PROP_GETS
@@ -423,6 +425,8 @@ const NEWINDEX_ANY: &[(&str, &str)] = &[
     ("services", "Terrain"),
     // __rs_pc_set
     ("players_chat", "TextChatMessage"),
+    // ProceduralModel Generator / Size regeneration triggers
+    ("world", "ProceduralModel"),
 ];
 
 fn class_listed(list: &[(&str, &str)], domain: &str, class: &str) -> bool {
