@@ -159,6 +159,24 @@ const BUILTIN_PALETTE_SPECS: &[BuiltinPaletteSpec] = &[
         editor_action: false,
     },
     BuiltinPaletteSpec {
+        id: "material_generator",
+        title: "3D: Material Generator",
+        description: "Open the Material Generator panel",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
+        id: "generate_mesh",
+        title: "3D: Generate Mesh",
+        description: "Open the Generate mesh floating popover (Cube 3D)",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
+        id: "generate_texture",
+        title: "3D: Generate Texture",
+        description: "Open the Generate Texture floating popover",
+        editor_action: false,
+    },
+    BuiltinPaletteSpec {
         id: "drafts",
         title: "Panel: Drafts",
         description: "Toggle the Script Drafts panel",

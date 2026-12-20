@@ -2255,23 +2255,7 @@ impl Editor {
     }
 
     fn dom_ac_kind_badge(kind: autocomplete::ItemKind) -> &'static str {
-        match kind {
-            autocomplete::ItemKind::Keyword => "K",
-            autocomplete::ItemKind::Local => "L",
-            autocomplete::ItemKind::Function => "f",
-            autocomplete::ItemKind::Method => "M",
-            autocomplete::ItemKind::Property => "P",
-            autocomplete::ItemKind::Event => "E",
-            autocomplete::ItemKind::Service => "S",
-            autocomplete::ItemKind::Class => "C",
-            autocomplete::ItemKind::Enum | autocomplete::ItemKind::EnumItem => "e",
-            autocomplete::ItemKind::Instance => "I",
-            autocomplete::ItemKind::Global => "G",
-            autocomplete::ItemKind::Field => "F",
-            autocomplete::ItemKind::Type => "T",
-            autocomplete::ItemKind::Plugin => "P",
-            autocomplete::ItemKind::Snippet => "s",
-        }
+        kind.web_icon_kind()
     }
 
     fn apply_web_dom_events(&mut self, ctx: &egui::Context, r: Ref, editor_id: egui::Id) -> bool {
@@ -4680,6 +4664,9 @@ impl Editor {
                 if let Some(r_ac) = buf.autocomplete.popup_rect {
                     ios_overlays.push(r_ac);
                 }
+                if let Some(r_doc) = buf.autocomplete.doc_rect {
+                    ios_overlays.push(r_doc);
+                }
             }
             if !ios_overlays.is_empty() {
                 ui.ctx().data_mut(|d| {
@@ -5413,11 +5400,20 @@ impl Editor {
                     full_avail.max.y,
                     ime_h_raw,
                     zoom,
+                    font.size,
                     b.autocomplete.items.len(),
                 )
             });
             let clicked = if !web_dom_mode && ac_cfg.enabled {
-                autocomplete::show_popup(ui.ctx(), editor_id, popup_caret, &mut b.autocomplete, &font, &ac_colors)
+                autocomplete::show_popup(
+                    ui.ctx(),
+                    editor_id,
+                    popup_caret,
+                    &mut b.autocomplete,
+                    &font,
+                    &ac_colors,
+                    ac_cfg.show_doc_view,
+                )
             } else {
                 None
             };
@@ -5467,9 +5463,11 @@ impl Editor {
             } else if !web_dom_mode && b.autocomplete.open {
                 let now_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
                 if !now_focused {
-                    let pointer_in_popup = b.autocomplete.popup_rect.is_some_and(|pr| {
-                        ui.ctx()
-                            .input(|i| i.pointer.interact_pos().is_some_and(|p| pr.contains(p)))
+                    let pointer_in_popup = ui.ctx().input(|i| {
+                        i.pointer.interact_pos().is_some_and(|p| {
+                            b.autocomplete.popup_rect.is_some_and(|pr| pr.contains(p))
+                                || b.autocomplete.doc_rect.is_some_and(|dr| dr.contains(p))
+                        })
                     });
                     if pointer_in_popup {
                         // Touching/clicking down on a completion row fires TextEdit's
@@ -5757,11 +5755,12 @@ impl Editor {
                     b.autocomplete
                         .items
                         .iter()
-                        .take(24)
+                        .take(50)
                         .map(|it| web_dom::DomAutocompleteItem {
                             label: it.label.clone(),
                             detail: it.detail.clone(),
                             kind: Self::dom_ac_kind_badge(it.kind),
+                            deprecated: it.deprecated,
                         })
                         .collect()
                 } else {
@@ -5778,6 +5777,8 @@ impl Editor {
                     tab_size: file_indent.width.max(1),
                     read_only: false,
                     theme: script_theme,
+                    ac_colors,
+                    ac_show_doc: ac_cfg.show_doc_view,
                     diags: dom_diags,
                     ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
                     ac_selected: b.autocomplete.selected.min(dom_ac_items.len().saturating_sub(1)),
@@ -6032,30 +6033,30 @@ fn clamp_autocomplete_anchor(
     editor_bottom: f32,
     ime_h_raw: f32,
     zoom: f32,
+    font_size: f32,
     item_count: usize,
 ) -> egui::Rect {
     if ime_h_raw <= 0.0 || item_count == 0 {
         return caret;
     }
-    const ROW_H: f32 = 22.0;
-    const MAX_ROWS: usize = 10;
-    const POPUP_W: f32 = 340.0;
+    let row_h = autocomplete::popup_row_height(font_size);
+    let max_rows = autocomplete::POPUP_MAX_VISIBLE_ROWS;
     let ime_h = ime_h_raw / zoom.max(0.5);
     let visible_bottom = (screen.bottom() - ime_h - 4.0)
         .min(editor_bottom)
         .max(screen.top() + 56.0);
     let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
-    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(ROW_H + 6.0);
-    let raw_max_rows = ((raw_avail_h - 6.0) / ROW_H).floor().max(1.0) as usize;
-    let visible_rows = item_count.min(MAX_ROWS).min(raw_max_rows);
-    let popup_h = visible_rows as f32 * ROW_H + 6.0;
-    let popup_w = POPUP_W.min((screen.width() - 16.0).max(160.0));
+    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(row_h + 2.0);
+    let raw_max_rows = ((raw_avail_h - 2.0) / row_h).floor().max(1.0) as usize;
+    let visible_rows = item_count.min(max_rows).min(raw_max_rows);
+    let popup_h = visible_rows as f32 * row_h + 2.0;
+    let popup_w = autocomplete::popup_outer_width(font_size, screen.width());
 
-    if caret.bottom() + 2.0 + popup_h <= visible_bottom {
+    if caret.bottom() + popup_h <= visible_bottom {
         return caret;
     }
-    let desired_top = if caret.top() - popup_h - 2.0 >= screen.top() + 4.0 {
-        (caret.top() - popup_h - 2.0).min((visible_bottom - popup_h).max(screen.top() + 4.0))
+    let desired_top = if caret.top() - popup_h >= screen.top() + 4.0 {
+        (caret.top() - popup_h).min((visible_bottom - popup_h).max(screen.top() + 4.0))
     } else {
         (visible_bottom - popup_h).max(screen.top() + 4.0)
     };
@@ -6065,7 +6066,7 @@ fn clamp_autocomplete_anchor(
             x = caret.right() + 12.0;
         }
     }
-    let anchor_bottom = desired_top - 2.0;
+    let anchor_bottom = desired_top;
     egui::Rect::from_min_max(
         egui::pos2(x, anchor_bottom - caret.height()),
         egui::pos2(x + caret.width(), anchor_bottom),
@@ -6862,9 +6863,9 @@ mod tests {
         // for the bottom-docked script toolbar.
         let editor_bottom = 500.0;
         let caret = egui::Rect::from_min_max(egui::pos2(40.0, 440.0), egui::pos2(42.0, 456.0));
-        // A 3-row popup (~72dp tall) below y=456 would reach 530 > editor_bottom (500),
-        // even though 530 <= screen.bottom() - ime_h - 4 (536). It must flip above the caret.
-        let anchored = clamp_autocomplete_anchor(caret, screen, editor_bottom, ime_h, 1.0, 3);
+        // A 3-row popup (~50dp tall at 13px font) below y=456 would reach 506 > editor_bottom (500),
+        // even though 506 <= screen.bottom() - ime_h - 4 (536). It must flip above the caret.
+        let anchored = clamp_autocomplete_anchor(caret, screen, editor_bottom, ime_h, 1.0, 13.0, 3);
         assert!(
             anchored.bottom() < caret.top(),
             "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"

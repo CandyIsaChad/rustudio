@@ -39,6 +39,7 @@ fn glyph(tab: Tab) -> &'static str {
         Tab::AssetManager => "folders",
         Tab::Drafts => "file-pencil",
         Tab::Assistant => "sparkles",
+        Tab::Generator => "palette",
         Tab::FileSync => "folder-code",
         Tab::Bytecode => "file-code",
         Tab::AvatarSettings => "user-cog",

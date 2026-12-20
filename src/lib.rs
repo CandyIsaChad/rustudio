@@ -87,6 +87,7 @@ pub mod live_scripting;
 pub mod live_sync;
 pub mod mcp;
 pub mod assistant;
+pub mod generator_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;

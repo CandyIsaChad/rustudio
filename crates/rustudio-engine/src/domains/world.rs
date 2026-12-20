@@ -38,6 +38,8 @@ mod constraints;
 mod terrain;
 #[path = "world_misc.rs"]
 pub mod misc;
+#[path = "procedural_model.rs"]
+pub mod procedural_model;
 #[path = "world_controls.rs"]
 pub mod controls;
 #[path = "world_drag.rs"]
@@ -269,6 +271,9 @@ pub fn call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> Option<mlua:
     if let Some(r) = controls::call(lua, name, this, &class, args) {
         return Some(r);
     }
+    if let Some(r) = procedural_model::call(lua, name, this, &class, args) {
+        return Some(r);
+    }
     misc::call(lua, name, this, &class, args)
 }
 
@@ -285,6 +290,9 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
     if let Some(v) = controls::prop_get(lua, r, class, key)? {
         return Ok(Some(v));
     }
+    if let Some(v) = procedural_model::prop_get(lua, r, class, key)? {
+        return Ok(Some(v));
+    }
     misc::prop_get(lua, r, class, key)
 }
 
@@ -292,6 +300,7 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     Ok(part::newindex(lua, r, class, key, value)?
         || camera::newindex(lua, r, class, key, value)?
         || constraints::newindex(lua, r, class, key, value)?
+        || procedural_model::newindex(lua, r, class, key, value)?
         || misc::newindex(lua, r, class, key, value)?
         || controls::newindex(lua, r, class, key, value)?)
 }
@@ -300,6 +309,7 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     matches!((class, key), ("TrussPart", "Size"))
         || camera::write_acts(class, key)
         || constraints::write_acts(class, key)
+        || procedural_model::write_acts(class, key)
         || misc::write_acts(class, key)
 }
 

@@ -6,6 +6,7 @@
 //! session, and executes tool calls against Rustudio's live editor & Luau VM.
 
 pub mod byok;
+pub mod gen_tools;
 pub mod skills;
 pub mod tools;
 pub mod ui;
@@ -99,6 +100,13 @@ pub struct AskQuestion {
     pub question: String,
     pub options: Vec<AskQuestionOption>,
     pub answer: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolPreviewThumb {
+    pub key: String,
+    pub label: String,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,6 +521,33 @@ enum WorkerCmd {
         dimensions: String,
         user_question: String,
     },
+    GenerateProceduralModel {
+        tool_call_id: String,
+        request: rustudio_account::generation::PrimitiveGenRequest,
+        fallback_name: Option<String>,
+        cancel: Arc<AtomicBool>,
+    },
+    GenerateMesh {
+        tool_call_id: String,
+        request: rustudio_account::generation::ModelGenRequest,
+        target_box: Option<(glam::Vec3, glam::Vec3)>,
+        cancel: Arc<AtomicBool>,
+    },
+    GenerateMaterial {
+        tool_call_id: String,
+        request: rustudio_account::generation::MaterialGenRequest,
+        base_material: Option<String>,
+        material_pattern: Option<String>,
+        material_id: Option<String>,
+        apply_to_selection: bool,
+        cancel: Arc<AtomicBool>,
+    },
+    GenerateTexture {
+        tool_call_id: String,
+        request: rustudio_account::generation::TextureGenRequest,
+        target_ref: rbx_dom_weak::types::Ref,
+        cancel: Arc<AtomicBool>,
+    },
     Shutdown,
 }
 
@@ -543,6 +578,37 @@ enum WorkerEvt {
         tool_call_id: String,
         dimensions: String,
         result: Result<String, String>,
+    },
+    GenerationProgress {
+        tool_call_id: String,
+        message: String,
+    },
+    ProceduralModelGenDone {
+        tool_call_id: String,
+        fallback_name: Option<String>,
+        requested_size: Option<rustudio_account::generation::SuggestedSize>,
+        result: Result<rustudio_account::generation::PrimitiveGenOutput, String>,
+    },
+    MeshGenDone {
+        tool_call_id: String,
+        prompt: String,
+        target_box: Option<(glam::Vec3, glam::Vec3)>,
+        result: Result<rustudio_account::generation::ModelGenOutput, String>,
+    },
+    MaterialGenDone {
+        tool_call_id: String,
+        description: String,
+        base_material: Option<String>,
+        material_pattern: Option<String>,
+        material_id: Option<String>,
+        apply_to_selection: bool,
+        result: Result<rustudio_account::generation::MaterialGenOutput, String>,
+    },
+    TextureGenDone {
+        tool_call_id: String,
+        target_ref: rbx_dom_weak::types::Ref,
+        prompt: String,
+        result: Result<rustudio_account::generation::TextureGenOutput, String>,
     },
 }
 
@@ -640,6 +706,12 @@ pub struct Assistant {
     worker: Option<WorkerHandle>,
     byok_rx: Option<Receiver<WorkerEvt>>,
     byok_cancel: Option<Arc<AtomicBool>>,
+    gen_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) slash_sel: usize,
+    /// Transient inline preview thumbnails keyed by `ToolCallRecord.id`.
+    pub(crate) tool_previews: HashMap<String, Vec<ToolPreviewThumb>>,
+    /// Decoded egui textures for `tool_previews` keyed by `ToolPreviewThumb.key`.
+    pub(crate) preview_textures: HashMap<String, egui::TextureHandle>,
     stream: Option<ActiveStream>,
     active_tool: Option<ActiveToolOp>,
     pending_turn_after_tools: Option<(String, usize)>,
@@ -688,6 +760,10 @@ impl Default for Assistant {
             worker: None,
             byok_rx: None,
             byok_cancel: None,
+            gen_cancel: None,
+            slash_sel: 0,
+            tool_previews: HashMap::new(),
+            preview_textures: HashMap::new(),
             stream: None,
             active_tool: None,
             pending_turn_after_tools: None,
@@ -909,6 +985,9 @@ impl Assistant {
 
     pub fn cancel_active(&mut self) {
         if let Some(flag) = self.byok_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.gen_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
         self.byok_rx = None;
@@ -1576,6 +1655,10 @@ impl Editor {
         let attachments = std::mem::take(&mut self.assistant.pending_attachments);
         let attachment_labels: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
         let mut context_note = tools::build_studio_context_reminder(self);
+        if let Some(hint) = gen_tools::slash_command_context_hint(&text) {
+            context_note.push_str("\n\n");
+            context_note.push_str(&hint);
+        }
         for att in &attachments {
             if let Some(txt) = &att.text_content {
                 context_note.push_str(&format!("\n\n[Attached file: {}]\n```\n{}\n```", att.name, txt));
@@ -2112,6 +2195,226 @@ impl Editor {
                     }
                 }
             }
+            WorkerEvt::GenerationProgress {
+                tool_call_id,
+                message,
+            } => {
+                if let Some(op) = self
+                    .assistant
+                    .active_tool
+                    .as_ref()
+                    .filter(|t| t.tool_call_id == tool_call_id)
+                {
+                    let tid = op.thread_id.clone();
+                    let mi = op.msg_index;
+                    let ti = op.tool_index;
+                    if let Some(thread) = self.assistant.threads.iter_mut().find(|t| t.id == tid) {
+                        if let Some(tc) = thread
+                            .messages
+                            .get_mut(mi)
+                            .and_then(|m| m.tool_calls.get_mut(ti))
+                        {
+                            tc.output_preview = message;
+                        }
+                    }
+                }
+            }
+            WorkerEvt::ProceduralModelGenDone {
+                tool_call_id,
+                fallback_name,
+                requested_size,
+                result,
+            } => {
+                if self
+                    .assistant
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|t| t.tool_call_id == tool_call_id)
+                {
+                    self.assistant.gen_cancel = None;
+                    let op = self.assistant.active_tool.take().unwrap();
+                    let outcome = result.and_then(|out| {
+                        let thumbs: Vec<ToolPreviewThumb> = out
+                            .preview_images
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| ToolPreviewThumb {
+                                key: format!("chat-proc-{}-{i}", out.generation_id),
+                                label: format!("Preview {}", i + 1),
+                                bytes: b.clone(),
+                            })
+                            .collect();
+                        if !thumbs.is_empty() {
+                            self.assistant
+                                .tool_previews
+                                .insert(op.tool_call_id.clone(), thumbs);
+                        }
+                        gen_tools::insert_generated_procedural_model(
+                            self,
+                            out,
+                            fallback_name.as_deref(),
+                            requested_size,
+                        )
+                    });
+                    match outcome {
+                        Ok(msg) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": msg })],
+                            false,
+                        ),
+                        Err(e) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": e })],
+                            true,
+                        ),
+                    }
+                }
+            }
+            WorkerEvt::MeshGenDone {
+                tool_call_id,
+                prompt,
+                target_box,
+                result,
+            } => {
+                if self
+                    .assistant
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|t| t.tool_call_id == tool_call_id)
+                {
+                    self.assistant.gen_cancel = None;
+                    let op = self.assistant.active_tool.take().unwrap();
+                    let outcome = result
+                        .and_then(|out| gen_tools::insert_generated_mesh(self, out, &prompt, target_box));
+                    match outcome {
+                        Ok(msg) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": msg })],
+                            false,
+                        ),
+                        Err(e) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": e })],
+                            true,
+                        ),
+                    }
+                }
+            }
+            WorkerEvt::MaterialGenDone {
+                tool_call_id,
+                description,
+                base_material,
+                material_pattern,
+                material_id,
+                apply_to_selection,
+                result,
+            } => {
+                if self
+                    .assistant
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|t| t.tool_call_id == tool_call_id)
+                {
+                    self.assistant.gen_cancel = None;
+                    let op = self.assistant.active_tool.take().unwrap();
+                    let outcome = result.and_then(|out| {
+                        let thumbs: Vec<ToolPreviewThumb> = out
+                            .preview_color_images
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, opt)| {
+                                opt.as_ref().map(|b| ToolPreviewThumb {
+                                    key: format!("chat-mat-{}-{i}", out.operation_id),
+                                    label: format!("Sample {}", i + 1),
+                                    bytes: b.clone(),
+                                })
+                            })
+                            .collect();
+                        if !thumbs.is_empty() {
+                            self.assistant
+                                .tool_previews
+                                .insert(op.tool_call_id.clone(), thumbs);
+                        }
+                        self.generator.adopt_assistant_material_batch(
+                            out.operation_id.clone(),
+                            description.clone(),
+                            out.all_preview_samples.clone(),
+                            out.preview_color_images.clone(),
+                            0,
+                            out.upload_operation_id.clone(),
+                            out.material.clone(),
+                        );
+                        gen_tools::insert_generated_material(
+                            self,
+                            out,
+                            &description,
+                            base_material.as_deref(),
+                            material_pattern.as_deref(),
+                            material_id.as_deref(),
+                            apply_to_selection,
+                        )
+                    });
+                    match outcome {
+                        Ok(msg) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": msg })],
+                            false,
+                        ),
+                        Err(e) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": e })],
+                            true,
+                        ),
+                    }
+                }
+            }
+            WorkerEvt::TextureGenDone {
+                tool_call_id,
+                target_ref,
+                prompt,
+                result,
+            } => {
+                if self
+                    .assistant
+                    .active_tool
+                    .as_ref()
+                    .is_some_and(|t| t.tool_call_id == tool_call_id)
+                {
+                    self.assistant.gen_cancel = None;
+                    let op = self.assistant.active_tool.take().unwrap();
+                    let outcome = result.and_then(|out| {
+                        gen_tools::insert_generated_texture(self, out, target_ref, &prompt)
+                    });
+                    match outcome {
+                        Ok(msg) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": msg })],
+                            false,
+                        ),
+                        Err(e) => self.assistant_complete_tool(
+                            &op.thread_id,
+                            op.msg_index,
+                            op.tool_index,
+                            vec![json!({ "type": "text", "text": e })],
+                            true,
+                        ),
+                    }
+                }
+            }
         }
     }
 
@@ -2631,6 +2934,140 @@ impl Editor {
                     );
                 }
             }
+            tools::ToolExec::BgGenerateProceduralModel {
+                request,
+                fallback_name,
+            } => {
+                if let Some(w) = &self.assistant.worker {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.assistant.gen_cancel = Some(Arc::clone(&cancel));
+                    let _ = w.tx.send(WorkerCmd::GenerateProceduralModel {
+                        tool_call_id: tool_call_id.to_string(),
+                        request,
+                        fallback_name,
+                        cancel,
+                    });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::BgWait {
+                            deadline: Instant::now() + Duration::from_secs(620),
+                        },
+                    });
+                } else {
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Sign in to your Roblox account to use Procedural Model generation." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgGenerateMesh {
+                request,
+                target_box,
+            } => {
+                if let Some(w) = &self.assistant.worker {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.assistant.gen_cancel = Some(Arc::clone(&cancel));
+                    let _ = w.tx.send(WorkerCmd::GenerateMesh {
+                        tool_call_id: tool_call_id.to_string(),
+                        request,
+                        target_box,
+                        cancel,
+                    });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::BgWait {
+                            deadline: Instant::now() + Duration::from_secs(620),
+                        },
+                    });
+                } else {
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Sign in to your Roblox account to use 3D Mesh generation." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgGenerateMaterial {
+                request,
+                base_material,
+                material_pattern,
+                material_id,
+                apply_to_selection,
+            } => {
+                if let Some(w) = &self.assistant.worker {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.assistant.gen_cancel = Some(Arc::clone(&cancel));
+                    let _ = w.tx.send(WorkerCmd::GenerateMaterial {
+                        tool_call_id: tool_call_id.to_string(),
+                        request,
+                        base_material,
+                        material_pattern,
+                        material_id,
+                        apply_to_selection,
+                        cancel,
+                    });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::BgWait {
+                            deadline: Instant::now() + Duration::from_secs(300),
+                        },
+                    });
+                } else {
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Sign in to your Roblox account to use Material generation." })],
+                        true,
+                    );
+                }
+            }
+            tools::ToolExec::BgGenerateTexture {
+                request,
+                target_ref,
+            } => {
+                if let Some(w) = &self.assistant.worker {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    self.assistant.gen_cancel = Some(Arc::clone(&cancel));
+                    let _ = w.tx.send(WorkerCmd::GenerateTexture {
+                        tool_call_id: tool_call_id.to_string(),
+                        request,
+                        target_ref,
+                        cancel,
+                    });
+                    self.assistant.active_tool = Some(ActiveToolOp {
+                        thread_id: thread_id.to_string(),
+                        msg_index,
+                        tool_index,
+                        tool_call_id: tool_call_id.to_string(),
+                        kind: ActiveToolKind::BgWait {
+                            deadline: Instant::now() + Duration::from_secs(420),
+                        },
+                    });
+                } else {
+                    self.assistant_complete_tool(
+                        thread_id,
+                        msg_index,
+                        tool_index,
+                        vec![json!({ "type": "text", "text": "Sign in to your Roblox account to use Texture generation." })],
+                        true,
+                    );
+                }
+            }
             tools::ToolExec::AwaitUserQuestions { questions } => {
                 self.assistant.active_tool = Some(ActiveToolOp {
                     thread_id: thread_id.to_string(),
@@ -3047,6 +3484,146 @@ fn run_worker(
                         asset_type,
                         parent_path,
                         result,
+                    });
+                }
+                Ok(WorkerCmd::GenerateProceduralModel {
+                    tool_call_id,
+                    request,
+                    fallback_name,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let requested_size = request.suggested_size;
+                        let result = rustudio_account::generation::generate_primitive(
+                            &s,
+                            &request,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::ProceduralModelGenDone {
+                            tool_call_id,
+                            fallback_name,
+                            requested_size,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateMesh {
+                    tool_call_id,
+                    request,
+                    target_box,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let prompt = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_model(
+                            &s,
+                            &request,
+                            true,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::MeshGenDone {
+                            tool_call_id,
+                            prompt,
+                            target_box,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateMaterial {
+                    tool_call_id,
+                    request,
+                    base_material,
+                    material_pattern,
+                    material_id,
+                    apply_to_selection,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let description = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_material(
+                            &s,
+                            &request,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::MaterialGenDone {
+                            tool_call_id,
+                            description,
+                            base_material,
+                            material_pattern,
+                            material_id,
+                            apply_to_selection,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateTexture {
+                    tool_call_id,
+                    request,
+                    target_ref,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    std::thread::spawn(move || {
+                        let prompt = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_texture(
+                            &s,
+                            &request,
+                            true,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::TextureGenDone {
+                            tool_call_id,
+                            target_ref,
+                            prompt,
+                            result,
+                        });
+                        c.request_repaint();
                     });
                 }
                 Ok(WorkerCmd::AnalyzeScreenshot {
@@ -3580,6 +4157,150 @@ async fn run_web_worker(
                         asset_type,
                         parent_path,
                         result,
+                    });
+                }
+                Ok(WorkerCmd::GenerateProceduralModel {
+                    tool_call_id,
+                    request,
+                    fallback_name,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let requested_size = request.suggested_size;
+                        let result = rustudio_account::generation::generate_primitive_async(
+                            &s,
+                            &request,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::ProceduralModelGenDone {
+                            tool_call_id,
+                            fallback_name,
+                            requested_size,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateMesh {
+                    tool_call_id,
+                    request,
+                    target_box,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let prompt = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_model_async(
+                            &s,
+                            &request,
+                            true,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::MeshGenDone {
+                            tool_call_id,
+                            prompt,
+                            target_box,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateMaterial {
+                    tool_call_id,
+                    request,
+                    base_material,
+                    material_pattern,
+                    material_id,
+                    apply_to_selection,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let description = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_material_async(
+                            &s,
+                            &request,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::MaterialGenDone {
+                            tool_call_id,
+                            description,
+                            base_material,
+                            material_pattern,
+                            material_id,
+                            apply_to_selection,
+                            result,
+                        });
+                        c.request_repaint();
+                    });
+                }
+                Ok(WorkerCmd::GenerateTexture {
+                    tool_call_id,
+                    request,
+                    target_ref,
+                    cancel,
+                }) => {
+                    let s = session.downloader();
+                    let tx = evt_tx.clone();
+                    let c = ctx.clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let prompt = request.text_prompt.clone();
+                        let result = rustudio_account::generation::generate_texture_async(
+                            &s,
+                            &request,
+                            true,
+                            &cancel,
+                            |msg| {
+                                let _ = tx.send(WorkerEvt::GenerationProgress {
+                                    tool_call_id: tool_call_id.clone(),
+                                    message: msg.to_string(),
+                                });
+                                c.request_repaint();
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string());
+                        let _ = tx.send(WorkerEvt::TextureGenDone {
+                            tool_call_id,
+                            target_ref,
+                            prompt,
+                            result,
+                        });
+                        c.request_repaint();
                     });
                 }
                 Ok(WorkerCmd::AnalyzeScreenshot {

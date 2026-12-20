@@ -79,6 +79,8 @@ pub enum Tab {
     FileSync,
     /// Roblox AI Assistant (Window > AI Assistant, Ctrl+J): src/assistant.
     Assistant,
+    /// Roblox AI Generator (Material / 3D Mesh / Procedural / Texture): src/generator_panel.
+    Generator,
     /// The Device Simulator's Controller Emulator (src/device_sim/controller.rs):
     /// open, the virtual controller is on.
     ControllerEmulator,
@@ -115,6 +117,7 @@ impl Tab {
             Tab::AssetManager => "Asset Manager",
             Tab::FileSync => "File Sync",
             Tab::Assistant => "AI Assistant",
+            Tab::Generator => "Material Generator",
             Tab::ControllerEmulator => "Controller Emulator",
             Tab::Profiler => "MicroProfiler",
             Tab::Script(_) => "Script",
@@ -374,6 +377,8 @@ pub struct Editor {
     pub app_suspended_at: Option<Instant>,
     /// Roblox AI Assistant panel and agent loop (src/assistant).
     pub assistant: crate::assistant::Assistant,
+    /// Dockable AI Generator panel (Material / 3D Mesh / Procedural / Texture).
+    pub generator: crate::generator_panel::GeneratorPanel,
     /// File Sync: a project folder attached to the open place (src/file_sync).
     pub file_sync: crate::file_sync::FileSync,
     /// The Terrain Editor's tools and settings.
@@ -912,6 +917,7 @@ impl RustudioApp {
             app_suspended: false,
             app_suspended_at: None,
             assistant: Default::default(),
+            generator: Default::default(),
             file_sync: Default::default(),
             terrain_ed: Default::default(),
             toolbox: Default::default(),
@@ -2011,6 +2017,9 @@ impl Editor {
                     Purpose::AssistantAttach => {
                         self.assistant_attach_bytes(vec![(name, bytes)]);
                     }
+                    Purpose::GeneratorImage => {
+                        self.generator_attach_image_bytes(name, bytes);
+                    }
                     _ => {}
                 }
             }
@@ -2059,15 +2068,32 @@ impl Editor {
                                     continue;
                                 }
                             };
+                            let ext_lower = std::path::Path::new(&clean)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase);
                             let has_known_ext = matches!(
-                                std::path::Path::new(&clean)
-                                    .extension()
-                                    .and_then(|e| e.to_str())
-                                    .map(str::to_ascii_lowercase)
-                                    .as_deref(),
+                                ext_lower.as_deref(),
                                 Some("lua" | "luau" | "rbxm" | "rbxmx")
                             );
                             if !has_known_ext {
+                                // Reject explicit non-plugin extensions (e.g. .obj, .fbx, .glb, .png)
+                                // instead of silently saving UTF-8 .obj/.mtl files as `.lua` plugins.
+                                if let Some(ext) = ext_lower.as_deref() {
+                                    let msg = if rustudio_core::asset_import::is_supported_import_ext(ext) {
+                                        format!(
+                                            "Not a plugin ({name}) — use Import File / Animation… for .{ext} assets"
+                                        )
+                                    } else {
+                                        format!(
+                                            "Import Local Plugin: {name} is not a .lua, .luau, .rbxm, or .rbxmx file"
+                                        )
+                                    };
+                                    self.error(msg.clone());
+                                    last_err = Some(msg);
+                                    continue;
+                                }
+                                // Only sniff extensionless SAF/content files.
                                 let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
                                 let trimmed = trimmed
                                     .iter()
@@ -2110,8 +2136,18 @@ impl Editor {
                             } else {
                                 format!("Imported local plugin: {}", imported.join(", "))
                             };
+                            self.show_mobile_toast(
+                                "check",
+                                msg.clone(),
+                                crate::mobile_ui::ActionToastTone::Success,
+                            );
                             self.plugin_store.ui.import_status = Some((msg, false));
                         } else if let Some(err) = last_err {
+                            self.show_mobile_toast(
+                                "alert-triangle",
+                                err.clone(),
+                                crate::mobile_ui::ActionToastTone::Warning,
+                            );
                             self.plugin_store.ui.import_status = Some((err, true));
                         }
                     }
@@ -2238,6 +2274,16 @@ impl Editor {
             Purpose::GameSettingsIcon => self.game_settings_picked_image(true, path),
             Purpose::GameSettingsThumbnail => self.game_settings_picked_image(false, path),
             Purpose::AssistantAttach => self.assistant_attach_files(vec![path]),
+            Purpose::GeneratorImage => {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("image.png")
+                        .to_string();
+                    self.generator_attach_image_bytes(name, bytes);
+                }
+            }
         }
     }
 
@@ -2604,10 +2650,25 @@ impl Editor {
             }
         }
         let refs = self.game.doc.try_paste_dom(dom, parent, "Insert from file");
+        let short_name = std::path::Path::new(display_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_name.to_string());
         if refs.is_empty() {
             self.warn(format!("{display_name}: file contained no objects"));
+            self.show_mobile_toast(
+                "alert-triangle",
+                format!("{short_name}: file contained no objects"),
+                crate::mobile_ui::ActionToastTone::Warning,
+            );
         } else {
-            self.info(format!("Inserted {} object(s) from {display_name}", refs.len()));
+            let count = refs.len();
+            self.info(format!("Inserted {count} object(s) from {display_name}"));
+            self.show_mobile_toast(
+                "check",
+                format!("Inserted {count} object(s) from {short_name}"),
+                crate::mobile_ui::ActionToastTone::Success,
+            );
             self.select_created(refs);
         }
     }
@@ -4765,6 +4826,7 @@ impl TabViewer for Viewer<'_> {
             Tab::AssetManager => self.ed.asset_manager_ui(ui),
             Tab::FileSync => self.ed.file_sync_panel_ui(ui),
             Tab::Assistant => self.ed.assistant_ui(ui),
+            Tab::Generator => self.ed.generator_panel_ui(ui),
             Tab::ControllerEmulator => self.ed.controller_emulator_ui(ui),
             Tab::Profiler => {
                 let rect = ui.available_rect_before_wrap();
@@ -6424,6 +6486,8 @@ impl RustudioApp {
         ed.poll_file_dialogs();
         ed.poll_model_imports();
         #[cfg(not(target_arch = "wasm32"))]
+        crate::assistant::gen_tools::poll_edit_procedural_models(ed, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = ed.export_jobs.poll(&ctx) {
             match result {
                 Ok((message, skipped)) => { ed.system(message); if skipped > 0 { ed.warn(format!("{skipped} objects skipped; see export diagnostics")); } }
@@ -6622,7 +6686,7 @@ impl RustudioApp {
             for t in popped {
                 if self.dock.find_tab(&t).is_none()
                     && native_tab_enabled(t, &self.ed)
-                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::ControllerEmulator | Tab::Bytecode)
+                    && !matches!(t, Tab::AvatarSettings | Tab::TerrainEditor | Tab::Toolbox | Tab::AssetManager | Tab::FileSync | Tab::Assistant | Tab::Generator | Tab::ControllerEmulator | Tab::Bytecode)
                 {
                     crate::panels::place(&mut self.dock, t, &self.panels.homes);
                 }
@@ -6693,7 +6757,8 @@ impl RustudioApp {
             if ed.game.account.busy() || ed.game.assets.busy() {
                 ctx.request_repaint();
             }
-            crate::christmas::paint_overlay(&ctx);
+            ed.generator_floating_popovers_ui(&ctx);
+        crate::christmas::paint_overlay(&ctx);
             finish_mobile_ime_and_clipboard(&ctx);
             #[cfg(target_arch = "wasm32")]
             self.sync_web_unsaved_guard();
@@ -7145,6 +7210,7 @@ impl RustudioApp {
             (Tab::AssetManager, "Asset Manager"),
             (Tab::FileSync, "File Sync"),
             (Tab::Assistant, "AI Assistant"),
+            (Tab::Generator, "Material Generator"),
             (Tab::ControllerEmulator, "Controller Emulator"),
             (Tab::Profiler, "MicroProfiler"),
         ]
@@ -7696,6 +7762,7 @@ impl RustudioApp {
                     });
             });
         }
+        ed.generator_floating_popovers_ui(&ctx);
         crate::christmas::paint_overlay(&ctx);
         ed.harness_tick(&ctx, &self.watchdog);
         #[cfg(unix)]

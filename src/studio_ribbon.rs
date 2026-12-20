@@ -1471,6 +1471,10 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
+                    let mat_gen_on = self.ui.panels_open.contains("Material Generator");
+                    self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
+                    self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
+                    self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
                     self.group_button(ui, a);
                     self.lock_button(ui, a);

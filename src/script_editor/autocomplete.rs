@@ -16,15 +16,43 @@ use egui::{Color32, Event, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use rbx_dom_weak::types::{BrickColor, Ref, Variant};
 use rbx_dom_weak::{ustr, WeakDom};
 use rustudio_core::api::{self, Api, Kind as ApiKind};
-use rustudio_engine::theme;
 
 use super::pairs::{self, CursorContext};
 use super::{tokenize, Tok};
 
 const MAX_ITEMS: usize = 100;
-const POPUP_MAX_VISIBLE_ROWS: usize = 10;
-const POPUP_ROW_H: f32 = 22.0;
-const POPUP_WIDTH: f32 = 340.0;
+/// Studio's default visible row count in the autocomplete list.
+pub const POPUP_MAX_VISIBLE_ROWS: usize = 5;
+/// Studio's default autocomplete list width multiplier (`20 * font_px`).
+const POPUP_WIDTH_FONT_MULT: f32 = 20.0;
+/// Studio's documentation flyout max width multiplier (`50 * font_px`).
+const DOC_MAX_WIDTH_FONT_MULT: f32 = 50.0;
+/// Studio's documentation flyout max visible body lines.
+const DOC_MAX_DISPLAY_LINES: usize = 8;
+/// Studio's crisp 1px solid border around the autocomplete menu and doc view.
+const POPUP_BORDER_PX: f32 = 1.0;
+
+/// Studio's row height: `font_size + 2pt` (in RusTudio's 1.3 px/pt scale).
+pub fn popup_row_height(font_size: f32) -> f32 {
+    (font_size + 2.6).round().max(14.0)
+}
+
+/// Studio's default menu outer width: `20 * font_size + 2px` border, clamped to viewport.
+pub fn popup_outer_width(font_size: f32, screen_w: f32) -> f32 {
+    (POPUP_WIDTH_FONT_MULT * font_size + 2.0 * POPUP_BORDER_PX)
+        .round()
+        .min((screen_w - 8.0).max(120.0))
+}
+
+/// Studio's 2pt horizontal/vertical inset inside each autocomplete row.
+fn popup_pad_2pt(font_size: f32) -> f32 {
+    (font_size * 0.2).clamp(2.0, 5.0).round()
+}
+
+fn is_light_color(c: Color32) -> bool {
+    let luma = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    luma > 140.0
+}
 
 // ------------------------------------------------------------------ config
 
@@ -62,6 +90,7 @@ pub struct Cfg {
     pub enabled: bool,
     pub on_type: bool,
     pub show_plugin_methods: bool,
+    pub show_doc_view: bool,
     pub acceptance: AcceptBehavior,
 }
 
@@ -72,6 +101,7 @@ impl Default for Cfg {
             enabled: true,
             on_type: true,
             show_plugin_methods: false,
+            show_doc_view: true,
             acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
         }
     }
@@ -95,6 +125,7 @@ impl Cfg {
                 "ScriptEditorShouldShowPluginMethods",
                 d.show_plugin_methods,
             ),
+            show_doc_view: flag("Studio", "Enable Autocomplete Doc View", d.show_doc_view),
             acceptance,
         }
     }
@@ -107,6 +138,10 @@ pub struct ThemeColors {
     pub primary_text: Color32,
     pub secondary_text: Color32,
     pub selected_text: Color32,
+    pub border: Color32,
+    pub scrollbar_bg: Color32,
+    pub scrollbar_handle: Color32,
+    pub doc_code_bg: Color32,
     pub kind_keyword: Color32,
     pub kind_local: Color32,
     pub kind_function: Color32,
@@ -133,6 +168,10 @@ impl Default for ThemeColors {
             primary_text: Color32::WHITE,
             secondary_text: Color32::from_rgb(106, 111, 129),
             selected_text: Color32::WHITE,
+            border: Color32::from_rgb(102, 102, 102),
+            scrollbar_bg: Color32::from_rgb(25, 26, 31),
+            scrollbar_handle: Color32::from_rgb(188, 190, 200),
+            doc_code_bg: Color32::from_rgb(53, 55, 65),
             kind_keyword: ItemKind::Keyword.color(),
             kind_local: ItemKind::Local.color(),
             kind_function: ItemKind::Function.color(),
@@ -160,24 +199,54 @@ impl ThemeColors {
         }
         use crate::studio_settings::color;
         let d = Self::default();
+        let menu_bg = color("Studio", "Menu Item Background Color", d.menu_bg);
+        let light = is_light_color(menu_bg);
+        let default_border = if light {
+            Color32::from_rgb(188, 190, 200)
+        } else {
+            d.border
+        };
         Self {
-            menu_bg: color("Studio", "Menu Item Background Color", d.menu_bg),
+            menu_bg,
             selected_bg: color("Studio", "Selected Menu Item Background Color", d.selected_bg),
             primary_text: color("Studio", "Primary Text Color", d.primary_text),
             secondary_text: color("Studio", "Secondary Text Color", d.secondary_text),
             selected_text: color("Studio", "Selected Text Color", d.selected_text),
+            border: color("Studio", "ScriptEditorMenuBorderColor", default_border),
+            scrollbar_bg: color("Studio", "Script Editor Scrollbar Background Color", menu_bg),
+            scrollbar_handle: color(
+                "Studio",
+                "Script Editor Scrollbar Handle Color",
+                d.scrollbar_handle,
+            ),
+            doc_code_bg: color("Studio", "Doc View Code Background Color", d.doc_code_bg),
             ..d
         }
     }
 
     pub fn from_addon(ac: &rustudio_addons::ScriptAutocompleteColors) -> Self {
         let c = crate::addons::rgba_to_color32;
+        let menu_bg = c(ac.menu_bg);
+        let secondary_text = c(ac.secondary_text);
+        let light = is_light_color(menu_bg);
         Self {
-            menu_bg: c(ac.menu_bg),
+            menu_bg,
             selected_bg: c(ac.selected_bg),
             primary_text: c(ac.primary_text),
-            secondary_text: c(ac.secondary_text),
+            secondary_text,
             selected_text: c(ac.selected_text),
+            border: secondary_text,
+            scrollbar_bg: menu_bg,
+            scrollbar_handle: if light {
+                Color32::from_rgb(160, 160, 160)
+            } else {
+                Color32::from_rgb(188, 190, 200)
+            },
+            doc_code_bg: if light {
+                Color32::from_rgb(213, 215, 221)
+            } else {
+                Color32::from_rgb(53, 55, 65)
+            },
             kind_keyword: c(ac.kind_keyword),
             kind_local: c(ac.kind_local),
             kind_function: c(ac.kind_function),
@@ -284,6 +353,67 @@ impl ItemKind {
         }
     }
 
+    /// Studio's autocomplete kind icon filename stem under
+    /// `InsertableObjects/{Dark|Light}/Standard/`.
+    pub fn studio_icon_stem(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "Keyword",
+            ItemKind::Function | ItemKind::Method => "Function",
+            ItemKind::Event => "Event",
+            ItemKind::Enum | ItemKind::EnumItem => "Enum",
+            ItemKind::Snippet => "Snippet",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "Property",
+        }
+    }
+
+    /// Bundled Tabler glyph matching Studio's autocomplete kind icon shape.
+    pub fn tabler_icon(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "key",
+            ItemKind::Function | ItemKind::Method => "parentheses",
+            ItemKind::Event => "access-point",
+            ItemKind::Enum | ItemKind::EnumItem => "list",
+            ItemKind::Snippet => "code-dots",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "menu-2",
+        }
+    }
+
+    /// Canonical kind tag sent to the web DOM script editor for Studio SVG icons.
+    pub fn web_icon_kind(self) -> &'static str {
+        match self {
+            ItemKind::Keyword => "keyword",
+            ItemKind::Function | ItemKind::Method => "function",
+            ItemKind::Event => "event",
+            ItemKind::Enum | ItemKind::EnumItem => "enum",
+            ItemKind::Snippet => "snippet",
+            ItemKind::Property
+            | ItemKind::Field
+            | ItemKind::Local
+            | ItemKind::Class
+            | ItemKind::Global
+            | ItemKind::Type
+            | ItemKind::Service
+            | ItemKind::Instance
+            | ItemKind::Plugin => "property",
+        }
+    }
+
     pub fn color(self) -> Color32 {
         match self {
             ItemKind::Keyword => Color32::from_rgb(235, 121, 115),
@@ -372,6 +502,7 @@ pub struct State {
     pub last_cursor: Option<usize>,
     pub anchor_rect: Option<Rect>,
     pub popup_rect: Option<Rect>,
+    pub doc_rect: Option<Rect>,
     scroll_to_selected: bool,
 }
 
@@ -382,6 +513,7 @@ impl State {
         self.selected = 0;
         self.span = None;
         self.popup_rect = None;
+        self.doc_rect = None;
         self.scroll_to_selected = false;
     }
 
@@ -5213,7 +5345,33 @@ pub fn paint_inline_ghost(
     );
 }
 
-/// Renders the floating autocomplete popup anchored at `caret_rect`.
+fn apply_studio_scrollbar_style(ui: &mut egui::Ui, font_size: f32, colors: &ThemeColors) {
+    let ex_px = (font_size * 0.55).clamp(6.0, 12.0);
+    let sb_pad = (ex_px * 0.125).max(1.0).round();
+    let sb_handle_w = (ex_px - 2.0 * sb_pad).max(4.0).round();
+    let style = ui.style_mut();
+    style.spacing.scroll.floating = false;
+    style.spacing.scroll.bar_width = sb_handle_w;
+    style.spacing.scroll.bar_inner_margin = sb_pad;
+    style.spacing.scroll.bar_outer_margin = sb_pad;
+    style.spacing.scroll.handle_min_length = 16.0;
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.fade.strength = 0.0;
+    let vis = &mut style.visuals;
+    vis.extreme_bg_color = colors.scrollbar_bg;
+    vis.widgets.inactive.bg_fill = colors.scrollbar_handle;
+    vis.widgets.inactive.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.inactive.bg_stroke = Stroke::NONE;
+    vis.widgets.hovered.bg_fill = colors.scrollbar_handle;
+    vis.widgets.hovered.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.hovered.bg_stroke = Stroke::NONE;
+    vis.widgets.active.bg_fill = colors.scrollbar_handle;
+    vis.widgets.active.weak_bg_fill = colors.scrollbar_handle;
+    vis.widgets.active.bg_stroke = Stroke::NONE;
+}
+
+/// Renders the floating Studio-style autocomplete menu anchored at `caret_rect`,
+/// plus the attached side-by-side documentation flyout when enabled.
 /// Returns `Some(clicked_index)` if the user clicked an item.
 pub fn show_popup(
     ctx: &egui::Context,
@@ -5222,9 +5380,11 @@ pub fn show_popup(
     ac: &mut State,
     font: &FontId,
     colors: &ThemeColors,
+    show_doc_view: bool,
 ) -> Option<usize> {
     if !ac.open || ac.items.is_empty() {
         ac.popup_rect = None;
+        ac.doc_rect = None;
         return None;
     }
     if let Some(r) = caret_rect {
@@ -5234,20 +5394,31 @@ pub fn show_popup(
     let screen = ctx.content_rect();
     let ime_h = crate::android_bridge::ime_height_for(ctx);
     let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
-    let avail_h = (visible_bottom - screen.top() - 8.0).max(POPUP_ROW_H + 6.0);
-    let max_rows_for_screen = ((avail_h - 6.0) / POPUP_ROW_H).floor().max(1.0) as usize;
+
+    let row_h = popup_row_height(font.size);
+    let pad_2pt = popup_pad_2pt(font.size);
+    let icon_size = font.size.round().min(row_h - 2.0).max(10.0);
+    let border_total = 2.0 * POPUP_BORDER_PX;
+    let avail_h = (visible_bottom - screen.top() - 8.0).max(row_h + border_total);
+    let max_rows_for_screen = ((avail_h - border_total) / row_h).floor().max(1.0) as usize;
     let visible_rows = ac
         .items
         .len()
         .min(POPUP_MAX_VISIBLE_ROWS)
         .min(max_rows_for_screen);
-    let content_h = visible_rows as f32 * POPUP_ROW_H + 6.0;
-    let popup_w = POPUP_WIDTH.min((screen.width() - 16.0).max(160.0));
+    let list_h = visible_rows as f32 * row_h;
+    let content_h = list_h + border_total;
+    let popup_w = popup_outer_width(font.size, screen.width());
+    let inner_w = (popup_w - border_total).max(60.0);
+    let needs_scroll = ac.items.len() > visible_rows;
 
-    let mut pos = Pos2::new(anchor.left(), anchor.bottom() + 2.0);
+    // Studio positions the menu flush under the caret rect, flipping flush above if it overflows.
+    let mut placed_below = true;
+    let mut pos = Pos2::new(anchor.left(), anchor.bottom());
     if pos.y + content_h > visible_bottom {
-        if anchor.top() - content_h - 2.0 >= screen.top() + 4.0 {
-            pos.y = anchor.top() - content_h - 2.0;
+        if anchor.top() - content_h >= screen.top() + 4.0 {
+            pos.y = anchor.top() - content_h;
+            placed_below = false;
         } else {
             // Tiny landscape viewport above mobile keyboard: keep entirely visible
             // above the keyboard and nudge horizontally clear of the caret if possible.
@@ -5257,35 +5428,42 @@ pub fn show_popup(
             }
         }
     }
-    pos.x = pos.x.clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0));
+    pos.x = pos
+        .x
+        .clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0))
+        .round();
+    pos.y = pos.y.round();
 
     let mut clicked: Option<usize> = None;
     let popup_id = editor_id.with("autocomplete_popup");
-    let detail_font = FontId::proportional((font.size - 1.5).max(10.0));
-    let badge_font = FontId::monospace((font.size - 2.0).max(9.5));
+    let light_menu_bg = is_light_color(colors.menu_bg);
 
     let area_resp = egui::Area::new(popup_id)
         .order(egui::Order::Tooltip)
         .fixed_pos(pos)
         .interactable(true)
         .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            apply_studio_scrollbar_style(ui, font.size, colors);
+
             let frame = egui::Frame::NONE
                 .fill(colors.menu_bg)
-                .stroke(Stroke::new(1.0, theme::divider()))
-                .corner_radius(4.0)
-                .inner_margin(egui::Margin::symmetric(3, 3))
-                .shadow(egui::Shadow {
-                    offset: [0, 3],
-                    blur: 10,
-                    spread: 0,
-                    color: Color32::from_black_alpha(110),
-                });
+                .stroke(Stroke::new(POPUP_BORDER_PX, colors.border))
+                .corner_radius(0.0)
+                .inner_margin(egui::Margin::ZERO);
             frame.show(ui, |ui| {
-                ui.set_width(popup_w - 6.0);
+                ui.set_width(inner_w);
+                ui.set_min_height(list_h);
+                ui.set_max_height(list_h);
                 egui::ScrollArea::vertical()
                     .id_salt(popup_id.with("scroll"))
-                    .max_height(visible_rows as f32 * POPUP_ROW_H)
+                    .max_height(list_h)
                     .auto_shrink([false, true])
+                    .scroll_bar_visibility(if needs_scroll {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+                    } else {
+                        egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                    })
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -5295,70 +5473,68 @@ pub fn show_popup(
                         for (idx, item) in ac.items.iter().enumerate() {
                             let is_sel = idx == ac.selected;
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), POPUP_ROW_H),
+                                Vec2::new(ui.available_width(), row_h),
                                 Sense::click(),
                             );
                             if is_sel && scroll_sel {
                                 ui.scroll_to_rect(row_rect, None);
                             }
                             let p = ui.painter();
-                            if is_sel {
-                                p.rect_filled(row_rect, 2.0, colors.selected_bg);
-                            } else if resp.hovered() {
-                                p.rect_filled(row_rect, 2.0, colors.selected_bg.gamma_multiply(0.35));
-                            }
+                            let row_bg = if is_sel {
+                                colors.selected_bg
+                            } else {
+                                colors.menu_bg
+                            };
+                            p.rect_filled(row_rect, 0.0, row_bg);
 
-                            // Kind badge pill.
-                            let badge_rect = Rect::from_min_size(
-                                Pos2::new(row_rect.left() + 4.0, row_rect.center().y - 8.0),
-                                Vec2::new(22.0, 16.0),
-                            );
-                            let badge_color = colors.kind_color(item.kind);
-                            p.rect_filled(
-                                badge_rect,
-                                3.0,
-                                badge_color.gamma_multiply(if is_sel { 0.35 } else { 0.2 }),
-                            );
-                            p.text(
-                                badge_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                item.kind.badge(),
-                                badge_font.clone(),
-                                badge_color,
-                            );
-
-                            // Primary label.
                             let text_color = if is_sel {
                                 colors.selected_text
-                            } else if item.deprecated {
-                                colors.secondary_text
                             } else {
                                 colors.primary_text
                             };
-                            let label_x = badge_rect.right() + 6.0;
-                            p.text(
-                                Pos2::new(label_x, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                &item.label,
-                                font.clone(),
+
+                            // Left kind icon (square `font_size`, inset `2pt` from row left).
+                            let icon_rect = Rect::from_min_size(
+                                Pos2::new(
+                                    row_rect.left() + pad_2pt,
+                                    (row_rect.center().y - icon_size * 0.5).round(),
+                                ),
+                                Vec2::splat(icon_size),
+                            );
+                            crate::addons::paint_autocomplete_icon(
+                                p,
+                                icon_rect,
+                                item.kind.studio_icon_stem(),
+                                item.kind.tabler_icon(),
                                 text_color,
+                                !is_sel && light_menu_bg,
                             );
 
-                            // Secondary detail (right-aligned).
-                            if !item.detail.is_empty() {
-                                let detail_color = if is_sel {
-                                    colors.selected_text.gamma_multiply(0.75)
-                                } else {
-                                    colors.secondary_text
-                                };
-                                p.text(
-                                    Pos2::new(row_rect.right() - 6.0, row_rect.center().y),
-                                    egui::Align2::RIGHT_CENTER,
-                                    &item.detail,
-                                    detail_font.clone(),
-                                    detail_color,
-                                );
-                            }
+                            // Primary completion label (single line, elided on the right, strikethrough if deprecated).
+                            let label_x = icon_rect.right() + pad_2pt;
+                            let max_label_w = (row_rect.right() - label_x - 2.0).max(8.0);
+                            let mut job = egui::text::LayoutJob::single_section(
+                                item.label.clone(),
+                                egui::TextFormat {
+                                    font_id: font.clone(),
+                                    color: text_color,
+                                    strikethrough: if item.deprecated {
+                                        Stroke::new(1.0, text_color)
+                                    } else {
+                                        Stroke::NONE
+                                    },
+                                    ..Default::default()
+                                },
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: max_label_w,
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = ui.fonts_mut(|f| f.layout_job(job));
+                            let text_y = row_rect.center().y - galley.size().y * 0.5;
+                            p.galley(Pos2::new(label_x, text_y), galley, text_color);
 
                             if resp.clicked() {
                                 clicked = Some(idx);
@@ -5368,8 +5544,162 @@ pub fn show_popup(
             });
         });
 
-    ac.popup_rect = Some(area_resp.response.rect);
+    let menu_rect = area_resp.response.rect;
+    ac.popup_rect = Some(menu_rect);
+
+    // Side-by-side Studio Documentation Flyout (`Enable Autocomplete Doc View`).
+    ac.doc_rect = if show_doc_view {
+        show_doc_flyout(
+            ctx,
+            editor_id,
+            menu_rect,
+            screen,
+            visible_bottom,
+            placed_below,
+            ac.selected_item(),
+            font,
+            colors,
+        )
+    } else {
+        None
+    };
+
     clicked
+}
+
+/// Renders Studio's attached documentation/signature flyout beside the autocomplete list.
+#[allow(clippy::too_many_arguments)]
+fn show_doc_flyout(
+    ctx: &egui::Context,
+    editor_id: egui::Id,
+    menu_rect: Rect,
+    screen: Rect,
+    visible_bottom: f32,
+    placed_below: bool,
+    selected: Option<&Item>,
+    font: &FontId,
+    colors: &ThemeColors,
+) -> Option<Rect> {
+    let item = selected?;
+    let detail = item.detail.trim();
+    if detail.is_empty() && !item.deprecated {
+        return None;
+    }
+
+    let right_avail = (screen.right() - 4.0) - (menu_rect.right() - POPUP_BORDER_PX);
+    let left_avail = (menu_rect.left() + POPUP_BORDER_PX) - (screen.left() + 4.0);
+    let max_cap = (DOC_MAX_WIDTH_FONT_MULT * font.size).round();
+    let pad_x = 8.0_f32;
+    let pad_y = 5.0_f32;
+
+    // Measure ideal width from the detail text without inflating single-line signatures.
+    let detail_font = font.clone();
+    let note_font = FontId::proportional((font.size - 1.0).max(10.0));
+    let mut ideal_inner_w = 0.0_f32;
+    if !detail.is_empty() {
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap(detail.to_string(), detail_font.clone(), colors.primary_text));
+        ideal_inner_w = ideal_inner_w.max(g.size().x);
+    }
+    if item.deprecated {
+        let g = ctx.fonts_mut(|f| f.layout_no_wrap("Deprecated".to_string(), note_font.clone(), colors.secondary_text));
+        ideal_inner_w = ideal_inner_w.max(g.size().x);
+    }
+    let desired_w = (ideal_inner_w + 2.0 * pad_x + 2.0 * POPUP_BORDER_PX + 2.0)
+        .clamp(60.0, max_cap)
+        .round();
+
+    // Place flush to the right of the menu if it fits, else flip to the left if that fits.
+    let (doc_x, doc_w) = if desired_w <= right_avail {
+        (menu_rect.right() - POPUP_BORDER_PX, desired_w)
+    } else if desired_w <= left_avail {
+        (menu_rect.left() + POPUP_BORDER_PX - desired_w, desired_w)
+    } else if right_avail >= left_avail && right_avail >= 90.0 {
+        (menu_rect.right() - POPUP_BORDER_PX, right_avail.floor())
+    } else if left_avail >= 90.0 {
+        let w = left_avail.floor();
+        (menu_rect.left() + POPUP_BORDER_PX - w, w)
+    } else {
+        return None;
+    };
+
+    let inner_w = (doc_w - 2.0 * POPUP_BORDER_PX).max(40.0);
+    let text_wrap_w = (inner_w - 2.0 * pad_x).max(32.0);
+    let max_doc_h = ((DOC_MAX_DISPLAY_LINES as f32) * (font.size + 4.0) + 2.0 * pad_y + 2.0 * POPUP_BORDER_PX)
+        .min((visible_bottom - screen.top() - 8.0).max(32.0));
+
+    // Estimate height so above-caret placement can bottom-align cleanly with `menu_rect.bottom()`.
+    let mut est_h = 2.0 * pad_y + 2.0 * POPUP_BORDER_PX;
+    if !detail.is_empty() {
+        let g = ctx.fonts_mut(|f| f.layout(detail.to_string(), detail_font.clone(), colors.primary_text, text_wrap_w));
+        est_h += g.size().y;
+    }
+    if item.deprecated {
+        if !detail.is_empty() {
+            est_h += 9.0;
+        }
+        let g = ctx.fonts_mut(|f| f.layout("Deprecated".to_string(), note_font.clone(), colors.secondary_text, text_wrap_w));
+        est_h += g.size().y;
+    }
+    let doc_h = est_h.min(max_doc_h).round();
+    let doc_y = if placed_below {
+        menu_rect.top().min((visible_bottom - doc_h).max(screen.top() + 4.0))
+    } else {
+        (menu_rect.bottom() - doc_h).max(screen.top() + 4.0)
+    };
+
+    let doc_id = editor_id.with("autocomplete_doc_view");
+    let resp = egui::Area::new(doc_id)
+        .order(egui::Order::Tooltip)
+        .fixed_pos(Pos2::new(doc_x.round(), doc_y.round()))
+        .interactable(true)
+        .show(ctx, |ui| {
+            apply_studio_scrollbar_style(ui, font.size, colors);
+            let frame = egui::Frame::NONE
+                .fill(colors.menu_bg)
+                .stroke(Stroke::new(POPUP_BORDER_PX, colors.border))
+                .corner_radius(0.0)
+                .inner_margin(egui::Margin::symmetric(pad_x as i8, pad_y as i8));
+            frame.show(ui, |ui| {
+                ui.set_width(text_wrap_w);
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(doc_id.with("scroll"))
+                    .max_height((max_doc_h - 2.0 * pad_y - 2.0 * POPUP_BORDER_PX).max(20.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if !detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(detail)
+                                        .font(detail_font)
+                                        .color(colors.primary_text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if item.deprecated {
+                            if !detail.is_empty() {
+                                let (sep, _) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 1.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(sep, 0.0, colors.border);
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Deprecated")
+                                        .font(note_font)
+                                        .italics()
+                                        .color(colors.secondary_text),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            });
+        });
+
+    Some(resp.response.rect)
 }
 
 // ------------------------------------------------------------------ static catalogs
@@ -6215,6 +6545,7 @@ mod tests {
         enabled: true,
         on_type: true,
         show_plugin_methods: false,
+        show_doc_view: true,
         acceptance: AcceptBehavior::InsertOnEnterReplaceOnTab,
     };
 
@@ -6678,6 +7009,7 @@ mod tests {
 
         // Popup UI renders cleanly and Ctrl+Z undoes accepted completion.
         let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
         let id = egui::Id::new("ac_popup_undo_test");
         let mut text = "loc".to_string();
         let mut ac = State::default();
@@ -6702,7 +7034,7 @@ mod tests {
                 if let Some(rect) = caret {
                     paint_inline_ghost(ui.painter(), text, rect, ac, &font, &colors);
                 }
-                let _ = show_popup(ui.ctx(), id, caret, ac, &font, &colors);
+                let _ = show_popup(ui.ctx(), id, caret, ac, &font, &colors, CFG.show_doc_view);
             });
             out.textures_delta.clear();
         };
@@ -6727,6 +7059,56 @@ mod tests {
         // Ctrl+Z restores `"loc"`.
         step(vec![key(Key::Z, egui::Modifiers::COMMAND)], &mut ac, &mut text);
         assert_eq!(text, "loc");
+    }
+
+    #[test]
+    fn studio_autocomplete_geometry_icons_and_doc_flyout() {
+        let font = FontId::monospace(13.0);
+        assert_eq!(popup_row_height(font.size), 16.0);
+        assert_eq!(popup_outer_width(font.size, 1280.0), 262.0);
+        assert_eq!(ItemKind::Keyword.studio_icon_stem(), "Keyword");
+        assert_eq!(ItemKind::Function.studio_icon_stem(), "Function");
+        assert_eq!(ItemKind::Method.studio_icon_stem(), "Function");
+        assert_eq!(ItemKind::Event.studio_icon_stem(), "Event");
+        assert_eq!(ItemKind::Enum.studio_icon_stem(), "Enum");
+        assert_eq!(ItemKind::EnumItem.studio_icon_stem(), "Enum");
+        assert_eq!(ItemKind::Snippet.studio_icon_stem(), "Snippet");
+        assert_eq!(ItemKind::Local.studio_icon_stem(), "Property");
+        assert_eq!(ItemKind::Class.studio_icon_stem(), "Property");
+        assert_eq!(ItemKind::Property.studio_icon_stem(), "Property");
+
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let id = egui::Id::new("ac_studio_parity_test");
+        let mut ac = State {
+            open: true,
+            items: (0..12)
+                .map(|i| Item::new(format!("item_{i}"), ItemKind::Function, "function() -> ()"))
+                .collect(),
+            selected: 0,
+            ..Default::default()
+        };
+        let colors = ThemeColors::default();
+        let caret = Some(Rect::from_min_size(Pos2::new(60.0, 80.0), Vec2::new(2.0, 16.0)));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_popup(ui.ctx(), id, caret, &mut ac, &font, &colors, true);
+            },
+        );
+        out.textures_delta.clear();
+
+        let menu = ac.popup_rect.expect("menu rect");
+        let doc = ac.doc_rect.expect("doc flyout rect");
+        // 5 visible rows * 16px + 2px border = 82px.
+        assert!((menu.height() - 82.0).abs() <= 1.0, "expected 5-row height ~82px, got {}", menu.height());
+        assert!((menu.width() - 262.0).abs() <= 1.0, "expected 20*font+2 width ~262px, got {}", menu.width());
+        // Doc flyout sits flush to the right of the menu, sharing the 1px border, top-aligned.
+        assert!((doc.left() - (menu.right() - 1.0)).abs() <= 1.5, "doc={doc:?} menu={menu:?}");
+        assert!((doc.top() - menu.top()).abs() <= 1.5, "doc={doc:?} menu={menu:?}");
     }
 
     #[test]

@@ -1386,10 +1386,13 @@ impl Dialog {
             }
             if o.key == "resolution" && !self.collapsed.contains(&(self.page, o.cat)) {
                 // Each row lists its Low, Medium, and High values. Frame pacing is independent.
+                // Keep SSAO off in mobile presets (matching mobile Quick Settings) so picking
+                // Medium/High on iOS/Android doesn't accidentally enable HBAO on mobile GPUs.
+                let mobile_ssao = cfg!(any(target_os = "ios", target_os = "android"));
                 let qualities = [
                     ("resolution", ["50", "75", "100"]),
                     ("detail", ["low", "medium", "high"]),
-                    ("ssao", ["off", "on", "on"]),
+                    ("ssao", if mobile_ssao { ["off", "off", "off"] } else { ["off", "on", "on"] }),
                     ("shadows", ["reduced", "reduced", "full"]),
                     ("grass", ["reduced", "reduced", "full"]),
                     ("bloom", ["off", "on", "on"]),

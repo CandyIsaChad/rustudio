@@ -489,6 +489,37 @@ pub fn cap_profile(profile: Option<Profile>, cap: u8) -> Option<Profile> {
     profile.map(|p| Profile::at(p.level().min(cap)))
 }
 
+/// Shading detail value (`0.0` low, `1.0` medium, `2.0` high) for Manual mode.
+pub fn manual_detail_value() -> f32 {
+    match rustudio_core::rustudio_settings::performance_value("detail") {
+        "low" => 0.0,
+        "medium" => 1.0,
+        _ => 2.0,
+    }
+}
+
+/// Whether the renderer should use its low-detail fast paths (`opaque_low`,
+/// `decal_low`, `terrain_low`, `grass_low`, and voxel-grid local lights
+/// instead of per-pixel local lights + light-occlusion uploads).
+///
+/// - Automatic / Play slider (`Some(profile)`): any level with `detail() < 2.0`
+///   (L1..=L14).
+/// - Manual mode (`None`): always at Low detail (`< 0.5`), and also at Medium
+///   detail (`< 1.5`) on mobile or weak GPUs so Manual Low/Med never falls back
+///   to the desktop PBR uber-shader on entry-level mobile GPUs.
+pub fn use_low_detail_path(quality: Option<Profile>, detail: f32) -> bool {
+    let weak_or_mobile = cfg!(any(target_os = "ios", target_os = "android"))
+        || rustudio_core::rustudio_settings::weak_gpu();
+    use_low_detail_path_for(quality, detail, weak_or_mobile)
+}
+
+pub fn use_low_detail_path_for(quality: Option<Profile>, detail: f32, weak_or_mobile: bool) -> bool {
+    match quality {
+        Some(profile) => profile.detail() < 2.0,
+        None => detail < 0.5 || (weak_or_mobile && detail < 1.5),
+    }
+}
+
 /// Weak-GPU mode's first level: the lowest, with HBAO, sun and light
 /// shadows, clouds, depth of field, bloom and the scene probe off, and
 /// (weak GPUs only) no grass, so the first frames stay far below a Windows
@@ -1079,5 +1110,27 @@ mod tests {
         let auto = Automatic::for_gpu_with("TestWeakMali", true, 10);
         rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
         assert_eq!(auto.level, WEAK_START_LEVEL);
+    }
+
+    #[test]
+    fn low_detail_fast_path_covers_manual_low_and_mobile_medium() {
+        // Automatic mode: L1..=L14 use the low-detail path; L15..=L21 use full PBR.
+        assert!(use_low_detail_path_for(Some(Profile::at(1)), 2.0, false));
+        assert!(use_low_detail_path_for(Some(Profile::at(10)), 2.0, false));
+        assert!(use_low_detail_path_for(Some(Profile::at(14)), 2.0, false));
+        assert!(!use_low_detail_path_for(Some(Profile::at(15)), 0.0, true));
+
+        // Manual Low always uses the low-detail path.
+        assert!(use_low_detail_path_for(None, 0.0, false));
+        assert!(use_low_detail_path_for(None, 0.0, true));
+
+        // Manual Medium uses the low-detail path on mobile / weak GPUs,
+        // while capable desktops keep their desktop Medium shader path.
+        assert!(use_low_detail_path_for(None, 1.0, true));
+        assert!(!use_low_detail_path_for(None, 1.0, false));
+
+        // Manual High always uses full PBR (even on mobile / weak GPUs).
+        assert!(!use_low_detail_path_for(None, 2.0, true));
+        assert!(!use_low_detail_path_for(None, 2.0, false));
     }
 }

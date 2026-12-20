@@ -782,6 +782,7 @@ impl Editor {
         let mut start_edit_msg: Option<(String, usize, String)> = None;
         let mut cancel_edit_msg = false;
         let mut tool_decision: Option<(usize, usize, bool, bool)> = None;
+        let mut open_gen_tab: Option<crate::generator_panel::GeneratorTab> = None;
         let mut submit_questions = false;
         let mut switch_to_agent_and_implement = false;
 
@@ -957,7 +958,14 @@ impl Editor {
         let has_footer_caption =
             !hide_footer_caption && self.assistant_footer_caption().is_some();
         let caption_h = if has_footer_caption { 22.0 } else { 0.0 };
-        let non_input_footer_h = item_spacing_y + outer_pad_h + card_chrome_h + caption_h;
+        let slash_count = super::gen_tools::matching_slash_commands(&self.assistant.input).len();
+        let slash_tray_h = if slash_count > 0 {
+            16.0 + (slash_count as f32) * 38.0
+        } else {
+            0.0
+        };
+        let non_input_footer_h =
+            item_spacing_y + outer_pad_h + card_chrome_h + caption_h + slash_tray_h;
         let avail_h = ui.available_height();
         let max_input_h = ((max_lines as f32) * row_h)
             .min((avail_h - non_input_footer_h).max(row_h));
@@ -1054,6 +1062,8 @@ impl Editor {
                                 let segments =
                                     build_transcript_segments(&thread.id, &thread.messages, streaming_msg_idx);
                                 let expanded_groups = &mut self.assistant.expanded_activity_groups;
+                                let tool_previews = &self.assistant.tool_previews;
+                                let preview_textures = &mut self.assistant.preview_textures;
 
                                 for (si, seg) in segments.iter().enumerate() {
                                     let is_last = si + 1 == segments.len();
@@ -1166,6 +1176,71 @@ impl Editor {
                                                 expanded_groups,
                                             ) {
                                                 tool_decision = Some(dec);
+                                            }
+                                            // Inline preview thumbnails for generated materials / procedural models
+                                            let preview_ids: Vec<(String, String)> = steps
+                                                .iter()
+                                                .filter_map(|st| match *st {
+                                                    ActivityStep::Tool { msg_idx, tool_idx } => {
+                                                        let tc = &thread.messages[msg_idx]
+                                                            .tool_calls[tool_idx];
+                                                        tool_previews
+                                                            .contains_key(&tc.id)
+                                                            .then(|| (tc.id.clone(), tc.name.clone()))
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect();
+                                            for (tid, tname) in preview_ids {
+                                                if let Some(thumbs) = tool_previews.get(&tid) {
+                                                    ui.add_space(6.0);
+                                                    let ctx_p = ui.ctx().clone();
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+                                                        for thumb in thumbs {
+                                                            let tex = preview_textures
+                                                                .entry(thumb.key.clone())
+                                                                .or_insert_with(|| {
+                                                                    super::gen_tools::decode_preview_texture(
+                                                                        &ctx_p,
+                                                                        &thumb.key,
+                                                                        &thumb.bytes,
+                                                                        192,
+                                                                    )
+                                                                    .unwrap_or_else(|| {
+                                                                        ctx_p.load_texture(
+                                                                            thumb.key.clone(),
+                                                                            egui::ColorImage::filled(
+                                                                                [1, 1],
+                                                                                Color32::DARK_GRAY,
+                                                                            ),
+                                                                            egui::TextureOptions::LINEAR,
+                                                                        )
+                                                                    })
+                                                                });
+                                                            let img = egui::Image::new((
+                                                                tex.id(),
+                                                                Vec2::splat(58.0),
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(6));
+                                                            let r = ui
+                                                                .add(img.sense(Sense::click()))
+                                                                .on_hover_text(format!(
+                                                                    "{} — click to open in AI Generator",
+                                                                    thumb.label
+                                                                ));
+                                                            if r.clicked() {
+                                                                open_gen_tab = Some(
+                                                                    if tname == "generate_material" {
+                                                                        crate::generator_panel::GeneratorTab::Material
+                                                                    } else {
+                                                                        crate::generator_panel::GeneratorTab::Procedural
+                                                                    },
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                }
                                             }
                                             if !is_last {
                                                 ui.add_space(10.0);
@@ -1315,6 +1390,9 @@ impl Editor {
         if let Some((mi, ti, allow, always)) = tool_decision {
             self.assistant_decide_tool(mi, ti, allow, always);
         }
+        if let Some(gtab) = open_gen_tab {
+            self.open_generator_tab(gtab);
+        }
         if submit_questions {
             self.assistant_submit_questions();
         }
@@ -1405,6 +1483,7 @@ impl Editor {
         let mut pick_thread: Option<String> = None;
         let mut delete_thread: Option<String> = None;
         let mut create_new = false;
+        let mut open_generator = false;
 
         egui::Popup::menu(&tresp)
             .width(236.0)
@@ -1640,10 +1719,27 @@ impl Editor {
                 });
 
             ui.add_space(2.0);
+            if icon_btn(
+                ui,
+                "palette",
+                15.0,
+                26.0,
+                text_muted(),
+                "Open Material Generator",
+            )
+            .clicked()
+            {
+                open_generator = true;
+            }
+            ui.add_space(2.0);
             if icon_btn(ui, "edit", 15.0, 26.0, text_muted(), "New chat").clicked() {
                 create_new = true;
             }
         });
+
+        if open_generator {
+            self.open_generator_tab(crate::generator_panel::GeneratorTab::Material);
+        }
 
         if create_new {
             self.assistant.settings_open = false;
@@ -2441,11 +2537,106 @@ impl Editor {
                             ui.add_space(4.0);
                         }
 
+                        // Slash-command autocomplete tray when typing `/generate_...`
+                        let slash_matches = super::gen_tools::matching_slash_commands(&self.assistant.input);
+                        let mut slash_picked: Option<&'static str> = None;
+                        if !slash_matches.is_empty() {
+                            if self.assistant.slash_sel >= slash_matches.len() {
+                                self.assistant.slash_sel = 0;
+                            }
+                            let composer_id_pre = egui::Id::new(ASSISTANT_INPUT_ID);
+                            if ui.memory(|m| m.has_focus(composer_id_pre)) {
+                                ui.input_mut(|i| {
+                                    if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                        self.assistant.slash_sel =
+                                            (self.assistant.slash_sel + 1) % slash_matches.len();
+                                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                        self.assistant.slash_sel = if self.assistant.slash_sel == 0 {
+                                            slash_matches.len() - 1
+                                        } else {
+                                            self.assistant.slash_sel - 1
+                                        };
+                                    } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                                        || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                    {
+                                        slash_picked =
+                                            Some(slash_matches[self.assistant.slash_sel].command);
+                                    }
+                                });
+                            }
+                            Frame::new()
+                                .fill(code_bg())
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0, border_subtle()))
+                                .inner_margin(Margin::symmetric(6, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width().max(80.0));
+                                    for (idx, cmd) in slash_matches.iter().enumerate() {
+                                        let is_sel = idx == self.assistant.slash_sel;
+                                        let row_h = 36.0;
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(ui.available_width(), row_h),
+                                            Sense::click(),
+                                        );
+                                        if is_sel || resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(6),
+                                                if is_sel { pill_hover() } else { pill_bg() },
+                                            );
+                                        }
+                                        let row_painter = ui.painter().with_clip_rect(
+                                            rect.shrink2(Vec2::new(4.0, 0.0)),
+                                        );
+                                        let icon_r = Rect::from_center_size(
+                                            Pos2::new(rect.min.x + 14.0, rect.min.y + 11.5),
+                                            Vec2::splat(12.5),
+                                        );
+                                        ti::paint(
+                                            &row_painter,
+                                            icon_r,
+                                            cmd.icon,
+                                            if is_sel { theme::select() } else { text_muted() },
+                                        );
+                                        let cmd_galley = row_painter.layout_no_wrap(
+                                            cmd.command.to_string(),
+                                            FontId::monospace(11.5),
+                                            text_bright(),
+                                        );
+                                        row_painter.galley(
+                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 4.0),
+                                            cmd_galley,
+                                            text_bright(),
+                                        );
+                                        let desc_galley = row_painter.layout_no_wrap(
+                                            cmd.description.to_string(),
+                                            FontId::proportional(10.5),
+                                            text_muted(),
+                                        );
+                                        row_painter.galley(
+                                            Pos2::new(rect.min.x + 26.0, rect.min.y + 19.5),
+                                            desc_galley,
+                                            text_muted(),
+                                        );
+                                        if resp.clicked() {
+                                            slash_picked = Some(cmd.command);
+                                        }
+                                    }
+                                });
+                            ui.add_space(4.0);
+                        }
+                        if let Some(cmd) = slash_picked {
+                            self.assistant.input = format!("{cmd} ");
+                            self.assistant.slash_sel = 0;
+                            ui.memory_mut(|m| m.request_focus(egui::Id::new(ASSISTANT_INPUT_ID)));
+                        }
+
                         // Frameless multiline input with a stable explicit ID so
                         // layout changes above (mobile keyboard opening, banners,
                         // transcript collapse) never drop focus.
                         let composer_id = egui::Id::new(ASSISTANT_INPUT_ID);
-                        let enter_submit = ui.memory(|m| m.has_focus(composer_id))
+                        let enter_submit = slash_picked.is_none()
+                            && ui.memory(|m| m.has_focus(composer_id))
                             && ui.input_mut(|i| {
                                 !i.modifiers.shift
                                     && !i.modifiers.ctrl
@@ -2469,7 +2660,9 @@ impl Editor {
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(1)
                                         .hint_text(
-                                            RichText::new("Ask Assistant").color(text_faint()).size(13.0),
+                                            RichText::new("Ask Assistant (or type / to generate 3D assets)")
+                                                .color(text_faint())
+                                                .size(13.0),
                                         ),
                                 )
                             })
@@ -2510,9 +2703,12 @@ impl Editor {
                         }
                         ui.data_mut(|d| d.insert_temp(focus_id, focused));
 
-                        let enter_pressed = enter_submit
-                            || (focused
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift));
+                        let enter_pressed = slash_picked.is_none()
+                            && (enter_submit
+                                || (focused
+                                    && ui.input(|i| {
+                                        i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                                    })));
                         if enter_pressed {
                             if self.assistant.input.ends_with('\n') {
                                 self.assistant.input.pop();
@@ -2547,6 +2743,15 @@ impl Editor {
                                     }
                                     if menu_row_btn(ui, W, "terminal", "Check console output", false) {
                                         *send_prompt = Some("Check the console output for errors or warnings and explain how to fix them.".into());
+                                    }
+                                    ui.separator();
+                                    for cmd in super::gen_tools::SLASH_COMMANDS {
+                                        if menu_row_btn(ui, W, cmd.icon, cmd.command, false) {
+                                            self.assistant.input = format!("{} ", cmd.command);
+                                            ui.memory_mut(|m| {
+                                                m.request_focus(egui::Id::new(ASSISTANT_INPUT_ID))
+                                            });
+                                        }
                                     }
                                 });
 
@@ -4230,6 +4435,10 @@ fn tool_icon(name: &str) -> &'static str {
         "screen_capture" | "screenshot" | "set_camera" => "photo",
         "start_stop_play" | "play" | "stop" | "send_input" => "player-play-filled",
         "insert_asset" | "insert_model" | "create_instance" | "clone_instance" => "package",
+        "generate_procedural_model" => "cube",
+        "generate_mesh" => "box",
+        "generate_material" => "palette",
+        "generate_texture" => "brush",
         "delete_instances" => "trash",
         "update_plan" | "complete_todo_items" | "finalize_plan" => "list-check",
         _ => "sparkles",
@@ -4321,6 +4530,106 @@ fn tool_human_title(tc: &ToolCallRecord) -> String {
             Some(n) => format!("{} skill: {n}", if running { "Loading" } else { "Loaded" }),
             None => "Loaded skill".into(),
         },
+        "generate_procedural_model" => {
+            if running && !tc.output_preview.is_empty() {
+                tc.output_preview.clone()
+            } else {
+                let p = tc
+                    .input
+                    .get("prompt")
+                    .or_else(|| tc.input.get("textPrompt"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match p {
+                    Some(desc) => format!(
+                        "{} procedural model \"{}\"",
+                        if running { "Generating" } else { "Generated" },
+                        truncate_label(desc, 48)
+                    ),
+                    None => if running {
+                        "Generating procedural model…"
+                    } else {
+                        "Generated procedural model"
+                    }
+                    .into(),
+                }
+            }
+        }
+        "generate_mesh" => {
+            if running && !tc.output_preview.is_empty() {
+                tc.output_preview.clone()
+            } else {
+                let p = tc
+                    .input
+                    .get("textPrompt")
+                    .or_else(|| tc.input.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match p {
+                    Some(desc) => format!(
+                        "{} 3D mesh \"{}\"",
+                        if running { "Generating" } else { "Generated" },
+                        truncate_label(desc, 48)
+                    ),
+                    None => if running {
+                        "Generating 3D mesh…"
+                    } else {
+                        "Generated 3D mesh"
+                    }
+                    .into(),
+                }
+            }
+        }
+        "generate_material" => {
+            if running && !tc.output_preview.is_empty() {
+                tc.output_preview.clone()
+            } else {
+                let p = tc
+                    .input
+                    .get("materialDescription")
+                    .or_else(|| tc.input.get("prompt"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match p {
+                    Some(desc) => format!(
+                        "{} material \"{}\"",
+                        if running { "Generating" } else { "Generated" },
+                        truncate_label(desc, 48)
+                    ),
+                    None => if running {
+                        "Generating material…"
+                    } else {
+                        "Generated material"
+                    }
+                    .into(),
+                }
+            }
+        }
+        "generate_texture" => {
+            if running && !tc.output_preview.is_empty() {
+                tc.output_preview.clone()
+            } else {
+                let p = tc
+                    .input
+                    .get("prompt")
+                    .or_else(|| tc.input.get("textPrompt"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                match p {
+                    Some(desc) => format!(
+                        "{} mesh texture \"{}\"",
+                        if running { "Generating" } else { "Generated" },
+                        truncate_label(desc, 48)
+                    ),
+                    None => if running {
+                        "Generating mesh texture…"
+                    } else {
+                        "Generated mesh texture"
+                    }
+                    .into(),
+                }
+            }
+        }
         "update_plan" => "Updated plan".into(),
         "complete_todo_items" => "Completed plan step".into(),
         "finalize_plan" => "Finalized plan".into(),
@@ -4358,6 +4667,30 @@ fn tool_approval_preview(tc: &ToolCallRecord) -> Option<String> {
                 .unwrap_or("Asset");
             Some(format!("Asset #{id} — {name}"))
         }
+        "generate_procedural_model" => tc
+            .input
+            .get("prompt")
+            .or_else(|| tc.input.get("textPrompt"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("ProceduralModel: {}", truncate_label(p, 240))),
+        "generate_mesh" => tc
+            .input
+            .get("textPrompt")
+            .or_else(|| tc.input.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("Cube 3D Mesh: {}", truncate_label(p, 240))),
+        "generate_material" => tc
+            .input
+            .get("materialDescription")
+            .or_else(|| tc.input.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("MaterialVariant: {}", truncate_label(p, 240))),
+        "generate_texture" => tc
+            .input
+            .get("prompt")
+            .or_else(|| tc.input.get("textPrompt"))
+            .and_then(|v| v.as_str())
+            .map(|p| format!("Mesh Texture: {}", truncate_label(p, 240))),
         _ => {
             let pretty = serde_json::to_string_pretty(&tc.input).unwrap_or_default();
             if pretty.is_empty() || pretty == "{}" {

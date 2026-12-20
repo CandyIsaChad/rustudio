@@ -985,6 +985,41 @@ pub fn paint_studio_ribbon_icon(
     ti::paint_cached_bitmap_tinted(p, r, "addon-studio-ribbon", rev, &key, &bytes, tint)
 }
 
+/// Paints a Script Editor autocomplete kind icon using the player's active Icon
+/// Pack: local Studio artwork when a Studio icon pack is active, otherwise
+/// `ti::paint` (which honors custom Icon Pack glyph/bitmap/font overlays and
+/// falls back to RusTudio's bundled Tabler icon set).
+pub fn paint_autocomplete_icon(
+    p: &egui::Painter,
+    r: egui::Rect,
+    studio_stem: &str,
+    tabler_name: &str,
+    color: Color32,
+    light_bg_unselected: bool,
+) {
+    if matches!(
+        active_studio_icon_source(),
+        Some(StudioIconSource::Modern | StudioIconSource::Classic)
+    ) {
+        let rev = ti::icon_pack_rev();
+        if light_bg_unselected {
+            if let Some(bytes) = studio_icons::resolve_studio_autocomplete_icon(studio_stem, false) {
+                let key = format!("studio-ac:light:{studio_stem}");
+                if ti::paint_cached_bitmap(p, r, "addon-studio-ac", rev, &key, &bytes) {
+                    return;
+                }
+            }
+        }
+        if let Some(bytes) = studio_icons::resolve_studio_autocomplete_icon(studio_stem, true) {
+            let key = format!("studio-ac:dark:{studio_stem}");
+            if ti::paint_cached_bitmap_tinted(p, r, "addon-studio-ac", rev, &key, &bytes, color) {
+                return;
+            }
+        }
+    }
+    ti::paint(p, r, tabler_name, color);
+}
+
 /// Resolves an Explorer class icon override from the active Icon Pack (explicit
 /// exact class name first, then explicit base-family inheritance via `doc::is_a`,
 /// then optional runtime `studio_source` such as Modern or Classic Studio icons).

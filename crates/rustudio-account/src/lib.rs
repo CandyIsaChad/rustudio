@@ -17,6 +17,7 @@ pub mod permissions;
 pub mod api;
 pub mod assistant;
 pub mod code_assist;
+pub mod generation;
 #[cfg(not(target_arch = "wasm32"))]
 mod asset_upload;
 #[cfg(not(target_arch = "wasm32"))]

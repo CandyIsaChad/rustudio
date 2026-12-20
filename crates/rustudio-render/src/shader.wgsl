@@ -942,6 +942,10 @@ fn mat_normal(t: vec4<f32>) -> vec3<f32> {
 @group(1) @binding(1) var tex_sampler: sampler;
 @group(1) @binding(2) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(3) var surface_tex: texture_2d<f32>;
+//#if FULL_BINDINGS
+@group(1) @binding(4) var roughness_tex: texture_2d<f32>;
+@group(1) @binding(5) var metalness_tex: texture_2d<f32>;
+//#endif
 
 fn part_world(v: PartIn) -> vec3<f32> {
     let l = v.pos * v.size.xyz;
@@ -2164,22 +2168,52 @@ fn part_shade(in: PartOut) -> vec4<f32> {
     // Tiled FS); -1 = the flat parts' per-material value (env_spec.y).
     var mat_rough = -1.0;
     var mat_metal = 0.0;
-    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u) && textureDimensions(surface_tex).x > 1u) {
-        let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
-        mat_rough = sa.b;
-        mat_metal = sa.a;
-        let det = udx.x * udy.y - udx.y * udy.x;
-        if (abs(det) > 1e-10) {
-            let tangent = (wdx * udy.y - wdy * udx.y) / det;
-            let bitangent = (wdy * udx.x - wdx * udy.x) / det;
-            // The HQ SurfaceAppearance pass fades the tangent-space normal
-            // toward the geometric normal with the environment specular distance.
-            let distance = length(g.cam_pos.xyz - in_world);
-            let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
-            let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), normal_weight);
-            let tt = normalize(tangent - n * dot(n, tangent));
-            let bb = normalize(bitangent - n * dot(n, bitangent));
-            n = normalize(tt * tn.x - bb * tn.y + n * tn.z);
+    if (!(spec_pred(4u, g.perf.w > 0.5) && cheap_material) && (mode == 1u || mode >= 3u)) {
+//#if FULL_BINDINGS
+        // Separate native-resolution PBR maps (Studio's
+        // DefaultUnifiedSurfaceAppearanceEditableImageFS): each map is sampled
+        // directly at its own resolution by hardware linear/anisotropic filtering.
+        let sep_pbr = textureDimensions(roughness_tex).x > 1u || textureDimensions(metalness_tex).x > 1u;
+        if (sep_pbr) {
+            mat_rough = textureSampleGrad(roughness_tex, tex_sampler, in_uv, udx, udy).r;
+            mat_metal = textureSampleGrad(metalness_tex, tex_sampler, in_uv, udx, udy).r;
+            if (textureDimensions(surface_tex).x > 1u) {
+                let nm = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
+                let det = udx.x * udy.y - udx.y * udy.x;
+                if (abs(det) > 1e-10) {
+                    let tangent = (wdx * udy.y - wdy * udx.y) / det;
+                    let bitangent = (wdy * udx.x - wdx * udy.x) / det;
+                    let distance = length(g.cam_pos.xyz - in_world);
+                    let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
+                    let tn = mix(vec3<f32>(0.0, 0.0, 1.0), nm.rgb * 2.0 - vec3<f32>(1.0), normal_weight);
+                    let tt = normalize(tangent - n * dot(n, tangent));
+                    let bb = normalize(bitangent - n * dot(n, bitangent));
+                    let nv = tt * tn.x - bb * tn.y + n * tn.z;
+                    let nlen = length(nv);
+                    if (nlen > 1e-6) {
+                        n = nv / nlen;
+                    }
+                }
+            }
+        } else
+//#endif
+        if (textureDimensions(surface_tex).x > 1u) {
+            let sa = textureSampleGrad(surface_tex, tex_sampler, in_uv, udx, udy);
+            mat_rough = sa.b;
+            mat_metal = sa.a;
+            let det = udx.x * udy.y - udx.y * udy.x;
+            if (abs(det) > 1e-10) {
+                let tangent = (wdx * udy.y - wdy * udx.y) / det;
+                let bitangent = (wdy * udx.x - wdx * udy.x) / det;
+                // The HQ SurfaceAppearance pass fades the tangent-space normal
+                // toward the geometric normal with the environment specular distance.
+                let distance = length(g.cam_pos.xyz - in_world);
+                let normal_weight = clamp(1.0 - distance * ENV_SPEC_FADE, 0.0, 1.0);
+                let tn = mix(vec3<f32>(0.0, 0.0, 1.0), mat_normal(sa), normal_weight);
+                let tt = normalize(tangent - n * dot(n, tangent));
+                let bb = normalize(bitangent - n * dot(n, bitangent));
+                n = normalize(tt * tn.x - bb * tn.y + n * tn.z);
+            }
         }
     }
     var material_emission = vec3<f32>(0.0);

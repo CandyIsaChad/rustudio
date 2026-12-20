@@ -12164,7 +12164,16 @@ fn call_method_routed(
                 // Studio's 50-character message for a long name.)
                 check_server_attribute_limits(lua, this, n, var.as_ref())?;
                 check_attribute_name(n)?;
-                set_attr(lua, this, n, var)
+                set_attr(lua, this, n, var)?;
+                if !n.starts_with('$') && !n.starts_with("RBX") {
+                    let is_pm = world(lua)
+                        .ok()
+                        .is_some_and(|w| w.d().class_of(this).as_deref() == Some("ProceduralModel"));
+                    if is_pm {
+                        let _ = domains::world::procedural_model::evaluate(lua, this);
+                    }
+                }
+                Ok(())
             })?;
             none()
         }
@@ -24405,6 +24414,71 @@ mod weld_offset_tests {
         rt.step(1.0 / 60.0);
         let out = rt.leave().output;
         assert!(out.iter().any(|(_, text)| text.starts_with("configured idle played")), "{out:?}");
+    }
+
+    #[test]
+    fn offline_character_plays_toolnone_and_reloads_runtime_anim_override() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let model = d.dom.insert(ws, InstanceBuilder::new("Model").with_name("Rig"));
+        d.dom.insert(
+            model,
+            InstanceBuilder::new("Humanoid")
+                .with_property("RigType", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1)))
+                .with_child(InstanceBuilder::new("Animator")),
+        );
+        let animate = d.dom.insert(
+            model,
+            rustudio_core::default_scripts::built_in_animate(crate::rig::RigType::R15),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua.load(r#"
+            local ksp = game:GetService("KeyframeSequenceProvider")
+            local function reg()
+                local seq = Instance.new("KeyframeSequence")
+                for _, t in {0, 1} do Instance.new("Keyframe", seq).Time = t end
+                return ksp:RegisterKeyframeSequence(seq)
+            end
+            local idle1 = reg()
+            local idle2 = reg()
+            local toolId = reg()
+            local rig = workspace.Rig
+            for _, c in rig.Animate.idle:GetChildren() do c.AnimationId = idle1 end
+            rig.Animate.toolnone.ToolNoneAnim.AnimationId = toolId
+            rig.Humanoid.Animator.AnimationPlayed:Connect(function(track)
+                local aid = track.Animation and track.Animation.AnimationId
+                if aid == idle2 then
+                    print("LIVE_IDLE_RELOADED")
+                elseif aid == toolId then
+                    print("TOOLNONE_PLAYED", track.Priority.Name)
+                end
+            end)
+            _G.idle2 = idle2
+        "#).exec().unwrap();
+        rt.run_script(animate);
+        rt.step(1.0 / 60.0);
+        // Equip a Tool and swap idle AnimationId live while already idle:
+        rt.lua.load(r#"
+            local rig = workspace.Rig
+            local tool = Instance.new("Tool")
+            tool.Name = "Shovel"
+            tool.Parent = rig
+            for _, c in rig.Animate.idle:GetChildren() do c.AnimationId = _G.idle2 end
+        "#).exec().unwrap();
+        rt.step(1.0 / 60.0);
+        let out = rt.leave().output;
+        assert!(
+            out.iter().any(|(_, text)| text.contains("TOOLNONE_PLAYED") && text.contains("Idle")),
+            "expected toolnone to play at Idle priority: {out:?}"
+        );
+        assert!(
+            out.iter().any(|(_, text)| text.contains("LIVE_IDLE_RELOADED")),
+            "expected live AnimationId change to reload active slot: {out:?}"
+        );
     }
 
     /// Studio's R6 model from a description: PrimaryPart Head, with the
