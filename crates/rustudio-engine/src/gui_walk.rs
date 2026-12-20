@@ -9657,6 +9657,7 @@ mod layout_tests {
                 .with_property("Size", UDim2::new(UDim::new(0.0, 100), UDim::new(0.0, 100)))
                 .with_property("BackgroundTransparency", 1.0f32),
         );
+        doc.dom.insert(vf, InstanceBuilder::new("Part"));
 
         let ctx = egui::Context::default();
         let mut gui = Gui::default();
@@ -9666,7 +9667,7 @@ mod layout_tests {
         let old_tex = egui::TextureId::User(101);
         let new_tex = egui::TextureId::User(102);
 
-        let draw_vf_tex = |gui: &mut Gui, doc: &mut Document| -> Option<(egui::TextureId, f32)> {
+        let mut draw_vf_tex = |gui: &mut Gui, doc: &mut Document| -> Option<(egui::TextureId, f32)> {
             gui.sync_roots(doc);
             let mut found = None;
             let mut out = ctx.run_ui(Default::default(), |ui| {
