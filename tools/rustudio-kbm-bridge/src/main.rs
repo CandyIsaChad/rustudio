@@ -9,6 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -109,7 +110,6 @@ struct BridgeApp {
     pixel_scroll_accum_x: f32,
     pixel_scroll_accum_y: f32,
     last_hud_redraw: Instant,
-    last_clip_poll: Instant,
 }
 
 impl BridgeApp {
@@ -141,7 +141,6 @@ impl BridgeApp {
             pixel_scroll_accum_x: 0.0,
             pixel_scroll_accum_y: 0.0,
             last_hud_redraw: Instant::now(),
-            last_clip_poll: Instant::now(),
         }
     }
 
@@ -225,6 +224,13 @@ impl ApplicationHandler for BridgeApp {
                 .create_window(attrs)
                 .expect("create bridge window"),
         );
+        if let Ok(dh) = win.display_handle() {
+            if let RawDisplayHandle::Wayland(wl) = dh.as_raw() {
+                unsafe {
+                    self.sidecar.init_wayland_display(wl.display.as_ptr());
+                }
+            }
+        }
         let ctx = Context::new(win.clone()).expect("create softbuffer context");
         let surf = Surface::new(&ctx, win.clone()).expect("create softbuffer surface");
         self.window = Some(win);
@@ -236,14 +242,16 @@ impl ApplicationHandler for BridgeApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.sidecar.set_focused(false);
+                self.sidecar.detach_clipboard();
                 self.sender.release_all();
                 event_loop.exit();
             }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
+                self.sidecar.set_focused(focused);
                 let win = self.window.clone();
                 if focused {
-                    self.sidecar.sync_clipboard_if_changed();
                     if self.auto_capture {
                         if let Some(w) = win.as_deref() {
                             if !self.enter_capture(w) {
@@ -413,10 +421,6 @@ impl ApplicationHandler for BridgeApp {
             }
         }
         let now = Instant::now();
-        if self.window_focused && now.duration_since(self.last_clip_poll) >= Duration::from_millis(400) {
-            self.last_clip_poll = now;
-            self.sidecar.sync_clipboard_if_changed();
-        }
         if now.duration_since(self.last_hud_redraw) >= Duration::from_millis(250) {
             self.last_hud_redraw = now;
             self.redraw_hud();

@@ -7,6 +7,8 @@ edition = "2021"
 description = "Low-latency WiFi Keyboard & Mouse UDP bridge for Rustudio iOS/iPadOS"
 
 [dependencies]
+raw-window-handle = "0.6"
+smithay-clipboard = "0.7"
 softbuffer = "0.4"
 winit = "0.30"
 
