@@ -912,6 +912,10 @@ pub struct ClientWindowState {
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
     pub forcefield_index: Option<rustudio_core::doc::ClassIndex>,
     pub gui: rustudio_engine::gui::Gui,
+    /// Collected 3D adornments for this Client window's active frame
+    /// (`SelectionBox`, `SelectionSphere`, `SurfaceSelection`, depth-tested
+    /// `HandleAdornment`s synced from `win.doc`), reused across frames.
+    pub(crate) frame_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Dedicated per-window 3D effects state (ParticleEmitters, Beams, Trails)
     /// so each Client camera simulates and renders its own particles without
     /// cross-camera culling or cache thrashing against Server or other Clients.
@@ -1000,6 +1004,7 @@ impl ClientWindowState {
             highlight_index: None,
             forcefield_index: None,
             gui: rustudio_engine::gui::Gui::default(),
+            frame_adorn: Vec::new(),
             effects: rustudio_render::effects::Effects::default(),
             effects_accum_dt: 0.0,
             bg_render_accum_s: 0.0,
@@ -4367,6 +4372,7 @@ impl Game {
         {
             rustudio_physics::physics::live::retire_document(doc.id);
             rustudio_engine::gui::clear_styled_doc(doc.id);
+            rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(doc.id);
         }
         let saved_doc = s.saved_doc.take();
         let spilled_saved_blobs = s.spilled_saved_blobs.take();
@@ -8386,15 +8392,19 @@ impl Game {
                         &cam,
                         Some((server_doc_id, &lookup as &dyn Fn(Ref) -> Option<Ref>)),
                     );
-                    let styled = rustudio_engine::gui::capture_styled_snapshot(snap.source_document_id());
+                    let src_doc_id = snap.source_document_id();
+                    let styled = rustudio_engine::gui::capture_styled_snapshot(src_doc_id);
                     if let Ok(Some((old_win_doc, _))) = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam) {
                         if old_win_doc.id != win.doc.id {
                             rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                            rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_win_doc.id);
                         }
                         egui_wgpu::prewarm::drop_later(old_win_doc);
                     }
                     let _ = win.doc.marks_for(rustudio_core::doc::Reader::RenderSnapshot);
                     rustudio_engine::gui::apply_styled_snapshot(win.doc.id, styled);
+                    rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(win.doc.id, src_doc_id);
+
                     win.mouse_behavior = mb;
                     win.mouse_icon = mi;
                     win.cursor_image = ci;

@@ -4454,6 +4454,20 @@ impl Game {
         &self.frame_adorn
     }
 
+    /// Collects depth-tested 3D adornments (`SelectionBox`, `SelectionSphere`,
+    /// `SurfaceSelection`, `HandleAdornment`) from Client window `idx`'s
+    /// document (`win.doc`) into `win.frame_adorn`, syncing `win.gui` roots
+    /// first so Workspace, CoreGui, and LocalPlayer's PlayerGui adornments
+    /// are all included.
+    pub(crate) fn collect_client_window_adornments(&mut self, idx: usize) {
+        if let Some(win) = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+            win.gui.sync_roots(&mut win.doc);
+            win.frame_adorn.clear();
+            win.frame_adorn
+                .extend(win.gui.collect_depth_tested_adornments(&win.doc, win.cam.pos));
+        }
+    }
+
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
@@ -6958,6 +6972,7 @@ impl Game {
                 r.begin_extra_viewport(&rs.device, slot);
                 extra_active = true;
             }
+            self.collect_client_window_adornments(idx);
             let swapped = self.swap_client_window_scene(idx);
             if swapped {
                 // Sync this Client's own Document (`win.doc`) so client-only parts,
@@ -7033,41 +7048,46 @@ impl Game {
                 }
             }
             drop(_sfx);
-            let fx = self.play.as_mut().and_then(|s| s.client_windows.get_mut(idx))
-                .and_then(|w| w.effects.drawn());
-            let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
-                (Some(r), Some(rs)) => {
-                    if !hi_q {
-                        r.set_preserve_shadow_cache(true);
-                    }
-                    r.render_with_effects(
-                        rs,
-                        size,
-                        &Frame {
-                            globals,
-                            postfx,
-                            quality,
-                            cull_view_proj: self.cam.view_proj(rect),
-                            fov_y: self.cam.fov_deg.to_radians(),
-                            lights: &lights,
-                            shadows,
-                            immediate_shadows: false,
-                            sun_cascades,
-                            lines: &lines,
-                            sky: self.cam.ortho.is_none(),
-                            water: rustudio_render::water::WaterLook {
-                                time: rustudio_core::sim_clock::since(started).as_secs_f32(),
-                                ..self.water_waves
+            let tex = {
+                let Game { renderer, render_state, play, cam, water_waves, show_wireframe, .. } = self;
+                let (fx, adorn) = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
+                    Some(w) => (w.effects.drawn(), w.frame_adorn.as_slice()),
+                    None => (None, &[][..]),
+                };
+                match (renderer.as_mut(), render_state.as_ref()) {
+                    (Some(r), Some(rs)) => {
+                        if !hi_q {
+                            r.set_preserve_shadow_cache(true);
+                        }
+                        r.render_with_effects(
+                            rs,
+                            size,
+                            &Frame {
+                                globals,
+                                postfx,
+                                quality,
+                                cull_view_proj: cam.view_proj(rect),
+                                fov_y: cam.fov_deg.to_radians(),
+                                lights: &lights,
+                                shadows,
+                                immediate_shadows: false,
+                                sun_cascades,
+                                lines: &lines,
+                                sky: cam.ortho.is_none(),
+                                water: rustudio_render::water::WaterLook {
+                                    time: rustudio_core::sim_clock::since(started).as_secs_f32(),
+                                    ..*water_waves
+                                },
+                                clouds,
+                                probe: None,
+                                wireframe: *show_wireframe,
+                                adorn,
                             },
-                            clouds,
-                            probe: None,
-                            wireframe: self.show_wireframe,
-                            adorn: &[],
-                        },
-                        fx,
-                    )
+                            fx,
+                        )
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             if swapped {
                 self.swap_client_window_scene(idx);
@@ -7554,10 +7574,9 @@ impl Game {
                         }
                     }
                 }
-                let empty_batches = Vec::new();
-                let world_batches = match play.as_mut().and_then(|s| s.client_windows.get_mut(idx)) {
-                    Some(w) => &w.gui.world_batches,
-                    None => &empty_batches,
+                let (world_batches, adorn_list) = match play.as_ref().and_then(|s| s.client_windows.get(idx)) {
+                    Some(w) => (w.gui.world_batches.as_slice(), w.frame_adorn.as_slice()),
+                    None => (&[][..], &[][..]),
                 };
                 r.draw_world_gui(rs, ctx.font_texture_update(), world_batches, curve);
                 if !ff.is_empty() {
@@ -7571,10 +7590,7 @@ impl Game {
                         *forcefield_clock,
                     );
                 }
-                r.finish_frame(rs);
-                if !hl.is_empty() {
-                    r.draw_highlights(rs, &hl);
-                }
+                r.finish_frame_with_overlays(rs, adorn_list, &hl);
                 if extra_active {
                     r.end_extra_viewport(slot);
                 }
@@ -9358,6 +9374,512 @@ mod decal_tests {
         assert_eq!(eq[4..8], [85, 128, 255, 0]);
         assert_eq!(eq[8..12], [170, 128, 255, 0]);
         assert_eq!(eq[12..16], [255, 128, 255, 0]);
+    }
+
+    #[test]
+    fn client_window_collects_play_selection_and_handle_adornments() {
+        use rbx_dom_weak::{
+            types::{CFrame, Color3, Matrix3, Variant, Vector3},
+            InstanceBuilder,
+        };
+        use rustudio_render::adorn::AdornShape;
+
+        let mut game = crate::game::Game::new(None);
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+
+        let mut win = crate::play::ClientWindowState::new(1, "Client".to_string());
+        win.cam.pos = Vec3::new(0.0, 2.0, 12.0);
+        let root = win.doc.dom.root_ref();
+        let ws = win.doc.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let cg = win.doc.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui"));
+        let players = win.doc.insert(root, InstanceBuilder::new("Players").with_name("Players"));
+        let lp = win.doc.insert(players, InstanceBuilder::new("Player").with_name("LocalPlayer"));
+        win.doc.set_prop_live(players, "LocalPlayer".into(), Variant::Ref(lp));
+        let pg = win.doc.insert(lp, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+        let part = win.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Target")
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property(
+                    "CFrame",
+                    CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity()),
+                ),
+        );
+
+        // 1. Workspace SelectionBox (1 surface + 12 edge bars = 13 draws).
+        win.doc.insert(
+            ws,
+            InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Color3", Variant::Color3(Color3::new(1.0, 0.0, 1.0)))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        // 2. PlayerGui SelectionBox (12 edge bars, no surface = 12 draws).
+        win.doc.insert(
+            pg,
+            InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(1.0))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        // 3. CoreGui SelectionSphere (1 surface + 1 outline = 2 draws) + Workspace SurfaceSelection (4 bars).
+        win.doc.insert(
+            cg,
+            InstanceBuilder::new("SelectionSphere")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5)),
+        );
+        win.doc.insert(
+            ws,
+            InstanceBuilder::new("SurfaceSelection")
+                .with_property("Adornee", Variant::Ref(part)),
+        );
+        // 4. Depth-tested BoxHandleAdornment (AlwaysOnTop = false -> 1 GPU draw).
+        win.doc.insert(
+            ws,
+            InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("AlwaysOnTop", Variant::Bool(false)),
+        );
+        // 5. AlwaysOnTop BoxHandleAdornment (AlwaysOnTop = true -> 2D overlay, NOT in depth-tested list).
+        win.doc.insert(
+            pg,
+            InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Size", Vector3::new(1.0, 1.0, 1.0))
+                .with_property("AlwaysOnTop", Variant::Bool(true)),
+        );
+
+        {
+            let s = game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.focused_client = Some(0);
+            s.client_windows = vec![win];
+        }
+        game.frame_adorn.clear();
+
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                time: Some(1.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        // 13 (Workspace SelectionBox) + 12 (PlayerGui SelectionBox) + 2 (CoreGui SelectionSphere)
+        // + 4 (Workspace SurfaceSelection) + 1 (depth-tested BoxHandleAdornment) = 32 draws.
+        assert_eq!(
+            win.frame_adorn.len(),
+            32,
+            "ClientWindow must collect Workspace, PlayerGui, and CoreGui depth-tested adornments"
+        );
+        assert_eq!(win.frame_adorn.iter().filter(|d| d.shape == AdornShape::Box).count(), 30);
+        assert_eq!(win.frame_adorn.iter().filter(|d| d.shape == AdornShape::Sphere).count(), 1);
+        assert_eq!(win.frame_adorn.iter().filter(|d| d.shape == AdornShape::OutlineSphere).count(), 1);
+        assert!(
+            win.frame_adorn.iter().all(|d| !d.always_on_top),
+            "AlwaysOnTop HandleAdornments stay on the 2D overlay pass"
+        );
+        assert!(
+            game.frame_adorn.is_empty(),
+            "ClientWindow adornments must not leak into main/Server frame_adorn"
+        );
+
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn client_play_replicates_workspace_startergui_server_and_local_selection_boxes() {
+        use rbx_dom_weak::{
+            types::{CFrame, Color3, Matrix3, Variant, Vector3},
+            InstanceBuilder,
+        };
+
+        let mut game = crate::game::Game::new(None);
+        game.allow_multi_window = true;
+        game.fixed_dt = Some(1.0 / 60.0);
+
+        let root = game.doc.dom.root_ref();
+        let ws = game.doc.workspace().expect("Workspace");
+        let sg = game
+            .doc
+            .find_child(root, "StarterGui")
+            .unwrap_or_else(|| game.doc.insert(root, InstanceBuilder::new("StarterGui")));
+        let sss = game
+            .doc
+            .find_child(root, "ServerScriptService")
+            .unwrap_or_else(|| game.doc.insert(root, InstanceBuilder::new("ServerScriptService")));
+
+        let part_ws = game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("PartWs")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(-4.0, 2.0, 0.0), Matrix3::identity())),
+        );
+        let part_sg = game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("PartSg")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 2.0, 0.0), Matrix3::identity())),
+        );
+        game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("PartServer")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(4.0, 2.0, 0.0), Matrix3::identity())),
+        );
+        game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("PartLocal")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", CFrame::new(Vector3::new(8.0, 2.0, 0.0), Matrix3::identity())),
+        );
+
+        // Case 1: SelectionBox placed in Workspace before Play.
+        game.doc.insert(
+            ws,
+            InstanceBuilder::new("SelectionBox")
+                .with_name("PrePlayWsBox")
+                .with_property("Adornee", Variant::Ref(part_ws))
+                .with_property("Color3", Variant::Color3(Color3::new(1.0, 0.0, 0.0)))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        // Case 2: SelectionBox placed in StarterGui before Play (clones to PlayerGui on spawn).
+        game.doc.insert(
+            sg,
+            InstanceBuilder::new("SelectionBox")
+                .with_name("PrePlaySgBox")
+                .with_property("Adornee", Variant::Ref(part_sg))
+                .with_property("Color3", Variant::Color3(Color3::new(0.0, 1.0, 0.0)))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        // Case 3: SelectionBox created dynamically by a server Script during Play.
+        game.doc.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("MakeServerBox")
+                .with_property(
+                    "Source",
+                    r#"
+                        local part = workspace:WaitForChild("PartServer")
+                        local sb = Instance.new("SelectionBox")
+                        sb.Name = "ServerScriptBox"
+                        sb.Color3 = Color3.new(0, 0, 1)
+                        sb.LineThickness = 0.15
+                        sb.Adornee = part
+                        sb.Parent = workspace
+                    "#,
+                ),
+        );
+        // Case 4: SelectionBox created dynamically by a LocalScript (in PlayerGui) + WireframeHandleAdornment.
+        game.doc.insert(
+            sg,
+            InstanceBuilder::new("LocalScript")
+                .with_name("MakeLocalBox")
+                .with_property(
+                    "Source",
+                    r#"
+                        local Players = game:GetService("Players")
+                        local pg = Players.LocalPlayer:WaitForChild("PlayerGui")
+                        local part = workspace:WaitForChild("PartLocal")
+                        local sb = Instance.new("SelectionBox")
+                        sb.Name = "LocalScriptBox"
+                        sb.Color3 = Color3.new(1, 1, 0)
+                        sb.LineThickness = 0.15
+                        sb.Adornee = part
+                        sb.Parent = pg
+
+                        local wf = Instance.new("WireframeHandleAdornment")
+                        wf.Name = "LocalWire"
+                        wf.Adornee = part
+                        wf:AddLine(Vector3.new(-1, 0, 0), Vector3.new(1, 0, 0))
+                        wf.Parent = pg
+                    "#,
+                ),
+        );
+
+        let ctx = egui::Context::default();
+        game.start_play_threaded(rustudio_engine::runtime::RunMode::Play, &mut (), false, None);
+        let _ = game.on_play_worker(|g| {
+            g.play_shows_client = false;
+            g.server_front();
+            if let Some(s) = g.play.as_mut() {
+                s.multi_window = true;
+                s.showing = rustudio_engine::runtime::Side::Server;
+                s.focused_client = Some(0);
+            }
+            g.sync_audio_mutes();
+            g.shown_front();
+        });
+        let started = rustudio_core::time::Instant::now();
+        for _ in 0..30 {
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+        }
+        game.drain_play_clients_for_render(Some(0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                time: Some(1.0),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+                });
+            },
+        );
+        out.textures_delta.clear();
+
+        let win = &game.play.as_ref().expect("play session").client_windows[0];
+        let win_ws = win.doc.workspace().expect("client Workspace");
+        let win_players = win.doc.find_child(win.doc.dom.root_ref(), "Players").expect("client Players");
+        let win_lp = match win.doc.prop(win_players, "LocalPlayer") {
+            Some(Variant::Ref(r)) if win.doc.exists(r) => r,
+            other => panic!("expected client LocalPlayer, got {other:?}"),
+        };
+        let win_pg = win.doc.find_child(win_lp, "PlayerGui").expect("client PlayerGui");
+
+        // Verify all 4 SelectionBoxes exist in the Client presentation DOM with valid remapped Adornee Refs.
+        for (container, name, expected_part) in [
+            (win_ws, "PrePlayWsBox", "PartWs"),
+            (win_pg, "PrePlaySgBox", "PartSg"),
+            (win_ws, "ServerScriptBox", "PartServer"),
+            (win_pg, "LocalScriptBox", "PartLocal"),
+        ] {
+            let sb = win
+                .doc
+                .find_named(container, name)
+                .unwrap_or_else(|| panic!("Client DOM missing SelectionBox {name}"));
+            let adornee = match win.doc.prop(sb, "Adornee") {
+                Some(Variant::Ref(r)) if win.doc.exists(r) => r,
+                other => panic!("SelectionBox {name} has unresolved Adornee {other:?}"),
+            };
+            assert_eq!(
+                win.doc.dom.get_by_ref(adornee).map(|i| i.name.as_str()),
+                Some(expected_part),
+                "SelectionBox {name} Adornee should resolve to {expected_part}"
+            );
+        }
+
+        // All 4 SelectionBoxes (each 12 edge bars at LineThickness=0.15 -> 48 draws) must be collected!
+        assert_eq!(
+            win.frame_adorn.len(),
+            48,
+            "expected all 4 SelectionBoxes (12 edge bars each) collected into win.frame_adorn"
+        );
+        // Verify WireframeHandleAdornment lines resolve through the snapshot doc alias.
+        let (wire_lines, _) = rustudio_engine::runtime::domains::world::misc::wire_geometry(&win.doc);
+        assert_eq!(
+            wire_lines.len(),
+            2,
+            "WireframeHandleAdornment added by LocalScript must resolve on ClientWindow mirror doc"
+        );
+
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn client_window_gpu_renders_selection_box_and_respects_transparent_decal() {
+        use rbx_dom_weak::{
+            types::{CFrame, Color3, ContentId, Enum, Matrix3, Variant, Vector3},
+            InstanceBuilder,
+        };
+
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let (device, queue) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc)).expect("gpu device");
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        // Register a solid bright-green 2x2 PNG for the foreground Decal.
+        let mut green_png = Vec::new();
+        {
+            let enc = image::codecs::png::PngEncoder::new(&mut green_png);
+            let px = [20u8, 240, 40, 255].repeat(4);
+            use image::ImageEncoder;
+            enc.write_image(&px, 2, 2, image::ExtendedColorType::Rgba8)
+                .expect("encode green png");
+        }
+        let green_uri = "rbxtemp://rustudio/test/client_selbox_green_decal.png";
+        rustudio_core::assets::register_generated(green_uri, green_png);
+
+        let mut game = Game::new(Some(rs.clone()));
+        game.renderer = Some(Box::new(renderer));
+        game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
+
+        let mut win = crate::play::ClientWindowState::new(7, "Client".to_string());
+        win.cam.pos = Vec3::ZERO;
+        win.cam.yaw = 0.0;
+        win.cam.pitch = 0.0;
+        win.cam.fov_deg = 70.0;
+
+        let root = win.doc.dom.root_ref();
+        let ws = win.doc.insert(root, InstanceBuilder::new("Workspace").with_name("Workspace"));
+        let lighting = win.doc.insert(root, InstanceBuilder::new("Lighting").with_name("Lighting"));
+        win.doc.set_prop_live(lighting, "Brightness".into(), Variant::Float32(2.0));
+
+        // Target part at z = -10 with a bright magenta SelectionBox (solid surface + thick edges).
+        let target = win.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Target")
+                .with_property("Size", Vector3::new(6.0, 4.0, 1.0))
+                .with_property("Color", Variant::Color3(Color3::new(0.4, 0.4, 0.4)))
+                .with_property("CFrame", CFrame::new(Vector3::new(0.0, 0.0, -10.0), Matrix3::identity())),
+        );
+        win.doc.insert(
+            ws,
+            InstanceBuilder::new("SelectionBox")
+                .with_name("ClientSelBox")
+                .with_property("Adornee", Variant::Ref(target))
+                .with_property("Color3", Variant::Color3(Color3::new(1.0, 0.0, 1.0)))
+                .with_property("SurfaceColor3", Variant::Color3(Color3::new(1.0, 0.0, 1.0)))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.0))
+                .with_property("LineThickness", Variant::Float32(0.25)),
+        );
+        // Foreground transparent host part (Transparency = 1) with an opaque bright-green Decal
+        // covering ONLY the left half of Target (x in [-4, 0], z = -6).
+        let decal_host = win.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("DecalHost")
+                .with_property("Transparency", Variant::Float32(1.0))
+                .with_property("Size", Vector3::new(4.0, 4.0, 0.2))
+                .with_property("CFrame", CFrame::new(Vector3::new(-2.0, 0.0, -6.0), Matrix3::identity())),
+        );
+        win.doc.insert(
+            decal_host,
+            InstanceBuilder::new("Decal")
+                .with_name("FrontGreen")
+                .with_property("Face", Variant::Enum(Enum::from_u32(2))) // Back (+Z facing camera)
+                .with_property("Texture", Variant::ContentId(ContentId::from(green_uri))),
+        );
+
+        {
+            let s = game.play.as_mut().expect("play session");
+            s.multi_window = true;
+            s.focused_client = Some(0);
+            s.client_windows = vec![win];
+        }
+
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(256.0, 256.0));
+        // Run frames with asset/texture decode polling so the generated Decal PNG finishes uploading.
+        for step in 0..10 {
+            let t = 1.0 + step as f64 * 0.02;
+            game.assets.wait_pending(std::time::Duration::from_secs(2));
+            game.poll_assets();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    time: Some(t),
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            game.render_client_window_opts(ui, 0, started, 1.0 / 60.0, true, true);
+                        });
+                },
+            );
+            out.textures_delta.clear();
+            if game.textures.counts().0 > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let (w, h, img) = {
+            let r = game.renderer.as_mut().expect("renderer");
+            r.begin_extra_viewport(&rs.device, 7);
+            let read = r.read_frame(&rs).expect("client extra viewport frame");
+            r.end_extra_viewport(7);
+            read
+        };
+        if let Ok(path) = std::env::var("RUSTUDIO_SAVE_CLIENT_SELBOX_PNG") {
+            if let Some(parent) = std::path::Path::new(&path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = image::save_buffer(&path, &img, w, h, image::ColorType::Rgba8);
+        }
+        let sample = |u: f32, v: f32| -> [u8; 3] {
+            let x = ((u * w as f32).round() as usize).min(w as usize - 1);
+            let y = ((v * h as f32).round() as usize).min(h as usize - 1);
+            let i = (y * w as usize + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        // Right half of Target (u=0.62, v=0.50): unobstructed magenta SelectionBox must be visible!
+        let right_px = sample(0.62, 0.50);
+        assert!(
+            right_px[0] > 160 && right_px[2] > 160 && right_px[1] < 80,
+            "Client viewport must render magenta SelectionBox on unobstructed right half: rgb={right_px:?}"
+        );
+        // Left half of Target (u=0.38, v=0.50): foreground green Decal must occlude back SelectionBox!
+        let left_px = sample(0.38, 0.50);
+        assert!(
+            left_px[1] > left_px[0].saturating_add(50) && left_px[1] > left_px[2].saturating_add(50),
+            "Foreground green Decal must still occlude depth-tested SelectionBox in Client viewport: rgb={left_px:?}"
+        );
+
+        game.stop_play(&mut ());
     }
 
 }

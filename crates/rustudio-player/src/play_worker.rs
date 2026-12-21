@@ -2736,6 +2736,7 @@ impl Publication {
             }
         };
         let replaced_doc = if let Some(snapshot) = frame.snapshot {
+            let src_doc_id = snapshot.source_document_id();
             let editor_camera = (frame.showing == Side::Server).then(|| game.cam.clone());
             let replaced = snapshot
                 .apply(receiver, &mut game.doc, &mut game.cam)
@@ -2743,9 +2744,11 @@ impl Publication {
             if let Some((old_doc, _)) = &replaced {
                 if old_doc.id != game.doc.id {
                     rustudio_engine::gui::clear_styled_doc(old_doc.id);
+                    rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_doc.id);
                 }
             }
             rustudio_engine::gui::apply_styled_snapshot(game.doc.id, frame.styled);
+            rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(game.doc.id, src_doc_id);
             if let Some(camera) = editor_camera {
                 game.cam = camera;
             }
@@ -2793,14 +2796,17 @@ impl Publication {
                     }
                     win.name = cf.name;
                     if let Some(snap) = cf.snapshot {
+                        let src_doc_id = snap.source_document_id();
                         if let Ok(Some((old_win_doc, _))) = snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam) {
                             if old_win_doc.id != win.doc.id {
                                 rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                                rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_win_doc.id);
                             }
                             egui_wgpu::prewarm::drop_later(old_win_doc);
                         }
                         let _ = win.doc.marks_for(Reader::RenderSnapshot);
                         rustudio_engine::gui::apply_styled_snapshot(win.doc.id, cf.styled);
+                        rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(win.doc.id, src_doc_id);
                         win.gui.ack_textbox_edit(cf.tb_ack_seq, &win.doc);
                     }
                     win.mouse_behavior = cf.mouse_behavior;
@@ -2893,6 +2899,7 @@ impl Publication {
         if !dropped_wins.is_empty() {
             for win in &dropped_wins {
                 rustudio_engine::gui::clear_styled_doc(win.doc.id);
+                rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(win.doc.id);
             }
             if let (Some(r), Some(rs)) = (game.renderer.as_mut(), game.render_state.as_ref()) {
                 for mut win in dropped_wins {
@@ -3853,16 +3860,19 @@ enum Receive {
 impl ThreadedPlay {
     fn apply_main_client_frame(&mut self, main: &mut Game, frame: ClientPublishedFrame) {
         if let Some(snap) = frame.snapshot {
+            let src_doc_id = snap.source_document_id();
             let replaced = snap
                 .apply(&mut self.local_client_receiver, &mut main.doc, &mut main.cam)
                 .expect("client publications arrive in order");
             if let Some((old_doc, _)) = replaced {
                 if old_doc.id != main.doc.id {
                     rustudio_engine::gui::clear_styled_doc(old_doc.id);
+                    rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_doc.id);
                 }
                 egui_wgpu::prewarm::drop_later(old_doc);
             }
             rustudio_engine::gui::apply_styled_snapshot(main.doc.id, frame.styled);
+            rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(main.doc.id, src_doc_id);
             let _ = main.doc.marks_for(Reader::RenderSnapshot);
             main.gui.ack_textbox_edit(frame.tb_ack_seq, &main.doc);
             self.main_showing_local_client = true;
@@ -3973,18 +3983,22 @@ impl ThreadedPlay {
                         };
                         win.name = frame.name;
                         if let Some(snap) = frame.snapshot {
+                            let src_doc_id = snap.source_document_id();
                             if let Ok(Some((old_win_doc, _))) =
                                 snap.apply(&mut win.receiver, &mut win.doc, &mut win.cam)
                             {
                                 if old_win_doc.id != win.doc.id {
                                     rustudio_engine::gui::clear_styled_doc(old_win_doc.id);
+                                    rustudio_engine::runtime::domains::world::misc::clear_wireframe_doc(old_win_doc.id);
                                 }
                                 egui_wgpu::prewarm::drop_later(old_win_doc);
                             }
                             let _ = win.doc.marks_for(Reader::RenderSnapshot);
                             rustudio_engine::gui::apply_styled_snapshot(win.doc.id, frame.styled);
+                            rustudio_engine::runtime::domains::world::misc::set_wireframe_doc_alias(win.doc.id, src_doc_id);
                             win.gui.ack_textbox_edit(frame.tb_ack_seq, &win.doc);
                         }
+
                         win.mouse_behavior = frame.mouse_behavior;
                         win.mouse_icon = frame.mouse_icon;
                         win.cursor_image = frame.cursor_image;
