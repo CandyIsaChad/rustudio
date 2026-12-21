@@ -8919,9 +8919,10 @@ mod decal_tests {
             ],
             ..Default::default()
         };
-        let _ = ctx.run_ui(raw, |_ui| {
+        let mut out = ctx.run_ui(raw, |_ui| {
             game.pre_capture_focused_client_input(&ctx);
         });
+        out.textures_delta.clear();
 
         let win = &game.play.as_ref().unwrap().client_windows[0];
         assert_eq!(win.pre_captured_frame, 42);

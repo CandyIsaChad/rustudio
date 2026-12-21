@@ -1934,6 +1934,8 @@ mod tests {
     fn client_sim_treadmill_and_moving_unanchored_platform_transfer_surface_velocity() {
         use rbx_dom_weak::types::{CFrame, Vector3};
         // 1. Anchored treadmill with AssemblyLinearVelocity = (12, 0, 0).
+        // Placed at y = 10 (top y = 11) so it is well above `Document::new_place()`'s
+        // default `SpawnLocation` (top y = 1) and cannot tie coplanar floor raycasts.
         let mut cd = Document::new_place();
         let ws = cd.workspace().unwrap();
         let treadmill = cd.dom.insert(
@@ -1944,9 +1946,9 @@ mod tests {
                 .with_property("CanCollide", Variant::Bool(true))
                 .with_property("Size", Variant::Vector3(Vector3::new(60.0, 2.0, 60.0)))
                 .with_property("AssemblyLinearVelocity", Variant::Vector3(Vector3::new(12.0, 0.0, 0.0)))
-                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), CFrame::identity().orientation))),
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 10.0, 0.0), CFrame::identity().orientation))),
         );
-        let (model, root, parts) = insert_test_character(&mut cd, Vec3::new(0.0, 4.0, 0.0));
+        let (model, root, parts) = insert_test_character(&mut cd, Vec3::new(0.0, 14.0, 0.0));
         let mut c2s = rustudio_core::RefMap::default();
         c2s.insert(treadmill, Ref::new());
         c2s.insert(root, Ref::new());
@@ -1961,7 +1963,7 @@ mod tests {
             p.skip.insert(parts[1].0);
             p.add_humanoid(&cd, model, root, &parts);
         }
-        sim.pull_near_around(&mut cd, &c2s, &[(Vec3::splat(-20.0), Vec3::splat(20.0))], &own);
+        sim.pull_near_around(&mut cd, &c2s, &[(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 30.0, 20.0))], &own);
         let mut hum = crate::humanoid::Humanoid::default();
         let empty_vels = HashMap::default();
         for _ in 0..30 {
@@ -2026,9 +2028,9 @@ mod tests {
                 .with_property("Anchored", Variant::Bool(false))
                 .with_property("CanCollide", Variant::Bool(true))
                 .with_property("Size", Variant::Vector3(Vector3::new(60.0, 2.0, 60.0)))
-                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), CFrame::identity().orientation))),
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 10.0, 0.0), CFrame::identity().orientation))),
         );
-        let (model2, root2, parts2) = insert_test_character(&mut cd2, Vec3::new(0.0, 4.0, 0.0));
+        let (model2, root2, parts2) = insert_test_character(&mut cd2, Vec3::new(0.0, 14.0, 0.0));
         let mut c2s2 = rustudio_core::RefMap::default();
         c2s2.insert(plat, Ref::new());
         c2s2.insert(root2, Ref::new());
@@ -2042,13 +2044,13 @@ mod tests {
             p.skip.insert(parts2[1].0);
             p.add_humanoid(&cd2, model2, root2, &parts2);
         }
-        sim2.pull_near_around(&mut cd2, &c2s2, &[(Vec3::splat(-20.0), Vec3::splat(20.0))], &own2);
+        sim2.pull_near_around(&mut cd2, &c2s2, &[(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 30.0, 20.0))], &own2);
         let mut rep_vels = HashMap::default();
         rep_vels.insert(plat, Vec3::new(10.0, 0.0, 0.0));
         let mut hum2 = crate::humanoid::Humanoid::default();
         for step_i in 0..30 {
             let px = step_i as f32 * (10.0 / 60.0);
-            cd2.set_prop_live(plat, ustr("CFrame"), Variant::CFrame(CFrame::new(Vector3::new(px, 0.0, 0.0), CFrame::identity().orientation)));
+            cd2.set_prop_live(plat, ustr("CFrame"), Variant::CFrame(CFrame::new(Vector3::new(px, 10.0, 0.0), CFrame::identity().orientation)));
             let p = sim2.physics_mut().unwrap();
             let (xf, rv, rw) = p.humanoid_root(model2).unwrap();
             let rot = glam::Quat::from_mat3(&xf.rot);
@@ -2115,9 +2117,9 @@ mod tests {
                     .with_property("Anchored", Variant::Bool(true))
                     .with_property("CanCollide", Variant::Bool(true))
                     .with_property("Size", Variant::Vector3(Vector3::new(200.0, 2.0, 200.0)))
-                    .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), CFrame::identity().orientation))),
+                    .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 10.0, 0.0), CFrame::identity().orientation))),
             );
-            let (model, root, parts) = insert_test_character(&mut cd, Vec3::new(0.0, 4.0, 0.0));
+            let (model, root, parts) = insert_test_character(&mut cd, Vec3::new(0.0, 14.0, 0.0));
             let mut c2s = rustudio_core::RefMap::default();
             c2s.insert(floor, Ref::new());
             c2s.insert(root, Ref::new());
@@ -2131,7 +2133,7 @@ mod tests {
                 p.skip.insert(parts[1].0);
                 p.add_humanoid(&cd, model, root, &parts);
             }
-            sim.pull_near_around(&mut cd, &c2s, &[(Vec3::splat(-20.0), Vec3::splat(20.0))], &own);
+            sim.pull_near_around(&mut cd, &c2s, &[(Vec3::new(-20.0, 0.0, -20.0), Vec3::new(20.0, 30.0, 20.0))], &own);
             let mut hum = crate::humanoid::Humanoid::default();
             let empty_vels = HashMap::default();
             let mut step_one = |move_dir: Vec3, jump: bool| -> Vec3 {
