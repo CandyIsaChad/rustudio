@@ -55,26 +55,38 @@ pub struct PlayInput {
 #[derive(Default)]
 pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
+    press_pos: [Option<egui::Pos2>; 2],
 }
 
 impl WorldMouseButtons {
     pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
-        let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
+        let Some(index) = button.checked_sub(1).map(usize::from).filter(|&i| i < self.held.len()) else {
             return false;
         };
         if pressed {
-            if !accepts_press || *held {
+            if !accepts_press || self.held[index] {
                 return false;
             }
-            *held = true;
+            self.held[index] = true;
             true
         } else {
-            std::mem::take(held)
+            self.press_pos[index] = None;
+            std::mem::take(&mut self.held[index])
         }
     }
 
     pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn set_press_pos(&mut self, button: u8, pos: egui::Pos2) {
+        if let Some(slot) = button.checked_sub(1).and_then(|index| self.press_pos.get_mut(usize::from(index))) {
+            *slot = Some(pos);
+        }
+    }
+
+    pub(crate) fn press_pos(&self, button: u8) -> Option<egui::Pos2> {
+        button.checked_sub(1).and_then(|index| self.press_pos.get(usize::from(index))).copied().flatten()
     }
 }
 
@@ -318,9 +330,8 @@ pub struct GameState {
     pub gui_events: Vec<rustudio_engine::gui::GuiEvent>,
     /// Highest `GuiEvent::TextBoxUpdate::seq` processed by this client so far.
     pub tb_ack_seq: u64,
-    /// Where the client's GUI objects were drawn (AbsolutePosition / AbsoluteSize).
-    pub gui_layout: HashMap<Ref, rustudio_engine::gui::GuiBox>,
-    pub(crate) gui_layout_changed: bool,
+    /// Pending incremental per-root GUI layout updates from the viewport.
+    pub gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     pub(crate) input_active: bool,
     /// Mouse buttons for UserInputService: (button, down, gameProcessedEvent).
     pub uis_mouse: Vec<(u8, bool, bool)>,
@@ -467,6 +478,10 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
             )
         })
     };
+    // Cache mouse InputObjects within this batch so multiple listening GuiObjects
+    // under the cursor share one InputObject instead of invoking Lua per object.
+    let mut shared_mouse_io: rustc_hash::FxHashMap<(&'static str, u8, bool, u32, u32), Value> =
+        Default::default();
     for ev in events {
         if debug
             && !matches!(
@@ -484,6 +499,22 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
         match ev {
             GuiEvent::Fire(r, name, args) => {
+                // Fast-path skip pure listener events (hover / move / wheel) when
+                // nothing listens to `(r, name)`, avoiding ancestor visibility walks
+                // and Lua `InputObject` allocations across dozens of nested frames.
+                let has_side_effects = matches!(name, "MouseButton1Down" | "MouseButton1Up" | "Focused" | "FocusLost")
+                    || (name == "InputBegan" && args.iter().any(|a| matches!(a, GuiArg::Touch { .. })))
+                    || (name == "InputEnded"
+                        && args.iter().any(|a| {
+                            matches!(
+                                a,
+                                GuiArg::Touch { state: 2 | 3, .. } | GuiArg::Input { button: 1, began: false, .. }
+                            )
+                        }));
+
+                if !has_side_effects && !rt.hears_event(r, name) {
+                    continue;
+                }
                 // Threaded Play hit-tests against the previous snapshot: drop
                 // stale hover / press / click events if the GuiObject (or any
                 // ancestor) is already hidden or removed on the worker, so a
@@ -515,7 +546,19 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                             began,
                             x,
                             y,
-                        } => mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y))).ok(),
+                        } => {
+                            let io_key = (name, *button, *began, x.to_bits(), y.to_bits());
+                            if let Some(cached) = shared_mouse_io.get(&io_key) {
+                                Some(cached.clone())
+                            } else if let Ok(v) =
+                                mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y)))
+                            {
+                                shared_mouse_io.insert(io_key, v.clone());
+                                Some(v)
+                            } else {
+                                None
+                            }
+                        }
                         // (the finger's own InputObject, shared with UserInputService's Touch events)
                         GuiArg::Touch { id, state, x, y } => {
                             let st = ["Begin", "Change", "End", "Cancel"][(*state as usize).min(3)];
@@ -6390,8 +6433,8 @@ mod world_mouse_tests {
                 .with_name("ExplosionParityTest")
                 .with_property("Source", Variant::String(script.into())),
         );
-        game.start_play_joined();
         game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         for _ in 0..40 {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);

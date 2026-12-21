@@ -53,6 +53,8 @@ pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub fov_deg: f32,
+    /// `Enum.FieldOfViewMode` (0 = Vertical, 1 = Diagonal, 2 = MaxAxis).
+    pub fov_mode: u32,
     /// The point orbit mode circles and zoom aims at.
     pub focus: Vec3,
     pub mode: CameraMode,
@@ -92,6 +94,7 @@ impl Default for Camera {
             yaw: 0.0,
             pitch,
             fov_deg: mech::FOV_DEG,
+            fov_mode: 0,
             focus: Vec3::ZERO,
             mode: CameraMode::Fly,
             basis: None,
@@ -273,14 +276,27 @@ impl Camera {
         }
     }
 
+    /// Effective vertical field of view in radians.
+    ///
+    /// Matches Roblox: `Camera.FieldOfView` (`self.fov_deg`) is always the
+    /// vertical field of view in degrees regardless of `FieldOfViewMode`;
+    /// `DiagonalFieldOfView` and `MaxAxisFieldOfView` are derived views that
+    /// convert into and out of `FieldOfView` via [`diagonal_fov_deg`],
+    /// [`vertical_rad_from_diagonal_deg`], [`max_axis_fov_deg`], and
+    /// [`vertical_rad_from_max_axis_deg`].
+    pub fn vertical_fov_rad(&self, _aspect: f32) -> f32 {
+        sanitize_fov_deg(self.fov_deg).to_radians()
+    }
+
     pub fn proj(&self, aspect: f32) -> Mat4 {
+        let aspect = aspect.max(0.01);
         let base = if let Some((w, h)) = self.ortho_half(aspect) {
             // The near plane is the camera's own (nothing behind it draws).
             Mat4::orthographic_rh(-w, w, -h, h, 0.0, mech::FAR)
         } else {
             Mat4::perspective_rh(
-                self.fov_deg.to_radians(),
-                aspect.max(0.01),
+                self.vertical_fov_rad(aspect),
+                aspect,
                 mech::NEAR,
                 mech::FAR,
             )
@@ -294,7 +310,7 @@ impl Camera {
             // Reverse-Z: the camera plane at 1, FAR at 0.
             Mat4::orthographic_rh(-w, w, -h, h, mech::FAR, 0.0)
         } else {
-            Mat4::perspective_infinite_reverse_rh(self.fov_deg.to_radians(), aspect, mech::NEAR)
+            Mat4::perspective_infinite_reverse_rh(self.vertical_fov_rad(aspect), aspect, mech::NEAR)
         };
         self.apply_ndc_offset(base)
     }
@@ -360,6 +376,10 @@ impl Camera {
         if !zoom_factor.is_finite() || zoom_factor <= 0.0 {
             return;
         }
+        if let Some((size, _)) = &mut self.ortho {
+            *size = (*size / zoom_factor.clamp(0.25, 4.0)).clamp(0.05, 100_000.0);
+            return;
+        }
         self.sync_d();
         let dist = (self.focus_d - self.pos_d).length().max(1.0);
         let next = (dist / (zoom_factor.clamp(0.25, 4.0) as f64)).clamp(0.6, 300.0);
@@ -369,8 +389,12 @@ impl Camera {
     pub fn pan(&mut self, dx: f32, dy: f32, prefs: &CameraPrefs) {
         self.sync_d();
         // Studio Settings > Camera > Pan Speed scales it (default 1).
-        let dist = (self.focus_d - self.pos_d).length().max(1.0);
-        let k = dist * mech::PAN_FRACTION_PER_PX as f64 * prefs.pan_speed as f64;
+        let scale = if let Some((size, _)) = self.ortho {
+            (size as f64).max(0.5)
+        } else {
+            (self.focus_d - self.pos_d).length().max(1.0)
+        };
+        let k = scale * mech::PAN_FRACTION_PER_PX as f64 * prefs.pan_speed as f64;
         let delta = -self.right().as_dvec3() * (dx as f64 * k) + self.up().as_dvec3() * (dy as f64 * k);
         self.set_pos_d(self.pos_d + delta);
         self.set_focus_d(self.focus_d + delta);
@@ -380,6 +404,11 @@ impl Camera {
     /// without moving `self.focus` off the framed target.
     pub fn orbit_wheel(&mut self, notches: f32, shift: bool, prefs: &CameraPrefs) {
         if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        if let Some((size, _)) = &mut self.ortho {
+            let step = if shift { 0.25 } else { 1.0 };
+            *size = (*size * 0.88_f32.powf(notches * step)).clamp(0.05, 100_000.0);
             return;
         }
         self.sync_d();
@@ -401,7 +430,16 @@ impl Camera {
     /// with Shift held, along the cursor ray when "Zoom to Mouse Position"
     /// is on, else straight ahead. No slow-down near what's under the cursor:
     /// the camera can pass through it. The view direction stays.
+    /// In orthographic projection, wheel zoom scales `OrthographicSize` instead.
     pub fn zoom_toward(&mut self, dir: Vec3, notches: f32, shift: bool, prefs: &CameraPrefs) {
+        if !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        if let Some((size, _)) = &mut self.ortho {
+            let step = if shift { 0.25 } else { 1.0 };
+            *size = (*size * 0.88_f32.powf(notches * step)).clamp(0.05, 100_000.0);
+            return;
+        }
         self.sync_d();
         // Studio Settings > Camera: Scroll Speed, Shift Speed, Scroll
         // Towards Cursor Position (src/studio_settings.rs, passed in).
@@ -441,8 +479,20 @@ impl Camera {
 
     /// Frames a bounding sphere.
     pub fn frame(&mut self, center: Vec3, radius: f32) {
-        let dist = (radius.max(1.0) * mech::FOCUS_DISTANCE_FACTOR) as f64
-            / ((self.fov_deg as f64).to_radians() * 0.5).tan();
+        let r = if radius.is_finite() { radius.max(1.0) } else { 1.0 };
+        if let Some((size, _)) = &mut self.ortho {
+            *size = (r * 2.4).clamp(0.5, 100_000.0);
+            // Keep large orthographic selections inside `(0, mech::FAR)` instead
+            // of pushing the framed center past `mech::FAR` when `r > 2000`.
+            let max_dist = (mech::FAR * 0.9 - r).max(mech::FAR * 0.5);
+            let dist = (r * 4.0).min(max_dist) as f64;
+            let c = center.as_dvec3();
+            self.set_focus_d(c);
+            self.set_pos_d(c - self.forward().as_dvec3() * dist);
+            return;
+        }
+        let dist = (r * mech::FOCUS_DISTANCE_FACTOR) as f64
+            / ((self.vertical_fov_rad(1.0) as f64) * 0.5).tan();
         let c = center.as_dvec3();
         self.set_focus_d(c);
         self.set_pos_d(c - self.forward().as_dvec3() * dist);
@@ -467,7 +517,7 @@ impl Camera {
                 dir: self.forward(),
             };
         }
-        let tan_half = ((self.fov_deg as f64).to_radians() * 0.5).tan();
+        let tan_half = ((self.vertical_fov_rad(aspect as f32) as f64) * 0.5).tan();
         let dir = (fwd + right * (nx * tan_half * aspect) + up * (ny * tan_half))
             .normalize_or(fwd)
             .as_vec3();
@@ -502,8 +552,78 @@ impl Camera {
             return 2.0 * h / rect.height().max(1.0);
         }
         let dist = ((at.as_dvec3() - self.pos_d()).dot(self.forward().as_dvec3())).max(0.1) as f32;
-        2.0 * dist * (self.fov_deg.to_radians() * 0.5).tan() / rect.height().max(1.0)
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        2.0 * dist * (self.vertical_fov_rad(aspect) * 0.5).tan() / rect.height().max(1.0)
     }
+}
+
+/// Sanitizes a vertical `Camera.FieldOfView` value in degrees, guarding
+/// `NaN`/non-finite inputs and clamping to Roblox's `[1.0, 120.0]` range.
+#[inline]
+pub fn sanitize_fov_deg(deg: f32) -> f32 {
+    if deg.is_finite() {
+        deg.clamp(1.0, 120.0)
+    } else {
+        70.0
+    }
+}
+
+/// Computes `Camera.DiagonalFieldOfView` (degrees) from a vertical field of
+/// view in radians and viewport aspect (`width / height`), using Studio's
+/// `tan(d/2) = tan²(h/2) + tan²(v/2)` formula.
+#[inline]
+pub fn diagonal_fov_deg(vertical_rad: f32, aspect: f32) -> f32 {
+    let a = if aspect.is_finite() { aspect.max(0.01) } else { 1.0 };
+    let v = if vertical_rad.is_finite() {
+        vertical_rad.clamp(1.0_f32.to_radians(), 120.0_f32.to_radians())
+    } else {
+        70.0_f32.to_radians()
+    };
+    let t = (v * 0.5).tan();
+    (t * t * (1.0 + a * a)).atan() * 2.0 * (180.0 / std::f32::consts::PI)
+}
+
+/// Converts `Camera.DiagonalFieldOfView` (degrees) back to a vertical field of
+/// view in radians for viewport aspect (`width / height`).
+#[inline]
+pub fn vertical_rad_from_diagonal_deg(diag_deg: f32, aspect: f32) -> f32 {
+    let a = if aspect.is_finite() { aspect.max(0.01) } else { 1.0 };
+    let d = if diag_deg.is_finite() {
+        diag_deg.clamp(0.0, 179.999)
+    } else {
+        70.0
+    };
+    let x = (d * (std::f32::consts::PI / 180.0) * 0.5).tan();
+    (x / (1.0 + a * a)).max(0.0).sqrt().atan() * 2.0
+}
+
+/// Computes `Camera.MaxAxisFieldOfView` (degrees) from a vertical field of
+/// view in radians and viewport aspect (`width / height`).
+#[inline]
+pub fn max_axis_fov_deg(vertical_rad: f32, aspect: f32) -> f32 {
+    let a = if aspect.is_finite() { aspect.max(0.01) } else { 1.0 };
+    let v = if vertical_rad.is_finite() {
+        vertical_rad.clamp(1.0_f32.to_radians(), 120.0_f32.to_radians())
+    } else {
+        70.0_f32.to_radians()
+    };
+    let t = (v * 0.5).tan();
+    (t * a.max(1.0)).atan() * 2.0 * (180.0 / std::f32::consts::PI)
+}
+
+/// Converts `Camera.MaxAxisFieldOfView` (degrees) back to a vertical field of
+/// view in radians for viewport aspect (`width / height`).
+#[inline]
+pub fn vertical_rad_from_max_axis_deg(max_deg: f32, aspect: f32) -> f32 {
+    let a = if aspect.is_finite() { aspect.max(0.01) } else { 1.0 };
+    let m = if max_deg.is_finite() {
+        max_deg.clamp(0.0, 179.999)
+    } else {
+        70.0
+    };
+    let x = (m * (std::f32::consts::PI / 180.0) * 0.5).tan();
+    let t = if a > 1.0 { x / a } else { x };
+    t.atan() * 2.0
 }
 
 /// Half an orthographic view's width and height (studs): Studio sizes the
@@ -512,7 +632,17 @@ impl Camera {
 /// api-dump value (0 Vertical, 1 Horizontal, 2 Diagonal, 3 MaxAxis); the
 /// engine's Camera:WorldToViewportPoint / ViewportPointToRay use it too.
 pub fn ortho_half_extents(size: f32, mode: u32, aspect: f32, stretch: f32) -> (f32, f32) {
-    let a = aspect.max(0.01);
+    let a = if aspect.is_finite() { aspect.max(0.01) } else { 1.0 };
+    let size = if size.is_finite() && size > 0.0 {
+        size.clamp(0.001, 100_000.0)
+    } else {
+        35.0
+    };
+    let stretch = if stretch.is_finite() && stretch > 0.0 {
+        stretch.max(1e-3)
+    } else {
+        1.0
+    };
     let s = size * 0.5;
     let h = match mode {
         1 => s / a,
@@ -520,7 +650,7 @@ pub fn ortho_half_extents(size: f32, mode: u32, aspect: f32, stretch: f32) -> (f
         3 if a >= 1.0 => s / a,
         _ => s,
     };
-    (h * a * stretch.max(1e-3), h)
+    (h * a * stretch, h)
 }
 
 #[cfg(test)]
@@ -638,5 +768,60 @@ mod view_selector_tests {
         cam.orbit_wheel(-1.0, false, &prefs);
         assert!((cam.focus - center).length() < 1e-4);
         assert!(cam.focus_distance() > near);
+    }
+
+    #[test]
+    fn fov_modes_never_double_convert_and_round_trip_derived_fovs() {
+        let aspect = 16.0 / 9.0;
+        let mut cam = Camera::default();
+        cam.fov_deg = 70.0;
+        let expected_vrad = 70.0_f32.to_radians();
+
+        // FieldOfView is always vertical across all FieldOfViewMode values.
+        for mode in [0u32, 1, 2] {
+            cam.fov_mode = mode;
+            assert!((cam.vertical_fov_rad(aspect) - expected_vrad).abs() < 1e-6);
+        }
+
+        // DiagonalFieldOfView and MaxAxisFieldOfView round-trip cleanly into FieldOfView.
+        let diag = diagonal_fov_deg(expected_vrad, aspect);
+        let back_from_diag = vertical_rad_from_diagonal_deg(diag, aspect);
+        assert!((back_from_diag - expected_vrad).abs() < 1e-4, "diag={diag}, back={back_from_diag}");
+
+        let max_ax = max_axis_fov_deg(expected_vrad, aspect);
+        let back_from_max = vertical_rad_from_max_axis_deg(max_ax, aspect);
+        assert!((back_from_max - expected_vrad).abs() < 1e-4, "max={max_ax}, back={back_from_max}");
+
+        // NaN / non-positive guards on FOV and orthographic extents.
+        cam.fov_deg = f32::NAN;
+        assert!((cam.vertical_fov_rad(aspect) - 70.0_f32.to_radians()).abs() < 1e-6);
+        cam.fov_deg = -15.0;
+        assert!((cam.vertical_fov_rad(aspect) - 1.0_f32.to_radians()).abs() < 1e-6);
+        let (ow, oh) = ortho_half_extents(f32::NAN, 0, f32::NAN, -2.0);
+        assert!(ow.is_finite() && oh.is_finite() && ow > 0.0 && oh > 0.0);
+    }
+
+    #[test]
+    fn ortho_frame_clamps_distance_inside_far_plane_for_large_selections() {
+        let mut cam = Camera::default();
+        cam.ortho = Some((35.0, 0));
+        let center = Vec3::new(0.0, 100.0, 0.0);
+        cam.frame(center, 3000.0);
+        let dist = cam.pos.distance(center);
+        assert!(
+            dist < mech::FAR && dist + 3000.0 <= mech::FAR,
+            "large ortho frame distance must stay inside FAR: dist={dist}, FAR={}",
+            mech::FAR
+        );
+        assert!(cam.proj(16.0 / 9.0).is_finite());
+
+        // Huge selection (r > FAR/2) still keeps center strictly inside (0, FAR).
+        cam.frame(center, 8000.0);
+        let dist_huge = cam.pos.distance(center);
+        assert!(dist_huge > 0.0 && dist_huge < mech::FAR, "huge ortho dist={dist_huge}");
+
+        // NaN radius must not corrupt camera pose.
+        cam.frame(center, f32::NAN);
+        assert!(cam.pos.is_finite() && cam.focus.is_finite());
     }
 }

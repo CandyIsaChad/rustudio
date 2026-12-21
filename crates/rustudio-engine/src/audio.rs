@@ -36,6 +36,16 @@ const OPEN_WAIT: Duration = Duration::from_millis(1500);
 const DEVICE_SLACK: f64 = 0.25;
 const MAX_SPEED: f32 = 100.0;
 
+/// Maximum source duration (seconds) eligible for the decoded-PCM short-sound cache.
+/// Long BGM tracks stay on the streaming decoder path.
+const PCM_CACHE_MAX_SECS: f64 = 10.0;
+/// Maximum decoded stereo f32 PCM size per cached sound (~4 MiB ≈ 10.9 s at 48 kHz stereo).
+const PCM_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+/// Total decoded-PCM cache memory budget across all cached short sounds (48 MiB).
+const PCM_CACHE_MAX_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum number of tracked cache entries (decoded + stream-only markers).
+const PCM_CACHE_MAX_ENTRIES: usize = 1024;
+
 /// Roblox volume is linear amplitude (individual properties clamp at the caller).
 pub fn volume_gain(volume: f32) -> f32 {
     if volume.is_nan() {
@@ -252,6 +262,428 @@ impl Source for LoopSource {
     }
 }
 
+/// Continuous single-span decoder adapter for eager PCM decoding.
+/// Keeps `current_span_len() == None` so `UniformSourceIterator` does not treat
+/// Ogg Vorbis's initial 0-frame setup packet as end-of-stream, and optionally
+/// stops at an exact sample count (e.g., Ogg Vorbis last granule position).
+struct ContinuousDec {
+    inner: Dec,
+    remaining_samples: Option<usize>,
+}
+
+impl Iterator for ContinuousDec {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(rem) = &mut self.remaining_samples {
+            if *rem == 0 {
+                return None;
+            }
+            *rem -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl Source for ContinuousDec {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        self.inner.channels()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        self.inner.sample_rate()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Decoded interleaved stereo PCM at [`dsp::RATE`] (48 kHz) shared across
+/// repeated and overlapping plays of short sound effects.
+struct DecodedPcm {
+    samples: Arc<[f32]>,
+    duration_secs: f64,
+}
+
+impl DecodedPcm {
+    fn byte_len(&self) -> usize {
+        self.samples.len().saturating_mul(std::mem::size_of::<f32>())
+    }
+}
+
+#[inline]
+fn time_to_stereo_sample(t: f64) -> usize {
+    if !t.is_finite() || t <= 0.0 {
+        return 0;
+    }
+    let frames = (t * dsp::RATE as f64).round();
+    if frames <= 0.0 {
+        0
+    } else if frames >= (usize::MAX / 2) as f64 {
+        usize::MAX & !1
+    } else {
+        (frames as usize).saturating_mul(2)
+    }
+}
+
+/// Lightweight playback voice reading directly from a shared [`DecodedPcm`]
+/// buffer (zero probe/decoder/resampler setup on cache hit).
+struct PcmLoopSource {
+    samples: Arc<[f32]>,
+    ctl: Arc<Ctl>,
+    pos: usize,
+    play_end: usize,
+    loop_start: usize,
+    loop_end: usize,
+}
+
+impl PcmLoopSource {
+    fn new(pcm: &DecodedPcm, start: f64, ctl: Arc<Ctl>, region: Region) -> Self {
+        let len = pcm.samples.len() & !1;
+        let play_end = region
+            .play_range()
+            .map_or(len, |r| time_to_stereo_sample(r.1))
+            .min(len);
+        let loop_start = region
+            .loop_range()
+            .map_or(0, |r| time_to_stereo_sample(r.0))
+            .min(len);
+        let loop_end = region
+            .loop_range()
+            .map_or(len, |r| time_to_stereo_sample(r.1))
+            .min(len);
+        let pos = time_to_stereo_sample(start).min(len);
+        Self {
+            samples: pcm.samples.clone(),
+            ctl,
+            pos,
+            play_end,
+            loop_start,
+            loop_end,
+        }
+    }
+}
+
+impl Iterator for PcmLoopSource {
+    type Item = rodio::Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        // Only check end/wrap on stereo frame boundaries (even sample index) so a live
+        // `Looped` toggle between Left and Right samples never inverts L/R channels.
+        if self.pos & 1 == 0 {
+            let looped = self.ctl.looped.load(Ordering::Relaxed);
+            let end = if looped { self.loop_end } else { self.play_end };
+            if self.pos >= end {
+                if !looped || self.loop_start >= end {
+                    return None;
+                }
+                self.pos = self.loop_start;
+                self.ctl.loops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let s = *self.samples.get(self.pos)?;
+        self.pos += 1;
+        Some(s)
+    }
+}
+
+impl Source for PcmLoopSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(dsp::RATE).unwrap()
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+    fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        let len = self.samples.len() & !1;
+        self.pos = time_to_stereo_sample(pos.as_secs_f64()).min(len);
+        Ok(())
+    }
+}
+
+/// Content-addressed key for encoded audio buffers (length + 128-bit hash).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PcmContentKey {
+    len: usize,
+    h0: u64,
+    h1: u64,
+}
+
+impl PcmContentKey {
+    fn of(bytes: &[u8]) -> Self {
+        // Two independent 64-bit FNV-1a / splitmix passes over 8-byte chunks
+        // for fast, collision-resistant content keying without extra crates.
+        const FNV_OFFSET_0: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_OFFSET_1: u64 = 0x8422_2325_cbf2_9ce4;
+        const PRIME_0: u64 = 0x0000_0100_0000_01b3;
+        const PRIME_1: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut h0 = FNV_OFFSET_0 ^ (bytes.len() as u64);
+        let mut h1 = FNV_OFFSET_1 ^ (bytes.len() as u64).rotate_left(29);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            h0 = (h0 ^ word).wrapping_mul(PRIME_0);
+            h1 = (h1.rotate_left(13) ^ word.wrapping_mul(PRIME_1)).wrapping_mul(PRIME_0);
+        }
+        for &b in chunks.remainder() {
+            h0 = (h0 ^ b as u64).wrapping_mul(PRIME_0);
+            h1 = (h1.rotate_left(7) ^ b as u64).wrapping_mul(PRIME_1);
+        }
+        Self {
+            len: bytes.len(),
+            h0,
+            h1,
+        }
+    }
+}
+
+enum PcmCacheEntry {
+    Decoded(Arc<DecodedPcm>),
+    /// Sound exceeds the short-sound duration or byte cap; always stream.
+    StreamOnly,
+}
+
+struct PcmCacheSlot {
+    entry: PcmCacheEntry,
+    bytes_used: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU cache of decoded stereo 48 kHz PCM buffers for short sounds.
+/// Uses a pointer fast-index (`by_ptr`) for O(1) zero-hash lookup on repeated
+/// plays of the same `Arc<Vec<u8>>` and falls back to `PcmContentKey` so
+/// identical bytes in distinct `Arc` allocations still share one PCM buffer.
+struct PcmCache {
+    by_ptr: HashMap<usize, (Weak<Vec<u8>>, PcmContentKey)>,
+    entries: HashMap<PcmContentKey, PcmCacheSlot>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entry_bytes: usize,
+    max_secs: f64,
+    tick: u64,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+    #[cfg(test)]
+    evictions: u64,
+    #[cfg(test)]
+    stream_only_marks: u64,
+}
+
+impl PcmCache {
+    fn new() -> Self {
+        Self::with_limits(PCM_CACHE_MAX_BYTES, PCM_CACHE_MAX_ENTRY_BYTES, PCM_CACHE_MAX_SECS)
+    }
+
+    fn with_limits(max_bytes: usize, max_entry_bytes: usize, max_secs: f64) -> Self {
+        Self {
+            by_ptr: HashMap::new(),
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            max_entry_bytes,
+            max_secs,
+            tick: 0,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+            #[cfg(test)]
+            evictions: 0,
+            #[cfg(test)]
+            stream_only_marks: 0,
+        }
+    }
+
+    fn content_key(&mut self, bytes: &Arc<Vec<u8>>) -> PcmContentKey {
+        let ptr = Arc::as_ptr(bytes) as usize;
+        if let Some((w, key)) = self.by_ptr.get(&ptr) {
+            if w.upgrade().is_some_and(|b| Arc::ptr_eq(&b, bytes)) {
+                return *key;
+            }
+        }
+        if self.by_ptr.len() >= 512 {
+            self.by_ptr.retain(|_, (w, _)| w.strong_count() > 0);
+        }
+        let key = PcmContentKey::of(bytes);
+        self.by_ptr.insert(ptr, (Arc::downgrade(bytes), key));
+        key
+    }
+
+    /// Looks up a previously resolved entry:
+    /// - `Some(Some(pcm))` => cached short sound ready for zero-decode playback
+    /// - `Some(None)` => known oversized sound (skip PCM decode, stream directly)
+    /// - `None` => cache miss
+    fn lookup(&mut self, key: PcmContentKey) -> Option<Option<Arc<DecodedPcm>>> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let slot = self.entries.get_mut(&key)?;
+        slot.last_used = tick;
+        match &slot.entry {
+            PcmCacheEntry::Decoded(pcm) => {
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                Some(Some(pcm.clone()))
+            }
+            PcmCacheEntry::StreamOnly => Some(None),
+        }
+    }
+
+    fn insert_decoded(&mut self, key: PcmContentKey, pcm: Arc<DecodedPcm>) {
+        let bytes_used = pcm.byte_len();
+        if bytes_used > self.max_entry_bytes || bytes_used > self.max_bytes {
+            self.insert_stream_only(key);
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+        }
+        self.entries.insert(
+            key,
+            PcmCacheSlot {
+                entry: PcmCacheEntry::Decoded(pcm),
+                bytes_used,
+                last_used: self.tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(bytes_used);
+        self.evict_if_needed(key);
+    }
+
+    fn insert_stream_only(&mut self, key: PcmContentKey) {
+        self.tick = self.tick.wrapping_add(1);
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes_used);
+        }
+        #[cfg(test)]
+        {
+            self.stream_only_marks += 1;
+        }
+        self.entries.insert(
+            key,
+            PcmCacheSlot {
+                entry: PcmCacheEntry::StreamOnly,
+                bytes_used: 0,
+                last_used: self.tick,
+            },
+        );
+        self.evict_if_needed(key);
+    }
+
+    fn evict_if_needed(&mut self, keep: PcmContentKey) {
+        while self.total_bytes > self.max_bytes || self.entries.len() > PCM_CACHE_MAX_ENTRIES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(k, slot)| {
+                    **k != keep
+                        && (self.total_bytes <= self.max_bytes || slot.bytes_used > 0)
+                })
+                .min_by_key(|(_, slot)| slot.last_used)
+                .map(|(k, _)| *k);
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes_used);
+                #[cfg(test)]
+                {
+                    self.evictions += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of attempting to decode a short sound into stereo 48 kHz PCM.
+enum DecodeShort {
+    Cached(Arc<DecodedPcm>),
+    /// Sound exceeds the cache cap; carries the untouched decoder when rejected
+    /// from headers alone so the streaming path avoids probing a second time.
+    TooLong(Option<Dec>),
+}
+
+/// Attempts to decode an already-opened [`Dec`] into a stereo [`dsp::RATE`]
+/// [`DecodedPcm`] if it fits within `max_secs` and `max_entry_bytes`.
+fn try_decode_short_pcm(
+    bytes: &Arc<Vec<u8>>,
+    dec: Dec,
+    max_secs: f64,
+    max_entry_bytes: usize,
+) -> Result<DecodeShort, String> {
+    let src_rate = dec.sample_rate().get().max(1) as f64;
+    let src_ch = dec.channels().get().max(1) as usize;
+    let ogg_frames = ogg_vorbis_frames(bytes);
+    let header_secs = if let Some(frames) = ogg_frames {
+        Some(frames as f64 / src_rate)
+    } else {
+        dec.total_duration()
+            .map(|d| (d.as_secs_f64() * src_rate).round() / src_rate)
+    };
+    if header_secs.is_some_and(|s| s > max_secs) {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let max_samples = (max_entry_bytes / std::mem::size_of::<f32>()) & !1;
+    if max_samples < 2 {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let est_samples = header_secs
+        .map(|s| ((s * dsp::RATE as f64).ceil() as usize).saturating_mul(2).min(max_samples))
+        .unwrap_or(0);
+    if header_secs.is_some_and(|s| (s * dsp::RATE as f64 * 2.0) > max_samples as f64 + 64.0) {
+        return Ok(DecodeShort::TooLong(Some(dec)));
+    }
+    let remaining_samples = ogg_frames.map(|f| f.saturating_mul(src_ch));
+    let mut conv = rodio::source::UniformSourceIterator::new(
+        ContinuousDec {
+            inner: dec,
+            remaining_samples,
+        },
+        ChannelCount::new(2).unwrap(),
+        SampleRate::new(dsp::RATE).unwrap(),
+    );
+    let mut samples = Vec::with_capacity(est_samples);
+    for s in &mut conv {
+        if samples.len() >= max_samples {
+            return Ok(DecodeShort::TooLong(None));
+        }
+        samples.push(s);
+    }
+    // Keep even stereo framing.
+    if samples.len() & 1 != 0 {
+        samples.pop();
+    }
+    if samples.is_empty() {
+        return Err(format!(
+            "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
+            bytes.len(),
+            sniff(bytes)
+        ));
+    }
+    let decoded_secs = (samples.len() / 2) as f64 / dsp::RATE as f64;
+    if decoded_secs > max_secs {
+        return Ok(DecodeShort::TooLong(None));
+    }
+    let duration_secs = header_secs.filter(|s| *s > 0.0).unwrap_or(decoded_secs);
+    Ok(DecodeShort::Cached(Arc::new(DecodedPcm {
+        samples: Arc::from(samples.into_boxed_slice()),
+        duration_secs,
+    })))
+}
+
 /// A stream with its first sample already pulled (to check it plays).
 struct Primed<S> {
     first: Option<rodio::Sample>,
@@ -454,6 +886,8 @@ pub struct Audio {
     hold: Option<Sender<()>>,
     /// Length cache keyed by the byte buffer's address (validated through the `Weak`).
     lengths: HashMap<usize, (Weak<Vec<u8>>, Arc<LenCell>)>,
+    /// Bounded LRU decoded-PCM cache for short sounds (eliminates per-play Symphonia probe/decode).
+    pcm_cache: PcmCache,
     capture_thread: Option<std::thread::JoinHandle<()>>,
     routes: HashMap<u64, (u64, Control)>,
     buses: HashMap<u64, (Mixer, Control)>,
@@ -508,6 +942,7 @@ impl Audio {
             out: Output::Disabled,
             hold: None,
             lengths: HashMap::new(),
+            pcm_cache: PcmCache::new(),
             capture_thread: None,
             routes: HashMap::new(),
             buses: HashMap::new(),
@@ -723,18 +1158,38 @@ impl Audio {
             _ => start,
         };
         let speed = sane_speed(speed);
-        let mut dec = decoder(&bytes)?;
         let len = self.length_cell(&bytes);
-        if let Some(d) = dec.total_duration() {
-            let _ = len.secs.set(d.as_secs_f64());
-        }
+        let content_key = self.pcm_cache.content_key(&bytes);
+        let (cached_pcm, reusable_dec) = match self.pcm_cache.lookup(content_key) {
+            Some(hit) => (hit, None),
+            None => {
+                #[cfg(test)]
+                {
+                    self.pcm_cache.misses += 1;
+                }
+                let dec = decoder(&bytes)?;
+                if let Some(d) = dec.total_duration() {
+                    let _ = len.secs.set(d.as_secs_f64());
+                }
+                match try_decode_short_pcm(
+                    &bytes,
+                    dec,
+                    self.pcm_cache.max_secs,
+                    self.pcm_cache.max_entry_bytes,
+                )? {
+                    DecodeShort::Cached(pcm) => {
+                        let _ = len.secs.set(pcm.duration_secs);
+                        self.pcm_cache.insert_decoded(content_key, pcm.clone());
+                        (Some(pcm), None)
+                    }
+                    DecodeShort::TooLong(untouched) => {
+                        self.pcm_cache.insert_stream_only(content_key);
+                        (None, untouched)
+                    }
+                }
+            }
+        };
 
-        // The same stream (decoder, seek, loop wrapper, resampler, effects)
-        // is opened with or without a device and must yield audio, so a
-        // sound that would play nothing fails here, and headless runs
-        // (RUSTUDIO_NO_AUDIO) fail the same way a real run does.
-        let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
-        let pos = seek_to(&mut dec, start);
         let ctl = Arc::new(Ctl {
             looped: AtomicBool::new(looped),
             loops: AtomicU64::new(0),
@@ -744,72 +1199,106 @@ impl Audio {
             .get(&key)
             .cloned()
             .unwrap_or_else(|| (0, Arc::new(Mutex::new(Settings::default()))));
-        let mut source = rodio::source::UniformSourceIterator::new(
-            LoopSource {
-                inner: dec,
-                bytes: bytes.clone(),
-                ctl: ctl.clone(),
-                region,
-                pos,
-                per_sec,
-            },
-            ChannelCount::new(2).unwrap(),
-            SampleRate::new(dsp::RATE).unwrap(),
-        );
-        let first = source.next();
-        if first.is_none() && start <= 0.0 {
-            return Err(format!(
-                "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
-                bytes.len(),
-                sniff(&bytes)
-            ));
-        }
 
-        let (player, ctl, speed_ctl) = match self.mixer() {
-            None => {
-                if len.secs.get().is_none() {
-                    // Silent timing needs the length now: count the decoded frames.
-                    match decoder(&bytes).ok().and_then(length_of) {
-                        Some(l) => {
-                            let _ = len.secs.set(l);
-                        }
-                        None => {
-                            return Err(format!(
-                                "cannot decode sound ({} bytes, looks like {}): no audio frames",
-                                bytes.len(),
-                                sniff(&bytes)
-                            ))
+        let (player, ctl, speed_ctl) = if let Some(pcm) = cached_pcm {
+            let _ = len.secs.set(pcm.duration_secs);
+            match self.mixer() {
+                None => (None, None, None),
+                Some(mixer) => {
+                    let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
+                    let (player, output) = Player::new();
+                    let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
+                    player.set_volume(volume_gain(volume) * self.effective_gain());
+                    if speed <= 0.0 {
+                        player.pause();
+                    }
+                    let source = PcmLoopSource::new(&pcm, start, ctl.clone(), region);
+                    let resampled = Resample::new(source, speed_ctl.clone());
+                    player.append(Process::new(resampled, control, false).tagged(key));
+                    target.add(output);
+                    (Some(player), Some(ctl), Some(speed_ctl))
+                }
+            }
+        } else {
+            let mut dec = match reusable_dec {
+                Some(d) => d,
+                None => decoder(&bytes)?,
+            };
+            if let Some(d) = dec.total_duration() {
+                let _ = len.secs.set(d.as_secs_f64());
+            }
+            // The same stream (decoder, seek, loop wrapper, resampler, effects)
+            // is opened with or without a device and must yield audio, so a
+            // sound that would play nothing fails here, and headless runs
+            // (RUSTUDIO_NO_AUDIO) fail the same way a real run does.
+            let per_sec = dec.sample_rate().get() as f64 * dec.channels().get() as f64;
+            let pos = seek_to(&mut dec, start);
+            let mut source = rodio::source::UniformSourceIterator::new(
+                LoopSource {
+                    inner: dec,
+                    bytes: bytes.clone(),
+                    ctl: ctl.clone(),
+                    region,
+                    pos,
+                    per_sec,
+                },
+                ChannelCount::new(2).unwrap(),
+                SampleRate::new(dsp::RATE).unwrap(),
+            );
+            let first = source.next();
+            if first.is_none() && start <= 0.0 {
+                return Err(format!(
+                    "cannot decode sound ({} bytes, looks like {}): the stream has no audio frames",
+                    bytes.len(),
+                    sniff(&bytes)
+                ));
+            }
+            match self.mixer() {
+                None => {
+                    if len.secs.get().is_none() {
+                        // Silent timing needs the length now: count the decoded frames.
+                        match decoder(&bytes).ok().and_then(length_of) {
+                            Some(l) => {
+                                let _ = len.secs.set(l);
+                            }
+                            None => {
+                                return Err(format!(
+                                    "cannot decode sound ({} bytes, looks like {}): no audio frames",
+                                    bytes.len(),
+                                    sniff(&bytes)
+                                ))
+                            }
                         }
                     }
+                    (None, None, None)
                 }
-                (None, None, None)
-            }
-            Some(mixer) => {
-                if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
-                    let (cell, data) = (len.clone(), bytes.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("rustudio-audio-len".into())
-                        .spawn(move || {
-                            if let Some(l) = decoder(&data).ok().and_then(length_of) {
-                                let _ = cell.secs.set(l);
-                            }
-                        });
+                Some(mixer) => {
+                    if len.secs.get().is_none() && !len.scanning.swap(true, Ordering::AcqRel) {
+                        let (cell, data) = (len.clone(), bytes.clone());
+                        let _ = std::thread::Builder::new()
+                            .name("rustudio-audio-len".into())
+                            .spawn(move || {
+                                if let Some(l) = decoder(&data).ok().and_then(length_of) {
+                                    let _ = cell.secs.set(l);
+                                }
+                            });
+                    }
+                    let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
+                    let (player, output) = Player::new();
+                    let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
+                    player.set_volume(volume_gain(volume) * self.effective_gain());
+                    if speed <= 0.0 {
+                        player.pause();
+                    }
+                    let source = Primed {
+                        first,
+                        inner: source,
+                    };
+                    let resampled = Resample::new(source, speed_ctl.clone());
+                    player.append(Process::new(resampled, control, false).tagged(key));
+                    target.add(output);
+                    (Some(player), Some(ctl), Some(speed_ctl))
                 }
-                let target = self.buses.get(&bus).map(|b| &b.0).unwrap_or(&mixer);
-                let (player, output) = Player::new();
-                let speed_ctl = Arc::new(AtomicU32::new(speed.max(0.01).to_bits()));
-                player.set_volume(volume_gain(volume) * self.effective_gain());
-                if speed <= 0.0 {
-                    player.pause();
-                }
-                let source = Primed {
-                    first,
-                    inner: source,
-                };
-                let resampled = Resample::new(source, speed_ctl.clone());
-                player.append(Process::new(resampled, control, false).tagged(key));
-                target.add(output);
-                (Some(player), Some(ctl), Some(speed_ctl))
             }
         };
 
@@ -1511,6 +2000,171 @@ pub(crate) mod tests {
             "3 wraps in 0.35 s of a 0.1 s loop"
         );
     }
+
+    #[test]
+    fn pcm_cache_hits_supports_overlapping_plays_and_preserves_timing_and_regions() {
+        let ogg = Arc::new(include_bytes!("../../../tests/fixtures/tail-padded-22050.ogg").to_vec());
+        let (mixer, mut out) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut a = Audio::with_mixer(mixer);
+
+        // First play misses and populates the PCM cache; repeated and overlapping
+        // plays (same Arc and cloned identical bytes) must hit O(1).
+        a.play(1, ogg.clone(), 0.8, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.hits, 0);
+        let len1 = a.length_cached(&ogg).expect("cached length");
+        assert!((len1 - (2212.0 / 22050.0)).abs() < 0.002, "len1={len1}");
+
+        // Overlapping simultaneous play with non-zero start + looped, plus cloned Arc.
+        let ogg_clone = Arc::new((*ogg).clone());
+        a.play(2, ogg.clone(), 0.6, 1.25, true, 0.03, Region::default()).unwrap();
+        a.play(3, ogg_clone, 0.5, 1.0, false, 0.02, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.hits, 2);
+        assert!(a.is_playing(1) && a.is_playing(2) && a.is_playing(3));
+        assert!(a.position(2) >= 0.03);
+        assert!(a.position(3) >= 0.02);
+
+        // Pull 0.25 s of stereo 48 kHz output: non-looped keys 1 & 3 drain cleanly,
+        // looped key 2 keeps playing and records wraps.
+        let mut loud = 0usize;
+        for _ in 0..(dsp::RATE as usize / 4) * 2 {
+            if out.next().is_some_and(|s| s.abs() > 1e-4) {
+                loud += 1;
+            }
+        }
+        assert!(loud > 0, "cached PCM voice produced only silence");
+        let done = a.poll_finished();
+        assert!(done.contains(&1) && done.contains(&3), "expected 1 and 3 finished, got {done:?}");
+        assert!(a.is_playing(2), "looped cached voice must keep playing");
+        let wraps = a.looped_since_poll();
+        assert!(!wraps.is_empty(), "looped cached voice must report wraps");
+
+        // Region clamping & wrapping on PcmLoopSource directly.
+        let wav_buf = wav(1.0, 8000);
+        let dec = decoder(&wav_buf).unwrap();
+        let DecodeShort::Cached(pcm) =
+            try_decode_short_pcm(&wav_buf, dec, PCM_CACHE_MAX_SECS, PCM_CACHE_MAX_ENTRY_BYTES).unwrap()
+        else {
+            panic!("1 s wav must fit in PCM cache");
+        };
+        let r = Region {
+            play: Some((0.2, 0.3)),
+            looped: None,
+        };
+        let ctl_once = Arc::new(Ctl {
+            looped: AtomicBool::new(false),
+            loops: AtomicU64::new(0),
+        });
+        let n_once = PcmLoopSource::new(&pcm, 0.2, ctl_once, r).count();
+        let expected_samples = (0.1 * dsp::RATE as f64 * 2.0) as usize;
+        assert!(
+            n_once.abs_diff(expected_samples) <= 4,
+            "region samples {n_once} vs expected {expected_samples}"
+        );
+        let ctl_loop = Arc::new(Ctl {
+            looped: AtomicBool::new(true),
+            loops: AtomicU64::new(0),
+        });
+        let take_n = (0.35 * dsp::RATE as f64 * 2.0) as usize;
+        let pulled = PcmLoopSource::new(&pcm, 0.2, ctl_loop.clone(), r).take(take_n).count();
+        assert_eq!(pulled, take_n);
+        assert_eq!(ctl_loop.loops.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn pcm_cache_evicts_lru_within_budget_and_skips_oversized_tracks() {
+        let mut a = Audio::silent();
+        // Tight 200 KiB total cache cap and 1.0 s max duration for deterministic testing.
+        a.pcm_cache = PcmCache::with_limits(200 * 1024, 150 * 1024, 1.0);
+
+        // Oversized track (> 1.0 s) must skip PCM caching and stream cleanly.
+        let long_bgm = wav(1.5, 8000);
+        a.play(10, long_bgm.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.total_bytes, 0, "oversized track must not consume PCM cache");
+        assert_eq!(a.pcm_cache.stream_only_marks, 1);
+        assert!(a.is_playing(10));
+        // Second play of the oversized track hits StreamOnly without re-attempting PCM decode.
+        a.play(11, long_bgm, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, 1);
+        assert_eq!(a.pcm_cache.total_bytes, 0);
+
+        // Three distinct 0.25 s clips (~96 KiB decoded stereo 48 kHz each) exceed the 200 KiB cap:
+        // clip 1 is touched again so clip 2 becomes the LRU victim when clip 3 is inserted.
+        let s1 = wav(0.25, 8000);
+        let mut s2_raw = (*wav(0.25, 8000)).clone();
+        s2_raw[44] ^= 0x55;
+        let s2 = Arc::new(s2_raw);
+        let mut s3_raw = (*wav(0.25, 8000)).clone();
+        s3_raw[44] ^= 0xaa;
+        let s3 = Arc::new(s3_raw);
+
+        a.play(1, s1.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        a.play(2, s2.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert!(a.pcm_cache.total_bytes <= 200 * 1024);
+        // Touch s1 so s2 is LRU.
+        a.play(3, s1.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        let hits_before = a.pcm_cache.hits;
+        a.play(4, s3.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert!(a.pcm_cache.total_bytes <= 200 * 1024, "cache exceeded budget: {}", a.pcm_cache.total_bytes);
+        assert!(a.pcm_cache.evictions >= 1, "expected LRU eviction");
+
+        // s1 must still be cached (hit), while evicted s2 misses when replayed.
+        a.play(5, s1, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.hits, hits_before + 1, "MRU s1 must remain cached");
+        let misses_before = a.pcm_cache.misses;
+        a.play(6, s2, 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        assert_eq!(a.pcm_cache.misses, misses_before + 1, "LRU s2 must have been evicted");
+    }
+
+    #[test]
+    fn pcm_cache_repeated_ogg_play_microbenchmark() {
+        let ogg = Arc::new(include_bytes!("../../../tests/fixtures/tail-padded-22050.ogg").to_vec());
+        const ITERS: u64 = 50;
+
+        // Baseline: uncached (streaming decode path: max_secs = 0.0 forces StreamOnly).
+        let (mixer_uncached, _out_u) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut uncached = Audio::with_mixer(mixer_uncached);
+        uncached.pcm_cache = PcmCache::with_limits(0, 0, 0.0);
+        let t_uncached = Instant::now();
+        for i in 0..ITERS {
+            uncached.play(100 + i, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let uncached_us = t_uncached.elapsed().as_micros();
+        uncached.stop_all();
+
+        // Cached: 1 warm-up play + 50 cached plays.
+        let (mixer_cached, _out_c) = rodio::mixer::mixer(
+            ChannelCount::new(2).unwrap(),
+            SampleRate::new(dsp::RATE).unwrap(),
+        );
+        let mut cached = Audio::with_mixer(mixer_cached);
+        cached.play(0, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        let t_cached = Instant::now();
+        for i in 0..ITERS {
+            cached.play(100 + i, ogg.clone(), 0.5, 1.0, false, 0.0, Region::default()).unwrap();
+        }
+        let cached_us = t_cached.elapsed().as_micros();
+        assert_eq!(cached.pcm_cache.misses, 1);
+        assert_eq!(cached.pcm_cache.hits, ITERS);
+        eprintln!(
+            "audio pcm_cache bench ({ITERS} OGG plays): uncached={uncached_us}us ({:.1}us/play) vs cached={cached_us}us ({:.1}us/play), speedup={:.1}x",
+            uncached_us as f64 / ITERS as f64,
+            cached_us as f64 / ITERS as f64,
+            uncached_us as f64 / cached_us.max(1) as f64,
+        );
+        assert!(
+            cached_us < uncached_us,
+            "cached OGG plays ({cached_us}us) should be faster than uncached ({uncached_us}us)"
+        );
+        cached.stop_all();
+    }
 }
 
 /// Decoded audio for the Audio* graph (media domain): every channel at the
@@ -1781,5 +2435,41 @@ impl Source for GraphSource {
     }
     fn total_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+#[cfg(test)]
+mod pcm_loop_source_tests {
+    use super::*;
+
+    #[test]
+    fn live_looped_toggle_mid_frame_preserves_stereo_channel_alignment() {
+        // 4 stereo frames: Left = +1.0, Right = -1.0.
+        let samples: Arc<[f32]> = Arc::from([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
+        let ctl = Arc::new(Ctl {
+            looped: AtomicBool::new(false),
+            loops: AtomicU64::new(0),
+        });
+        // play_end = 8 (4 frames), loop region = frames 0..2 (samples 0..4).
+        let mut src = PcmLoopSource {
+            samples,
+            ctl: ctl.clone(),
+            pos: 4, // start at frame 2 (past loop_end=4, before play_end=8)
+            play_end: 8,
+            loop_start: 0,
+            loop_end: 4,
+        };
+        // Pull Left sample of frame 2 (pos 4 -> 5, now odd!).
+        assert_eq!(src.next(), Some(1.0));
+        // Toggle Looped ON mid-frame while pos == 5 >= loop_end (4).
+        ctl.looped.store(true, Ordering::Relaxed);
+        // Must finish Right sample of frame 2 (-1.0) before wrapping to loop_start (0),
+        // rather than wrapping immediately and emitting Left (+1.0) in the Right slot!
+        assert_eq!(src.next(), Some(-1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 0);
+        // Next frame boundary wraps cleanly to loop_start=0: Left (+1.0), Right (-1.0).
+        assert_eq!(src.next(), Some(1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 1);
+        assert_eq!(src.next(), Some(-1.0));
     }
 }

@@ -16,6 +16,7 @@ struct CaptureScratch {
     tree_roots: FxHashSet<Ref>,
     prop_keys: FxHashSet<(Ref, Ustr)>,
     first_map_key: FxHashMap<Ref, Ustr>,
+    dirty_parents: FxHashMap<Ref, Vec<Ref>>,
     pending: Vec<Ref>,
     visited: FxHashSet<Ref>,
 }
@@ -34,6 +35,10 @@ impl CaptureScratch {
         self.first_map_key.clear();
         if self.first_map_key.capacity() > MAX_CAP {
             self.first_map_key.shrink_to(MAX_CAP);
+        }
+        self.dirty_parents.clear();
+        if self.dirty_parents.capacity() > MAX_CAP {
+            self.dirty_parents.shrink_to(MAX_CAP);
         }
         self.pending.clear();
         if self.pending.capacity() > MAX_CAP {
@@ -248,6 +253,7 @@ impl Delta {
             tree_roots,
             prop_keys,
             first_map_key,
+            dirty_parents,
             pending,
             visited,
         } = scratch;
@@ -257,8 +263,9 @@ impl Delta {
                     delta.marks.push(mark);
                     if let Some(node) = doc.dom.get_by_ref(r) {
                         pending.push(r);
-                        if let Some(parent) = doc.dom.get_by_ref(node.parent()) {
-                            delta.child_slot(parent, node.index_in(parent).unwrap_or(usize::MAX));
+                        let p = node.parent();
+                        if p.is_some() {
+                            dirty_parents.entry(p).or_default().push(r);
                         }
                     } else {
                         delta.deleted.push(r);
@@ -271,14 +278,58 @@ impl Delta {
                         continue;
                     }
                     delta.marks.push(mark);
-                    // These frequent independent writes can travel as values.
-                    // Name lives outside the map. Other setters may also change
-                    // XML aliases or Content twins without marking them.
-                    if !matches!(key.as_str(), "CFrame" | "Transform" | "Brightness" | "Name") {
+                    // Frequent independent single-slot writes travel as individual
+                    // values rather than cloning the whole PropMap. Name lives
+                    // outside the map. Properties with XML aliases or twins
+                    // (e.g. Color/BrickColor, Font/FontFace, Image/ImageContent,
+                    // CornerRadius, Size on BasePart) stay on the PropMap path.
+                    let single_value = match key.as_str() {
+                        "CFrame"
+                        | "Transform"
+                        | "Brightness"
+                        | "Name"
+                        | "CanvasPosition"
+                        | "Visible"
+                        | "ZIndex"
+                        | "LayoutOrder"
+                        | "BackgroundTransparency"
+                        | "TextTransparency"
+                        | "ImageTransparency"
+                        | "GroupTransparency"
+                        | "ScrollBarImageTransparency"
+                        | "Transparency"
+                        | "Thickness"
+                        | "Scale"
+                        | "AnchorPoint"
+                        | "ClipsDescendants"
+                        | "Interactable"
+                        | "Active" => true,
+                        "Position" | "Size" | "Rotation" => doc
+                            .dom
+                            .get_by_ref(r)
+                            .is_some_and(|i| rustudio_core::doc::is_a(i.class.as_str(), "GuiBase2d")),
+                        _ => false,
+                    };
+                    if !single_value {
                         first_map_key.entry(r).or_insert(key);
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Batch per-parent child slot capture in O(C) instead of calling
+        // `node.index_in(parent)` per inserted child (which was O(N²) on bulk parenting).
+        for (&p, kids) in dirty_parents.iter() {
+            let Some(parent) = doc.dom.get_by_ref(p) else { continue };
+            let children = parent.children();
+            if children.len() <= 32 || kids.len() > 4 {
+                delta.tree.entry(p).or_insert_with(|| parent.clone());
+            } else if !delta.tree.contains_key(&p) {
+                for &k in kids {
+                    let at = children.iter().position(|&c| c == k).unwrap_or(usize::MAX);
+                    delta.child_slot(parent, at);
+                }
             }
         }
 
@@ -364,10 +415,11 @@ impl Delta {
                 }
             }
         }
+        let mut tree_cache = (Ref::none(), false, false, false);
         for mark in self.marks {
             match mark {
-                Mark::Tree(r) => doc.mark_tree(r),
-                Mark::Prop(r, key) => doc.mark_prop(r, key),
+                Mark::Tree(r) => doc.mark_tree_cached(r, &mut tree_cache),
+                Mark::Prop(r, key) => doc.mark_prop_cached(r, key, &mut tree_cache),
             }
         }
     }

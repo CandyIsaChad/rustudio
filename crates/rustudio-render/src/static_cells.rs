@@ -680,6 +680,7 @@ mod tests {
                 clouds: None,
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);

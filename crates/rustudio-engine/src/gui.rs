@@ -50,6 +50,178 @@ mod adorn;
 #[path = "gui_textbox.rs"]
 pub mod textbox;
 
+/// Fast map type for GUI layout readbacks (`AbsolutePosition`/`AbsoluteSize`/etc.).
+pub type GuiLayoutMap = rustc_hash::FxHashMap<Ref, GuiBox>;
+
+/// Incremental per-root GUI layout update delivered from the renderer (`Gui`) to
+/// the play/script runtime without cloning unchanged `ScreenGui` trees.
+#[derive(Clone, Default)]
+pub struct GuiLayoutDelta {
+    /// True when the entire layout map was reset (document switch / clear).
+    pub reset: bool,
+    /// Roots whose laid-out boxes changed: `(root_ref, root_box, child_boxes)`.
+    pub updated: Vec<(Ref, Option<GuiBox>, Arc<[(Ref, GuiBox)]>)>,
+    /// Roots that are no longer drawn and should be removed.
+    pub removed: Vec<Ref>,
+}
+
+impl GuiLayoutDelta {
+    pub fn is_empty(&self) -> bool {
+        !self.reset && self.updated.is_empty() && self.removed.is_empty()
+    }
+
+    /// Merges a newer delta into `self` (coalescing multiple UI frames before a worker step).
+    pub fn merge(&mut self, other: GuiLayoutDelta) {
+        if other.reset {
+            *self = other;
+            return;
+        }
+        for r in other.removed {
+            self.updated.retain(|(g, _, _)| *g != r);
+            if !self.removed.contains(&r) {
+                self.removed.push(r);
+            }
+        }
+        for (g, rb, boxes) in other.updated {
+            self.removed.retain(|&x| x != g);
+            if let Some(slot) = self.updated.iter_mut().find(|(x, _, _)| *x == g) {
+                *slot = (g, rb, boxes);
+            } else {
+                self.updated.push((g, rb, boxes));
+            }
+        }
+    }
+}
+
+/// Compact class tag for hot GUI walk paths (avoids per-node `String` allocations).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum GuiClass {
+    Other = 0,
+    Frame,
+    ScrollingFrame,
+    CanvasGroup,
+    TextLabel,
+    TextButton,
+    TextBox,
+    ImageLabel,
+    ImageButton,
+    ViewportFrame,
+    VideoFrame,
+    VideoDisplay,
+    Folder,
+    ScreenGui,
+    SurfaceGui,
+    BillboardGui,
+    DockWidgetPluginGui,
+}
+
+impl GuiClass {
+    #[inline]
+    pub(super) fn from_str(s: &str) -> Self {
+        match s {
+            "Frame" => Self::Frame,
+            "ScrollingFrame" => Self::ScrollingFrame,
+            "CanvasGroup" => Self::CanvasGroup,
+            "TextLabel" => Self::TextLabel,
+            "TextButton" => Self::TextButton,
+            "TextBox" => Self::TextBox,
+            "ImageLabel" => Self::ImageLabel,
+            "ImageButton" => Self::ImageButton,
+            "ViewportFrame" => Self::ViewportFrame,
+            "VideoFrame" => Self::VideoFrame,
+            "VideoDisplay" => Self::VideoDisplay,
+            "Folder" => Self::Folder,
+            "ScreenGui" => Self::ScreenGui,
+            "SurfaceGui" => Self::SurfaceGui,
+            "BillboardGui" => Self::BillboardGui,
+            "DockWidgetPluginGui" => Self::DockWidgetPluginGui,
+            _ => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_text(self) -> bool {
+        matches!(self, Self::TextLabel | Self::TextButton | Self::TextBox)
+    }
+
+    #[inline]
+    pub(super) fn is_button(self) -> bool {
+        matches!(self, Self::TextButton | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_image(self) -> bool {
+        matches!(self, Self::ImageLabel | Self::ImageButton)
+    }
+
+    #[inline]
+    pub(super) fn is_video(self) -> bool {
+        matches!(self, Self::VideoFrame | Self::VideoDisplay)
+    }
+}
+
+/// Bitflags for enabled UI modifiers and child presence on a `CachedGuiNode`.
+pub(super) mod mod_mask {
+    pub(super) const UI_SCALE: u32 = 1 << 0;
+    pub(super) const UI_PADDING: u32 = 1 << 1;
+    pub(super) const UI_CORNER: u32 = 1 << 2;
+    pub(super) const UI_GRADIENT: u32 = 1 << 3;
+    pub(super) const UI_STROKE: u32 = 1 << 4;
+    pub(super) const UI_SHADOW: u32 = 1 << 5;
+    pub(super) const UI_LIST_LAYOUT: u32 = 1 << 6;
+    pub(super) const UI_GRID_LAYOUT: u32 = 1 << 7;
+    pub(super) const UI_TABLE_LAYOUT: u32 = 1 << 8;
+    pub(super) const UI_PAGE_LAYOUT: u32 = 1 << 9;
+    pub(super) const UI_SIZE_CONSTRAINT: u32 = 1 << 10;
+    pub(super) const UI_ASPECT_CONSTRAINT: u32 = 1 << 11;
+    pub(super) const UI_TEXT_SIZE_CONSTRAINT: u32 = 1 << 12;
+    pub(super) const UI_FLEX_ITEM: u32 = 1 << 13;
+    pub(super) const UI_DRAG_DETECTOR: u32 = 1 << 14;
+    pub(super) const UI_BLUR: u32 = 1 << 15;
+    pub(super) const PATH2D: u32 = 1 << 16;
+    pub(super) const PARTICLE_EMITTER_2D: u32 = 1 << 17;
+    pub(super) const HAS_GUI_CHILDREN: u32 = 1 << 18;
+    pub(super) const HAS_ANY_MOD_CHILD: u32 = 1 << 19;
+    pub(super) const HAS_LAYOUT: u32 = UI_LIST_LAYOUT | UI_GRID_LAYOUT | UI_TABLE_LAYOUT | UI_PAGE_LAYOUT;
+    pub(super) const HAS_SIZE_MOD: u32 = UI_SIZE_CONSTRAINT | UI_ASPECT_CONSTRAINT;
+}
+
+/// Retained per-`Ref` snapshot of hot GUI properties and modifier links,
+/// populated lazily and invalidated surgically by `cache_marks` and style updates.
+#[derive(Clone, Copy)]
+pub(super) struct CachedGuiNode {
+    pub(super) parent: Ref,
+    pub(super) class: GuiClass,
+    pub(super) mods: u32,
+    pub(super) ui_padding: Option<Ref>,
+    pub(super) ui_corner: Option<Ref>,
+    pub(super) ui_gradient: Option<Ref>,
+    pub(super) ui_list_layout: Option<Ref>,
+    pub(super) ui_grid_layout: Option<Ref>,
+    pub(super) ui_table_layout: Option<Ref>,
+    pub(super) ui_page_layout: Option<Ref>,
+    pub(super) ui_size_constraint: Option<Ref>,
+    pub(super) ui_aspect_constraint: Option<Ref>,
+    pub(super) ui_text_size_constraint: Option<Ref>,
+    pub(super) visible: bool,
+    pub(super) clips: bool,
+    pub(super) interactable: bool,
+    pub(super) active: bool,
+    pub(super) draggable: bool,
+    pub(super) z_index: i32,
+    pub(super) auto_size: u32,
+    pub(super) size_constraint: u32,
+    pub(super) border_mode: u32,
+    pub(super) border_px: f32,
+    pub(super) bg_trans: f32,
+    pub(super) scale_val: f32,
+    pub(super) size: [f32; 4],
+    pub(super) pos: [f32; 4],
+    pub(super) anchor: [f32; 2],
+    pub(super) rotation: f32,
+}
+
 /// Where a GuiObject ended up (the values scripts read as AbsolutePosition /
 /// AbsoluteSize / AbsoluteRotation), plus its text's size (TextBounds).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -213,10 +385,17 @@ pub struct GuiShare {
     pub path2d: HashMap<Ref, Vec<Path2DPointData>>,
     /// Bumped whenever `path2d` changes so cached ScreenGuis re-walk.
     pub path2d_rev: u64,
+    /// Bounded `(path2d_rev, path2d_ref)` log for surgical cache invalidation.
+    pub path2d_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    /// Lowest `path2d_rev` still retained in `path2d_dirty_log` (strictly greater means overflow).
+    pub path2d_dirty_floor: u64,
     /// Custom child order computed by Luau `UIGridStyleLayout:SetCustomSortFunction`.
     pub custom_sorts: HashMap<Ref, Vec<Ref>>,
     /// Bumped whenever `custom_sorts` changes so cached ScreenGuis re-walk.
     pub custom_sorts_rev: u64,
+    /// Bounded `(custom_sorts_rev, layout_ref)` log for surgical cache invalidation.
+    pub custom_sorts_dirty_log: std::collections::VecDeque<(u64, Ref)>,
+    pub custom_sorts_dirty_floor: u64,
     /// Effective styled properties applied by StyleSheets per document id,
     /// isolated from DOM `Instance.properties` so scripts read own/default
     /// values from `inst[k]` while layout & painting read the styled values
@@ -227,6 +406,10 @@ pub struct GuiShare {
     pub styled_doc_alias: rustc_hash::FxHashMap<u64, u64>,
     /// Bumped whenever `styled_by_doc` or `styled_doc_alias` changes so cached ScreenGuis re-walk.
     pub styled_rev: u64,
+    /// Bounded `(styled_rev, doc_id, target_ref)` log for surgical cache invalidation.
+    /// `Ref::none()` acts as a full-document clear barrier (e.g., alias or clear_styled_doc).
+    pub styled_dirty_log: std::collections::VecDeque<(u64, u64, Ref)>,
+    pub styled_dirty_floor: u64,
     pub adorn_hot: bool,
     /// ... and it is a Handles / ArcHandles: the press is processed
     /// (UserInputService gameProcessed, no PluginMouse Button1Down: Studio,
@@ -301,7 +484,9 @@ pub type StyledPropMap = rustc_hash::FxHashMap<Ref, StyledNode>;
 
 #[derive(Clone, Default)]
 pub struct StyledNode {
-    values: rustc_hash::FxHashMap<rbx_dom_weak::Ustr, Variant>,
+    /// Small flat `(prop, Variant)` list — 99% of styled nodes have 1-3 styled
+    /// properties, so a `Vec` avoids a `FxHashMap` heap allocation per node.
+    values: Vec<(rbx_dom_weak::Ustr, Variant)>,
     // Detached UI components participate in layout and paint, not in the
     // script-visible hierarchy. Real components are considered first.
     modifiers: Vec<Ref>,
@@ -315,6 +500,27 @@ pub struct StyledNode {
 impl StyledNode {
     fn is_empty(&self) -> bool {
         self.values.is_empty() && self.modifiers.is_empty() && self.detached.is_none()
+    }
+
+    #[inline]
+    fn get_val(&self, key: rbx_dom_weak::Ustr) -> Option<&Variant> {
+        self.values.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+
+    #[inline]
+    fn set_val(&mut self, key: rbx_dom_weak::Ustr, val: Variant) {
+        if let Some((_, existing)) = self.values.iter_mut().find(|(k, _)| *k == key) {
+            *existing = val;
+        } else {
+            self.values.push((key, val));
+        }
+    }
+
+    #[inline]
+    fn remove_val(&mut self, key: rbx_dom_weak::Ustr) {
+        if let Some(pos) = self.values.iter().position(|(k, _)| *k == key) {
+            self.values.swap_remove(pos);
+        }
     }
 }
 
@@ -425,10 +631,70 @@ pub fn alias_styled_doc(mirror_doc_id: u64, source_doc_id: u64) {
         sh.styled_doc_alias.insert(mirror_doc_id, source_doc_id);
         if sh.styled_by_doc.contains_key(&source_doc_id) {
             sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+            push_styled_dirty(&mut sh, source_doc_id, Ref::none());
             STYLED_REV[ch as usize].store(sh.styled_rev, Ordering::Release);
         }
     }
     LAST_STYLED_ALIAS.with(|c| c.set((ch, mirror_doc_id, source_doc_id)));
+}
+
+/// Immutable, `Arc`-backed StyleSheet overlay captured alongside a `RenderSnapshot`
+/// so the presentation thread can render DOM + StyleSheet state from the exact same tick.
+#[derive(Clone, Default)]
+pub struct StyledSnapshot {
+    rev: u64,
+    map: Option<Arc<StyledPropMap>>,
+}
+
+/// Captures an `O(1)` (`Arc::clone`) snapshot of `source_doc_id`'s current StyleSheet
+/// overrides (for attaching to a `RenderSnapshot` on the simulation thread).
+pub fn capture_styled_snapshot(source_doc_id: u64) -> StyledSnapshot {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    if !HAS_STYLED[ch].load(Ordering::Acquire) {
+        return StyledSnapshot::default();
+    }
+    let sh = share();
+    StyledSnapshot {
+        rev: sh.styled_rev,
+        map: sh.styled_by_doc.get(&source_doc_id).cloned(),
+    }
+}
+
+/// Installs a `StyledSnapshot` directly onto `mirror_doc_id` (removing any live alias
+/// to `source_doc_id`) so presentation reads a tick-consistent StyleSheet overlay.
+pub fn apply_styled_snapshot(mirror_doc_id: u64, snap: StyledSnapshot) {
+    use std::sync::atomic::Ordering;
+    let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    let mut sh = share();
+    let had_alias = sh.styled_doc_alias.remove(&mirror_doc_id).is_some();
+    let same = match (sh.styled_by_doc.get(&mirror_doc_id), &snap.map) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !had_alias && same {
+        return;
+    }
+    match snap.map {
+        Some(m) if !m.is_empty() => {
+            sh.styled_by_doc.insert(mirror_doc_id, m);
+        }
+        _ => {
+            sh.styled_by_doc.remove(&mirror_doc_id);
+        }
+    }
+    sh.styled_rev = sh.styled_rev.wrapping_add(1).max(snap.rev.max(1));
+    push_styled_dirty(&mut sh, mirror_doc_id, Ref::none());
+    let has = !sh.styled_by_doc.is_empty();
+    let rev = sh.styled_rev;
+    HAS_STYLED[ch].store(has, Ordering::Release);
+    STYLED_REV[ch].store(rev, Ordering::Release);
+    LAST_STYLED_ALIAS.with(|c| {
+        if c.get().1 == mirror_doc_id {
+            c.set((0, 0, 0));
+        }
+    });
 }
 
 /// Releases any retained StyleSheet overrides for a finished document so stopped
@@ -448,6 +714,7 @@ pub fn clear_styled_doc(doc_id: u64) {
     sh.styled_doc_alias.retain(|&m, &mut s| m != doc_id && s != doc_id);
     if removed_props || sh.styled_doc_alias.len() != prev_aliases {
         sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
         let has = !sh.styled_by_doc.is_empty();
         let rev = sh.styled_rev;
         HAS_STYLED[ch].store(has, Ordering::Release);
@@ -460,29 +727,87 @@ pub fn clear_styled_doc(doc_id: u64) {
         });
     }
 }
+const DIRTY_LOG_CAP: usize = 4096;
+
+pub(crate) fn push_path2d_dirty(sh: &mut GuiShare, r: Ref) {
+    sh.path2d_rev = sh.path2d_rev.wrapping_add(1).max(1);
+    let rev = sh.path2d_rev;
+    if sh.path2d_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.path2d_dirty_log.pop_front() {
+            sh.path2d_dirty_floor = sh.path2d_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.path2d_dirty_log.push_back((rev, r));
+}
+
+pub(crate) fn push_custom_sort_dirty(sh: &mut GuiShare, r: Ref) {
+    sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1).max(1);
+    let rev = sh.custom_sorts_rev;
+    if sh.custom_sorts_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _)) = sh.custom_sorts_dirty_log.pop_front() {
+            sh.custom_sorts_dirty_floor = sh.custom_sorts_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.custom_sorts_dirty_log.push_back((rev, r));
+}
+
+fn push_styled_dirty(sh: &mut GuiShare, doc_id: u64, r: Ref) {
+    let rev = sh.styled_rev;
+    if sh.styled_dirty_log.len() >= DIRTY_LOG_CAP {
+        if let Some((dropped_rev, _, _)) = sh.styled_dirty_log.pop_front() {
+            sh.styled_dirty_floor = sh.styled_dirty_floor.max(dropped_rev);
+        }
+    }
+    sh.styled_dirty_log.push_back((rev, doc_id, r));
+}
+
 /// Applies a batch of styled-property sets and deletions for `doc_id` into
 /// `GuiShare` and bumps `styled_rev` so layout and painting re-walk.
 pub(crate) fn update_styled_props(
     doc_id: u64,
     sets: &[(Ref, rbx_dom_weak::Ustr, Variant)],
     dels: &[(Ref, Option<rbx_dom_weak::Ustr>)],
-    modifiers: Vec<(Ref, Vec<(Ref, rbx_dom_weak::Instance)>)>,
+    modifiers: Vec<(Ref, Vec<(Ref, Arc<rbx_dom_weak::Instance>)>)>,
 ) {
     use std::sync::atomic::Ordering;
     if sets.is_empty() && dels.is_empty() && modifiers.is_empty() {
         return;
     }
     let ch = (SHARE_CHANNEL.with(|c| c.get()) as usize).min(2);
+    // Drop this thread's cached snapshot for `doc_id` before `Arc::make_mut`
+    // so in-place mutation avoids cloning the whole `StyledPropMap` when no
+    // other thread holds a reference.
+    let had_tl = ACTIVE_STYLED.with(|c| {
+        let mut slot = c.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    });
+    const STYLED_DIRTY_CAP: usize = 4096;
+    const STYLED_DIRTY_HALF: usize = STYLED_DIRTY_CAP / 2;
     let mut sh = share();
+    let mut dirty_overflow = sets.len() + dels.len() + modifiers.len() > STYLED_DIRTY_HALF;
+    let mut dirty_refs: rustc_hash::FxHashSet<Ref> = Default::default();
     let entry = sh.styled_by_doc.entry(doc_id).or_default();
     let map = Arc::make_mut(entry);
+    if sets.len() > 16 {
+        map.reserve(sets.len());
+    }
     for &(r, key) in dels {
+        if !dirty_overflow {
+            dirty_refs.insert(r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
         if let Some(m) = map.get_mut(&r) {
             // (all its values, or one; its components stay with their host)
             match key {
-                Some(k) => {
-                    m.values.remove(&k);
-                }
+                Some(k) => m.remove_val(k),
                 None => m.values.clear(),
             }
             if m.is_empty() {
@@ -491,13 +816,26 @@ pub(crate) fn update_styled_props(
         }
     }
     for (r, k, v) in sets {
-        map.entry(*r).or_default().values.insert(*k, v.clone());
+        if !dirty_overflow {
+            dirty_refs.insert(*r);
+            if dirty_refs.len() > STYLED_DIRTY_HALF {
+                dirty_overflow = true;
+                dirty_refs.clear();
+            }
+        }
+        map.entry(*r).or_default().set_val(*k, v.clone());
     }
     for (host, components) in modifiers {
+        if !dirty_overflow {
+            dirty_refs.insert(host);
+        }
         let refs: Vec<Ref> = components.iter().map(|(c, _)| *c).collect();
         let old = map.get_mut(&host).map(|m| std::mem::replace(&mut m.modifiers, refs.clone())).unwrap_or_default();
         // (a component the host no longer has is forgotten)
         for gone in old.into_iter().filter(|c| !refs.contains(c)) {
+            if !dirty_overflow {
+                dirty_refs.insert(gone);
+            }
             if let Some(m) = map.get_mut(&gone) {
                 m.detached = None;
                 if m.is_empty() {
@@ -506,7 +844,10 @@ pub(crate) fn update_styled_props(
             }
         }
         for (c, inst) in components {
-            map.entry(c).or_default().detached = Some(Arc::new(inst));
+            if !dirty_overflow {
+                dirty_refs.insert(c);
+            }
+            map.entry(c).or_default().detached = Some(inst);
         }
         if refs.is_empty() {
             if map.get(&host).is_some_and(StyledNode::is_empty) {
@@ -514,6 +855,10 @@ pub(crate) fn update_styled_props(
             }
         } else {
             map.entry(host).or_default().modifiers = refs;
+        }
+        if !dirty_overflow && dirty_refs.len() > STYLED_DIRTY_HALF {
+            dirty_overflow = true;
+            dirty_refs.clear();
         }
     }
     let doc_has = !map.is_empty();
@@ -524,18 +869,24 @@ pub(crate) fn update_styled_props(
         None
     };
     sh.styled_rev = sh.styled_rev.wrapping_add(1).max(1);
+    if dirty_overflow || dirty_refs.len() > STYLED_DIRTY_HALF {
+        push_styled_dirty(&mut sh, doc_id, Ref::none());
+    } else {
+        for r in dirty_refs {
+            push_styled_dirty(&mut sh, doc_id, r);
+        }
+    }
     let has = !sh.styled_by_doc.is_empty();
     let rev = sh.styled_rev;
     HAS_STYLED[ch].store(has, Ordering::Release);
     STYLED_REV[ch].store(rev, Ordering::Release);
     // Refresh any active thread-local snapshot for this document immediately.
-    let next = doc_snap.map(|m| (doc_id, rev, m));
-    ACTIVE_STYLED.with(|c| {
-        let mut slot = c.borrow_mut();
-        if slot.as_ref().is_some_and(|(id, _, _)| *id == doc_id) {
-            *slot = next;
-        }
-    });
+    if had_tl {
+        let next = doc_snap.map(|m| (doc_id, rev, m));
+        ACTIVE_STYLED.with(|c| {
+            *c.borrow_mut() = next;
+        });
+    }
 }
 
 fn variant_matches_default(own: &Variant, def: &Variant) -> bool {
@@ -632,10 +983,10 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
         let Some((doc_id, _, map)) = borrow.as_ref() else { return Styled::Doc };
         let Some(node) = map.get(&r).filter(|_| *doc_id == d.id) else { return Styled::Doc };
         let key = rbx_dom_weak::Ustr::from_existing(name);
-        let styled_v = key.and_then(|k| node.values.get(&k)).or_else(|| {
+        let styled_v = key.and_then(|k| node.get_val(k)).or_else(|| {
             styled_content_twin(name)
                 .and_then(rbx_dom_weak::Ustr::from_existing)
-                .and_then(|k| node.values.get(&k))
+                .and_then(|k| node.get_val(k))
         });
         let (inst, own) = match d.dom.get_by_ref(r) {
             Some(inst) => (inst, false),
@@ -649,6 +1000,60 @@ fn styled_read(d: &Document, r: Ref, name: &str) -> Styled {
             _ if own => Styled::Own(key.and_then(|k| inst.properties.get(&k).cloned())),
             _ => Styled::Doc,
         }
+    })
+}
+
+/// Borrow an effective property `&Variant` without cloning `Variant` or `String`.
+#[inline]
+pub(super) fn with_eff_prop<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(Option<&Variant>) -> R,
+) -> R {
+    ACTIVE_STYLED.with(|cell| {
+        let borrow = cell.borrow();
+        if let Some((doc_id, _, map)) = borrow.as_ref() {
+            if *doc_id == d.id {
+                if let Some(node) = map.get(&r) {
+                    let name = key.as_str();
+                    let styled_v = node.get_val(key).or_else(|| {
+                        styled_content_twin(name)
+                            .and_then(rbx_dom_weak::Ustr::from_existing)
+                            .and_then(|k| node.get_val(k))
+                    });
+                    let (inst, own) = match d.dom.get_by_ref(r) {
+                        Some(inst) => (Some(inst), false),
+                        None => (node.detached.as_deref(), true),
+                    };
+                    if let Some(inst) = inst {
+                        match styled_v {
+                            Some(v) if !own_prop_overrides(inst, name) => return f(Some(v)),
+                            _ if own => return f(inst.properties.get(&key)),
+                            _ => return f(inst.properties.get(&key)),
+                        }
+                    }
+                }
+            }
+        }
+        drop(borrow);
+        f(d.dom.get_by_ref(r).and_then(|i| i.properties.get(&key)))
+    })
+}
+
+/// Borrow an effective string/content property `&str` without allocating a `String`.
+#[inline]
+pub(super) fn with_eff_str<R>(
+    d: &Document,
+    r: Ref,
+    key: rbx_dom_weak::Ustr,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    with_eff_prop(d, r, key, |v| match v {
+        Some(Variant::String(s)) => f(s.as_str()),
+        Some(Variant::ContentId(c)) => f(c.as_str()),
+        Some(Variant::Content(c)) => f(c.as_uri().unwrap_or("")),
+        _ => f(""),
     })
 }
 
@@ -1009,6 +1414,9 @@ pub struct Gui {
     tex_to_id: HashMap<egui::TextureId, String>,
     /// Cached offscreen composited textures for `CanvasGroup` instances (CPU fallback / world GUIs).
     canvas_groups: HashMap<Ref, TextureHandle>,
+    /// Cached `(size_px, radii, content_hash)` for CPU `CanvasGroup` textures so
+    /// scrolling a `CanvasGroup` skips CPU rasterization and texture upload.
+    canvas_group_cpu_key: rustc_hash::FxHashMap<Ref, ([usize; 2], [u32; 4], u64)>,
     /// CPU pixel mirrors of composited `CanvasGroup` textures (for nested CPU `CanvasGroup`s).
     canvas_group_cpu: HashMap<egui::TextureId, Arc<egui::ColorImage>>,
     /// Cached 256×1 premultiplied 1D Gaussian CDF lookup texture for `UIShadow`
@@ -1019,9 +1427,15 @@ pub struct Gui {
     gpu_canvas_groups: HashMap<Ref, canvas_gpu::GpuCanvasTarget>,
     /// Reverse lookup `TextureId -> CanvasGroup Ref` for bottom-up GPU pass scheduling.
     gpu_canvas_by_tex: HashMap<egui::TextureId, Ref>,
+    /// Set by `GpuCanvasBatch::prepare_with_textures` when a child texture was not
+    /// yet uploaded to `egui_wgpu::Renderer`; polled in `Gui::draw` to request repaint.
+    gpu_canvas_missing: Arc<std::sync::atomic::AtomicBool>,
     /// Images being decoded off the main thread (`texture`), the channel
     /// their pixels come back on, and decoded ones waiting for their upload.
     images_decoding: HashSet<String>,
+    /// Images currently `Fetch::Pending` in `AssetStore`; avoids re-probing
+    /// `store.texture_content` on every walk until `wake_image_waiters` sees them land.
+    images_pending: rustc_hash::FxHashSet<String>,
     image_decode: Option<(std::sync::mpsc::Sender<DecodedImage>, std::sync::mpsc::Receiver<DecodedImage>)>,
     images_ready: std::collections::VecDeque<DecodedImage>,
     /// Straight (unpremultiplied) RGBA textures for 3D effects (`fx_texture`).
@@ -1047,8 +1461,8 @@ pub struct Gui {
     /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
     /// lazily and updated in place when its generation advances.
     editable_images: [HashMap<String, EditableTex>; 2],
-    /// Font file → egui family name, once added to egui.
-    fonts: HashMap<String, String>,
+    /// Font file → `(FontFamily, confirmed_ready_in_egui)` once added to egui.
+    fonts: rustc_hash::FxHashMap<String, (FontFamily, bool)>,
     /// Font files currently parsing GSUB ligatures on a background worker thread
     /// so mid-Play font additions never stall the UI thread.
     fonts_preparing: HashMap<String, std::sync::mpsc::Receiver<(Arc<Vec<u8>>, Option<HashMap<String, char>>)>>,
@@ -1058,16 +1472,22 @@ pub struct Gui {
     /// The document `preload_faces` last ran for.
     faces_preloaded: Option<u64>,
     /// egui font size per Roblox TextSize, by family.
-    em_ratio: HashMap<String, f32>,
+    em_ratio: rustc_hash::FxHashMap<FontFamily, f32>,
     /// TextScaled sizes and reusable measurements of their size probes.
     text_fit: walk::TextFitCache,
+    /// Per-root cached hit slices with bounding AABBs for O(1) root skipping
+    /// and zero-clone reuse on cached ScreenGuis.
+    hit_layers: Vec<(Rect, Arc<[Hit]>)>,
+    /// Ad-hoc/loose hits (unit tests pushing directly onto `gui.hits`).
     hits: Vec<Hit>,
     /// Layout of everything drawn last frame. Kept from frame to frame: a
     /// GUI walked again replaces its own entries (`layout_from`), one no
     /// longer drawn takes them away; `layout_changed` tells the game.
-    pub layout: HashMap<Ref, GuiBox>,
+    pub layout: GuiLayoutMap,
     layout_from: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     layout_roots: Vec<Ref>,
+    /// Pending incremental per-root layout updates for the play worker.
+    layout_delta: GuiLayoutDelta,
     /// Each drawn ScreenGui's place among ScreenGuis of its DisplayOrder:
     /// counted up when it is first drawn (it came into the PlayerGui or
     /// CoreGui, or was enabled again), the latest on top.
@@ -1198,7 +1618,7 @@ pub struct Gui {
     /// face_file per (family, weight, italic), with when it was looked up.
     faces: HashMap<(String, u32, bool), (Option<String>, rustudio_core::time::Instant)>,
     /// Each GUI root's layout from its last walk (for frames it is skipped).
-    root_boxes: rustc_hash::FxHashMap<Ref, Vec<(Ref, GuiBox)>>,
+    root_boxes: rustc_hash::FxHashMap<Ref, Arc<[(Ref, GuiBox)]>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
     cache: rustc_hash::FxHashMap<Ref, input::RootCache>,
     /// Model billboard anchors, invalidated through the document journal.
@@ -1247,7 +1667,24 @@ pub struct Gui {
     /// `Memo`), replayed while its inputs are the same and no mark touched
     /// it or anything under it: Studio's per-node LayoutDirty /
     /// ViewportDirty bits.
-    memo: rustc_hash::FxHashMap<Ref, walk::Memo>,
+    memo: rustc_hash::FxHashMap<Ref, Arc<walk::Memo>>,
+    /// Roots evicted from `cache` solely by paint-only property marks since their
+    /// last walk (layout/boxes/read-sets unchanged; skip layout wipe & delta).
+    paint_only_roots: rustc_hash::FxHashSet<Ref>,
+    /// Roots that received any non-paint-only mark since their last walk.
+    layout_dirty_roots: rustc_hash::FxHashSet<Ref>,
+    /// True during a `Walk` whose root was evicted solely by paint-only marks.
+    walk_paint_only: bool,
+    /// Cached scroll-invariant layout & AutomaticCanvasSize results per
+    /// `ScrollingFrame`, preserved across `CanvasPosition`-only changes.
+    scroll_cache: rustc_hash::FxHashMap<Ref, walk::ScrollLayoutCache>,
+    /// Retained per-`Ref` GUI node cache (hot properties + modifier links),
+    /// surgically invalidated on document marks and style updates.
+    node_cache: rustc_hash::FxHashMap<Ref, CachedGuiNode>,
+    /// Reverse lookup from UI modifier child `Ref` -> host `Ref` for O(1)
+    /// `node_cache` invalidation when a modifier is mutated or removed.
+    node_mod_parent: rustc_hash::FxHashMap<Ref, Ref>,
+    node_cache_doc: u64,
     memo_frames: u32,
     /// RUSTUDIO_GUI_CACHE_VERIFY's second walk: no memo is used.
     memo_off: bool,
@@ -1267,14 +1704,14 @@ pub struct Gui {
     /// AutomaticSize objects whose children pushed them past the size they
     /// measured them at, with that size: their children lay out against it
     /// (gui_walk.rs `AutoText::note_base`, taken by `Walk::object`).
-    auto_bases: HashMap<Ref, egui::Vec2>,
+    auto_bases: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Exact sizes of the items a layout placed this walk (`Walk::place_children`),
     /// for their AbsoluteSize: a rect's max − min loses float32 bits.
-    laid_sizes: HashMap<Ref, egui::Vec2>,
+    laid_sizes: rustc_hash::FxHashMap<Ref, egui::Vec2>,
     /// Sizes text children keep from their AutomaticSize X parent's measure
     /// this walk, (width, height) (gui_walk.rs `Sizer::text_child_extent`,
     /// `Sizer::list_item_in_room`).
-    carries: HashMap<Ref, [Option<f32>; 2]>,
+    carries: rustc_hash::FxHashMap<Ref, [Option<f32>; 2]>,
     /// Images the current walk drew without (still downloading, decoding,
     /// or waiting for a decode slot), with the object that asked for each.
     walk_waits: Vec<(String, Ref)>,
@@ -1305,6 +1742,11 @@ pub struct Gui {
     path2d_rev: u64,
     custom_sorts_rev: u64,
     styled_rev: u64,
+    /// `GuiButton`s whose drawn appearance reacts directly to hover/press
+    /// (`AutoButtonColor`, `HoverImage`, or `PressedImage`). Plain frames and
+    /// non-reactive buttons skip hover-driven cache invalidation (`:hover`
+    /// StyleRules invalidate surgically via `styled_dirty_log`).
+    hover_visual: rustc_hash::FxHashSet<Ref>,
 }
 
 /// Everything a draw needs from the editor.
@@ -1584,7 +2026,12 @@ fn recolor_galley(
 /// along every interior gradient stop in `grad.cuts` so sharp `NumberSequence`
 /// / `ColorSequence` transitions (e.g. liquid-fill text masks) stay razor-sharp
 /// instead of blurring across glyph quad corners.
-fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Arc<egui::Galley> {
+fn recolor_galley_grad(
+    galley: &Arc<egui::Galley>,
+    pos: Pos2,
+    grad: &Grad,
+    base_tint: Option<Color32>,
+) -> Arc<egui::Galley> {
     let mut g = (**galley).clone();
     for pr in &mut g.rows {
         let off = pos.to_vec2() + pr.pos.to_vec2();
@@ -1617,18 +2064,16 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
         if !needs_slice {
             for (vi, v) in mesh.vertices.iter_mut().enumerate() {
                 if !is_color_vert(vi) {
-                    v.color = grad.tint(v.pos + off, v.color);
+                    v.color = grad.tint(v.pos + off, base_tint.unwrap_or(v.color));
                 }
             }
             continue;
         }
         let mut out = Mesh::with_texture(mesh.texture_id);
-        out.vertices.reserve(mesh.vertices.len());
-        out.indices.reserve(mesh.indices.len());
+        out.vertices.reserve(mesh.vertices.len() * 2);
+        out.indices.reserve(mesh.indices.len() * 2);
         let mut new_color_starts: Vec<u32> = Vec::with_capacity(color_starts.len());
         let mut shared: Vec<Option<u32>> = vec![None; mesh.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
         for &s in color_starts {
             let su = s as usize;
             if su + 4 <= mesh.vertices.len() {
@@ -1640,6 +2085,20 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
                 }
             }
         }
+        let emit_poly = |out: &mut Mesh, poly: &[Vertex]| {
+            if poly.len() < 3 {
+                return;
+            }
+            let base = out.vertices.len() as u32;
+            for v in poly {
+                let mut tv = *v;
+                tv.color = grad.tint(tv.pos + off, base_tint.unwrap_or(tv.color));
+                out.vertices.push(tv);
+            }
+            for k in 1..poly.len() as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        };
         for tri in mesh.indices.chunks_exact(3) {
             let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
             if is_color_vert(i0) {
@@ -1661,7 +2120,7 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
                     let idx = i as usize;
                     let o = *shared[idx].get_or_insert_with(|| {
                         let mut v = mesh.vertices[idx];
-                        v.color = grad.tint(v.pos + off, v.color);
+                        v.color = grad.tint(v.pos + off, base_tint.unwrap_or(v.color));
                         out.vertices.push(v);
                         out.vertices.len() as u32 - 1
                     });
@@ -1669,61 +2128,99 @@ fn recolor_galley_grad(galley: &Arc<egui::Galley>, pos: Pos2, grad: &Grad) -> Ar
                 }
                 continue;
             }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
+            // Linear O(K) strip-peeling along sorted ascending `inside` cuts:
+            // cutting a convex polygon by parallel half-planes produces convex strips
+            // of at most 4 vertices; zero inner heap allocations.
+            let mut rem = [Vertex::default(); 8];
+            let mut rem_ts = [0.0f32; 8];
+            rem[0] = *a;
+            rem[1] = *b;
+            rem[2] = *c;
+            rem_ts[0] = ta;
+            rem_ts[1] = tb;
+            rem_ts[2] = tc;
+            let mut rem_len = 3usize;
             for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| grad.t(v.pos + off)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
+                let mut all_ge = true;
+                let mut all_le = true;
+                for &t in &rem_ts[..rem_len] {
+                    if t < cut {
+                        all_ge = false;
                     }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
+                    if t > cut {
+                        all_le = false;
                     }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
+                }
+                if all_ge {
+                    continue;
+                }
+                if all_le {
+                    break;
+                }
+                let mut below = [Vertex::default(); 8];
+                let mut b_len = 0usize;
+                let mut above = [Vertex::default(); 8];
+                let mut above_ts = [0.0f32; 8];
+                let mut a_len = 0usize;
+                for k in 0..rem_len {
+                    let j = (k + 1) % rem_len;
+                    let tk = rem_ts[k];
+                    let tj = rem_ts[j];
+                    if tk <= cut && b_len < 8 {
+                        below[b_len] = rem[k];
+                        b_len += 1;
+                    }
+                    if tk >= cut && a_len < 8 {
+                        above[a_len] = rem[k];
+                        above_ts[a_len] = tk;
+                        a_len += 1;
+                    }
+                    if (tk < cut) != (tj < cut) && tk != cut && tj != cut {
+                        let (p, q, tp, tq) = if (rem[k].pos.x, rem[k].pos.y) <= (rem[j].pos.x, rem[j].pos.y) {
+                            (&rem[k], &rem[j], tk, tj)
+                        } else {
+                            (&rem[j], &rem[k], tj, tk)
+                        };
+                        let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
+                        if b_len < 8 {
+                            below[b_len] = v;
+                            b_len += 1;
+                        }
+                        if a_len < 8 {
+                            above[a_len] = v;
+                            above_ts[a_len] = cut;
+                            a_len += 1;
                         }
                     }
                 }
-                std::mem::swap(&mut pieces, &mut next);
+                emit_poly(&mut out, &below[..b_len]);
+                rem = above;
+                rem_ts = above_ts;
+                rem_len = a_len;
+                if rem_len < 3 {
+                    break;
+                }
             }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                for v in poly {
-                    let mut tv = *v;
-                    tv.color = grad.tint(tv.pos + off, tv.color);
-                    out.vertices.push(tv);
-                }
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
-                }
-            }
+            emit_poly(&mut out, &rem[..rem_len]);
         }
         *mesh = out;
         row.visuals.color_glyph_vertex_starts = new_color_starts;
     }
     Arc::new(g)
 }
+
+/// Exact translation-invariant cache key for a gradient-recolored `Galley`
+/// relative to its draw origin `pos`.
+#[derive(Clone, PartialEq)]
+pub(super) struct GradGalleyKey {
+    local_center: [u32; 2],
+    dir: [u32; 2],
+    inv_len: u32,
+    base_tint: Option<Color32>,
+    color: Option<Variant>,
+    transparency: Option<Variant>,
+}
+
 /// A UIGradient over a rect: point → (colour, transparency).
 struct Grad {
     color: Option<Variant>,
@@ -1739,6 +2236,32 @@ struct Grad {
 }
 
 impl Grad {
+    #[inline]
+    fn galley_key_matches(&self, key: &GradGalleyKey, pos: Pos2, base_tint: Option<Color32>) -> bool {
+        let lc = self.center - pos;
+        let qx = (lc.x * 16.0).round() as i32;
+        let qy = (lc.y * 16.0).round() as i32;
+        key.local_center == [qx as u32, qy as u32]
+            && key.dir == [self.dir.x.to_bits(), self.dir.y.to_bits()]
+            && key.inv_len == self.inv_len.to_bits()
+            && key.base_tint == base_tint
+            && key.color == self.color
+            && key.transparency == self.transparency
+    }
+
+    fn galley_key(&self, pos: Pos2, base_tint: Option<Color32>) -> GradGalleyKey {
+        let lc = self.center - pos;
+        let qx = (lc.x * 16.0).round() as i32;
+        let qy = (lc.y * 16.0).round() as i32;
+        GradGalleyKey {
+            local_center: [qx as u32, qy as u32],
+            dir: [self.dir.x.to_bits(), self.dir.y.to_bits()],
+            inv_len: self.inv_len.to_bits(),
+            base_tint,
+            color: self.color.clone(),
+            transparency: self.transparency.clone(),
+        }
+    }
     fn new(d: &Document, g: Ref, rect: Rect) -> Grad {
         let rot = num(d, g, "Rotation", 0.0).to_radians();
         let offset = vec2(d, g, "Offset", [0.0, 0.0]);
@@ -1834,12 +2357,22 @@ impl Grad {
     }
     fn mesh_with(&self, m: Mesh, paint: impl Fn(&Vertex) -> Vertex) -> Mesh {
         let mut out = Mesh::with_texture(m.texture_id);
+        out.vertices.reserve(m.vertices.len());
+        out.indices.reserve(m.indices.len());
         // Most triangles cross no cut: they keep their shared vertices,
         // each coloured once.
         let ts: Vec<f32> = m.vertices.iter().map(|v| self.t(v.pos)).collect();
         let mut shared: Vec<Option<u32>> = vec![None; m.vertices.len()];
-        let mut pieces: Vec<Vec<Vertex>> = Vec::new();
-        let mut next: Vec<Vec<Vertex>> = Vec::new();
+        let emit_poly = |out: &mut Mesh, poly: &[Vertex]| {
+            if poly.len() < 3 {
+                return;
+            }
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(poly.iter().map(&paint));
+            for k in 1..poly.len() as u32 - 1 {
+                out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+            }
+        };
         for tri in m.indices.chunks_exact(3) {
             let (Some(a), Some(b), Some(c)) = (
                 m.vertices.get(tri[0] as usize),
@@ -1861,53 +2394,79 @@ impl Grad {
                 }
                 continue;
             }
-            pieces.clear();
-            pieces.push(vec![*a, *b, *c]);
+            let mut rem = [Vertex::default(); 8];
+            let mut rem_ts = [0.0f32; 8];
+            rem[0] = *a;
+            rem[1] = *b;
+            rem[2] = *c;
+            rem_ts[0] = ta;
+            rem_ts[1] = tb;
+            rem_ts[2] = tc;
+            let mut rem_len = 3usize;
             for &cut in inside {
-                next.clear();
-                for poly in &pieces {
-                    let ts: Vec<f32> = poly.iter().map(|v| self.t(v.pos)).collect();
-                    if ts.iter().all(|&t| t >= cut) || ts.iter().all(|&t| t <= cut) {
-                        next.push(poly.clone());
-                        continue;
+                let mut all_ge = true;
+                let mut all_le = true;
+                for &t in &rem_ts[..rem_len] {
+                    if t < cut {
+                        all_ge = false;
                     }
-                    let (mut below, mut above) = (Vec::new(), Vec::new());
-                    for k in 0..poly.len() {
-                        let j = (k + 1) % poly.len();
-                        if ts[k] <= cut {
-                            below.push(poly[k]);
-                        }
-                        if ts[k] >= cut {
-                            above.push(poly[k]);
-                        }
-                        if (ts[k] < cut) != (ts[j] < cut) && ts[k] != cut && ts[j] != cut {
-                            // Interpolate from the same end whichever triangle
-                            // owns the edge, so neighbours meet without a crack.
-                            let (p, q, tp, tq) = if (poly[k].pos.x, poly[k].pos.y) <= (poly[j].pos.x, poly[j].pos.y) {
-                                (&poly[k], &poly[j], ts[k], ts[j])
-                            } else {
-                                (&poly[j], &poly[k], ts[j], ts[k])
-                            };
-                            let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
-                            below.push(v);
-                            above.push(v);
-                        }
+                    if t > cut {
+                        all_le = false;
                     }
-                    for side in [below, above] {
-                        if side.len() >= 3 {
-                            next.push(side);
+                }
+                if all_ge {
+                    continue;
+                }
+                if all_le {
+                    break;
+                }
+                let mut below = [Vertex::default(); 8];
+                let mut b_len = 0usize;
+                let mut above = [Vertex::default(); 8];
+                let mut above_ts = [0.0f32; 8];
+                let mut a_len = 0usize;
+                for k in 0..rem_len {
+                    let j = (k + 1) % rem_len;
+                    let tk = rem_ts[k];
+                    let tj = rem_ts[j];
+                    if tk <= cut && b_len < 8 {
+                        below[b_len] = rem[k];
+                        b_len += 1;
+                    }
+                    if tk >= cut && a_len < 8 {
+                        above[a_len] = rem[k];
+                        above_ts[a_len] = tk;
+                        a_len += 1;
+                    }
+                    if (tk < cut) != (tj < cut) && tk != cut && tj != cut {
+                        // Interpolate from the same end whichever triangle
+                        // owns the edge, so neighbours meet without a crack.
+                        let (p, q, tp, tq) = if (rem[k].pos.x, rem[k].pos.y) <= (rem[j].pos.x, rem[j].pos.y) {
+                            (&rem[k], &rem[j], tk, tj)
+                        } else {
+                            (&rem[j], &rem[k], tj, tk)
+                        };
+                        let v = lerp_vertex(p, q, (cut - tp) / (tq - tp));
+                        if b_len < 8 {
+                            below[b_len] = v;
+                            b_len += 1;
+                        }
+                        if a_len < 8 {
+                            above[a_len] = v;
+                            above_ts[a_len] = cut;
+                            a_len += 1;
                         }
                     }
                 }
-                std::mem::swap(&mut pieces, &mut next);
-            }
-            for poly in &pieces {
-                let base = out.vertices.len() as u32;
-                out.vertices.extend(poly.iter().map(&paint));
-                for k in 1..poly.len() as u32 - 1 {
-                    out.indices.extend_from_slice(&[base, base + k, base + k + 1]);
+                emit_poly(&mut out, &below[..b_len]);
+                rem = above;
+                rem_ts = above_ts;
+                rem_len = a_len;
+                if rem_len < 3 {
+                    break;
                 }
             }
+            emit_poly(&mut out, &rem[..rem_len]);
         }
         out
     }
@@ -2550,7 +3109,7 @@ fn stroke_band_mesh(inner: Contour, outer: Contour, feather: f32, crisp: bool, c
         let axis = u.x == 0.0 || u.y == 0.0;
         if crisp && (axis || c.is_sharp_corner(q)) { 0.0 } else { feather * 0.5 }
     };
-    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(f32::INFINITY, f32::min);
+    let th = samples.iter().map(|(a, b, _, _)| (*b - *a).length()).fold(0.0f32, f32::max);
     let clear = Color32::TRANSPARENT;
     let rings: usize;
     if feather > 0.0 && th < feather {
@@ -2813,25 +3372,58 @@ fn clip_mesh_front(m: &Mesh, w: impl Fn(Pos2) -> f32, min_w: f32) -> std::borrow
 
 /// Clips a mesh's triangles to a rect (Sutherland–Hodgman).
 fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
-    if m.vertices.iter().all(|v| clip.contains(v.pos)) {
+    if m.vertices.is_empty() || !clip.is_positive() {
+        return Mesh::with_texture(m.texture_id);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    if min_x >= clip.left() && max_x <= clip.right() && min_y >= clip.top() && max_y <= clip.bottom() {
         return m;
     }
+    if max_x < clip.left() || min_x > clip.right() || max_y < clip.top() || min_y > clip.bottom() {
+        return Mesh::with_texture(m.texture_id);
+    }
     let mut out = Mesh::with_texture(m.texture_id);
+    let cl = clip.left();
+    let cr = clip.right();
+    let ct = clip.top();
+    let cb = clip.bottom();
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
             m.vertices.get(tri[1] as usize),
             m.vertices.get(tri[2] as usize),
         ) else { continue };
+        let t_min_x = a.pos.x.min(b.pos.x).min(c.pos.x);
+        let t_max_x = a.pos.x.max(b.pos.x).max(c.pos.x);
+        let t_min_y = a.pos.y.min(b.pos.y).min(c.pos.y);
+        let t_max_y = a.pos.y.max(b.pos.y).max(c.pos.y);
+        if t_max_x < cl || t_min_x > cr || t_max_y < ct || t_min_y > cb {
+            continue;
+        }
+        if t_min_x >= cl && t_max_x <= cr && t_min_y >= ct && t_max_y <= cb {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         // Each of the four planes adds at most one vertex to a convex polygon.
         let mut poly = [Vertex::default(); 7];
         poly[..3].copy_from_slice(&[*a, *b, *c]);
         let mut len = 3;
         for (axis, val, ge) in [
-            (0, clip.left(), true),
-            (0, clip.right(), false),
-            (1, clip.top(), true),
-            (1, clip.bottom(), false),
+            (0, cl, true),
+            (0, cr, false),
+            (1, ct, true),
+            (1, cb, false),
         ] {
             if len == 0 {
                 break;
@@ -2871,16 +3463,43 @@ fn clip_mesh(m: Mesh, clip: Rect) -> Mesh {
 /// Clips a mesh's triangles against arbitrary canvas-space half-planes `[nx, ny, d]`
 /// (`nx * x + ny * y + d >= 0` is inside), used for rotated `ClipsDescendants` / `CanvasGroup`s.
 fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
-    if planes.is_empty()
-        || m.vertices
-            .iter()
-            .all(|v| planes.iter().all(|p| p[0] * v.pos.x + p[1] * v.pos.y + p[2] >= -1e-4))
-    {
+    if planes.is_empty() || m.vertices.is_empty() {
+        return m;
+    }
+    // Single-pass AABB early-accept / early-reject against every half-plane.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in &m.vertices {
+        min_x = min_x.min(v.pos.x);
+        min_y = min_y.min(v.pos.y);
+        max_x = max_x.max(v.pos.x);
+        max_y = max_y.max(v.pos.y);
+    }
+    let mut all_inside_aabb = true;
+    for &[nx, ny, d] in planes {
+        // Maximum signed distance over the AABB: if < 0, the entire mesh is outside.
+        let p_max = nx * (if nx >= 0.0 { max_x } else { min_x })
+            + ny * (if ny >= 0.0 { max_y } else { min_y })
+            + d;
+        if p_max < 0.0 {
+            return Mesh::with_texture(m.texture_id);
+        }
+        // Minimum signed distance over the AABB: if < -1e-4, AABB straddles this plane.
+        let p_min = nx * (if nx >= 0.0 { min_x } else { max_x })
+            + ny * (if ny >= 0.0 { min_y } else { max_y })
+            + d;
+        if p_min < -1e-4 {
+            all_inside_aabb = false;
+        }
+    }
+    if all_inside_aabb {
         return m;
     }
     let mut out = Mesh::with_texture(m.texture_id);
-    let mut poly: Vec<Vertex> = Vec::with_capacity(8);
-    let mut next: Vec<Vertex> = Vec::with_capacity(8);
+    let mut poly: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
+    let mut next: Vec<Vertex> = Vec::with_capacity(planes.len() + 4);
     for tri in m.indices.chunks_exact(3) {
         let (Some(a), Some(b), Some(c)) = (
             m.vertices.get(tri[0] as usize),
@@ -2889,6 +3508,29 @@ fn clip_mesh_planes(m: Mesh, planes: &[[f32; 3]]) -> Mesh {
         ) else {
             continue;
         };
+        let mut tri_all_in = true;
+        let mut tri_culled = false;
+        for &[nx, ny, d] in planes {
+            let da = nx * a.pos.x + ny * a.pos.y + d;
+            let db = nx * b.pos.x + ny * b.pos.y + d;
+            let dc = nx * c.pos.x + ny * c.pos.y + d;
+            if da < 0.0 && db < 0.0 && dc < 0.0 {
+                tri_culled = true;
+                break;
+            }
+            if da < -1e-4 || db < -1e-4 || dc < -1e-4 {
+                tri_all_in = false;
+            }
+        }
+        if tri_culled {
+            continue;
+        }
+        if tri_all_in {
+            let base = out.vertices.len() as u32;
+            out.vertices.extend_from_slice(&[*a, *b, *c]);
+            out.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            continue;
+        }
         poly.clear();
         poly.extend_from_slice(&[*a, *b, *c]);
         for &[nx, ny, d] in planes {
@@ -3343,17 +3985,20 @@ fn face_file(
             rustudio_core::assets::asset_ref(id).is_some()
         }
     };
-    let mut best: Option<(u32, &String)> = None;
+    let mut best: Option<(u32, bool, &String)> = None;
     for (w, it, id) in map.get(family)? {
         if !available(id) {
             continue;
         }
         let cost = w.abs_diff(weight) + if *it != italic { 1000 } else { 0 };
-        if best.is_none_or(|(c, _)| cost < c) {
-            best = Some((cost, id));
+        if best.is_none_or(|(c, _, _)| cost < c) {
+            best = Some((cost, *it, id));
         }
     }
-    best.map(|(_, id)| id.clone())
+    best.map(|(_, is_it, id)| {
+        note_face_italic(&format!("rbx:{id}"), is_it);
+        id.clone()
+    })
 }
 
 /// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
@@ -3683,24 +4328,35 @@ impl Gui {
             self.fonts_preparing.clear();
             self.fonts_reset_gen = reset_gen;
         }
-        if let Some(name) = self.fonts.get(&path) {
-            let fam = FontFamily::Name(name.clone().into());
-            let ready = ctx.fonts(|f| f.definitions().families.contains_key(&fam));
-            if !ready {
-                self.no_cache = Some("font not ready");
-                self.face_pending = true;
+        if let Some((fam, ready)) = self.fonts.get_mut(&path) {
+            if *ready {
+                return fam.clone();
             }
-            return if ready { fam } else { FontFamily::Proportional };
+            if ctx.fonts(|f| f.definitions().families.contains_key(fam)) {
+                *ready = true;
+                return fam.clone();
+            }
+            self.no_cache = Some("font not ready");
+            self.face_pending = true;
+            return FontFamily::Proportional;
         }
         if self.fonts_failed.contains(&path) {
             return FontFamily::Proportional;
+        }
+        // Reuse font families already registered on this egui::Context by an
+        // earlier Gui (Play restart, plugin widget, multi-window client) without
+        // re-reading disk, rebuilding the font atlas, or clearing probe fonts.
+        let name = format!("rbx:{path}");
+        let existing_fam = FontFamily::Name(name.as_str().into());
+        if ctx.fonts(|f| f.definitions().families.contains_key(&existing_fam)) {
+            self.fonts.insert(path, (existing_fam.clone(), true));
+            return existing_fam;
         }
         let Some(fallbacks) = fallback_fonts_ready() else {
             self.no_cache = Some("fallback fonts loading");
             self.face_pending = true;
             return FontFamily::Proportional;
         };
-        let name = format!("rbx:{path}");
         let (bytes, parsed_ligs) = {
             let async_parse = !cfg!(any(target_arch = "wasm32", test)) && !rustudio_core::sim_clock::on();
             if async_parse {
@@ -3799,7 +4455,7 @@ impl Gui {
                 }],
             ));
         }
-        self.fonts.insert(path, name);
+        self.fonts.insert(path, (family, false));
         text_fonts_changed();
         // (the face is used from the next frame)
         self.no_cache = Some("font added");
@@ -3818,19 +4474,339 @@ impl Gui {
         text_size: f32,
     ) -> egui::FontId {
         let family = self.family(ctx, store, &legacy_font(legacy));
-        let key = format!("{family:?}");
-        let k = match self.em_ratio.get(&key) {
+        let k = match self.em_ratio.get(&family) {
             Some(k) => *k,
             None => {
                 let line = ctx.fonts_mut(|f| f.row_height(&egui::FontId::new(100.0, family.clone()))) / 100.0;
                 let k = rustudio_core::mech::GUI_FONT_EM_PER_TEXT_SIZE / line.max(0.5);
                 if matches!(family, FontFamily::Name(_)) {
-                    self.em_ratio.insert(key, k);
+                    self.em_ratio.insert(family.clone(), k);
                 }
                 k
             }
         };
         egui::FontId::new(text_size * k, family)
+    }
+
+    /// Returns the cached `CachedGuiNode` for `r`, populating it in one pass over
+    /// `inst.properties` and `inst.children()` on miss. Invalidated surgically by
+    /// `cache_marks` and `styled_dirty_log`.
+    pub(super) fn node_of(&mut self, d: &Document, r: Ref) -> Option<CachedGuiNode> {
+        if self.node_cache_doc != d.id {
+            self.node_cache.clear();
+            self.node_mod_parent.clear();
+            self.node_cache_doc = d.id;
+        }
+        if let Some(&cached) = self.node_cache.get(&r) {
+            return Some(cached);
+        }
+        let inst = d.dom.get_by_ref(r)?;
+        let class = GuiClass::from_str(inst.class.as_str());
+        let parent = inst.parent();
+        let (
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            size,
+            pos,
+            anchor,
+            rotation,
+            has_styled_mods,
+        ) = ACTIVE_STYLED.with(|cell| {
+            let borrow = cell.borrow();
+            let snode = borrow
+                .as_ref()
+                .filter(|(doc_id, _, _)| *doc_id == d.id)
+                .and_then(|(_, _, map)| map.get(&r));
+            let get = |key: rbx_dom_weak::Ustr| -> Option<&Variant> {
+                if let Some(sn) = snode {
+                    if let Some(sv) = sn.get_val(key) {
+                        if !own_prop_overrides(inst, key.as_str()) {
+                            return Some(sv);
+                        }
+                    }
+                }
+                inst.properties.get(&key)
+            };
+            let bool_v = |key: rbx_dom_weak::Ustr, def: bool| match get(key) {
+                Some(Variant::Bool(b)) => *b,
+                _ => def,
+            };
+            let f32_v = |key: rbx_dom_weak::Ustr, def: f32| match get(key) {
+                Some(Variant::Float32(v)) => *v,
+                Some(Variant::Float64(v)) => *v as f32,
+                Some(Variant::Int32(v)) => *v as f32,
+                Some(Variant::Int64(v)) => *v as f32,
+                _ => def,
+            };
+            let enum_v = |key: rbx_dom_weak::Ustr, def: u32| match get(key) {
+                Some(Variant::Enum(e)) => e.to_u32(),
+                Some(Variant::EnumItem(e)) => e.value,
+                Some(Variant::Int32(v)) => *v as u32,
+                Some(Variant::Int64(v)) => *v as u32,
+                _ => def,
+            };
+            let udim2_v = |key: rbx_dom_weak::Ustr| match get(key) {
+                Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
+                _ => [0.0; 4],
+            };
+            let anchor_v = match get(rustudio_core::ukey!("AnchorPoint")) {
+                Some(Variant::Vector2(v)) => [v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0)],
+                _ => [0.0, 0.0],
+            };
+            let interactable = bool_v(rustudio_core::ukey!("Interactable"), true);
+            let active_default = matches!(
+                class,
+                GuiClass::TextButton | GuiClass::ImageButton | GuiClass::ScrollingFrame
+            ) || (interactable && class == GuiClass::TextBox);
+            (
+                bool_v(rustudio_core::ukey!("Visible"), true),
+                bool_v(rustudio_core::ukey!("ClipsDescendants"), false),
+                interactable,
+                bool_v(rustudio_core::ukey!("Active"), active_default),
+                bool_v(rustudio_core::ukey!("Draggable"), false),
+
+                f32_v(rustudio_core::ukey!("ZIndex"), 1.0) as i32,
+                enum_v(rustudio_core::ukey!("AutomaticSize"), 0),
+                enum_v(rustudio_core::ukey!("SizeConstraint"), 0),
+                enum_v(rustudio_core::ukey!("BorderMode"), 0),
+                f32_v(rustudio_core::ukey!("BorderSizePixel"), 0.0),
+                f32_v(rustudio_core::ukey!("BackgroundTransparency"), 0.0),
+                udim2_v(rustudio_core::ukey!("Size")),
+                udim2_v(rustudio_core::ukey!("Position")),
+                anchor_v,
+                f32_v(rustudio_core::ukey!("Rotation"), 0.0),
+                snode.is_some_and(|sn| !sn.modifiers.is_empty()),
+            )
+        });
+
+        let mut mods = 0u32;
+        let mut ui_scale = None;
+        let mut ui_padding = None;
+        let mut ui_corner = None;
+        let mut ui_gradient = None;
+        let mut ui_list_layout = None;
+        let mut ui_grid_layout = None;
+        let mut ui_table_layout = None;
+        let mut ui_page_layout = None;
+        let mut ui_size_constraint = None;
+        let mut ui_aspect_constraint = None;
+        let mut ui_text_size_constraint = None;
+
+        let mut record_mod = |c: Ref, k: &str, mod_parent: &mut rustc_hash::FxHashMap<Ref, Ref>| {
+            let is_enabled = || boolp(d, c, "Enabled", true);
+            match k {
+                "UIScale" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_scale.is_none() && is_enabled() {
+                        ui_scale = Some(c);
+                        mods |= mod_mask::UI_SCALE;
+                    }
+                }
+                "UIPadding" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_padding.is_none() && is_enabled() {
+                        ui_padding = Some(c);
+                        mods |= mod_mask::UI_PADDING;
+                    }
+                }
+                "UICorner" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_corner.is_none() && is_enabled() {
+                        ui_corner = Some(c);
+                        mods |= mod_mask::UI_CORNER;
+                    }
+                }
+                "UIGradient" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_gradient.is_none() && is_enabled() {
+                        ui_gradient = Some(c);
+                        mods |= mod_mask::UI_GRADIENT;
+                    }
+                }
+                "UIStroke" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_STROKE;
+                    }
+                }
+                "UIShadow" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_SHADOW;
+                    }
+                }
+                "UIListLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_list_layout.is_none() && is_enabled() {
+                        ui_list_layout = Some(c);
+                        mods |= mod_mask::UI_LIST_LAYOUT;
+                    }
+                }
+                "UIGridLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_grid_layout.is_none() && is_enabled() {
+                        ui_grid_layout = Some(c);
+                        mods |= mod_mask::UI_GRID_LAYOUT;
+                    }
+                }
+                "UITableLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_table_layout.is_none() && is_enabled() {
+                        ui_table_layout = Some(c);
+                        mods |= mod_mask::UI_TABLE_LAYOUT;
+                    }
+                }
+                "UIPageLayout" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_page_layout.is_none() && is_enabled() {
+                        ui_page_layout = Some(c);
+                        mods |= mod_mask::UI_PAGE_LAYOUT;
+                    }
+                }
+                "UISizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_size_constraint.is_none() && is_enabled() {
+                        ui_size_constraint = Some(c);
+                        mods |= mod_mask::UI_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIAspectRatioConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_aspect_constraint.is_none() && is_enabled() {
+                        ui_aspect_constraint = Some(c);
+                        mods |= mod_mask::UI_ASPECT_CONSTRAINT;
+                    }
+                }
+                "UITextSizeConstraint" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if ui_text_size_constraint.is_none() && is_enabled() {
+                        ui_text_size_constraint = Some(c);
+                        mods |= mod_mask::UI_TEXT_SIZE_CONSTRAINT;
+                    }
+                }
+                "UIFlexItem" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_FLEX_ITEM;
+                    }
+                }
+                "UIDragDetector" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_DRAG_DETECTOR;
+                    }
+                }
+                "UIBlur" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                    mod_parent.insert(c, r);
+                    if is_enabled() {
+                        mods |= mod_mask::UI_BLUR;
+                    }
+                }
+                "Path2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PATH2D;
+                    mod_parent.insert(c, r);
+                }
+                "ParticleEmitter2D" => {
+                    mods |= mod_mask::HAS_ANY_MOD_CHILD | mod_mask::PARTICLE_EMITTER_2D;
+                    mod_parent.insert(c, r);
+                }
+                "Folder" => {
+                    mods |= mod_mask::HAS_GUI_CHILDREN;
+                }
+                other => {
+                    if doc::is_a(other, "GuiObject") {
+                        mods |= mod_mask::HAS_GUI_CHILDREN;
+                    } else if doc::is_a(other, "UIBase") {
+                        mods |= mod_mask::HAS_ANY_MOD_CHILD;
+                        mod_parent.insert(c, r);
+                    }
+                }
+            }
+        };
+
+        for &c in inst.children() {
+            if let Some(ci) = d.dom.get_by_ref(c) {
+                record_mod(c, ci.class.as_str(), &mut self.node_mod_parent);
+            }
+        }
+        if has_styled_mods {
+            with_style_modifiers(d, r, |smods| {
+                for &c in smods {
+                    if let Some(k) = modifier_class(d, c) {
+                        record_mod(c, k.as_str(), &mut self.node_mod_parent);
+                    }
+                }
+            });
+        }
+        let scale_val = ui_scale.map_or(1.0, |s| num(d, s, "Scale", 1.0));
+        let node = CachedGuiNode {
+            parent,
+            class,
+            mods,
+            ui_padding,
+            ui_corner,
+            ui_gradient,
+            ui_list_layout,
+            ui_grid_layout,
+            ui_table_layout,
+            ui_page_layout,
+            ui_size_constraint,
+            ui_aspect_constraint,
+            ui_text_size_constraint,
+            visible,
+            clips,
+            interactable,
+            active,
+            draggable,
+            z_index,
+            auto_size,
+            size_constraint,
+            border_mode,
+            border_px,
+            bg_trans,
+            scale_val,
+            size,
+            pos,
+            anchor,
+            rotation,
+        };
+        self.node_cache.insert(r, node);
+        Some(node)
+    }
+
+    /// Takes the pending incremental per-root layout delta since the last call
+    /// (zero clones of unchanged `ScreenGui` trees).
+    pub fn take_layout_delta(&mut self) -> Option<GuiLayoutDelta> {
+        let changed = std::mem::take(&mut self.layout_changed);
+        if self.layout_delta.is_empty() && !changed {
+            return None;
+        }
+        Some(std::mem::take(&mut self.layout_delta))
     }
 
     /// The Backpack hotbar as Roblox's CoreScript draws it (Studio 0.744
@@ -4084,6 +5060,8 @@ impl Gui {
             // the next frame instead of drawing missing textures every frame.
             self.memo.clear();
             self.cache.clear();
+            self.paint_only_roots.clear();
+            self.layout_dirty_roots.clear();
             self.clear_billboard_canvases();
         }
 
@@ -4207,7 +5185,7 @@ impl Gui {
                 Img::Failed => None,
             };
         }
-        if self.images_decoding.contains(id) {
+        if self.images_decoding.contains(id) || self.images_pending.contains(id) {
             self.wait_image(id);
             return None;
         }
@@ -4218,6 +5196,7 @@ impl Gui {
         let bytes = match store.texture_content(id, doc_dir) {
             Fetch::Ready(b) => b,
             Fetch::Pending => {
+                self.images_pending.insert(id.to_string());
                 self.wait_image(id);
                 return None;
             }
@@ -4601,6 +5580,12 @@ impl Gui {
     /// viewport's ViewportFrame scene).
     pub fn viewport_frames(&self) -> &HashSet<Ref> {
         &self.vf_live
+    }
+
+    /// True when the latest GUI walk discovered at least one visible
+    /// `ViewportFrame` that has no rendered texture yet (first appearance).
+    pub fn has_unrendered_vfs(&self) -> bool {
+        self.vf_live.iter().any(|r| !self.vf_tex.contains_key(r))
     }
 
     /// The last laid-out render size of a ViewportFrame, if known.
@@ -5925,10 +6910,61 @@ fn register_font_ligatures(family_name: &str, bytes: &[u8]) {
 /// Font bytes of the faces `Gui::family` added, by family name, for their
 /// ellipsis' hinted advance (`hinted_ellipsis_px`).
 static FACE_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> = std::sync::Mutex::new(None);
+/// Whether each registered font family is already a real italic/oblique face
+/// (detected from the family JSON `style == "italic"` and the font's OS/2,
+/// head, and post tables) so numeric cloud asset IDs like
+/// `rbx:rbxassetid://11598119154` are never double-italicized with synthetic
+/// oblique shear.
+static FACE_IS_ITALIC: std::sync::Mutex<Option<HashMap<String, bool>>> = std::sync::Mutex::new(None);
 /// `hinted_ellipsis_px` by family name and whole device px text size.
 static HINTED_ELLIPSIS: std::sync::Mutex<Option<HashMap<(String, i64), Option<f32>>>> = std::sync::Mutex::new(None);
 
+pub(crate) fn note_face_italic(family_name: &str, is_italic: bool) {
+    let mut guard = FACE_IS_ITALIC.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(family_name.to_string())
+        .or_insert(false);
+    *entry |= is_italic;
+}
+
+fn ttf_is_italic(bytes: &[u8]) -> bool {
+    use skrifa::raw::TableProvider;
+    let Ok(font) = skrifa::FontRef::new(bytes) else {
+        return false;
+    };
+    let os2_italic = font
+        .os2()
+        .ok()
+        .is_some_and(|o| (o.fs_selection().bits() & (0x0001 | 0x0200)) != 0);
+    let head_italic = font
+        .head()
+        .ok()
+        .is_some_and(|h| (h.mac_style().bits() & 0x0002) != 0);
+    let post_italic = font
+        .post()
+        .ok()
+        .is_some_and(|p| p.italic_angle().to_f32().abs() > 0.5);
+    os2_italic || head_italic || post_italic
+}
+
+pub(crate) fn face_is_italic(family: &FontFamily) -> bool {
+    let FontFamily::Name(name) = family else {
+        return false;
+    };
+    if let Some(&known) = FACE_IS_ITALIC
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(name.as_ref()))
+    {
+        return known;
+    }
+    name.contains("Italic") || name.contains("Oblique")
+}
+
 fn register_face_bytes(family_name: &str, bytes: &Arc<Vec<u8>>) {
+    note_face_italic(family_name, ttf_is_italic(bytes));
     let mut guard = FACE_BYTES.lock().unwrap_or_else(|e| e.into_inner());
     guard.get_or_insert_with(HashMap::new).insert(family_name.to_string(), bytes.clone());
 }
@@ -6323,6 +7359,7 @@ static FONT_RESET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 pub(super) fn text_fonts_changed() {
     MEASURE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     FONTS_ADDED.store(true, std::sync::atomic::Ordering::Release);
+    walk::clear_probe_fonts_pool();
 }
 
 /// Called after `ctx.set_fonts(...)` replaces all font definitions: drops cached
@@ -6523,7 +7560,7 @@ pub(crate) fn layout_slots(
     parent: Ref,
     size: [f32; 2],
     scale: f32,
-) -> (HashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
+) -> (rustc_hash::FxHashMap<Ref, Rect>, Vec<(Ref, GuiBox)>) {
     let _styled = enter_styled(d.id);
     let mut gui = Gui::default();
     let ctx = egui::Context::default();
@@ -6538,7 +7575,7 @@ pub(crate) fn layout_slots(
         gui: &mut gui, ctx: &ctx, input: &mut input, items: Vec::new(),
         hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false,
         abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: parent, rec: Vec::new(),
-        replaying: 0, table_cells: HashMap::new(),
+        replaying: 0, clip_stack: Vec::new(), table_cells: HashMap::new(),
     };
     // (the content's local size, as the walk carries it, where the document
     // gives it; else at scale 1 the content's size: lists and grids are laid
@@ -6722,7 +7759,7 @@ mod ui_fix_tests {
         );
         let rect = Rect::from_min_size(Pos2::ZERO, galley.size());
         let grad = Grad::new(&doc, g, rect);
-        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad);
+        let colored = recolor_galley_grad(&galley, Pos2::ZERO, &grad, None);
         let new_verts: usize = colored.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
         assert!(
             new_verts > orig_verts,

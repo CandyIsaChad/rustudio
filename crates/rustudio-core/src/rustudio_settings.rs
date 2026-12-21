@@ -1319,6 +1319,7 @@ pub fn install_studio_num(read: fn(&str, &str) -> Option<f64>) {
     let _ = STUDIO_NUM.set(read);
 }
 
+
 /// Play start, before the physics is built: re-reads the options the
 /// physics keeps for a whole session. Returns the solver.
 pub fn latch_for_play() -> SolverKind {

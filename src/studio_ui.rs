@@ -207,6 +207,12 @@ pub struct UiState {
     pub beta_features: Option<crate::beta_features::Dialog>,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
+    /// File > Import Studio Settings… (src/studio_import.rs).
+    pub studio_import: crate::studio_import::ImportDialog,
+    /// Imported Roblox Studio custom tool tabs shown after the built-in ribbon tabs.
+    pub custom_tabs: Vec<crate::studio_import::CustomRibbonTab>,
+    /// Index into `custom_tabs` when an imported custom tool tab is currently active.
+    pub active_custom_tab: Option<usize>,
     /// File > Customize Shortcuts (src/shortcuts.rs).
     pub shortcuts: crate::shortcuts::ShortcutBindings,
     /// File > Manage Addons… (src/addons/ui.rs).
@@ -293,6 +299,9 @@ impl Default for UiState {
             setup_open: false,
             beta_features: None,
             studio_settings: Default::default(),
+            studio_import: Default::default(),
+            custom_tabs: Vec::new(),
+            active_custom_tab: None,
             shortcuts: Default::default(),
             manage_addons: Default::default(),
             theme_customizer: Default::default(),
@@ -419,6 +428,7 @@ pub const FILE: &[M] = &[
     I("Open Configs", "", "open_configs"),
     S,
     I("Studio Settings", "", "studio_settings"),
+    I("Import Studio Settings…", "", "import_studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
     I("Customize Theme…", "", "customize_theme"),

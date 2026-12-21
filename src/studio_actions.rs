@@ -218,7 +218,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "beta_features" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
+            "about" | "exit" | "beta_features" | "studio_settings" | "import_studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
@@ -689,6 +689,7 @@ impl Editor {
             "auto_saves" => self.autosave.open_browser(),
             "beta_features" => self.ui.beta_features = Some(crate::beta_features::Dialog::open()),
             "studio_settings" => self.ui.studio_settings.open = true,
+            "import_studio_settings" => self.ui.studio_import.open_dialog(),
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "customize_theme" => self.ui.theme_customizer.open_for_active(),
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
@@ -720,6 +721,7 @@ impl Editor {
                     .into_iter()
                     .find(|t| t.label().eq_ignore_ascii_case(want))
                 {
+                    self.ui.active_custom_tab = None;
                     self.ui.tab = tab;
                 }
             }
@@ -1750,6 +1752,10 @@ impl Editor {
         if std::mem::take(&mut self.ui.studio_settings.open_theme_customizer_requested) {
             self.ui.theme_customizer.open_for_active();
         }
+        if std::mem::take(&mut self.ui.studio_settings.open_import_studio_requested) {
+            self.ui.studio_import.open_dialog();
+        }
+        self.studio_import_ui(ctx);
         crate::studio_settings::tick();
         rustudio_core::rustudio_settings::tick();
     }
@@ -2375,5 +2381,93 @@ mod weld_tool_tests {
         ed.focus_selection();
         assert_eq!(ed.game.cam.mode, rustudio_render::camera::CameraMode::Orbit);
         assert!((ed.game.cam.focus - glam::Vec3::new(12.0, 5.0, -8.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn menu_bar_hover_switches_between_open_dropdowns() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let step = |events: Vec<egui::Event>, t: f64| {
+            let mut rects = [egui::Rect::NOTHING; 3];
+            let mut ids = [egui::Id::NULL; 3];
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("test_menu_bar").show(ui, |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        for (idx, label) in ["File", "Edit", "View"].iter().enumerate() {
+                            let r = ui.menu_button(*label, |ui| {
+                                let _ = ui.button(format!("{label} Action"));
+                            });
+                            rects[idx] = r.response.rect;
+                            ids[idx] = egui::Popup::default_response_id(&r.response);
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (rects, ids)
+        };
+
+        // Initial layout pass.
+        let (rects, ids) = step(vec![], 0.0);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Hovering Edit while no menu is open must NOT open Edit.
+        let (rects, ids) = step(vec![egui::Event::PointerMoved(rects[1].center())], 0.1);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Clicking File opens File.
+        let p0 = rects[0].center();
+        let (rects, ids) = step(
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.2,
+        );
+        assert!(egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over Edit while File is open immediately switches to Edit.
+        let (rects, ids) = step(vec![egui::Event::PointerMoved(rects[1].center())], 0.3);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over View immediately switches to View.
+        let (_rects, ids) = step(vec![egui::Event::PointerMoved(rects[2].center())], 0.4);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[2]));
+
+        // Pressing Escape closes View; subsequent hover over File must NOT reopen File.
+        let (rects, ids) = step(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.5,
+        );
+        assert!(!egui::Popup::is_id_open(&ctx, ids[2]));
+        let (_, ids) = step(vec![egui::Event::PointerMoved(rects[0].center())], 0.6);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
     }
 }

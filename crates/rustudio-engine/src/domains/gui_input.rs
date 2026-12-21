@@ -24,6 +24,8 @@ use crate::runtime::*;
 
 #[path = "gui_input_path2d.rs"]
 pub(crate) mod path2d;
+#[path = "gui_style_engine.rs"]
+mod style_engine;
 #[path = "gui_style_match.rs"]
 mod style_match;
 
@@ -350,7 +352,7 @@ const STORED: &[(&str, &str, VariantType, &str, &str)] = &[
     ("ParticleEmitter2D", "ZIndex", VariantType::Int32, "", "1"),
 ];
 
-fn stored(class: &str, key: &str) -> Option<&'static (&'static str, &'static str, VariantType, &'static str, &'static str)> {
+pub(super) fn stored(class: &str, key: &str) -> Option<&'static (&'static str, &'static str, VariantType, &'static str, &'static str)> {
     STORED.iter().find(|s| s.1 == key && rustudio_core::doc::is_a(class, s.0))
 }
 
@@ -361,7 +363,6 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("GuiService", "SendCoreUiNotification"),
     ("GuiService", "PreferredTextSize"),
     ("GuiService", "PreferredTransparency"),
-    ("GuiService", "ReducedMotionEnabled"),
     ("GuiService", "TopbarInset"),
     ("GuiService", "ViewportDisplaySize"),
     ("GuiService", "SelectedCoreObject"),
@@ -376,7 +377,6 @@ const LUA_PROPS: &[(&str, &str)] = &[
     ("UserInputService", "UserHeadCFrame"),
     ("GuiObject", "GuiState"),
     ("GuiObject", "InputSink"),
-    ("GuiObject", "Transparency"),
     ("BillboardGui", "CurrentDistance"),
     ("PlayerGui", "CurrentScreenOrientation"),
     ("CoreGui", "Version"),
@@ -436,7 +436,6 @@ const LUA_WRITES: &[(&str, &str)] = &[
     ("GuiService", "SendCoreUiNotification"),
     ("GuiObject", "InputSink"),
     ("GuiObject", "Interactable"),
-    ("GuiObject", "Transparency"),
     ("VRService", "GuiInputUserCFrame"),
     ("Dialog", "InUse"),
     ("InputAction", "Type"),
@@ -533,6 +532,18 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             None => default_of(lua, s.4)?,
         }));
     }
+    if class == "GuiService" && key == "ReducedMotionEnabled" {
+        return Ok(Some(Value::Boolean(world(lua)?.reduced_motion_enabled)));
+    }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "GuiObject") {
+        let v = world(lua)?.d().prop_key(r, rustudio_core::ukey!("BackgroundTransparency"));
+        let n = match v {
+            Some(Variant::Float32(f)) => f as f64,
+            Some(Variant::Float64(f)) => f,
+            _ => 0.0,
+        };
+        return Ok(Some(Value::Number(n)));
+    }
     if class == "ScrollingFrame" && matches!(key, "AbsoluteCanvasSize" | "AbsoluteWindowSize") {
         return crate::runtime::ext::scrolling_prop(lua, r, key).map(Some);
     }
@@ -609,6 +620,27 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             lua.remove_app_data::<EditStepCache>();
             return Ok(true);
         }
+    }
+    if key == "Transparency" && rustudio_core::doc::is_a(class, "GuiObject") {
+        let n = match value {
+            Value::Integer(i) => Some(*i as f64),
+            Value::Number(n) => Some(*n),
+            Value::String(s) => s.to_str().ok().and_then(|t| t.trim().parse::<f64>().ok()),
+            _ => None,
+        };
+        let Some(n) = n else {
+            return Err(rt_err(format!(
+                "Unable to assign property Transparency. number expected, got {}",
+                value.type_name()
+            )));
+        };
+        let v = Variant::Float32(n as f32);
+        store_prop(lua, r, "BackgroundTransparency", v.clone())?;
+        if matches!(class, "TextLabel" | "TextButton" | "TextBox") {
+            store_prop(lua, r, "TextTransparency", v)?;
+        }
+        lua.remove_app_data::<EditStepCache>();
+        return Ok(true);
     }
     // Ranges a numeric write is clamped to (REE api_747 "ranges",
     // "ranges-2d": TimeScale -1 -> 0, 7 -> 1; Brightness 1e9 -> 10000;
@@ -1358,6 +1390,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         })?,
     )?;
     g.set(
+        "prof_on",
+        lua.create_function(|_, ()| Ok(rustudio_core::profiler::active()))?,
+    )?;
+    g.set(
         "profile_step",
         lua.create_function(|_, (phase, step, args): (u8, Function, MultiValue)| {
             let name = match phase {
@@ -1413,6 +1449,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_selector_anchored",
         lua.create_function(|_, s: String| Ok(style_match::is_anchored(&s)))?,
     )?;
+    let dirty_stash: style_engine::DirtyRootsStash = std::rc::Rc::new(std::cell::RefCell::new(Default::default()));
+    style_engine::install(lua, &g, dirty_stash.clone())?;
     g.set(
         "style_pseudo_target",
         lua.create_function(|lua, (inst, active, text): (Value, bool, String)| {
@@ -1966,7 +2004,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                                     // mirror holds no detached instance)
                                     if let Some(component) = opt_inst(&v) {
                                         if let Some(inst) = d.dom.get_by_ref(component) {
-                                            components.push((component, inst.clone()));
+                                            components.push((component, std::sync::Arc::new(inst.clone())));
                                         }
                                     }
                                 }
@@ -2079,49 +2117,60 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     }
     let watch = std::rc::Rc::new(std::cell::RefCell::new(StyleWatch::default()));
     let reader = watch.clone();
+    let dirty_stash_w = dirty_stash.clone();
+    let dirty_stash_m = dirty_stash;
     let read_roots = |roots: Vec<Value>| roots.iter().filter_map(opt_inst).collect::<rustc_hash::FxHashSet<_>>();
     // Returns (any_changed, sheets_changed, dirty): `dirty` maps each tree
     // root whose matches may have changed to the instances under it whose
     // subtrees changed (built, moved, destroyed, renamed, retagged), or is
-    // `true` for all. Instances added under a watched root become members
-    // here, so a later move or Destroy finds the root they were under.
+    // `true` for all, or `"native"` when stashed in `dirty_stash` for zero-Lua
+    // handoff to `style_engine_step`. Instances added under a watched root
+    // become members here, so a later move or Destroy finds the root they were under.
     g.set(
         "style_watch_changed",
         lua.create_function(move |lua, ()| {
             let _scope = rustudio_core::bench::scope("input_style_watch_changed");
-            let (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty) = {
+            let (any_changed, sheets_changed, links_changed, dirty, sel_rules_all, sel_rules_dirty) = {
                 let mut w = world(lua)?;
                 let d = w.dm();
                 let mut watch = reader.borrow_mut();
                 if watch.document != d.id {
-                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
+                    dirty_stash_w.borrow_mut().clear();
+                    return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 }
                 let rustudio_core::doc::Marks::Some(marks) = d.take_style_marks() else {
                     rustudio_core::bench::add("input_style_journal_miss", 0.0, 1);
-                    return Ok((true, true, Value::Boolean(true), true, Value::Nil));
+                    dirty_stash_w.borrow_mut().clear();
+                    return Ok((true, true, true, Value::Boolean(true), true, Value::Nil));
                 };
                 let mut any_changed = false;
                 let mut sheets_changed = false;
+                let mut links_changed = false;
                 let mut sel_rules_all = false;
                 let mut sel_rules_dirty: Vec<Ref> = Vec::new();
-                let mut dirty: rustc_hash::FxHashMap<Ref, Vec<Ref>> = Default::default();
+                let mut dirty: rustc_hash::FxHashMap<Ref, rustc_hash::FxHashSet<Ref>> = Default::default();
                 if watch.tree_roots.is_empty() && watch.sheet_roots.is_empty() {
                     for &mark in &marks {
                         match mark {
                             rustudio_core::doc::Mark::Tree(r) => {
-                                if !sel_rules_all
-                                    && d.class_of(r).is_some_and(|c| {
-                                        matches!(
+                                if let Some(c) = d.class_of(r) {
+                                    if c.as_str() == "StyleLink" {
+                                        links_changed = true;
+                                        sel_rules_all = true;
+                                    } else if !sel_rules_all
+                                        && matches!(
                                             c.as_str(),
-                                            "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive" | "StyleLink"
+                                            "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive"
                                         )
-                                    })
-                                {
-                                    sel_rules_all = true;
+                                    {
+                                        sel_rules_all = true;
+                                    }
                                 }
                             }
                             rustudio_core::doc::Mark::Prop(r, name) => {
-                                if !sel_rules_all
+                                if name.as_str() == "StyleSheet" && d.class_of(r).as_deref() == Some("StyleLink") {
+                                    links_changed = true;
+                                } else if !sel_rules_all
                                     && name.as_str() == "Selector"
                                     && d.class_of(r).as_deref() == Some("StyleRule")
                                 {
@@ -2130,11 +2179,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                             }
                         }
                     }
-                    if !sel_rules_all && sel_rules_dirty.is_empty() {
-                        return Ok((false, false, Value::Nil, false, Value::Nil));
+                    if !sel_rules_all && sel_rules_dirty.is_empty() && !links_changed {
+                        return Ok((false, false, false, Value::Nil, false, Value::Nil));
                     }
                 } else {
                 let mut joined: Vec<(Ref, Ref)> = Vec::new();
+                let mut departed: Vec<Ref> = Vec::new();
                 // The tree roots at or above an instance, worked out once per
                 // instance: a React commit marks hundreds of siblings under
                 // the same parents.
@@ -2165,6 +2215,13 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     let (r, matching) = match mark {
                         rustudio_core::doc::Mark::Tree(r) => {
                             let cls = d.class_of(r);
+                            if cls.as_deref() == Some("StyleLink") {
+                                links_changed = true;
+                            }
+                            if watch.tree_roots.contains(&r) || watch.tree_ancestors.contains(&r) {
+                                // A watched StyleLink root or one of its ancestors moved/left.
+                                links_changed = true;
+                            }
                             if !sel_rules_all
                                 && cls.as_ref().is_some_and(|c| {
                                     matches!(c.as_str(), "StyleRule" | "StyleSheet" | "StyleQuery" | "StyleDerive")
@@ -2186,8 +2243,11 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         rustudio_core::doc::Mark::Prop(r, name) => {
                             let ns = name.as_str();
+                            if ns == "StyleSheet" {
+                                links_changed = true;
+                            }
                             let matching = matches!(ns, "Name" | "Tags" | "Interactable");
-                            if !matching && ns != "Selector" && !watch.sheet_members.contains(&r) {
+                            if !matching && ns != "Selector" && ns != "StyleSheet" && !watch.sheet_members.contains(&r) {
                                 continue;
                             }
                             if !sel_rules_all
@@ -2202,6 +2262,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     if watch.sheet_members.contains(&r) {
                         any_changed = true;
                         sheets_changed = true;
+                        links_changed = true;
                         sel_rules_all = true;
                         break;
                     }
@@ -2223,6 +2284,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                         if sheets_changed {
                             any_changed = true;
+                            links_changed = true;
                             sel_rules_all = true;
                             break;
                         }
@@ -2234,12 +2296,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     // to live (`member`), so reparenting out or `:Destroy()`
                     // (which leaves the instance in `d.dom` as an orphan)
                     // invalidates the old root's match_cache too.
+                    let mut still_under_root = false;
                     if live {
                         let roots = roots_above(r);
                         if let Some(&near) = roots.last() {
+                            still_under_root = true;
                             any_changed = true;
                             for &root in roots.iter() {
-                                dirty.entry(root).or_default().push(r);
+                                dirty.entry(root).or_default().insert(r);
                             }
                             if matches!(mark, rustudio_core::doc::Mark::Tree(_)) {
                                 joined.push((r, near));
@@ -2247,11 +2311,29 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                     }
                     if let Some(near) = member {
+                        if !still_under_root {
+                            departed.push(r);
+                        }
                         let roots = roots_above(near);
                         if !roots.is_empty() {
                             any_changed = true;
                             for &root in roots.iter() {
-                                dirty.entry(root).or_default().push(r);
+                                dirty.entry(root).or_default().insert(r);
+                            }
+                        }
+                    }
+                }
+                let mut dep_stack: Vec<Ref> = Vec::new();
+                for r in departed {
+                    dep_stack.push(r);
+                    while let Some(x) = dep_stack.pop() {
+                        if x != r && watch.tree_roots.contains(&x) {
+                            continue;
+                        }
+                        watch.tree_members.remove(&x);
+                        if let Some(inst) = d.dom.get_by_ref(x) {
+                            if !style_match::skip_non_ui_class(inst.class.as_str()) {
+                                dep_stack.extend_from_slice(inst.children());
                             }
                         }
                     }
@@ -2274,21 +2356,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     }
                 }
                 }
-                (any_changed, sheets_changed, dirty, sel_rules_all, sel_rules_dirty)
+                let dirty_vecs: rustc_hash::FxHashMap<Ref, Vec<Ref>> = dirty
+                    .into_iter()
+                    .map(|(root, set)| (root, set.into_iter().collect()))
+                    .collect();
+                (any_changed, sheets_changed, links_changed, dirty_vecs, sel_rules_all, sel_rules_dirty)
             };
             let dirty_val = if dirty.is_empty() {
+                dirty_stash_w.borrow_mut().clear();
                 Value::Nil
             } else {
-                let t = lua.create_table_with_capacity(0, dirty.len())?;
-                for (root, tops) in dirty {
-                    t.raw_set(
-                        inst_value(lua, root)?,
-                        lua.create_sequence_from(
-                            tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
-                        )?,
-                    )?;
-                }
-                Value::Table(t)
+                *dirty_stash_w.borrow_mut() = dirty;
+                Value::String(lua.create_string("native")?)
             };
             let sel_dirty_val = if sel_rules_all || sel_rules_dirty.is_empty() {
                 Value::Nil
@@ -2299,7 +2378,68 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 }
                 Value::Table(s)
             };
-            Ok((any_changed, sheets_changed, dirty_val, sel_rules_all, sel_dirty_val))
+            Ok((any_changed, sheets_changed, links_changed, dirty_val, sel_rules_all, sel_dirty_val))
+        })?,
+    )?;
+    // Materializes the stashed native dirty_roots map into a Lua table only when
+    // the Lua StyleTransition fallback path needs it.
+    g.set(
+        "style_watch_materialize_dirty",
+        lua.create_function(move |lua, ()| {
+            let dirty = std::mem::take(&mut *dirty_stash_m.borrow_mut());
+            let t = lua.create_table_with_capacity(0, dirty.len())?;
+            for (root, tops) in dirty {
+                t.raw_set(
+                    inst_value(lua, root)?,
+                    lua.create_sequence_from(
+                        tops.into_iter().map(|r| inst_value(lua, r)).collect::<mlua::Result<Vec<_>>>()?,
+                    )?,
+                )?;
+            }
+            Ok(t)
+        })?,
+    )?;
+    // Tracks which Ref instances existed under a StyleLink root at its most recent
+    // full pass (for `GetStyled(prop, selector)` active-style checks) natively in
+    // Rust, avoiding `root:GetDescendants()` Lua userdata churn and leaks.
+    let full_pass_refs: std::rc::Rc<std::cell::RefCell<(u64, rustc_hash::FxHashSet<Ref>)>> = Default::default();
+    let fp_mark = full_pass_refs.clone();
+    g.set(
+        "style_mark_full_roots",
+        lua.create_function(move |lua, roots: Vec<Value>| {
+            let w = world(lua)?;
+            let d = w.d();
+            let mut slot = fp_mark.borrow_mut();
+            if slot.0 != d.id {
+                slot.0 = d.id;
+                slot.1.clear();
+            } else if slot.1.len() > 16_384 {
+                slot.1.retain(|r| d.dom.get_by_ref(*r).is_some());
+            }
+            let mut stack: Vec<Ref> = Vec::new();
+            for v in roots {
+                let Some(root) = opt_inst(&v) else { continue };
+                stack.push(root);
+                while let Some(r) = stack.pop() {
+                    let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                    if style_match::skip_non_ui_class(inst.class.as_str()) {
+                        continue;
+                    }
+                    slot.1.insert(r);
+                    stack.extend_from_slice(inst.children());
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    let fp_check = full_pass_refs.clone();
+    g.set(
+        "style_in_full_pass",
+        lua.create_function(move |lua, inst: Value| {
+            let Some(r) = opt_inst(&inst) else { return Ok(false) };
+            let w = world(lua)?;
+            let slot = fp_check.borrow();
+            Ok(slot.0 == w.d().id && slot.1.contains(&r))
         })?,
     )?;
     g.set(
@@ -2311,6 +2451,93 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let d = w.dm();
             let mut watch = watch.borrow_mut();
             let _scope = rustudio_core::bench::scope("input_style_watch_reset");
+            // Incremental fast path when same document and only adding/removing disjoint
+            // tree roots (e.g., opening/closing a dialog with its own StyleLink): avoid
+            // walking every unchanged ScreenGui's tree.
+            let same_doc = watch.document == d.id;
+            let sheets_same = same_doc && watch.sheet_roots == sheet_roots;
+            let added_trees: Vec<Ref> = if same_doc {
+                tree_roots.iter().copied().filter(|r| !watch.tree_roots.contains(r)).collect()
+            } else {
+                Vec::new()
+            };
+            let removed_trees: Vec<Ref> = if same_doc {
+                watch.tree_roots.iter().copied().filter(|r| !tree_roots.contains(r)).collect()
+            } else {
+                Vec::new()
+            };
+            // Safe incremental update when none of the added/removed roots is nested inside
+            // or encloses another existing tree root (checked via tree_members/tree_ancestors).
+            let can_incremental = same_doc
+                && !watch.tree_roots.is_empty()
+                && !tree_roots.is_empty()
+                && added_trees.iter().all(|r| !watch.tree_members.contains_key(r) && !watch.tree_ancestors.contains(r))
+                && removed_trees.iter().all(|r| {
+                    watch.tree_members.get(r).is_none_or(|&enc| enc == *r)
+                        && !watch.tree_ancestors.contains(r)
+                });
+            if can_incremental {
+                if !removed_trees.is_empty() {
+                    let removed_set: rustc_hash::FxHashSet<Ref> = removed_trees.into_iter().collect();
+                    watch.tree_members.retain(|_, near| !removed_set.contains(near));
+                }
+                let mut stack: Vec<(Ref, Ref)> = Vec::new();
+                for &root in &added_trees {
+                    if d.dom.get_by_ref(root).is_none() {
+                        continue;
+                    }
+                    stack.push((root, root));
+                    while let Some((r, near)) = stack.pop() {
+                        let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                        if style_match::skip_non_ui_class(inst.class.as_str()) {
+                            continue;
+                        }
+                        if watch.tree_members.contains_key(&r) {
+                            continue;
+                        }
+                        watch.tree_members.insert(r, near);
+                        let carry = if tree_roots.contains(&r) { r } else { near };
+                        stack.extend(inst.children().iter().map(|&c| (c, carry)));
+                    }
+                }
+                watch.tree_ancestors.clear();
+                for &root in &tree_roots {
+                    let mut ancestor = root;
+                    while let Some(parent) = d.dom.get_by_ref(ancestor).map(|inst| inst.parent()).filter(Ref::is_some) {
+                        if !watch.tree_ancestors.insert(parent) {
+                            break;
+                        }
+                        ancestor = parent;
+                    }
+                }
+                if !sheets_same {
+                    watch.sheet_members.clear();
+                    for &root in &sheet_roots {
+                        if d.dom.get_by_ref(root).is_none() {
+                            continue;
+                        }
+                        stack.push((root, root));
+                        while let Some((r, _)) = stack.pop() {
+                            let Some(inst) = d.dom.get_by_ref(r) else { continue };
+                            if !watch.sheet_members.insert(r) {
+                                continue;
+                            }
+                            stack.extend(inst.children().iter().map(|&c| (c, root)));
+                        }
+                    }
+                }
+                let ws = d.workspace();
+                let root_ref = d.dom.root_ref();
+                let touches_ws = |r: Ref| ws.is_some_and(|w| r == w || d.is_ancestor(w, r));
+                watch.watches_root = tree_roots.contains(&root_ref) || sheet_roots.contains(&root_ref);
+                watch.watches_workspace = watch.watches_root
+                    || tree_roots.iter().copied().any(touches_ws)
+                    || sheet_roots.iter().copied().any(touches_ws);
+                d.take_style_marks();
+                watch.tree_roots = tree_roots;
+                watch.sheet_roots = sheet_roots;
+                return Ok(());
+            }
             watch.tree_members.clear();
             watch.tree_ancestors.clear();
             watch.sheet_members.clear();
@@ -2384,12 +2611,19 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "style_state",
         lua.create_function(|lua, ()| {
             use std::hash::{Hash, Hasher};
-            let (tree_rev, style_rev, destroy_sig, vw, vh) = {
+            let (tree_rev, style_rev, sel_rev, destroy_sig, vw, vh) = {
                 let w = world(lua)?;
                 let d = w.d();
                 let dsig = (d.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ d.destroy_revision())
                     & 0x001f_ffff_ffff_ffff;
-                (d.tree_revision, d.style_revision, dsig as i64, w.input.view_size[0], w.input.view_size[1])
+                (
+                    d.tree_revision,
+                    d.style_revision,
+                    d.selector_revision,
+                    dsig as i64,
+                    w.input.view_size[0],
+                    w.input.view_size[1],
+                )
             };
             let hover_sig = {
                 let sh = crate::gui::share();
@@ -2407,7 +2641,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 x.hash(&mut h);
                 (h.finish() & 0x001f_ffff_ffff_ffff) as i64
             };
-            Ok((tree_rev as i64, style_rev as i64, vw as f64, vh as f64, hover_sig, destroy_sig))
+            Ok((
+                tree_rev as i64,
+                style_rev as i64,
+                vw as f64,
+                vh as f64,
+                hover_sig,
+                destroy_sig,
+                sel_rev as i64,
+            ))
         })?,
     )?;
     // Whether an instance was destroyed and not restored. A destroyed context
@@ -2544,6 +2786,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         "image_loaded",
         lua.create_function(|_, id: String| Ok(!id.is_empty() && crate::gui::share().loaded.contains(&id)))?,
     )?;
+    g.set(
+        "note_gui_state",
+        lua.create_function(|lua, (v, state): (Value, u8)| {
+            if let Some(r) = opt_inst(&v) {
+                note_gui_state_native(lua, r, state);
+            }
+            Ok(())
+        })?,
+    )?;
     // Polling is per runtime. A GUI snapshot can belong to another client
     // or already contain the release for a same-frame click.
     g.set(
@@ -2642,7 +2893,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     sh.custom_sorts.remove(&l);
                 }
             }
-            sh.custom_sorts_rev = sh.custom_sorts_rev.wrapping_add(1);
+            crate::gui::push_custom_sort_dirty(&mut sh, l);
             Ok(())
         })?,
     )?;
@@ -2987,12 +3238,88 @@ pub fn apply_textbox_edit(
     let _ = f.call::<()>((inst, text, cursor, selection));
 }
 
+/// Cached native `GuiState` values per `Ref` (0=Idle, 1=Hover, 2=Press, 3=NonInteractable).
+#[derive(Default)]
+struct GuiStateCache {
+    doc_id: u64,
+    states: rustc_hash::FxHashMap<Ref, u8>,
+}
+
+/// Computes `GuiObject.GuiState` natively in Rust without Lua FFI or pcall closures.
+fn compute_gui_state_native(d: &rustudio_core::doc::Document, r: Ref) -> Option<u8> {
+    let mut cur = r;
+    let first = d.dom.get_by_ref(cur)?;
+    if !rustudio_core::doc::is_a(first.class.as_str(), "GuiObject") {
+        return None;
+    }
+    while let Some(i) = d.dom.get_by_ref(cur) {
+        if !rustudio_core::doc::is_a(i.class.as_str(), "GuiObject") {
+            break;
+        }
+        if matches!(d.prop(cur, "Interactable"), Some(Variant::Bool(false))) {
+            return Some(3); // NonInteractable
+        }
+        cur = i.parent();
+    }
+    let sh = crate::gui::share();
+    if sh.pressed == Some(r) {
+        Some(2) // Press
+    } else if sh.hovered.contains(&r) {
+        Some(1) // Hover
+    } else {
+        Some(0) // Idle
+    }
+}
+
+/// Records an explicit `GuiState` value in `GuiStateCache` when Luau updates
+/// `Interactable` or reads `GuiObject.GuiState`, keeping native and Luau paths
+/// aligned.
+fn note_gui_state_native(lua: &Lua, r: Ref, state: u8) {
+    let Ok(doc_id) = world(lua).map(|w| w.d().id) else { return };
+    if lua.app_data_ref::<GuiStateCache>().is_none() {
+        lua.set_app_data(GuiStateCache { doc_id, states: Default::default() });
+    }
+    let mut cache = lua.app_data_mut::<GuiStateCache>().expect("GuiStateCache");
+    if cache.doc_id != doc_id {
+        cache.doc_id = doc_id;
+        cache.states.clear();
+    }
+    cache.states.insert(r, state);
+}
+
 /// Checks whether a GuiObject's `GuiState` transitioned (hover / press / focus)
 /// and fires `Changed` / `GetPropertyChangedSignal("GuiState")` if so.
+/// Runs natively in Rust and skips signal dispatch when no listener is attached.
 pub fn check_gui_state(lua: &Lua, r: Ref) {
-    let Ok(inst) = inst_value(lua, r) else { return };
-    let Ok(f) = module(lua).and_then(|m| m.get::<Function>("check_gui_state")) else { return };
-    let _ = f.call::<()>(inst);
+    let (doc_id, now, has_listener) = {
+        let Ok(w) = world(lua) else { return };
+        let d = w.d();
+        let Some(state) = compute_gui_state_native(d, r) else { return };
+        let listens = (w.listening.contains(&r) || w.has_actors)
+            && (hears(lua, r, "Changed") || hears(lua, r, "Changed:GuiState"));
+        (d.id, state, listens)
+    };
+    let changed = {
+        if lua.app_data_ref::<GuiStateCache>().is_none() {
+            lua.set_app_data(GuiStateCache { doc_id, states: Default::default() });
+        }
+        let mut cache = lua.app_data_mut::<GuiStateCache>().expect("GuiStateCache");
+        if cache.doc_id != doc_id {
+            cache.doc_id = doc_id;
+            cache.states.clear();
+        }
+        let prev = cache.states.insert(r, now);
+        // Preserve initial-transition semantics: first check with non-Idle or changed state fires.
+        prev != Some(now)
+    };
+    if changed && has_listener {
+        if let Ok(prop) = lua.create_string("GuiState") {
+            if let Ok(mut w) = world(lua) {
+                w.fire(r, "Changed", vec![Value::String(prop)]);
+                w.fire(r, "Changed:GuiState", vec![]);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3301,7 +3628,7 @@ fn apply_prompt_ui_shims(raw: &str) -> Result<String, &'static str> {
 
 /// Per-class Roblox styleable property map, adapted from
 /// roblox-engine-emulator (data/styled-properties.txt & styles/cast.rs).
-fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
+pub(super) fn style_prop_target_for(class: &str, prop: &str) -> Option<&'static str> {
     use std::sync::OnceLock;
     const RAW: &str = "\
 AdGui AutoLocalize,SelectionGroup
@@ -3440,7 +3767,7 @@ fn style_value_type_name(val: &Value) -> &'static str {
     }
 }
 
-fn style_text_number(text: &str) -> Option<f64> {
+pub(super) fn style_text_number(text: &str) -> Option<f64> {
     let text = text.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
     let (neg, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -3461,7 +3788,7 @@ fn style_text_number(text: &str) -> Option<f64> {
     Some(if neg { -num } else { num })
 }
 
-fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
+pub(super) fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
     use rustudio_core::doc::is_a;
     match prop {
         "ImageTransparency"
@@ -3501,7 +3828,7 @@ fn style_apply_number_limit(class: &str, prop: &str, n: f64) -> Option<f64> {
     }
 }
 
-fn style_format_g6(v: f64) -> String {
+pub(super) fn style_format_g6(v: f64) -> String {
     if !v.is_finite() {
         return format!("{v}");
     }
@@ -3913,5 +4240,229 @@ mod prompt_ui_tests {
         let w = rt.leave();
         assert!(w.output.iter().all(|(l, _)| *l != Level::Error), "{:?}", w.output);
         assert!(w.output.iter().any(|(_, s)| s.contains("OK")), "{:?}", w.output);
+    }
+
+    #[test]
+    fn fast_paths_match_semantics_for_transparency_reduced_motion_transform_viewport_and_runservice() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        w.input.view_size = [1600.0, 900.0];
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local RS = game:GetService("RunService")
+                local GS = game:GetService("GuiService")
+                local ugs = UserSettings():GetService("UserGameSettings")
+                assert(RS:IsClient() == true)
+                assert(RS:IsServer() == false)
+                assert(RS:IsRunning() == true)
+                assert(RS:IsEdit() == false)
+                assert(workspace:GetServerTimeNow() > 0)
+
+                -- ReducedMotionEnabled fast path reflects default false
+                assert(GS.ReducedMotionEnabled == false)
+
+                -- Camera.ViewportSize fast path
+                local cam = workspace.CurrentCamera
+                assert(cam.ViewportSize == Vector2.new(1600, 900))
+                assert(cam.ViewportSize == Vector2.new(1600, 900))
+
+                -- GuiObject.Transparency sets BackgroundTransparency and (for text) TextTransparency
+                local f = Instance.new("Frame")
+                f.Transparency = 0.25
+                assert(math.abs(f.Transparency - 0.25) < 1e-4)
+                assert(math.abs(f.BackgroundTransparency - 0.25) < 1e-4)
+
+                local lbl = Instance.new("TextLabel")
+                lbl.Transparency = 0.75
+                assert(math.abs(lbl.BackgroundTransparency - 0.75) < 1e-4)
+                assert(math.abs(lbl.TextTransparency - 0.75) < 1e-4)
+
+                -- Unrelated listener (Destroying) must not break writes, while property listeners must still fire
+                local bg_fires = 0
+                local rot_fires = 0
+                lbl.Destroying:Connect(function() end)
+                lbl.TextSize = 24
+                assert(lbl.TextSize == 24)
+                lbl:GetPropertyChangedSignal("BackgroundTransparency"):Connect(function() bg_fires += 1 end)
+                lbl:GetPropertyChangedSignal("Rotation"):Connect(function() rot_fires += 1 end)
+                lbl.Transparency = 0.5
+                lbl.Rotation = 45
+                _G._bg_fires = function() return bg_fires end
+                _G._rot_fires = function() return rot_fires end
+
+                -- UIScale.Scale fast path clamps like gui_input domain
+                local us = Instance.new("UIScale")
+                us.Destroying:Connect(function() end)
+                us.Scale = 2.5
+                assert(math.abs(us.Scale - 2.5) < 1e-4)
+                us.Scale = 0
+                assert(us.Scale > 0 and us.Scale < 1e-5)
+                us.Scale = 5000
+                assert(math.abs(us.Scale - 1000) < 1e-3)
+
+                -- Motor6D.Transform fast path
+                local m = Instance.new("Motor6D")
+                local cf = CFrame.new(1, 2, 3)
+                m.Transform = cf
+                assert((m.Transform.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4)
+                "#,
+            )
+            .set_name("fast_paths_test")
+            .exec()
+            .unwrap();
+        rt.dispatch();
+        rt.lua
+            .load(r#"assert(_G._bg_fires() == 1 and _G._rot_fires() == 1)"#)
+            .exec()
+            .unwrap();
+
+        // Toggling UserGameSettings.ReducedMotion (CORE identity) updates GuiService.ReducedMotionEnabled
+        // observed from both CORE and ordinary game script identity.
+        crate::runtime::security::with_main_identity(
+            &rt.lua,
+            crate::runtime::security::CORE,
+            || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ugs = UserSettings():GetService("UserGameSettings")
+                        ugs.ReducedMotion = true
+                        "#,
+                    )
+                    .exec()
+            },
+        )
+        .unwrap();
+        rt.lua
+            .load(r#"assert(game:GetService("GuiService").ReducedMotionEnabled == true)"#)
+            .exec()
+            .unwrap();
+        crate::runtime::security::with_main_identity(
+            &rt.lua,
+            crate::runtime::security::CORE,
+            || {
+                rt.lua
+                    .load(
+                        r#"
+                        local ugs = UserSettings():GetService("UserGameSettings")
+                        ugs.ReducedMotion = false
+                        "#,
+                    )
+                    .exec()
+            },
+        )
+        .unwrap();
+        rt.lua
+            .load(r#"assert(game:GetService("GuiService").ReducedMotionEnabled == false)"#)
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn style_watch_departed_subtree_clears_descendants_and_last_link_teardown_fires_signals() {
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let doc = Document::new_place();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local sgui = game:GetService("StarterGui")
+                local sg1 = Instance.new("ScreenGui")
+                sg1.Name = "Sg1"
+                sg1.Parent = sgui
+                local sg2 = Instance.new("ScreenGui")
+                sg2.Name = "Sg2"
+                sg2.Parent = sgui
+
+                local sh1 = Instance.new("StyleSheet")
+                sh1.Parent = game:GetService("ReplicatedStorage")
+                local r1 = Instance.new("StyleRule")
+                r1.Selector = ".TagA"
+                r1:SetProperty("BackgroundTransparency", 0.25)
+                r1.Parent = sh1
+
+                local link1 = Instance.new("StyleLink")
+                link1.StyleSheet = sh1
+                link1.Parent = sg1
+
+                local container = Instance.new("Frame")
+                container.Name = "Container"
+                container.Parent = sg1
+                local child = Instance.new("Frame")
+                child.Name = "Leaf"
+                child:AddTag("TagA")
+                child.Parent = container
+
+                _G.sp_fires = 0
+                child:GetStyledPropertyChangedSignal("BackgroundTransparency"):Connect(function()
+                    _G.sp_fires += 1
+                end)
+                _G.sg1, _G.sg2, _G.container, _G.child, _G.link1 = sg1, sg2, container, child, link1
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Step 1: initial native style pass applies TagA to child under sg1.
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        let t1: f64 = rt.lua.load("return _G.child:GetStyled('BackgroundTransparency')").eval().unwrap();
+        assert!((t1 - 0.25).abs() < 1e-4, "expected styled 0.25, got {t1}");
+
+        // Reparent `container` OUT of watched sg1 into unwatched sg2 (with descendant `child`),
+        // then restyle so `style_watch_changed` processes `container` departing sg1.
+        rt.lua.load("_G.container.Parent = _G.sg2").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+
+        // Attach a NEW StyleLink to `container` (under sg2) and mutate a tag on `child`:
+        // if `child` leaked in `watch.tree_members`, `style_watch_reset` would skip `child`'s subtree!
+        rt.lua
+            .load(
+                r#"
+                local sh2 = Instance.new("StyleSheet")
+                sh2.Parent = game:GetService("ReplicatedStorage")
+                local r2 = Instance.new("StyleRule")
+                r2.Selector = ".TagB"
+                r2:SetProperty("BackgroundTransparency", 0.75)
+                r2.Parent = sh2
+                local link2 = Instance.new("StyleLink")
+                link2.StyleSheet = sh2
+                link2.Parent = _G.container
+                _G.link2 = link2
+                "#,
+            )
+            .exec()
+            .unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        rt.lua.load("_G.child:AddTag('TagB')").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        let t2: f64 = rt.lua.load("return _G.child:GetStyled('BackgroundTransparency')").eval().unwrap();
+        assert!(
+            (t2 - 0.75).abs() < 1e-4,
+            "departed descendant leaked in tree_members and missed TagB restyle: got {t2}"
+        );
+
+        // Removing ALL StyleLinks in native fast mode must fire StyledPropertyChanged teardown signals!
+        rt.lua.load("_G.sp_fires = 0; _G.link1:Destroy(); _G.link2:Destroy()").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        flush_style_signals(&rt.lua);
+        rt.dispatch();
+        let teardown_fires: i64 = rt.lua.globals().get("sp_fires").unwrap();
+        assert!(
+            teardown_fires >= 1,
+            "removing last StyleLink in native fast mode must fire StyledProp teardown signal"
+        );
     }
 }

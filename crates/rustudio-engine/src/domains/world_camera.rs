@@ -129,8 +129,13 @@ fn viewport_raw(lua: &Lua, cam: Ref) -> mlua::Result<(f32, f32)> {
             return Ok((800.0, 600.0));
         }
     }
-    let v = world(lua)?.input.view_size;
+    let mut w = world(lua)?;
+    let v = w.input.view_size;
     if v[0] > 0.0 && v[1] > 0.0 {
+        if w.side == Side::Client {
+            let doc_id = w.d().id;
+            w.camera_screened = Some((doc_id, cam));
+        }
         Ok((v[0], v[1]))
     } else {
         Ok((1265.0, 836.0))
@@ -166,14 +171,11 @@ fn ortho_half(d: &rustudio_core::doc::Document, cam: Ref, (vw, vh): (f32, f32)) 
 }
 
 fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let a = width / height;
-    let t = (radians * 0.5).tan();
-    (t * t * (1.0 + a * a)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::diagonal_fov_deg(radians, width / height.max(1.0))
 }
 
 fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let t = (radians * 0.5).tan();
-    (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::max_axis_fov_deg(radians, width / height.max(1.0))
 }
 
 fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32) -> mlua::Result<()> {
@@ -727,11 +729,11 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
             let vp = viewport_whole(lua, r)?;
             Value::Number(f64::from(max_axis_deg(rad, vp)))
         }
-        "ProjectionType" | "OrthographicMode" => {
-            let (ty, def) = if key == "ProjectionType" {
-                ("ProjectionType", "Perspective")
-            } else {
-                ("OrthographicMode", "Vertical")
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
+            let (ty, def) = match key {
+                "ProjectionType" => ("ProjectionType", "Perspective"),
+                "OrthographicMode" => ("OrthographicMode", "Vertical"),
+                _ => ("FieldOfViewMode", "Vertical"),
             };
             match rustudio_render::scene::enum_u32(world(lua)?.d().prop(r, key)).and_then(|v| LEnumItem::from_value(ty, v)) {
                 Some(e) => enum_value(lua, e)?,
@@ -740,6 +742,15 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
         }
         "OrthographicSize" => Value::Number(f32p(world(lua)?.d(), r, key, 35.0) as f64),
         "ViewStretch" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "HeadLocked" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => true,
+        }),
+        "HeadScale" => Value::Number(f32p(world(lua)?.d(), r, key, 1.0) as f64),
+        "VRTiltAndRollEnabled" => Value::Boolean(match world(lua)?.d().prop(r, key) {
+            Some(Variant::Bool(b)) => b,
+            _ => false,
+        }),
         _ => return Ok(None),
     }))
 }
@@ -822,26 +833,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         "DiagonalFieldOfView" => {
             let d = view_written_f32(lua, value)?;
-            if !d.is_nan() {
+            if d.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let a = width / height;
-                let x = (d * PI / 180.0 * 0.5).tan();
-                let rad = (x / (1.0 + a * a)).sqrt().atan() * 2.0;
+                let rad = rustudio_render::camera::vertical_rad_from_diagonal_deg(d, width / height.max(1.0));
                 write_fov_radians(lua, r, Some("DiagonalFieldOfView"), rad)?;
             }
         }
         "MaxAxisFieldOfView" => {
             let m = view_written_f32(lua, value)?;
-            if !m.is_nan() {
+            if m.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let x = (m * PI / 180.0 * 0.5).tan();
-                let t = if width > height { x * (height / width) } else { x };
-                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), t.atan() * 2.0)?;
+                let rad = rustudio_render::camera::vertical_rad_from_max_axis_deg(m, width / height.max(1.0));
+                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), rad)?;
             }
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
-            store_prop(lua, r, key, Variant::Float32(number()?.clamp(0.001, 100000.0)))?;
+            let s = number()?;
+            if !s.is_nan() {
+                store_prop(lua, r, key, Variant::Float32(s.clamp(0.001, 100000.0)))?;
+            }
         }
         "ViewStretch" => {
             store_prop(lua, r, key, Variant::Float32(number()?))?;
@@ -896,11 +907,22 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
             };
             store_prop(lua, r, key, Variant::Ref(target))?;
         }
-        "ProjectionType" | "OrthographicMode" => {
+        "ProjectionType" | "OrthographicMode" | "FieldOfViewMode" => {
             let v = enum_of(value, key).ok_or_else(|| {
                 rt_err(format!("Unable to assign property {key}. EnumItem expected, got {}", value.type_name()))
             })?;
             store_prop(lua, r, key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(v)))?;
+        }
+        "HeadLocked" | "VRTiltAndRollEnabled" => {
+            let b = match value {
+                Value::Boolean(b) => *b,
+                Value::Nil => false,
+                _ => true,
+            };
+            store_prop(lua, r, key, Variant::Bool(b))?;
+        }
+        "HeadScale" => {
+            store_prop(lua, r, key, Variant::Float32(number()?.max(0.01)))?;
         }
         _ => return Ok(false),
     }
@@ -910,7 +932,21 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
 pub fn write_acts(class: &str, key: &str) -> bool {
     // The bundled PlayerModule consumes CameraOffset in both humanoid follow paths.
     (class == "Humanoid" && key == "CameraOffset")
-        || (class == "Camera" && matches!(key, "CameraSubject" | "DiagonalFieldOfView" | "MaxAxisFieldOfView" | "FieldOfView" | "CFrame" | "CoordinateFrame"))
+        || (class == "Camera"
+            && matches!(
+                key,
+                "CameraSubject"
+                    | "DiagonalFieldOfView"
+                    | "MaxAxisFieldOfView"
+                    | "FieldOfView"
+                    | "FieldOfViewMode"
+                    | "ProjectionType"
+                    | "OrthographicMode"
+                    | "OrthographicSize"
+                    | "ViewStretch"
+                    | "CFrame"
+                    | "CoordinateFrame"
+            ))
 }
 
 /// Drops the state of cameras `Runtime::collect` freed (a script making a

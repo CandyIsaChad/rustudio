@@ -1176,6 +1176,7 @@ impl Editor {
             Sub("Recent", &[]),
             S,
             I("Studio Settings…", "Alt+S", "studio_settings"),
+            I("Import Studio Settings…", "", "import_studio_settings"),
             #[cfg(not(target_arch = "wasm32"))]
             S,
             #[cfg(not(target_arch = "wasm32"))]

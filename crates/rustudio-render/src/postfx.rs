@@ -70,6 +70,16 @@ pub struct PostFxParams {
     pub sun_texture_token: u32,
     /// Registry token for `Sky.MoonTextureId` (`0` = none / procedural fallback).
     pub moon_texture_token: u32,
+    /// Enable post-tonemap FXAA when the viewport is non-MSAA (`samples == 1`).
+    pub fxaa_allowed: bool,
+}
+
+/// Whether post-tonemap FXAA should run on this frame.
+/// Non-MSAA viewports (`samples == 1`) run FXAA unless bypassed (raw debug,
+/// capture ID, wireframe, or low-detail/weak-GPU mode). MSAA viewports already
+/// resolve hardware coverage samples and skip FXAA (zero extra pass or VRAM).
+pub fn should_run_fxaa(samples: u32, bypass: bool, fxaa_allowed: bool) -> bool {
+    samples == 1 && !bypass && fxaa_allowed
 }
 
 impl Default for PostFxParams {
@@ -105,6 +115,7 @@ impl Default for PostFxParams {
             is_ortho: false,
             sun_texture_token: 0,
             moon_texture_token: 0,
+            fxaa_allowed: true,
         }
     }
 }
@@ -318,12 +329,27 @@ impl Drop for PostFxDofTargets {
     }
 }
 
+struct PostFxFxaaTarget {
+    #[cfg_attr(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")), allow(dead_code))]
+    tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    bg: wgpu::BindGroup,
+}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+impl Drop for PostFxFxaaTarget {
+    fn drop(&mut self) {
+        self.tex.destroy();
+    }
+}
+
 pub(crate) struct PostFxTargets {
     size: [u32; 2],
     samples: u32,
     hdr_view: wgpu::TextureView,
     depth_bg: wgpu::BindGroup,
     dof: Option<PostFxDofTargets>,
+    fxaa: Option<PostFxFxaaTarget>,
     // Bloom pyramid (levels 0..5 -> >>1..>>5).
     bloom_sizes: [[u32; 2]; 5],
     bloom_textures: Vec<wgpu::Texture>,
@@ -398,6 +424,7 @@ impl PostFxTargets {
 
 pub struct PostFx {
     hdr_format: wgpu::TextureFormat,
+    display_format: wgpu::TextureFormat,
     ubo_stride: u32,
     ubo_capacity_slots: usize,
     ubo: wgpu::Buffer,
@@ -433,6 +460,7 @@ pub struct PostFx {
     dof_bokeh_near: wgpu::RenderPipeline,
     dof_tent: wgpu::RenderPipeline,
     image_process: wgpu::RenderPipeline,
+    fxaa: wgpu::RenderPipeline,
     // Depth-reading pipelines: [0] = 1x, [1] = MSAA (>1x)
     depth_pipes: [Option<DepthPipelines>; 2],
     targets: Option<PostFxTargets>,
@@ -747,9 +775,11 @@ impl PostFx {
         let dof_bokeh_near = make_pipe("postfx dof bokeh near", "fs_dof_bokeh_near", hdr_format, None);
         let dof_tent = make_pipe("postfx dof tent", "fs_dof_tent", hdr_format, None);
         let image_process = make_pipe("postfx image process", "fs_image_process", display_format, None);
+        let fxaa = make_pipe("postfx fxaa", "fs_fxaa", display_format, None);
 
         Self {
             hdr_format,
+            display_format,
             ubo_stride,
             ubo_capacity_slots: INITIAL_UBO_SLOTS,
             ubo,
@@ -784,6 +814,7 @@ impl PostFx {
             dof_bokeh_near,
             dof_tent,
             image_process,
+            fxaa,
             depth_pipes: [None, None],
             targets: None,
             fallback_image_process_bg: None,
@@ -1145,6 +1176,7 @@ impl PostFx {
             hdr_view: hdr_view.clone(),
             depth_bg,
             dof: None,
+            fxaa: None,
             bloom_sizes,
             bloom_textures,
             bloom_views,
@@ -1166,6 +1198,58 @@ impl PostFx {
             bg_image_process_hdr,
             owned_textures,
         });
+    }
+
+    /// Lazily allocates the single `display_format` intermediate target used
+    /// by post-tonemap FXAA on non-MSAA (`samples == 1`) viewports.
+    fn ensure_fxaa_target(&mut self, device: &wgpu::Device) -> bool {
+        let Some(t) = self.targets.as_mut() else { return false };
+        if t.fxaa.is_some() {
+            return true;
+        }
+        if crate::gpu_health::oom_seen() {
+            return false;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let [w, h] = t.size;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("postfx fxaa src"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.display_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postfx fxaa src"),
+            layout: &self.tex_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.black_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.black_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.black_view) },
+            ],
+        });
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("postfx fxaa target", &err.to_string());
+            return false;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "postfx fxaa target creation failed: {err}");
+            return false;
+        }
+        t.fxaa = Some(PostFxFxaaTarget { tex, view, bg });
+        true
     }
 
     /// Lazily allocates Depth-of-Field targets only when an active
@@ -1381,6 +1465,7 @@ impl PostFx {
             self.last_oom_epoch = epoch;
             if let Some(t) = self.targets.as_mut() {
                 t.dof = None;
+                t.fxaa = None;
             }
         }
         let Some(ref t) = self.targets else {
@@ -1454,11 +1539,16 @@ impl PostFx {
         }
         // Size the dynamic UBO and rebuild its bind group BEFORE any pass binds
         // `&self.uniform_bg`, so passes never reference a stale/undersized buffer.
+        let mut run_fxaa = should_run_fxaa(samples, bypass, params.fxaa_allowed);
+        if run_fxaa && !self.ensure_fxaa_target(device) {
+            run_fxaa = false;
+        }
         let need_dof = far_i > 0.0 || near_i > 0.0;
         let bloom_on = !bypass && params.bloom_intensity > 0.0 && params.bloom_size > 0.0;
         let sr_on = !bypass && params.sun_rays_enabled && params.sun_rays_intensity > 0.0;
         let need_blur = !bypass && params.blur_size > 0.0;
         let max_frame_slots = 1
+            + usize::from(run_fxaa)
             + usize::from(need_dof) * 40
             + usize::from(bloom_on) * 16
             + usize::from(sr_on) * 6
@@ -2176,19 +2266,49 @@ impl PostFx {
             }
         }
 
-        // ----------------------------------------------------------- Stage 5: ImageProcess
-        let op = push_u(base_u);
-        draw_pass(
-            encoder,
-            "postfx image process",
-            &self.image_process,
-            display_view,
-            clear,
-            &self.uniform_bg,
-            op,
-            t.bg_image_process(scene_idx, bloom_slot, sr_slot),
-            None,
-        );
+        // ----------------------------------------------------------- Stage 5: ImageProcess (+ FXAA on 1x viewports)
+        if let Some(fxaa_tgt) = t.fxaa.as_ref().filter(|_| run_fxaa) {
+            let mut u_img = base_u;
+            let flags = (u_img.p0[3].round() as u32) | 4u32;
+            u_img.p0[3] = flags as f32;
+            let op = push_u(u_img);
+            draw_pass(
+                encoder,
+                "postfx image process",
+                &self.image_process,
+                &fxaa_tgt.view,
+                clear,
+                &self.uniform_bg,
+                op,
+                t.bg_image_process(scene_idx, bloom_slot, sr_slot),
+                None,
+            );
+            let ofx = push_u(base_u);
+            draw_pass(
+                encoder,
+                "postfx fxaa",
+                &self.fxaa,
+                display_view,
+                clear,
+                &self.uniform_bg,
+                ofx,
+                &fxaa_tgt.bg,
+                None,
+            );
+        } else {
+            let op = push_u(base_u);
+            draw_pass(
+                encoder,
+                "postfx image process",
+                &self.image_process,
+                display_view,
+                clear,
+                &self.uniform_bg,
+                op,
+                t.bg_image_process(scene_idx, bloom_slot, sr_slot),
+                None,
+            );
+        }
         if with_gpu_timing {
             crate::gpu_timing::mark(encoder, "gpu: post");
         }
@@ -2304,5 +2424,14 @@ mod tests {
         assert_eq!(studio_near_dof_div(804, 0.25), 2);
         assert_eq!(studio_near_dof_div(804, 0.36), 4);
         assert_eq!(studio_near_dof_div(804, 0.5), 4);
+    }
+
+    #[test]
+    fn fxaa_gating_only_runs_on_non_msaa_normal_frames() {
+        assert!(should_run_fxaa(1, false, true));
+        assert!(!should_run_fxaa(2, false, true));
+        assert!(!should_run_fxaa(4, false, true));
+        assert!(!should_run_fxaa(1, true, true));
+        assert!(!should_run_fxaa(1, false, false));
     }
 }

@@ -8,26 +8,39 @@ local fire, log = G.fire, G.log
 -- last refresh, including when the editor replaces the whole document.
 local game = game
 local workspace = workspace
+local methods, get, set = {}, {}, {}
+local M = { methods = methods, get = get, set = set, _svc = {} }
+local LM = __rs_lua_methods -- library methods this domain takes over
+
 local function refresh_game()
     local ok, g, w = pcall(G.world_roots)
     if ok then
-        if g then game = g end
+        if g then
+            if g ~= game then table.clear(M._svc) end
+            game = g
+        end
         if w then workspace = w end
     end
 end
-
-local methods, get, set = {}, {}, {}
-local M = { methods = methods, get = get, set = set }
-local LM = __rs_lua_methods -- library methods this domain takes over
 
 -- A service, or nil when the DataModel's copy is gone (GetService can
 -- hand back a destroyed one on a live client).
 local function svc(name)
     if game == nil then refresh_game() end
     if game == nil then return nil end
-    local ok, s = pcall(game.GetService, game, name)
-    if ok and s and pcall(function() return s.Parent end) then return s end
-    return game:FindFirstChildOfClass(name)
+    local cached = M._svc[name]
+    if cached ~= nil then
+        if cached.Parent == game then return cached end
+        M._svc[name] = nil
+    end
+    local ok, s = pcall(function() return game:GetService(name) end)
+    if ok and s and s.Parent == game then
+        M._svc[name] = s
+        return s
+    end
+    local found = game:FindFirstChildOfClass(name)
+    if found then M._svc[name] = found end
+    return found
 end
 local function changed(inst, prop)
     fire(inst, "Changed", prop)
@@ -892,6 +905,7 @@ M.check_gui_state = check_gui_state
 get["GuiObject.GuiState"] = function(o)
     local now = compute_gui_state(o, o.Interactable)
     last_gui_state[o] = now
+    G.note_gui_state(o, now.Value)
     return now
 end
 set["GuiObject.Interactable"] = function(o, _, v)
@@ -904,7 +918,9 @@ set["GuiObject.Interactable"] = function(o, _, v)
     -- and on 2 2 2 Top.GuiState,Child.GuiState,Deep.GuiState,
     -- Top.Interactable").
     if o.Interactable ~= v then
-        last_gui_state[o] = compute_gui_state(o, v)
+        local s = compute_gui_state(o, v)
+        last_gui_state[o] = s
+        G.note_gui_state(o, s.Value)
         changed(o, "GuiState")
         for _, d in o:GetDescendants() do
             if d:IsA("GuiObject") then
@@ -912,6 +928,7 @@ set["GuiObject.Interactable"] = function(o, _, v)
                 local now = compute_gui_state(d, own, o, v)
                 if compute_gui_state(d, own) ~= now then
                     last_gui_state[d] = now
+                    G.note_gui_state(d, now.Value)
                     changed(d, "GuiState")
                 end
             end
@@ -2213,6 +2230,8 @@ local function rule_touched(r)
     props_gen += 1
     rule_state.revision[r] = props_gen
     styles_dirty = true
+    local tr = rule_trans[r]
+    G.style_engine_sync_rule(r, rule_props[r], tr ~= nil and next(tr) ~= nil, props_gen)
 end
 function rule_state.load(r)
     if rule_props[r] ~= nil then return end
@@ -2949,11 +2968,12 @@ local function get_or_make_pseudo(parent, key)
     return inst
 end
 local function inst_has_active_styles(inst)
+    if G.style_engine_has_active(inst) then return true end
     if styled[inst] or pseudo_kids[inst] then return true end
     -- (one that entered a link's reach since its full pass, matched by no
     -- rule since, has none: REE style_pseudo_edges "active entered | M
     -- active | U none", "reach Frame that entered reach since")
-    if not (SQ.full[inst] or SQ.matched[inst]) then return false end
+    if not (SQ.matched[inst] or G.style_in_full_pass(inst)) then return false end
     if active_links then
         for _, al in active_links do
             if inst == al.root or inst:IsDescendantOf(al.root) then return true end
@@ -2978,6 +2998,11 @@ __rs_get_styled = function(self, prop, selector)
         if err then error(err, 0) end
         if kind == "pseudo" then
             local key = pname and (cls .. "#" .. pname) or cls
+            local ok_eng, eng_val = G.style_engine_get_pseudo(self, key, prop)
+            if ok_eng then
+                styled_member(cls, prop)
+                return eng_val
+            end
             local map = pseudo_kids[self]
             local pk = map and map[key]
             if not pk then
@@ -3004,11 +3029,11 @@ __rs_get_styled = function(self, prop, selector)
         return nil
     end
     local map = styled[self]
-    if map then
+    local canon = G.style_prop_target(self.ClassName, prop) or prop
+    local sv = if map then map[canon] else G.style_engine_get_styled(self, canon)
+    if sv ~= nil then
         -- If script explicitly set own property to a non-default value, own wins in GetStyled().
-        local canon = G.style_prop_target(self.ClassName, prop) or prop
-        local sv = map[canon]
-        if sv ~= nil then
+        do
             local ok_c, own_canon = pcall(get_prop, self, canon)
             if not ok_c or is_default_prop(self, canon, own_canon) then
                 if prop == "BackgroundColor" and canon == "BackgroundColor3" then
@@ -3277,27 +3302,34 @@ function step_styles(style_rev, w, h, hover_sig)
     -- (a query flip's pass rematches through the active queries handed to
     -- the matcher, which restyles only the instances whose rules changed:
     -- REE style_edit_points "query ... Q | ... g0.5 ... SG", no S)
-    local dirty_roots, dirty_all = {}, false
-    local function note_dirty(changed, dr)
-        if changed then links_dirty = true end
-        if dr == true then dirty_all = true elseif dr then dirty_roots = dr end
+    local dirty_roots, dirty_all, dirty_roots_native = {}, false, false
+    local function note_dirty(links_ch, dr)
+        if links_ch then links_dirty = true end
+        if dr == true then
+            dirty_all = true
+        elseif dr == "native" then
+            dirty_roots_native = true
+        elseif dr then
+            dirty_roots = dr
+        end
     end
     local watch_changed = false
     if style_rev ~= last_style_rev then
-        local changed, sc, dr, sr_all, sr_list = G.style_watch_changed()
-        watch_changed = changed
+        local changed, sc, lc, dr, sr_all, sr_list = G.style_watch_changed()
+        watch_changed = changed or lc
         if sc then sheets_dirty = true end
         if sr_all then
             rule_state.selectors_dirty = true
         elseif sr_list then
             for _, r in sr_list do rule_state.selector_dirty[r] = true end
         end
-        note_dirty(changed, dr)
+        note_dirty(lc, dr)
     end
     flush_sel_err()
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil and next(pseudo_kids) == nil then
-        if next(watched_sheets) or next(match_cache) then
+        local cleared, sigs = G.style_engine_clear(true, true)
+        if cleared or next(watched_sheets) or next(match_cache) then
             table.clear(watched_sheets)
             table.clear(sheet_cache)
             table.clear(match_cache)
@@ -3306,6 +3338,19 @@ function step_styles(style_rev, w, h, hover_sig)
             table.clear(last_ran)
             watched_tree, watched_sheet_list = {}, {}
             G.style_watch_reset({}, {})
+        end
+        if sigs then
+            for _, entry in sigs do
+                local inst, ch_props = entry[1], entry[2]
+                if SQ.defer then
+                    table.insert(SQ.sp, entry)
+                else
+                    fire(inst, "StyledPropertiesChanged")
+                    if ch_props then
+                        for _, k in ch_props do fire(inst, "StyledProp:" .. k) end
+                    end
+                end
+            end
         end
         active_links = nil
         styles_dirty = false
@@ -3394,7 +3439,13 @@ function step_styles(style_rev, w, h, hover_sig)
             if e.query then has_query = true end
             if string.find(e.sel, "@", 1, true) then at_query = true end
         end
-        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, at_query = at_query, kids = kids }
+        rule_state.sheet_gen = (rule_state.sheet_gen or 0) + 1
+        local derive_map = {}
+        for _, s in sheets do
+            derive_map[s] = methods["StyleSheet.GetDerives"](s)
+        end
+        G.style_engine_sync_sheet(sheet, rules, rank, kids, derive_map)
+        mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, at_query = at_query, kids = kids, sheet_gen = rule_state.sheet_gen }
         sheet_cache[sheet] = mm
         return mm
     end
@@ -3422,10 +3473,170 @@ function step_styles(style_rev, w, h, hover_sig)
     if selected then table.insert(focused_list, selected) end
     if gs_state.selected_core then table.insert(focused_list, gs_state.selected_core) end
     local spec_key = props_gen .. ":" .. query_gen .. ":" .. w .. "x" .. h .. ":" .. tostring(get["GuiService.ReducedMotionEnabled"]())
+    table.clear(watched_sheets)
+
+    -- Refresh sheet specs and check whether every active sheet qualifies for
+    -- the zero-Lua-alloc native Rust steady-state StyleEngine.
+    local fast_eligible = next(style_tweens) == nil and next(styled) == nil and next(pseudo_kids) == nil
+    local fast_links = if fast_eligible then {} else nil
+    local fast_sheets = if fast_eligible then {} else nil
+    local fast_sheet_seen = if fast_eligible then {} else nil
+    local fast_ran_set = if fast_eligible then {} else nil
+    if fast_eligible then
+        for _, al in active_links do
+            local sheet, root = al.sheet, al.root
+            local mm = sheet_rules(sheet)
+            for _, item in mm.sheets do watched_sheets[item] = true end
+            if not fast_sheet_seen[sheet] then
+                fast_sheet_seen[sheet] = true
+                table.insert(fast_sheets, sheet)
+            end
+            if not al.skip and not fast_ran_set[al.link] then
+                fast_ran_set[al.link] = true
+                if mm.spec_key ~= spec_key or mm.has_query then
+                    mm.spec_key = spec_key
+                    local changed = false
+                    local specs = mm.specs
+                    for i, e in mm.rules do
+                        local s = specs[i]
+                        local q = e.query
+                        local active = not q or get["StyleQuery.IsActive"](q)
+                        local props = rule_props[e.rule]
+                        local trs = rule_trans[e.rule]
+                        local emit = (props ~= nil and next(props) ~= nil) or (trs ~= nil and next(trs) ~= nil)
+                        if s.active ~= active or s.emit ~= emit then
+                            s.active, s.emit, changed = active, emit, true
+                        end
+                    end
+                    if changed then mm.spec_gen = (mm.spec_gen or 0) + 1 end
+                end
+                table.insert(fast_links, {
+                    link = al.link,
+                    sheet = sheet,
+                    root = root,
+                    specs = mm.specs,
+                    spec_gen = mm.sheet_gen * 65536 + (mm.spec_gen or 0),
+                    at_query = mm.at_query,
+                })
+            end
+        end
+        if not G.style_engine_can_fast(fast_sheets) then
+            fast_eligible = false
+        end
+    end
+
+    if fast_eligible then
+        rule_state.links_moved = false
+        local changed_link_roots = nil
+        if links_redone then
+            local prev_links = rule_state.links_seen or {}
+            local prev_roots = rule_state.links_roots or {}
+            local prev_set = {}
+            for i, l in prev_links do prev_set[l] = prev_roots[i] end
+            local now = table.create(#active_links)
+            local now_roots = table.create(#active_links)
+            local now_set = {}
+            for i, al in active_links do
+                now[i] = al.link
+                now_roots[i] = al.root
+                now_set[al.link] = al.root
+            end
+            rule_state.links_moved = not same_list(now, prev_links)
+            if rule_state.links_moved then
+                changed_link_roots = {}
+                for l, r in prev_set do
+                    if now_set[l] ~= r then
+                        if r then changed_link_roots[r] = true end
+                        if now_set[l] then changed_link_roots[now_set[l]] = true end
+                    end
+                end
+                for l, r in now_set do
+                    if prev_set[l] ~= r and r then
+                        changed_link_roots[r] = true
+                    end
+                end
+            end
+            rule_state.links_seen = now
+            rule_state.links_roots = now_roots
+        end
+        do
+            local seen = {}
+            local full_roots = nil
+            for _, al in active_links do
+                local n = #sheet_rules(al.sheet).rules
+                local prev = SQ.full_seen[al.link]
+                if not prev or prev[1] ~= al.sheet or n < prev[2] then
+                    if not full_roots then full_roots = {} end
+                    table.insert(full_roots, al.root)
+                end
+                seen[al.link] = { al.sheet, n }
+            end
+            if full_roots then G.style_mark_full_roots(full_roots) end
+            SQ.full_seen = seen
+        end
+        local at_q_parents = nil
+        if next(tracked.StyleQuery) ~= nil then
+            at_q_parents = {}
+            for q in tracked.StyleQuery do
+                local p = q.Parent
+                if p then table.insert(at_q_parents, p) end
+            end
+        end
+        local nh, sigs, warns = G.style_engine_step(
+            fast_links,
+            if dirty_roots_native then nil else dirty_roots,
+            dirty_roots_native,
+            dirty_all,
+            active_queries,
+            props_gen,
+            rule_state.links_moved,
+            changed_link_roots,
+            pending_dirty,
+            pending_all,
+            at_q_parents
+        )
+        if nh then styles_need_hover = true end
+        if warns then
+            for _, msg in warns do log("warn", msg) end
+        end
+        if sigs then
+            for _, entry in sigs do
+                local inst, ch_props = entry[1], entry[2]
+                if SQ.defer then
+                    table.insert(SQ.sp, entry)
+                else
+                    fire(inst, "StyledPropertiesChanged")
+                    if ch_props then
+                        for _, k in ch_props do fire(inst, "StyledProp:" .. k) end
+                    end
+                end
+            end
+        end
+        G.style_props_discard()
+        table.clear(pending_dirty)
+        pending_all = false
+        for sheet in sheet_cache do
+            if not watched_sheets[sheet] then sheet_cache[sheet] = nil end
+        end
+        if links_redone or rewatch then
+            local tree_roots, sheet_roots = style_watch_roots(links)
+            if rewatch or not (same_list(tree_roots, watched_tree) and same_list(sheet_roots, watched_sheet_list)) then
+                watched_tree, watched_sheet_list = tree_roots, sheet_roots
+                G.style_watch_reset(tree_roots, sheet_roots)
+            end
+        end
+        return
+    elseif G.style_engine_clear(true) then
+        -- Transitioned from native fast path to Lua StyleTransition path.
+        dirty_all = true
+    end
+    if dirty_roots_native then
+        dirty_roots = G.style_watch_materialize_dirty()
+    end
+
     local cand = {} -- instances whose merged want may have changed
     local released = {} -- { host, ClassName } pseudo children a link stopped wanting
     local ran, ran_set = {}, {}
-    table.clear(watched_sheets)
     G.profile_step(6, function()
     for _, al in active_links do
         local sheet, root = al.sheet, al.root
@@ -3543,32 +3754,93 @@ function step_styles(style_rev, w, h, hover_sig)
     -- a link to the same sheet above already covers: REE style_link_signals
     -- "another link in A, the same sheet | A.spc=1 ... B.spc=1")
     rule_state.links_moved = false
+    local changed_link_roots = nil
     if links_redone then
+        local prev_links = rule_state.links_seen or {}
+        local prev_roots = rule_state.links_roots or {}
+        local prev_set = {}
+        for i, l in prev_links do prev_set[l] = prev_roots[i] end
         local now = table.create(#active_links)
-        for _, al in active_links do table.insert(now, al.link) end
-        rule_state.links_moved = not same_list(now, rule_state.links_seen or {})
+        local now_roots = table.create(#active_links)
+        local now_set = {}
+        for i, al in active_links do
+            now[i] = al.link
+            now_roots[i] = al.root
+            now_set[al.link] = al.root
+        end
+        rule_state.links_moved = not same_list(now, prev_links)
+        if rule_state.links_moved then
+            changed_link_roots = {}
+            for l, r in prev_set do
+                if now_set[l] ~= r then
+                    if r then changed_link_roots[r] = true end
+                    if now_set[l] then changed_link_roots[now_set[l]] = true end
+                end
+            end
+            for l, r in now_set do
+                if prev_set[l] ~= r and r then
+                    changed_link_roots[r] = true
+                end
+            end
+        end
         rule_state.links_seen = now
+        rule_state.links_roots = now_roots
     end
     do
         local seen = {}
+        local full_roots = nil
         for _, al in active_links do
             local n = #sheet_rules(al.sheet).rules
             local prev = SQ.full_seen[al.link]
             if not prev or prev[1] ~= al.sheet or n < prev[2] then
-                local root = al.root
-                SQ.full[root] = true
-                for _, d in root:GetDescendants() do SQ.full[d] = true end
+                if not full_roots then full_roots = {} end
+                table.insert(full_roots, al.root)
             end
             seen[al.link] = { al.sheet, n }
+        end
+        if full_roots then
+            G.style_mark_full_roots(full_roots)
         end
         SQ.full_seen = seen
     end
     if rule_state.links_moved or not same_list(ran, last_ran) then
-        -- Another link order merges differently: every want again.
-        for _, link in ran do
-            for inst in match_cache[link].want do cand[inst] = true end
+        -- Re-merge only instances whose link reach actually changed (affected
+        -- roots and any overlapping ancestor/descendant links), rather than
+        -- re-merging every styled node in unrelated ScreenGuis.
+        if changed_link_roots and next(changed_link_roots) ~= nil then
+            local function touches_changed(inst)
+                local owner = pseudo_owner[inst]
+                local host = if owner then owner[1] else inst
+                for r in changed_link_roots do
+                    if host == r or host:IsDescendantOf(r) then return true end
+                end
+                return false
+            end
+            local function root_overlaps(link_root)
+                for r in changed_link_roots do
+                    if link_root == r or link_root:IsDescendantOf(r) or r:IsDescendantOf(link_root) then
+                        return true
+                    end
+                end
+                return false
+            end
+            for _, link in ran do
+                local c = match_cache[link]
+                if root_overlaps(c.root) then
+                    for inst in c.want do
+                        if touches_changed(inst) then cand[inst] = true end
+                    end
+                end
+            end
+            for inst in merged do
+                if touches_changed(inst) then cand[inst] = true end
+            end
+        else
+            for _, link in ran do
+                for inst in match_cache[link].want do cand[inst] = true end
+            end
+            for inst in merged do cand[inst] = true end
         end
-        for inst in merged do cand[inst] = true end
     end
     last_ran = ran
     for inst in pending_dirty do cand[inst] = true end
@@ -3829,7 +4101,7 @@ function M.restyle(dt)
         then
             local _, style_rev = G.style_state()
             if style_rev ~= last_style_rev then
-                local _, _, _, sr_all, sr_list = G.style_watch_changed()
+                local _, _, _, _, sr_all, sr_list = G.style_watch_changed()
                 if sr_all then
                     rule_state.selectors_dirty = true
                 elseif sr_list then
@@ -3851,14 +4123,17 @@ function M.restyle(dt)
     if dt and dt > 0 then
         step_style_transitions(dt)
     end
-    local tree_rev, style_rev, vw, vh, hover_sig = G.style_state()
-    -- The draw-time catch-up exists for newly mounted rows. A rule edit
-    -- from a render callback alone belongs to the next PreRender pass.
-    if dt == 0 and SQ.defer and SQ.tree_rev == tree_rev then
+    local _, style_rev, vw, vh, hover_sig, _, sel_rev = G.style_state()
+    -- The draw-time catch-up applies newly mounted elements and per-instance
+    -- selector/link/hover changes (`sel_rev`, `hover_sig`) in the same frame so
+    -- they never flash unstyled for a frame, while a StyleRule edit alone from
+    -- a render callback still belongs to the next PreRender pass.
+    if dt == 0 and SQ.defer and SQ.sel_rev == sel_rev and SQ.hover_sig == hover_sig then
         SQ.defer = false
         return
     end
-    SQ.tree_rev = tree_rev
+    SQ.sel_rev = sel_rev
+    SQ.hover_sig = hover_sig
     G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
     SQ.defer = false
 end
@@ -3890,7 +4165,8 @@ function M._step_style_transitions(dt)
     return next(style_tweens) ~= nil
 end
 function prune_styles()
-    G.drop_gone(merged, merged_tr, pending_dirty)
+    G.style_engine_prune()
+    G.drop_gone(merged, merged_tr, pending_dirty, SQ.matched, SQ.reached)
 end
 end
 
@@ -4679,6 +4955,7 @@ methods["HapticEffect.SetWaveformKeys"] = function(fx, keys)
     fx_keys[fx] = copy(keys)
 end
 local function step_fx()
+    if next(playing_fx) == nil then return end
     local now = G.time()
     for fx, at in playing_fx do
         if now >= at then
@@ -5587,6 +5864,9 @@ local function step_prompts()
             prompt_ui_state.start_fallback()
         end
     end
+    if next(tracked.ProximityPrompt) == nil and next(holds) == nil and next(shown_prompts) == nil then
+        return
+    end
     local now = G.time()
     for p, h in holds do
         if not h.done and now - h.t0 >= p.HoldDuration then
@@ -5780,45 +6060,56 @@ end
 
 local last_prune_rev = { -1, -1 }
 local function step_all(dt)
-    G.profile_step(24, refresh_game)
+    local prof = G.prof_on()
+    if prof then G.profile_step(24, refresh_game) else refresh_game() end
     local tree_rev, style_rev, vw, vh, hover_sig, destroy_rev = G.style_state()
     if destroy_rev ~= last_prune_rev[1] then
         last_prune_rev[1] = destroy_rev
         last_prune_rev[2] = tree_rev
-        G.profile_step(1, prune, true)
+        if prof then G.profile_step(1, prune, true) else prune(true) end
     elseif tree_rev ~= last_prune_rev[2] then
         last_prune_rev[2] = tree_rev
         if next(action_state) ~= nil then
-            G.profile_step(1, prune, false)
+            if prof then G.profile_step(1, prune, false) else prune(false) end
         end
     end
-    G.profile_step(12, step_fx)
+    if prof then G.profile_step(12, step_fx) else step_fx() end
     if not G.is_client() then
-        G.profile_step(14, start_tracking)
+        if not tracking then
+            if prof then G.profile_step(14, start_tracking) else start_tracking() end
+        end
         -- Play resolves server styles after due waits, before their defers.
         if G.is_play() then return styles_dirty end
         local has_tr = M._step_style_transitions(dt)
-        G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+        if prof then G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig) else step_styles(style_rev, vw, vh, hover_sig) end
         return styles_dirty or has_tr
     end
     local edit = G.is_edit()
-    if not edit then G.profile_step(13, step_inspect) end
-    G.profile_step(14, start_tracking)
-    if not edit then G.profile_step(15, step_topbar) end
-    G.profile_step(16, step_focus)
-    G.profile_step(18, step_pages, dt)
-    G.profile_step(19, step_drags)
-    G.profile_step(20, step_adorns)
-    G.profile_step(21, step_mouse)
-    if not edit then G.profile_step(22, step_prompts) end
+    if not edit then
+        if prof then G.profile_step(13, step_inspect) else step_inspect() end
+    end
+    if not tracking then
+        if prof then G.profile_step(14, start_tracking) else start_tracking() end
+    end
+    if not edit then
+        if prof then G.profile_step(15, step_topbar) else step_topbar() end
+    end
+    if prof then G.profile_step(16, step_focus) else step_focus() end
+    if prof then G.profile_step(18, step_pages, dt) else step_pages(dt) end
+    if prof then G.profile_step(19, step_drags) else step_drags() end
+    if prof then G.profile_step(20, step_adorns) else step_adorns() end
+    if prof then G.profile_step(21, step_mouse) else step_mouse() end
+    if not edit then
+        if prof then G.profile_step(22, step_prompts) else step_prompts() end
+    end
     local has_tr = false
     -- (an edit session driven a frame at a time runs its style pass in the
     -- render step, after the bindings: runtime.rs `Runtime::edit_frame`)
     if edit and not __rs_edit_frames then
         has_tr = M._step_style_transitions(dt)
-        G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig)
+        if prof then G.profile_step(2, step_styles, style_rev, vw, vh, hover_sig) else step_styles(style_rev, vw, vh, hover_sig) end
     end
-    G.profile_step(23, step_ui_buttons)
+    if prof then G.profile_step(23, step_ui_buttons) else step_ui_buttons() end
     return styles_dirty
         or has_tr
         or next(playing_fx) ~= nil

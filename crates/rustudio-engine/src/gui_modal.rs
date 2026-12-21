@@ -21,12 +21,12 @@
 //! Here the GUI walk's layout (gui.rs `layout`, AbsolutePosition space) gives
 //! the rects; an object the walk didn't lay out isn't drawn, so isn't shown.
 
-use std::collections::HashMap;
 
 use rbx_dom_weak::types::{Ref, Variant};
 
 use rustudio_core::doc::{self, Document};
-use crate::gui::GuiBox;
+#[allow(unused_imports)]
+use crate::gui::{GuiBox, GuiLayoutMap};
 
 fn flag(d: &Document, r: Ref, name: &str, default: bool) -> bool {
     match d.prop(r, name) {
@@ -36,7 +36,7 @@ fn flag(d: &Document, r: Ref, name: &str, default: bool) -> bool {
 }
 
 /// (min, max) corners of a laid-out object.
-fn rect(layout: &HashMap<Ref, GuiBox>, r: Ref) -> Option<([f32; 2], [f32; 2])> {
+fn rect(layout: &GuiLayoutMap, r: Ref) -> Option<([f32; 2], [f32; 2])> {
     let b = layout.get(&r)?;
     Some((b.pos, [b.pos[0] + b.size[0], b.pos[1] + b.size[1]]))
 }
@@ -48,7 +48,7 @@ fn clip(a: ([f32; 2], [f32; 2]), b: ([f32; 2], [f32; 2])) -> Option<([f32; 2], [
 }
 
 /// One Modal button under the layer collector `lc`, as Studio judges it.
-fn shown(d: &Document, layout: &HashMap<Ref, GuiBox>, lc: Ref, button: Ref) -> bool {
+fn shown(d: &Document, layout: &GuiLayoutMap, lc: Ref, button: Ref) -> bool {
     if !flag(d, button, "Visible", true) {
         return false;
     }
@@ -74,7 +74,7 @@ fn shown(d: &Document, layout: &HashMap<Ref, GuiBox>, lc: Ref, button: Ref) -> b
 }
 
 /// Whether the LocalPlayer's PlayerGui or CoreGui shows a Modal GuiButton now.
-pub fn modal_shown(d: &Document, layout: &HashMap<Ref, GuiBox>) -> bool {
+pub fn modal_shown(d: &Document, layout: &GuiLayoutMap) -> bool {
     let root = d.dom.root_ref();
     let pg = d.find_child(root, "Players").and_then(|p| match d.prop(p, "LocalPlayer") {
         Some(Variant::Ref(lp)) if d.exists(lp) => d.find_child(lp, "PlayerGui"),
@@ -123,7 +123,7 @@ mod tests {
         let sg = d.insert(pg, InstanceBuilder::new("ScreenGui").with_name("G"));
         let frame = d.insert(sg, InstanceBuilder::new("Frame").with_name("F"));
         let b = d.insert(frame, InstanceBuilder::new("TextButton").with_name("B").with_property("Modal", true));
-        let mut layout = HashMap::new();
+        let mut layout = GuiLayoutMap::default();
         layout.insert(sg, gb([0.0, 0.0], [800.0, 600.0]));
         layout.insert(frame, gb([100.0, 100.0], [200.0, 200.0]));
         layout.insert(b, gb([120.0, 120.0], [50.0, 20.0]));

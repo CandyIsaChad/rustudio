@@ -420,6 +420,8 @@ pub struct Editor {
     pub last_frame: Instant,
     pub fps: f32,
     pub fps_counter: FpsCounter,
+    pub sim_rate: f32,
+    pub sim_rate_counter: SimRateCounter,
     pub confirm_discard: Option<PendingAction>,
     /// Deferred action waiting for an async save (Roblox upload or Save As dialog)
     /// triggered from `confirm_discard`.
@@ -940,6 +942,8 @@ impl RustudioApp {
             last_frame: Instant::now(),
             fps: 0.0,
             fps_counter: FpsCounter::default(),
+            sim_rate: 0.0,
+            sim_rate_counter: SimRateCounter::default(),
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
@@ -4315,6 +4319,13 @@ impl Editor {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format!("{:.0} fps", self.fps)).color(theme::text_dim()));
+                if self.game.is_playing() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{:.0} Hz sim", self.sim_rate)).color(theme::text_dim()),
+                    )
+                    .on_hover_text("Simulation rate (60 Hz = real-time)");
+                }
                 if let Some(badge) = self.autosave.status_badge() {
                     ui.separator();
                     let (icon, col) = if self.autosave.is_saving() {
@@ -5230,6 +5241,14 @@ impl RustudioApp {
         let mut closed = Vec::new();
         for (i, w) in self.panels.popped.iter_mut().enumerate() {
             let id = w.viewport_id();
+            // If the OS already requested closing this popped-out panel window,
+            // dock its tabs back immediately and omit `show_viewport_immediate`
+            // so eframe tears down the secondary window cleanly without painting
+            // an extra frame into a closing HWND.
+            if ctx.input(|inp| inp.raw.viewports.get(&id).is_some_and(|v| v.close_requested())) {
+                closed.push(i);
+                continue;
+            }
             if !w.preplaced {
                 w.preplaced = true;
                 crate::hypr::preplace(&w.app_id(), w.wm_restore.as_ref(), w.open_size(), w.open_pos());
@@ -5299,8 +5318,12 @@ impl RustudioApp {
                 closed.push(i);
             }
         }
+        let docked_back = !closed.is_empty();
         for i in closed.into_iter().rev() {
             self.panels.dock_back_window(&mut self.dock, i);
+        }
+        if docked_back {
+            ctx.request_repaint();
         }
         // Tabs dragged out of a panel window's dock: windows of their own.
         let zoom = ctx.zoom_factor();
@@ -6027,6 +6050,56 @@ const HIDDEN_LIVE_INTERVAL: std::time::Duration = std::time::Duration::from_mill
 /// MCP calls still running (yielding Luau, Play, waits) while the window gets no redraws.
 const HIDDEN_MCP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
 
+/// Simulation-rate tracker over the last 0.5 s. Each physics step is 1/240 s of
+/// simulated time, so the reading is simulated seconds per real second scaled
+/// to 60: real-time speed reads 60, and any slowdown reads lower.
+/// Samples of `None` (physics not available yet) are skipped rather than
+/// counted as zero, so a session starting up does not show a false dip.
+#[derive(Default)]
+pub struct SimRateCounter {
+    samples: std::collections::VecDeque<(Instant, u64)>,
+    rate: f32,
+}
+
+impl SimRateCounter {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+    /// Reading at real-time speed.
+    const REAL_TIME_HZ: f32 = 60.0;
+
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.rate = 0.0;
+    }
+
+    /// Records the session's cumulative physics step count at `now`. A count
+    /// that moves backwards means a new session began, so the window restarts.
+    pub fn record(&mut self, now: Instant, steps: Option<u64>) -> f32 {
+        let Some(steps) = steps else {
+            return self.rate;
+        };
+        if self.samples.back().is_some_and(|&(_, prev)| steps < prev) {
+            self.reset();
+        }
+        self.samples.push_back((now, steps));
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| now.saturating_duration_since(t) > Self::WINDOW)
+        {
+            self.samples.pop_front();
+        }
+        if let (Some(&(t0, s0)), Some(&(t1, s1))) = (self.samples.front(), self.samples.back()) {
+            let span = t1.saturating_duration_since(t0).as_secs_f32();
+            if span > 0.0 {
+                let sim_seconds = (s1 - s0) as f32 / mech::PHYSICS_HZ;
+                self.rate = sim_seconds / span * Self::REAL_TIME_HZ;
+            }
+        }
+        self.rate
+    }
+}
+
 /// Sliding-window frame-rate tracker using true wall-time harmonic mean
 /// (`frames / elapsed`) over the last 0.5 s rather than an arithmetic EMA of
 /// `1 / dt` (which over-reports FPS under frame-time jitter and lags behind
@@ -6166,6 +6239,7 @@ impl RustudioApp {
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
         self.ed.fps_counter.reset();
+        self.ed.sim_rate_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
         self.ed
@@ -6571,6 +6645,12 @@ impl RustudioApp {
         rustudio_core::load_trace::frame(ed.game.frame_no.saturating_sub(1) as u64, dt as f64 * 1000.0);
         if ctx.current_pass_index() == 0 {
             ed.fps = ed.fps_counter.record(now, ed.last_work_ms, ed.game.is_playing());
+            if ed.game.is_playing() {
+                ed.sim_rate = ed.sim_rate_counter.record(now, ed.game.play_sim_steps());
+            } else {
+                ed.sim_rate_counter.reset();
+                ed.sim_rate = 0.0;
+            }
         }
         ed.hud = HudStats::default();
         ed.game.poll_assets();
@@ -6582,6 +6662,7 @@ impl RustudioApp {
             ctx.request_repaint();
         }
         if ed.game.play.is_some() && !rustudio_core::profiler::pixel_inspect::freeze_frame() {
+            ed.game.pre_capture_focused_client_input(&ctx);
             let step = ed.game.play_step(dt);
             if ed.game.fixed_dt.is_some() && ed.harness.run.play_started.is_some() {
                 ed.harness.run.advance_play_game_time(step, ed.game.fixed_dt);
@@ -7938,6 +8019,9 @@ impl RustudioApp {
     /// with every key going to it (game_keys).
     fn no_ui_frame(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, frame_start: Instant, dt: f32) {
         let ed = &mut self.ed;
+        if ed.game.play.is_some() {
+            ed.game.drain_play_clients_for_render(None);
+        }
         {
             let _p = rustudio_core::bench::scope("scene_sync");
             ed.game.scene.sync(&mut ed.game.doc);
@@ -10348,6 +10432,56 @@ mod mobile_max_texture_side_tests {
             fps = c.record(t, 180.0, true);
         }
         assert!((fps - 5.0).abs() < 1.5, "expected ~5 fps during slow frames, got {fps}");
+    }
+
+    #[test]
+    fn sim_rate_counter_measures_step_delta_skips_absent_and_restarts_on_new_session() {
+        use super::{Instant, SimRateCounter};
+        use std::time::Duration;
+        let mut c = SimRateCounter::default();
+        let mut t = Instant::now();
+        let mut steps: u64 = 1_000;
+        let mut rate: f32 = 0.0;
+        // Steady 240 steps/s is real-time (one step per 1/240 s), reads 60.
+        for _ in 0..60 {
+            rate = c.record(t, Some(steps));
+            t += Duration::from_micros(4_167);
+            steps += 1;
+        }
+        assert!((rate - 60.0).abs() < 1.0, "expected ~60 at real-time, got {rate}");
+
+        // Absent samples keep the last rate instead of reporting a dip.
+        let held = c.record(t, None);
+        assert_eq!(held, rate, "None must not change the reported rate");
+
+        // A restarted session (step count moves backwards) starts a fresh window.
+        t += Duration::from_millis(16);
+        rate = c.record(t, Some(0));
+        assert_eq!(rate, 0.0, "a single sample after restart has no span yet");
+    }
+
+    #[test]
+    fn sim_rate_counter_reset_on_idle_prevents_rate_across_gap() {
+        use super::{Instant, SimRateCounter};
+        use std::time::Duration;
+        let mut c = SimRateCounter::default();
+        let mut t = Instant::now();
+        let mut steps: u64 = 0;
+        for _ in 0..60 {
+            c.record(t, Some(steps));
+            t += Duration::from_micros(4_167);
+            steps += 1;
+        }
+        // Play stops: the app resets the counter on each non-playing tick.
+        c.reset();
+        // Edit mode idles for 10 s, then Play restarts with a fresh step count.
+        t += Duration::from_secs(10);
+        let first = c.record(t, Some(0));
+        assert_eq!(first, 0.0, "first sample after idle must not span the gap");
+        // The next real-time sample measures only the new session.
+        t += Duration::from_micros(4_167);
+        let second = c.record(t, Some(1));
+        assert!((second - 60.0).abs() < 1.0, "expected ~60 after restart, got {second}");
     }
 
     #[test]

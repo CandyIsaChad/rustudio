@@ -1460,8 +1460,8 @@ impl crate::game::GameHost for PlayPlugins {
 
     fn keep_play_layout(
         &self,
-        old: &std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
-        new: &mut std::collections::HashMap<Ref, rustudio_engine::gui::GuiBox>,
+        old: &rustudio_engine::gui::GuiLayoutMap,
+        new: &mut rustudio_engine::gui::GuiLayoutMap,
     ) {
         widgets_ui::keep_play_layout(old, new);
     }

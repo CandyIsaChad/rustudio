@@ -198,7 +198,9 @@ pub struct Inputs {
     /// Sounds paused (Pause, or Playing = false) and not stopped since.
     pub sound_paused: HashSet<Ref>,
     /// Where the GUI was last drawn (client): AbsolutePosition / Size / TextBounds.
-    pub gui_layout: HashMap<Ref, crate::gui::GuiBox>,
+    pub gui_layout: crate::gui::GuiLayoutMap,
+    /// Per-root refs stored in `gui_layout` for O(changed_root) incremental delta updates.
+    pub gui_layout_by_root: rustc_hash::FxHashMap<Ref, Vec<Ref>>,
     /// The simulated device (flags, safe area, orientation).
     pub device: DeviceInput,
     /// The gamepad slot the simulated device's own pad (or the Controller
@@ -209,6 +211,46 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Applies an incremental per-root `GuiLayoutDelta` in place without
+    /// replacing or cloning unchanged `ScreenGui` trees.
+    pub fn apply_gui_layout_delta(&mut self, delta: crate::gui::GuiLayoutDelta) {
+        if delta.reset {
+            self.gui_layout.clear();
+            self.gui_layout_by_root.clear();
+        }
+        for g in delta.removed {
+            if let Some(old_refs) = self.gui_layout_by_root.remove(&g) {
+                for r in old_refs {
+                    self.gui_layout.remove(&r);
+                }
+            }
+            self.gui_layout.remove(&g);
+        }
+        // Two-pass update: first clear all old refs + root boxes for every updated
+        // collector so a child reparented across collectors in the same frame cannot
+        // have its newly inserted box wiped by the old collector's cleanup, and so a
+        // `None` `root_box` removes any stale entry for `g`.
+        for (g, _, _) in &delta.updated {
+            if let Some(old_refs) = self.gui_layout_by_root.remove(g) {
+                for r in old_refs {
+                    self.gui_layout.remove(&r);
+                }
+            }
+            self.gui_layout.remove(g);
+        }
+        for (g, root_box, boxes) in delta.updated {
+            if let Some(rb) = root_box {
+                self.gui_layout.insert(g, rb);
+            }
+            let mut refs = Vec::with_capacity(boxes.len());
+            for &(r, b) in boxes.iter() {
+                self.gui_layout.insert(r, b);
+                refs.push(r);
+            }
+            self.gui_layout_by_root.insert(g, refs);
+        }
+    }
+
     /// Connected gamepad slots, from the least significant bit (Gamepad1).
     pub fn gamepad_mask(&self) -> u8 {
         self.gamepads.iter().enumerate().fold(0, |m, (i, p)| m | (u8::from(p.is_some()) << i))
@@ -7015,15 +7057,20 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
     let _styled = crate::gui::enter_styled(w.d().id);
     // (a play server measures no text: AutomaticSize grows by none, REE
     // server gui_server "text 80 10 ... automatic 0 0 @ 5 100")
-    let _untexted = super::server_gui::on_demand(w).then(crate::gui::text_unmeasured);
+    let on_demand_server = super::server_gui::on_demand(w);
+    let _untexted = on_demand_server.then(crate::gui::text_unmeasured);
     abs_scan(w);
-    if w.input.gui_layout_gen == 0 {
+    if w.input.gui_layout_gen == 0 && !on_demand_server {
         return abs_compute(w, r, None);
     }
     abs_memo_current(w);
     let epoch = w.abs_epoch;
+    // When `gui_layout_gen == 0` with non-empty `gui_layout` (e.g. a server
+    // DockWidgetPluginGui or direct layout insert), validate `abs_memo_holds`
+    // rather than trusting `m.seen == epoch` alone so drawn-box updates never go stale.
+    let trust_epoch = w.input.gui_layout_gen != 0 || w.input.gui_layout.is_empty();
     let kept = match w.abs_memo.get(&r) {
-        Some(m) if m.seen == epoch => Some(false),
+        Some(m) if trust_epoch && m.seen == epoch => Some(false),
         Some(m) if abs_memo_holds(w, m) => Some(true),
         _ => None,
     };
@@ -7072,6 +7119,19 @@ pub(crate) fn abs_now(w: &mut World, r: Ref) -> AbsBox {
 /// Records the last laid-out relative placement `[rel_x, rel_y, anchor_x, anchor_y]` for
 /// every `GuiObject` in `r` (through `Folder`s) leaving a `LayerCollector` tree (`gui_detached`).
 pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: Ref) {
+    // O(1) fast path for bulk unparent/Destroy from a UIListLayout / UIGridLayout
+    // container within the same frame: the first sibling that left already recorded
+    // every sibling's pre-removal slot in `w.layout_left`, so subsequent removals
+    // skip `abs_now(holder)` and sibling child-list scans completely.
+    let stamp = w.time.to_bits();
+    if w.layout_left.0 == stamp
+        && w.layout_left.1.get(&r).is_some_and(|&(saved_holder, _)| saved_holder == old_parent)
+    {
+        if let Some((_, p)) = w.layout_left.1.remove(&r) {
+            w.kept_gui_pos.insert(r, p);
+            return;
+        }
+    }
     let holder = {
         let d = w.d();
         let mut cur = old_parent;
@@ -7090,16 +7150,42 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
         found
     };
     let Some(holder) = holder else { return };
+    // Check `layout_left` again using resolved `holder` (handles items under a Folder).
+    if w.layout_left.0 == stamp {
+        if let Some((saved_holder, p)) = w.layout_left.1.remove(&r) {
+            if saved_holder == holder {
+                w.kept_gui_pos.insert(r, p);
+                return;
+            }
+        }
+    }
     let hb = abs_now(w, holder);
-    let (cpos, parent_scale, holder_grid) = {
+    let (cpos, parent_scale, holder_grid, scroll_xy) = {
         let d = w.d();
         let mut sc = 1.0f32;
+        let mut is_grid = false;
+        let mut is_list = false;
+        let mut pads: Vec<Ref> = Vec::new();
         let mut cur = holder;
         for _ in 0..64 {
             let Some(i) = d.dom.get_by_ref(cur) else { break };
-            for &ch in i.children() {
-                if d.class_of(ch).as_deref() == Some("UIScale") {
-                    sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+            if cur == holder {
+                for &ch in i.children() {
+                    match d.class_of(ch).as_deref() {
+                        Some("UIScale") => {
+                            sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+                        }
+                        Some("UIPadding") => pads.push(ch),
+                        Some("UIGridLayout") => is_grid = true,
+                        Some("UIListLayout") => is_list = true,
+                        _ => {}
+                    }
+                }
+            } else {
+                for &ch in i.children() {
+                    if d.class_of(ch).as_deref() == Some("UIScale") {
+                        sc *= rustudio_render::scene::f32_of(crate::gui::eff_prop(d, ch, "Scale")).unwrap_or(1.0);
+                    }
                 }
             }
             if doc::is_a(&i.class, "LayerCollector") {
@@ -7108,38 +7194,39 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
             cur = i.parent();
         }
         let mut cpos = hb.pos;
-        let mut is_grid = false;
-        let mut is_list = false;
-        if let Some(hi) = d.dom.get_by_ref(holder) {
-            for &ch in hi.children() {
-                match d.class_of(ch).as_deref() {
-                    Some("UIPadding") => {
-                        let u = |name: &str| match crate::gui::eff_prop(d, ch, name) {
-                            Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
-                            _ => [0.0, 0.0],
-                        };
-                        let (l, t) = (u("PaddingLeft"), u("PaddingTop"));
-                        cpos[0] += l[0] * hb.size[0] + l[1] * sc;
-                        cpos[1] += t[0] * hb.size[1] + t[1] * sc;
-                    }
-                    Some("UIGridLayout") => is_grid = true,
-                    Some("UIListLayout") => is_list = true,
-                    _ => {}
-                }
-            }
+        for ch in pads {
+            let u = |name: &str| match crate::gui::eff_prop(d, ch, name) {
+                Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
+                _ => [0.0, 0.0],
+            };
+            let (l, t) = (u("PaddingLeft"), u("PaddingTop"));
+            cpos[0] += l[0] * hb.size[0] + l[1] * sc;
+            cpos[1] += t[0] * hb.size[1] + t[1] * sc;
         }
-        (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list))
+        let scroll_xy = if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
+            match d.prop(holder, "CanvasPosition") {
+                Some(Variant::Vector2(p)) => (p.x, p.y),
+                _ => (0.0, 0.0),
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        (cpos, if sc > 0.0 { sc } else { 1.0 }, (is_grid, is_list), scroll_xy)
+    };
+    let (scroll_x, scroll_y) = scroll_xy;
+    let rot_sc = if hb.rot != 0.0 {
+        let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
+        Some((sn as f32, cs as f32, [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5]))
+    } else {
+        None
     };
     let place = |w: &mut World, node: Ref| -> [f32; 4] {
         let mut b = abs_now(w, node);
-        if hb.rot != 0.0 {
+        if let Some((sn, cs, hc)) = rot_sc {
             // (in the parent's terms: before its rotation, REE
             // tools/parity/expected/server/gui_detached.txt "rotated
             // frame | 5 1 @ 341 6 | detached 5 1 @ 4 6")
-            let hc = [hb.pos[0] + hb.size[0] * 0.5, hb.pos[1] + hb.size[1] * 0.5];
             let (dx, dy) = (b.pos[0] + b.size[0] * 0.5 - hc[0], b.pos[1] + b.size[1] * 0.5 - hc[1]);
-            let (sn, cs) = (-(hb.rot as f64)).to_radians().sin_cos();
-            let (sn, cs) = (sn as f32, cs as f32);
             b.pos = [hc[0] + cs * dx - sn * dy - b.size[0] * 0.5, hc[1] + sn * dx + cs * dy - b.size[1] * 0.5];
         }
         let (ax, ay) = if holder_grid.0 {
@@ -7150,17 +7237,6 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
             let a = crate::gui::anchor_point(w.d(), node);
             (a[0], a[1])
         };
-        let (scroll_x, scroll_y) = {
-            let d = w.d();
-            if d.class_of(holder).as_deref() == Some("ScrollingFrame") {
-                match d.prop(holder, "CanvasPosition") {
-                    Some(Variant::Vector2(p)) => (p.x, p.y),
-                    _ => (0.0, 0.0),
-                }
-            } else {
-                (0.0, 0.0)
-            }
-        };
         let rel_x = (b.pos[0] + scroll_x + ax * b.size[0] - cpos[0]) / parent_scale;
         let rel_y = (b.pos[1] + scroll_y + ay * b.size[1] - cpos[1]) / parent_scale;
         [rel_x, rel_y, ax, ay]
@@ -7170,7 +7246,6 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
     // tools/parity/expected/server/gui_detached.txt "grid, detached 10 10 @
     // 25 15 | 10 10 @ 90 15"), so the first to leave notes them all.
     let laid_out = holder_grid.0 || holder_grid.1;
-    let stamp = w.time.to_bits();
     if laid_out && w.layout_left.0 != stamp {
         w.layout_left = (stamp, Default::default());
     }
@@ -7180,25 +7255,77 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
         if cls.as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")) {
             let kept = if laid_out {
                 if !w.layout_left.1.contains_key(&node) {
+                    // Place `node` first so `w.read_layout[&holder].slots` is populated once.
+                    let node_p = place(w, node);
+                    w.layout_left.1.insert(node, (holder, node_p));
                     let items: Vec<Ref> = {
                         let d = w.d();
                         d.dom.get_by_ref(holder).map_or_else(Vec::new, |i| {
                             i.children()
                                 .iter()
                                 .copied()
-                                .filter(|&k| d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
+                                .filter(|&k| k != node && d.class_of(k).as_deref().is_some_and(|c| doc::is_a(c, "GuiObject")))
                                 .collect()
                         })
                     };
-                    for k in items {
-                        if !w.layout_left.1.contains_key(&k) {
-                            let p = place(w, k);
-                            w.layout_left.1.insert(k, p);
+                    w.layout_left.1.reserve(items.len());
+                    // Fast batch placement for unrotated UIListLayout siblings directly
+                    // from the already-resolved `read_layout[&holder].slots` (O(1)/sibling,
+                    // avoiding N redundant `abs_now` walks & `abs_memo` insertions).
+                    let slots_batch = if rot_sc.is_none()
+                        && !holder_grid.0
+                        && (w.input.gui_layout.is_empty()
+                            || w.abs_all
+                            || w.abs_dirty.contains(&holder)
+                            || w.layout_dirty.contains(&holder))
+                    {
+                        w.read_layout.get(&holder).and_then(|hl| {
+                            let s0 = hl.slots.get(&node)?;
+                            let off_x = node_p[0] * parent_scale - s0.left();
+                            let off_y = node_p[1] * parent_scale - s0.top();
+                            Some((off_x, off_y))
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some((off_x, off_y)) = slots_batch {
+                        let mut fallback = Vec::new();
+                        {
+                            let World { read_layout, layout_left, .. } = w;
+                            if let Some(hl) = read_layout.get(&holder) {
+                                for k in items {
+                                    if layout_left.1.contains_key(&k) {
+                                        continue;
+                                    }
+                                    if let Some(slot) = hl.slots.get(&k) {
+                                        let rel_x = (off_x + slot.left()) / parent_scale;
+                                        let rel_y = (off_y + slot.top()) / parent_scale;
+                                        layout_left.1.insert(k, (holder, [rel_x, rel_y, 0.0, 0.0]));
+                                    } else {
+                                        fallback.push(k);
+                                    }
+                                }
+                            } else {
+                                fallback = items;
+                            }
+                        }
+                        for k in fallback {
+                            if !w.layout_left.1.contains_key(&k) {
+                                let p = place(w, k);
+                                w.layout_left.1.insert(k, (holder, p));
+                            }
+                        }
+                    } else {
+                        for k in items {
+                            if !w.layout_left.1.contains_key(&k) {
+                                let p = place(w, k);
+                                w.layout_left.1.insert(k, (holder, p));
+                            }
                         }
                     }
                 }
                 match w.layout_left.1.remove(&node) {
-                    Some(p) => p,
+                    Some((_, p)) => p,
                     None => place(w, node),
                 }
             } else {
@@ -7610,7 +7737,7 @@ fn text_dirty(w: &mut World, r: Ref) -> bool {
 }
 
 /// Properties that change a GUI object's box, its children's, or its text.
-fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
+pub(crate) fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
     static PROPS: std::sync::OnceLock<rustc_hash::FxHashSet<rbx_dom_weak::Ustr>> = std::sync::OnceLock::new();
     PROPS.get_or_init(|| {
         [
@@ -7636,31 +7763,65 @@ fn layout_props() -> &'static rustc_hash::FxHashSet<rbx_dom_weak::Ustr> {
 /// Attachment.Position) cannot change a screen layout. A Name changes one
 /// only through `name_sorts_siblings`.
 fn mark_layout_roots(d: &Document, marks: &[doc::Mark], roots: &mut rustc_hash::FxHashSet<Ref>) {
+    mark_layout_roots_split(d, marks, roots, None);
+}
+
+/// Single-pass root classification populating `roots` and optionally
+/// `scroll_roots` (excluding `Rotation` and `CanvasPosition`, which cannot
+/// affect ScrollingFrame `AbsoluteCanvasSize`/`AbsoluteWindowSize` or layout
+/// `AbsoluteContentSize`).
+fn mark_layout_roots_split(
+    d: &Document,
+    marks: &[doc::Mark],
+    roots: &mut rustc_hash::FxHashSet<Ref>,
+    mut scroll_roots: Option<&mut rustc_hash::FxHashSet<Ref>>,
+) {
     let props = layout_props();
     for mark in marks {
-        let (r, tree) = match *mark {
+        let (r, tree, affects_scroll) = match *mark {
             doc::Mark::Prop(r, name) if name.as_str() == "Name" => {
                 if let Some(p) = name_sorts_siblings(d, r) {
                     roots.insert(p);
+                    if let Some(sr) = scroll_roots.as_deref_mut() {
+                        sr.insert(p);
+                    }
                 }
                 continue;
             }
-            doc::Mark::Prop(r, name) if props.contains(&name) => (r, false),
-            doc::Mark::Tree(r) => (r, true),
+            doc::Mark::Prop(r, name) if props.contains(&name) => {
+                let s = !matches!(name.as_str(), "Rotation" | "CanvasPosition");
+                (r, false, s)
+            }
+            doc::Mark::Tree(r) => (r, true, true),
             _ => continue,
         };
         if tree {
             // A Folder or Model may contain a GUI, so a tree change is
             // checked against the listener's ancestry regardless of class.
             roots.insert(r);
+            if affects_scroll {
+                if let Some(sr) = scroll_roots.as_deref_mut() {
+                    sr.insert(r);
+                }
+            }
         }
         let Some(instance) = d.dom.get_by_ref(r) else { continue };
         if doc::is_a(&instance.class, "UIComponent") {
             if instance.parent().is_some() {
                 roots.insert(instance.parent());
+                if affects_scroll {
+                    if let Some(sr) = scroll_roots.as_deref_mut() {
+                        sr.insert(instance.parent());
+                    }
+                }
             }
         } else if !tree && doc::is_a(&instance.class, "GuiBase2d") {
             roots.insert(r);
+            if affects_scroll {
+                if let Some(sr) = scroll_roots.as_deref_mut() {
+                    sr.insert(r);
+                }
+            }
         }
     }
 }
@@ -8081,15 +8242,30 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     if marks.is_empty() {
         return;
     }
+    let props = layout_props();
+    let has_layout = marks.iter().any(|m| match *m {
+        doc::Mark::Tree(_) => true,
+        doc::Mark::Prop(_, name) => name.as_str() == "Name" || props.contains(&name),
+    });
+    if !has_layout {
+        return;
+    }
     w.abs_fast_cache = None;
     w.abs_epoch += 1;
-    w.styled_layout_marks.extend(marks.iter().cloned());
+    for m in marks {
+        let is_layout = match *m {
+            doc::Mark::Tree(_) => true,
+            doc::Mark::Prop(_, name) => name.as_str() == "Name" || props.contains(&name),
+        };
+        if is_layout {
+            w.styled_layout_marks.push(*m);
+        }
+    }
     if !w.abs_memo.is_empty() || !w.text_memo.is_empty() {
         w.abs_clock += 1;
         let World { doc, abs_stamps, abs_child_stamps, abs_clock, .. } = w;
         if let Some(d) = doc.as_ref() {
             let clock = *abs_clock;
-            let props = layout_props();
             for mark in marks {
                 let (r, is_layout) = match *mark {
                     doc::Mark::Prop(r, name) => (r, props.contains(&name)),
@@ -8112,7 +8288,7 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
     mark_layout_roots(d, marks, abs_dirty);
     for mark in marks {
         let r = match *mark {
-            doc::Mark::Prop(r, name) if layout_props().contains(&name) => r,
+            doc::Mark::Prop(r, name) if props.contains(&name) => r,
             doc::Mark::Tree(r) => r,
             _ => continue,
         };
@@ -8132,6 +8308,7 @@ pub(crate) fn note_styled_marks(w: &mut World, marks: &[doc::Mark]) {
 /// A GUI child left `parent` (`whole`: one that may have shaped `parent`'s
 /// own box or content, a UIComponent).
 pub(crate) fn invalidate_layout_parent(w: &mut World, parent: Ref, whole: bool) {
+    super::server_gui::note_layout_change(w, parent);
     let World { doc, layout_dirty, read_layout, .. } = w;
     if let Some(d) = doc {
         invalidate_layout_ancestors(d, layout_dirty, read_layout, parent);
@@ -8185,7 +8362,7 @@ fn invalidate_layout_ancestors(
 /// a container until a relevant write invalidates it.
 pub(crate) struct ReadLayout {
     basis: Option<([f32; 2], f32)>,
-    slots: std::collections::HashMap<Ref, egui::Rect>,
+    slots: rustc_hash::FxHashMap<Ref, egui::Rect>,
     extents: Vec<(Ref, crate::gui::GuiBox)>,
     own_scale: f32,
     padding: Option<Ref>,
@@ -8265,6 +8442,27 @@ impl ReadLayout {
     }
 }
 
+/// Sub-pixel tolerance for `AbsolutePosition` / `AbsoluteSize` / `AbsoluteRotation`
+/// change detection so 1–2 ULP `f32` rounding differences between the renderer's
+/// drawn layout (`gui_walk`) and on-demand script reads (`abs_compute`) do not
+/// trigger spurious per-frame `Changed` ping-pong storms.
+const ABS_CHANGE_EPS: f32 = 1e-3;
+
+#[inline]
+pub(crate) fn abs_scalar_same(a: f32, b: f32) -> bool {
+    a == b || (a - b).abs() <= ABS_CHANGE_EPS
+}
+
+#[inline]
+pub(crate) fn abs_vec2_same(a: [f32; 2], b: [f32; 2]) -> bool {
+    abs_scalar_same(a[0], b[0]) && abs_scalar_same(a[1], b[1])
+}
+
+#[inline]
+pub(crate) fn abs_box_same(a: AbsBox, b: AbsBox) -> bool {
+    abs_vec2_same(a.pos, b.pos) && abs_vec2_same(a.size, b.size) && abs_scalar_same(a.rot, b.rot)
+}
+
 fn drawn_box(w: &World, r: Ref) -> Option<AbsBox> {
     w.input.gui_layout.get(&r).map(|b| AbsBox { pos: b.pos, size: b.size, rot: b.rot })
 }
@@ -8288,10 +8486,11 @@ impl ContentDependencies {
         parent: Ref,
         children: &[Ref],
         roots: &rustc_hash::FxHashSet<Ref>,
+        dirty_memo: &mut AncestorDirty,
     ) -> bool {
         if self.parent != parent
             || self.children != children
-            || layout_ancestor_dirty(w.d(), roots, parent)
+            || dirty_memo.check(w.d(), roots, parent)
             || (!roots.is_empty() && children.iter().any(|r| roots.contains(r)))
             || self.widget_canvas.is_some_and(|(r, old)| old != drawn_box(w, r).map(|b| b.size))
         {
@@ -8443,24 +8642,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut roots = rustc_hash::FxHashSet::default();
         let mut scroll_roots = rustc_hash::FxHashSet::default();
         if !all && !layout_marks.is_empty() {
-            mark_layout_roots(w.d(), &layout_marks, &mut roots);
-            // Rotation and CanvasPosition never affect ScrollingFrame
-            // AbsoluteCanvasSize / AbsoluteWindowSize or layout AbsoluteContentSize.
-            let affects_scroll = |m: &doc::Mark| {
-                !matches!(m, doc::Mark::Prop(_, name) if matches!(name.as_str(), "Rotation" | "CanvasPosition"))
-            };
-            if layout_marks.iter().any(affects_scroll) {
-                if layout_marks.iter().all(affects_scroll) {
-                    scroll_roots.clone_from(&roots);
-                } else {
-                    let non_rot: Vec<doc::Mark> = layout_marks
-                        .iter()
-                        .filter(|m| affects_scroll(m))
-                        .cloned()
-                        .collect();
-                    mark_layout_roots(w.d(), &non_rot, &mut scroll_roots);
-                }
-            }
+            mark_layout_roots_split(w.d(), &layout_marks, &mut roots, Some(&mut scroll_roots));
         }
         drop(scope);
         // When the player tracks `gui_layout_gen` (>0), an idle frame with no
@@ -8484,14 +8666,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // walking up from each GUI read every one of its ancestors from the
         // tree (13 % of that game's gameplay thread). Roots too large to walk
         // within that many refs fall back to shared upward walks.
-        // Skip the subtree walk on CanvasPosition-only ticks when every listened
-        // GUI is already drawn (CanvasPosition never changes TextBounds).
-        let skip_under_for_scroll = only_canvas_pos && laid.len() == w.gui_listening.len();
+        // Only walk subtrees down from `roots` when enough undrawn / text-listened
+        // GUIs could actually query `under`. When every listened GUI is already
+        // drawn and no text listeners exist (or only a small handful could query),
+        // memoized upward walks via `dirty_memo` cost microseconds and avoid
+        // walking large modified subtrees every frame.
+        let undrawn_possible = w.gui_listening.len().saturating_sub(laid.len());
+        let text_checks_possible = if only_canvas_pos { 0 } else { w.text_listening.len() };
+        let max_under_checks = undrawn_possible.saturating_add(text_checks_possible);
         let scope = rustudio_core::bench::scope("lc_under");
-        let under = if all || roots.is_empty() || skip_under_for_scroll {
+        let under = if all || roots.is_empty() || max_under_checks <= 32 {
             None
         } else {
-            under_roots(w.d(), &roots, w.gui_listening.len())
+            under_roots(w.d(), &roots, max_under_checks)
         };
         drop(scope);
         let mut dirty_memo = AncestorDirty::default();
@@ -8504,16 +8691,19 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let mut deferred = Vec::new();
         let scope = rustudio_core::bench::scope("lc_listening");
         rustudio_core::bench::add("count: abs_listening", w.gui_listening.len() as f64, 1);
+        let has_text_listeners = !w.text_listening.is_empty();
+        let has_roots = !roots.is_empty();
         for &r in &w.gui_listening {
             if let Some(now) = drawn_box(&w, r) {
                 let newly_laid = laid.insert(r);
                 let prev = w.abs_seen.get(&r).copied();
-                let box_changed = prev != Some(now);
-                let size_changed = prev.is_none_or(|p| p.size != now.size);
+                let box_changed = prev.is_none_or(|p| !abs_box_same(p, now));
+                let size_changed = prev.is_none_or(|p| !abs_vec2_same(p.size, now.size));
                 if box_changed {
                     boxes.push((r, Some(now)));
                 }
-                if w.text_listening.contains(&r)
+                if has_text_listeners
+                    && w.text_listening.contains(&r)
                     && ((if only_canvas_pos { size_changed } else { box_changed })
                         || newly_laid
                         || all
@@ -8526,20 +8716,25 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                             .and_then(|b| b.text)
                             .is_some_and(|t| w.text_seen.get(&r) != Some(&t))
                         || (!only_canvas_pos
+                            && has_roots
                             && match &under {
                                 Some(under) => under.contains(&r),
-                                None => !roots.is_empty() && dirty_memo.check(w.d(), &roots, r),
+                                None => dirty_memo.check(w.d(), &roots, r),
                             }))
                 {
                     texts.push(r);
                 }
             } else {
                 let was_laid = laid.remove(&r);
-                let is_dirty = match &under {
-                    Some(under) => under.contains(&r),
-                    None => dirty_memo.check(w.d(), &roots, r),
-                };
-                if all || was_laid || listen_new.contains(&r) || is_dirty {
+                if all
+                    || was_laid
+                    || listen_new.contains(&r)
+                    || (has_roots
+                        && match &under {
+                            Some(under) => under.contains(&r),
+                            None => dirty_memo.check(w.d(), &roots, r),
+                        })
+                {
                     if undrawn_left == 0 {
                         deferred.push(r);
                         continue;
@@ -8566,20 +8761,27 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 continue;
             }
             let now = drawn.unwrap_or_else(|| abs_now(&mut w, r));
-            if let Some(old) = w.abs_seen.insert(r, now) {
-                if old.pos != now.pos || old.size != now.size {
-                    changed_boxes.insert(r);
-                }
-                if old.pos != now.pos {
-                    fires.push((r, "AbsolutePosition"));
-                }
-                if old.size != now.size {
-                    fires.push((r, "AbsoluteSize"));
-                }
-                if old.rot != now.rot {
-                    fires.push((r, "AbsoluteRotation"));
+            if let Some(old) = w.abs_seen.get(&r).copied() {
+                let pos_diff = !abs_vec2_same(old.pos, now.pos);
+                let size_diff = !abs_vec2_same(old.size, now.size);
+                let rot_diff = !abs_scalar_same(old.rot, now.rot);
+                if pos_diff || size_diff || rot_diff {
+                    w.abs_seen.insert(r, now);
+                    if pos_diff || size_diff {
+                        changed_boxes.insert(r);
+                    }
+                    if pos_diff {
+                        fires.push((r, "AbsolutePosition"));
+                    }
+                    if size_diff {
+                        fires.push((r, "AbsoluteSize"));
+                    }
+                    if rot_diff {
+                        fires.push((r, "AbsoluteRotation"));
+                    }
                 }
             } else {
+                w.abs_seen.insert(r, now);
                 changed_boxes.insert(r);
             }
         }
@@ -8594,8 +8796,13 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                 continue;
             }
             let now = text_bounds_read(&mut w, r);
-            if w.text_seen.insert(r, now).is_some_and(|old| old != now) {
-                fires.push((r, "TextBounds"));
+            if let Some(old) = w.text_seen.get(&r).copied() {
+                if !abs_vec2_same(old, now) {
+                    w.text_seen.insert(r, now);
+                    fires.push((r, "TextBounds"));
+                }
+            } else {
+                w.text_seen.insert(r, now);
             }
         }
         drop(scope);
@@ -8609,6 +8816,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         // once (testing each ScrollingFrame against each of them walked
         // ancestor chains per pair: scroll frames × changed boxes).
         let scope = rustudio_core::bench::scope("lc_scroll");
+        let mut scroll_dirty_memo = AncestorDirty::default();
         let mut above: Option<rustc_hash::FxHashSet<Ref>> = None;
         let scroll_frames: Vec<Ref> = w
             .scroll_listening
@@ -8624,7 +8832,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
                     || !w.scroll_seen.contains_key(r)
                     || changed_boxes.contains(r)
                     || scroll_roots.contains(r)
-                    || (!scroll_roots.is_empty() && layout_ancestor_dirty(d, &scroll_roots, *r))
+                    || (!scroll_roots.is_empty() && scroll_dirty_memo.check(d, &scroll_roots, *r))
                     || (layout_updated
                         && w.input.gui_layout.get(r).is_some_and(|b| {
                             w.scroll_seen.get(r).is_none_or(|&(c, win)| {
@@ -8690,7 +8898,7 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
         let layouts: Vec<Ref> = w.layout_listening.iter().copied().filter(|r| {
             let (parent, children) = layout_parent_and_children(w.d(), *r);
             all || scroll_roots.contains(r) || w.layout_content.get(r)
-                .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &scroll_roots))
+                .is_none_or(|deps| deps.dirty(&w, *r, parent, children, &scroll_roots, &mut scroll_dirty_memo))
         }).collect();
         for r in layouts {
             let (parent, children) = layout_parent_and_children(w.d(), r);
@@ -8699,9 +8907,12 @@ pub fn fire_layout_changes(lua: &Lua) -> mlua::Result<()> {
             w.layout_content.insert(r, deps);
             let now = AbsBox { pos: [0.0; 2], size, rot: 0.0 };
             // The first layout arrives from a zero-size state.
-            let old = w.abs_seen.insert(r, now).map_or([0.0; 2], |b| b.size);
-            if old != size {
+            let old = w.abs_seen.get(&r).map_or([0.0; 2], |b| b.size);
+            if !abs_vec2_same(old, size) {
+                w.abs_seen.insert(r, now);
                 fires.push((r, "AbsoluteContentSize"));
+            } else {
+                w.abs_seen.entry(r).or_insert(now);
             }
         }
         drop(scope);
@@ -9334,7 +9545,7 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 && w.abs_seen
                     .get(&r)
                     .is_some_and(|s| s.size == [0.0; 2] && s.pos == [0.0; 2]);
-            if !keep_zero {
+            if !keep_zero && w.abs_seen.get(&r).is_none_or(|&prev| !abs_box_same(prev, b)) {
                 // (what the script saw: a later layout that differs fires Changed)
                 w.abs_seen.insert(r, b);
             }
@@ -11846,7 +12057,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .unwrap_or(1.0)
                 .max(1e-4) as f32;
             let mut w = world(lua)?;
-            let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
+            let v = w
+                .velocity_requests
+                .iter()
+                .rev()
+                .find(|(r, _)| *r == this)
+                .map(|(_, v)| *v)
+                .or_else(|| w.velocities.get(&this).copied())
+                .unwrap_or(Vec3::ZERO);
             w.note_guest_velocity_impulse(this, v);
             w.velocity_requests.push((this, v + imp / mass));
             none()
@@ -17267,6 +17485,146 @@ print("READY")
         assert_eq!(
             doc.prop(face, "Texture"),
             Some(Variant::ContentId(rbx_types::ContentId::from("rbxassetid://654321")))
+        );
+    }
+
+    #[test]
+    fn layout_changes_ignores_subpixel_float_jitter_between_drawn_and_computed_boxes() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let pg = d
+            .find_child(root, "StarterGui")
+            .unwrap_or_else(|| d.dom.insert(root, InstanceBuilder::new("StarterGui")));
+        let sg = d.dom.insert(pg, InstanceBuilder::new("ScreenGui").with_name("ScreenGui"));
+        let frame = d.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_name("F")
+                .with_property("Size", Variant::UDim2(rbx_types::UDim2::new(
+                    rbx_types::UDim::new(0.0, 566),
+                    rbx_types::UDim::new(0.0, 188),
+                ))),
+        );
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.input.view_size = [1600.0, 900.0];
+        w.input.gui_layout_gen = 1;
+        w.input.gui_layout.insert(
+            frame,
+            crate::gui::GuiBox {
+                pos: [100.0, 200.0],
+                size: [566.181824, 188.727264],
+                rot: 0.0,
+                ..Default::default()
+            },
+        );
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                _G.size_fires = 0
+                local f = game:GetService("StarterGui").ScreenGui.F
+                local _ = f.AbsoluteSize
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    _G.size_fires += 1
+                    local _ = f.AbsoluteSize
+                end)
+                "#,
+            )
+            .set_name("test")
+            .exec()
+            .unwrap();
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        rt.lua.globals().set("size_fires", 0i64).unwrap();
+        // Simulate 1–2 ULP float32 drift between drawn gui_walk and computed abs_now across frames.
+        for i in 0..5u64 {
+            {
+                let mut w = world(&rt.lua).unwrap();
+                w.input.gui_layout_gen = i + 2;
+                let size = if i % 2 == 0 {
+                    [566.181885, 188.727295]
+                } else {
+                    [566.181824, 188.727264]
+                };
+                w.input.gui_layout.insert(
+                    frame,
+                    crate::gui::GuiBox {
+                        pos: [100.0, 200.0],
+                        size,
+                        rot: 0.0,
+                        ..Default::default()
+                    },
+                );
+            }
+            fire_layout_changes(&rt.lua).unwrap();
+            rt.dispatch();
+        }
+        let fires: i64 = rt.lua.globals().get("size_fires").unwrap();
+        assert_eq!(fires, 0, "1-2 ULP float drift must not trigger spurious AbsoluteSize signals");
+
+        // A real layout resize (>= 1 px) must still fire normally.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            w.input.gui_layout_gen = 99;
+            w.input.gui_layout.insert(
+                frame,
+                crate::gui::GuiBox {
+                    pos: [100.0, 200.0],
+                    size: [600.0, 200.0],
+                    rot: 0.0,
+                    ..Default::default()
+                },
+            );
+        }
+        fire_layout_changes(&rt.lua).unwrap();
+        rt.dispatch();
+        let fires_after: i64 = rt.lua.globals().get("size_fires").unwrap();
+        assert_eq!(fires_after, 1, "real resize must still fire AbsoluteSize");
+    }
+
+    #[test]
+    fn apply_gui_layout_delta_handles_cross_collector_reparent_and_none_root_box() {
+        use std::sync::Arc;
+        let mut inp = Inputs::default();
+        let sg_a = Ref::new();
+        let sg_b = Ref::new();
+        let child = Ref::new();
+        let box_a = crate::gui::GuiBox { pos: [0.0, 0.0], size: [800.0, 600.0], rot: 0.0, ..Default::default() };
+        let box_b = crate::gui::GuiBox { pos: [0.0, 0.0], size: [400.0, 300.0], rot: 0.0, ..Default::default() };
+        let child_old = crate::gui::GuiBox { pos: [10.0, 10.0], size: [50.0, 50.0], rot: 0.0, ..Default::default() };
+        let child_new = crate::gui::GuiBox { pos: [20.0, 30.0], size: [80.0, 40.0], rot: 0.0, ..Default::default() };
+
+        // Frame 1: child lives under sg_a, sg_b is empty.
+        inp.apply_gui_layout_delta(crate::gui::GuiLayoutDelta {
+            reset: true,
+            removed: vec![],
+            updated: vec![
+                (sg_a, Some(box_a), Arc::from([(child, child_old)])),
+                (sg_b, Some(box_b), Arc::from([])),
+            ],
+        });
+        assert_eq!(inp.gui_layout.get(&child).map(|b| b.size), Some([50.0, 50.0]));
+
+        // Frame 2: child reparented from sg_a -> sg_b, with sg_b listed BEFORE sg_a in delta.updated!
+        // Also sg_a now has `root_box == None` (e.g. disabled/empty), which must clear sg_a's stale root box.
+        inp.apply_gui_layout_delta(crate::gui::GuiLayoutDelta {
+            reset: false,
+            removed: vec![],
+            updated: vec![
+                (sg_b, Some(box_b), Arc::from([(child, child_new)])),
+                (sg_a, None, Arc::from([])),
+            ],
+        });
+        assert_eq!(
+            inp.gui_layout.get(&child).map(|b| b.size),
+            Some([80.0, 40.0]),
+            "cross-collector reparent must preserve child's new box regardless of updated order"
+        );
+        assert!(
+            !inp.gui_layout.contains_key(&sg_a),
+            "None root_box must remove stale entry for collector"
         );
     }
 }

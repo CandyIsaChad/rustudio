@@ -73,6 +73,7 @@ pub mod file_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
 mod beta_features;
+pub mod studio_import;
 pub mod studio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;

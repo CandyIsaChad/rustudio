@@ -139,6 +139,9 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// `frame_no` on which `pre_capture_focused_client_input` already
+    /// accumulated locked mouse deltas in single-window mode before `play_tick`.
+    pub pre_captured_mouse_frame: u64,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
@@ -226,8 +229,15 @@ pub struct Game {
     /// (camera aspect from it; drawn scaled into the panel): self-test
     /// steps that compare with a Studio capture 's view size.
     pub view_render_size: Option<[u32; 2]>,
+    /// Debounce state for live viewport resizing `(desired_size, changed_at)` so
+    /// dragging a window border or dock splitter does not reallocate all 3D
+    /// render targets on every single pixel step.
+    pub(crate) viewport_resize_pending: Option<([u32; 2], rustudio_core::time::Instant)>,
     /// Extra 3D adornments for this frame (Team Create collaborator camera gizmos).
     pub extra_adorn: Vec<rustudio_render::adorn::AdornDraw>,
+    /// Collected 3D adornments for the active frame (`extra_adorn` + depth-tested
+    /// Workspace/CoreGui/PlayerGui adornments), reused across frames.
+    pub(crate) frame_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
     pub extra_highlights: Vec<rustudio_render::highlight::HighlightDraw>,
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
@@ -528,6 +538,7 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            pre_captured_mouse_frame: u64::MAX,
             render_state,
             renderer,
             automatic_quality,
@@ -574,7 +585,9 @@ impl Game {
             terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
+            viewport_resize_pending: None,
             extra_adorn: Vec::new(),
+            frame_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
             show_wireframe: false,
@@ -781,8 +794,8 @@ pub trait GameHost {
     }
     fn keep_play_layout(
         &self,
-        _old: &HashMap<Ref, rustudio_engine::gui::GuiBox>,
-        _new: &mut HashMap<Ref, rustudio_engine::gui::GuiBox>,
+        _old: &rustudio_engine::gui::GuiLayoutMap,
+        _new: &mut rustudio_engine::gui::GuiLayoutMap,
     ) {}
     fn end_test(&mut self, value: String, log: &[LogLine]) {
         rustudio_engine::runtime::domains::testing::report_test_run(&value, log);
@@ -910,7 +923,42 @@ impl Game {
                 self.cam.fov_deg = fov;
             }
         }
+        self.apply_camera_projection_from_doc();
         true
+    }
+
+    /// Reads `ProjectionType`, `OrthographicMode`, `OrthographicSize`, `ViewStretch`,
+    /// and `FieldOfViewMode` from `Workspace.CurrentCamera` into `self.cam`.
+    pub fn apply_camera_projection_from_doc(&mut self) {
+        let Some(ws) = self.doc.workspace() else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        let cam = match self.doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if self.doc.exists(r) => Some(r),
+            _ => self.doc.find_child(ws, "Camera"),
+        };
+        let Some(cam) = cam else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        self.cam.ortho = (rustudio_render::scene::enum_u32(self.doc.prop(cam, "ProjectionType")) == Some(1)).then(|| {
+            (
+                rustudio_core::doc::f32_of(self.doc.prop(cam, "OrthographicSize"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(35.0)
+                    .clamp(0.001, 100_000.0),
+                rustudio_render::scene::enum_u32(self.doc.prop(cam, "OrthographicMode")).unwrap_or(0),
+            )
+        });
+        self.cam.stretch = rustudio_core::doc::f32_of(self.doc.prop(cam, "ViewStretch"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        self.cam.fov_mode = rustudio_render::scene::enum_u32(self.doc.prop(cam, "FieldOfViewMode")).unwrap_or(0);
     }
 
     /// Applies a persisted camera pose (e.g. from local per-place camera state)
@@ -939,6 +987,7 @@ impl Game {
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
+        self.apply_camera_projection_from_doc();
         self.sync_camera_to_doc();
         true
     }
@@ -966,6 +1015,12 @@ impl Game {
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
+            }
+            if let Some((size, _)) = c.ortho {
+                if size.is_finite() && size > 0.0 {
+                    inst.properties
+                        .insert(rbx_dom_weak::ustr("OrthographicSize"), Variant::Float32(size.clamp(0.001, 100_000.0)));
+                }
             }
         }
     }

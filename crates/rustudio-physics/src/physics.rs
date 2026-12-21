@@ -1758,6 +1758,10 @@ pub struct Physics {
     by_collider: rustc_hash::FxHashMap<rp::ColliderHandle, Ref>,
     /// Full rebuilds index the batch together in `prime`.
     query_live: bool,
+    /// True whenever colliders/bodies changed since the last broad-phase update
+    /// (`detect_collisions` / `step`), allowing idle static `ClientSim` worlds
+    /// to skip redundant broad-phase/narrow-phase passes every display frame.
+    pub(crate) broadphase_dirty: bool,
     /// The parts whose overlaps something hears (play.rs `sync_touch_interest`); None:
     /// every part's (no runtime tells). See `apply_touch_quiet`.
     touch_parts: Option<rustc_hash::FxHashSet<Ref>>,
@@ -2220,6 +2224,7 @@ impl Physics {
             next_asm: 0,
             by_collider: Default::default(),
             query_live: true,
+            broadphase_dirty: true,
             touch_parts: None,
             touch_refresh: false,
             touch_dirty_parts: Vec::new(),
@@ -2576,6 +2581,7 @@ impl Physics {
             next_asm: 0,
             by_collider: Default::default(),
             query_live: true,
+            broadphase_dirty: true,
             touch_parts: None,
             touch_refresh: false,
             touch_dirty_parts: Vec::new(),
@@ -2742,6 +2748,7 @@ impl Physics {
     /// Full rebuild from the document.
     pub fn reconcile(&mut self, doc: &Document) {
         self.world = new_world(self.gravity);
+        self.broadphase_dirty = true;
         // A new world numbers its bodies and colliders from (0, 0) again, so
         // whatever is kept by handle belonged to the old one and starts over:
         // the Studio solver's records (one-part mass records, boxes, sleep and
@@ -2990,6 +2997,7 @@ impl Physics {
     /// everything that shared an assembly with them. `ends`: the seeds that
     /// are only there as ends of a joint that changed.
     fn build(&mut self, doc: &Document, ws: Ref, seeds: HashSet<Ref>, ends: &HashSet<Ref>) {
+        self.broadphase_dirty = true;
         // 1. Close over welds and old assemblies.
         let b1 = rustudio_core::bench::scope("pb_close");
         let mut all: HashSet<Ref> = HashSet::default();
@@ -3197,6 +3205,10 @@ impl Physics {
             .as_ref()
             .is_some_and(|allowed| !group.iter().any(|r| allowed.contains(r)));
         let grounded = held || group.iter().any(|r| info[r].1.anchored);
+        let doc_grounded = held
+            || group
+                .iter()
+                .any(|r| matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true))));
         if filtered_out || grounded {
             // Anchored assembly: plain fixed colliders, never simulated.
             // Studio retains the last linear velocity on both the new root
@@ -3255,12 +3267,13 @@ impl Physics {
                         buoy: BuoyPart::NONE,
                     },
                 );
-                if sig.anchored {
+                let doc_anchored = matches!(doc.prop(*r, "Anchored"), Some(Variant::Bool(true)));
+                if sig.anchored && doc_anchored {
                     self.read_conveyor(doc, *r, c, false);
                 } else {
-                    // An unanchored part can stay fixed in a filtered world.
+                    // An unanchored part can stay fixed in a filtered or external world.
                     self.anchored_vel.remove(r);
-                    if !grounded {
+                    if !doc_grounded {
                         if let Some(s) = &mut self.prediction_surfaces {
                             s.eligible.insert(*r);
                             self.read_conveyor(doc, *r, c, false);
@@ -3959,6 +3972,7 @@ impl Physics {
     /// `repose_assembly` with some joints' Part0 → Part1 edges given (`edges`,
     /// the client's values for an assembly it simulates: `owned_joint_edits`).
     fn repose_assembly_with(&mut self, doc: &Document, asm_id: u32, edited: &HashSet<Ref>, edges: &HashMap<Ref, rp::Pose>) {
+        self.broadphase_dirty = true;
         let Some((body, root, parts)) = self
             .asms
             .get(&asm_id)
@@ -4329,6 +4343,7 @@ impl Physics {
                 }
                 self.by_collider.remove(&chunk.handle);
                 self.world.remove_collider(chunk.handle);
+                self.broadphase_dirty = true;
             }
         }
     }
@@ -4582,6 +4597,7 @@ impl Physics {
                             sv.contacts.terrain_mats.insert(c.into_raw_parts().0, mats);
                         }
                         self.register_collider(c, terrain_ref);
+                        self.broadphase_dirty = true;
                         self.terrain_chunks.insert(
                             key,
                             TerrainColliderChunk {
@@ -4628,6 +4644,7 @@ impl Physics {
                 }
                 self.by_collider.remove(&chunk.handle);
                 self.world.remove_collider(chunk.handle);
+                self.broadphase_dirty = true;
             }
         }
 
@@ -5543,6 +5560,7 @@ impl Physics {
                             self.note_unpredicted_before(r);
                         }
                         self.world.colliders.get_mut(collider).unwrap().set_position(want);
+                        self.broadphase_dirty = true;
                         if let Some(s) = &mut self.prediction_surfaces {
                             if s.eligible.contains(&r) {
                                 s.moving.entry(r).or_default();
@@ -5564,6 +5582,7 @@ impl Physics {
                     if (cur.pos - want.pos).length() > 1e-4 || !cur.rot.abs_diff_eq(want.rot, 1e-4)
                     {
                         self.world.bodies.get_mut(body).unwrap().set_position(body_pose, true);
+                        self.broadphase_dirty = true;
                         self.loose_motion += 1;
                         if let Some(a) = asm_id.and_then(|id| self.asms.get_mut(&id)) {
                             a.last_published = None;
@@ -5773,9 +5792,38 @@ impl Physics {
         });
     }
 
+    /// Enables moving-surface tracking for external unanchored parts (used by
+    /// client-side character simulation so standing on server-owned moving
+    /// platforms or boats transfers their linear/angular surface velocity).
+    pub fn enable_prediction_surfaces(&mut self) {
+        if self.prediction_surfaces.is_none() {
+            self.prediction_surfaces = Some(Box::default());
+        }
+    }
+
     /// The guest mirror omits stopped bodies and zero spins. Read its shared
-    /// angular state once per live frame, only when there is a moving surface.
+    /// angular state once per live frame, admitting newly-moving eligible
+    /// unanchored external surfaces as well as refreshing already-moving ones.
     pub fn refresh_guest_surfaces(&mut self, doc: u64, velocities: &HashMap<Ref, Vec3>) {
+        if let Some(s) = &mut self.prediction_surfaces {
+            if !s.eligible.is_empty() && !velocities.is_empty() {
+                for (&r, &v) in velocities {
+                    if v != Vec3::ZERO && s.eligible.contains(&r) && !s.moving.contains_key(&r) {
+                        if let Some(p) = self.parts.get(&r).filter(|p| p.asm.is_none()) {
+                            let com = self
+                                .world
+                                .colliders
+                                .get(p.collider)
+                                .map_or(Vec3::ZERO, |c| gv(c.position().translation));
+                            s.moving.insert(r, (v, Vec3::ZERO, com));
+                            if let Some(sv) = &mut self.studio {
+                                sv.support_changed(p.collider);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.prediction_surfaces.as_ref().is_none_or(|s| s.moving.is_empty()) {
             return;
         }
@@ -6149,7 +6197,12 @@ impl Physics {
         }
         for h in self.hums.by_model.values() {
             let Some(b) = self.world.bodies.get(h.body) else { continue };
-            let (v, w, com) = (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()));
+            let (v, w, com) = if h.remote_owned {
+                let (rv, rw) = h.shown.map_or((Vec3::ZERO, Vec3::ZERO), |(_, v, w)| (v, w));
+                (rv, rw, gv(b.center_of_mass()))
+            } else {
+                (gv(b.linvel()), gv(b.angvel()), gv(b.center_of_mass()))
+            };
             for part in &h.parts {
                 visit(part.part, v, w, com);
             }
@@ -6184,7 +6237,11 @@ impl Physics {
             let Some(b) = self.world.bodies.get(h.body) else {
                 continue;
             };
-            let v = gv(b.linvel());
+            let v = if h.remote_owned {
+                h.shown.map_or(Vec3::ZERO, |(_, v, _)| v)
+            } else {
+                gv(b.linvel())
+            };
             if v == Vec3::ZERO {
                 continue;
             }
@@ -6448,6 +6505,9 @@ impl Physics {
                     None => self.advance_world(Some(doc), &frame),
                 });
             }
+        }
+        if frame.stepped {
+            self.broadphase_dirty = false;
         }
         drop(solve);
         self.finish_frame(doc, frame)
@@ -7149,6 +7209,7 @@ impl Physics {
             if let Some(col) = self.world.colliders.get_mut(c) {
                 if col.collision_groups() != g {
                     col.set_collision_groups(g);
+                    self.broadphase_dirty = true;
                     if let Some(sv) = self.studio.as_mut() {
                         sv.support_changed(c);
                     }
@@ -7586,6 +7647,16 @@ impl Physics {
         // its angular velocity (AssemblyAngularVelocity was 0 while turning).
         for h in self.hums.by_model.values() {
             let Some(b) = self.world.bodies.get(h.body) else { continue };
+            if h.remote_owned {
+                let w = h.shown.map_or(Vec3::ZERO, |(_, _, w)| w);
+                if w != Vec3::ZERO {
+                    let com = gv(b.center_of_mass());
+                    for p in &h.parts {
+                        st.spin.insert(p.part, (w, com));
+                    }
+                }
+                continue;
+            }
             if !b.is_dynamic() {
                 continue;
             }
@@ -8688,6 +8759,13 @@ impl Physics {
                 let c = gv(b.center_of_mass());
                 return (gv(b.linvel()) + w.cross(at - c), w);
             }
+        }
+        if let Some(&(v, w, c)) = self
+            .prediction_surfaces
+            .as_ref()
+            .and_then(|s| s.moving.get(&part))
+        {
+            return (v + w.cross(at - c), w);
         }
         let inst = doc.dom.get_by_ref(part);
         let get_v3 = |key: rbx_dom_weak::Ustr| -> Option<Vec3> {

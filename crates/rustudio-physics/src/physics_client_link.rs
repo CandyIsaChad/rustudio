@@ -610,7 +610,7 @@ impl Physics {
 
     /// Once a frame before the character's step (studio path): the stand-ins of the
     /// client's own bodies near the player's character, where and how fast those are.
-    pub fn link_client_bodies(&mut self, cs: &client::ClientSim, c2s: &rustudio_core::RefMap, player_model: Option<Ref>) {
+    pub fn link_client_bodies(&mut self, cs: &mut client::ClientSim, c2s: &rustudio_core::RefMap, player_model: Option<Ref>) {
         if self.studio.is_none() || off() {
             return;
         }
@@ -674,8 +674,8 @@ impl Physics {
         for k in gone {
             self.drop_proxy(k);
         }
-        if let Some(cp) = cs.physics() {
-            self.link_client_statics(cp, c2s, region);
+        if cs.physics().is_some() {
+            self.link_client_statics(cs, c2s, region);
         } else if !self.link.statics.is_empty() {
             self.drop_statics(|_| true);
         }
@@ -732,7 +732,7 @@ impl Physics {
     /// The client's own anchored parts near the player's character, as fixed
     /// copies only it meets (see the module notes). `region`: the character's box
     /// and speed (None: no character, every copy goes).
-    fn link_client_statics(&mut self, cp: &Physics, c2s: &rustudio_core::RefMap, region: Option<(rp::Aabb, f32)>) {
+    fn link_client_statics(&mut self, cs: &mut client::ClientSim, c2s: &rustudio_core::RefMap, region: Option<(rp::Aabb, f32)>) {
         self.link.frames += 1;
         let frame = self.link.frames;
         let Some((pbb, pspeed)) = region else {
@@ -744,15 +744,22 @@ impl Physics {
         if !pspeed.is_finite() {
             return;
         }
-        // The client's own part, anchored, in its Workspace (cp builds only those).
-        let own_static = |r: &Ref, pb: &PartBody, hum_parts: &HashMap<Ref, Ref>| pb.asm.is_none() && !cp.external.contains(r) && !c2s.contains_key(r) && !hum_parts.contains_key(r);
         // (Rescanned at once after a jump of half the margin: a teleport into an island
         // the client cloned, a test place's graveyard island, otherwise dropped the character through
         // its ground for the frames until the next scan; with the realm's scripts
         // loading, 6 frames were ~0.3 s, a 40-stud fall.)
         let centre = gv(pbb.center().into());
         let jumped = self.link.statics_at.is_none_or(|c| (c - centre).length() > STATIC_MARGIN * 0.5);
-        if frame % STATIC_EVERY == 1 || self.link.statics.is_empty() || jumped {
+        let do_scan = frame % STATIC_EVERY == 1 || self.link.statics.is_empty() || jumped;
+        if do_scan {
+            cs.ensure_broadphase();
+        }
+        let Some(cp) = cs.physics() else {
+            return;
+        };
+        // The client's own part, anchored, in its Workspace (cp builds only those).
+        let own_static = |r: &Ref, pb: &PartBody, hum_parts: &HashMap<Ref, Ref>| pb.asm.is_none() && !cp.external.contains(r) && !c2s.contains_key(r) && !hum_parts.contains_key(r);
+        if do_scan {
             let _s = rustudio_core::bench::scope("pl_static_scan");
             self.link.statics_at = Some(centre);
             let area = pbb.loosened(STATIC_MARGIN + pspeed * STATIC_LEAD_S);
@@ -1470,18 +1477,22 @@ impl client::ClientSim {
     /// Extracts client-local anchored and dynamic colliders near the player's
     /// character (for `ToHost::ClientLinkSync` on the Studio solver path).
     pub fn extract_remote_link(
-        &self,
+        &mut self,
         cd: &Document,
         c2s: &rustudio_core::RefMap,
         char_center: Option<Vec3>,
         char_speed: f32,
     ) -> (Vec<RemoteLinkCollider>, Vec<RemoteLinkProxy>) {
-        let (Some(cp), Some(center)) = (self.physics.as_ref(), char_center) else {
+        let Some(center) = char_center else {
             return (Vec::new(), Vec::new());
         };
         if !(center.is_finite() && char_speed.is_finite()) {
             return (Vec::new(), Vec::new());
         }
+        self.ensure_broadphase();
+        let Some(cp) = self.physics.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
         let pack_collider = |r: Ref, c: &rp::Collider, local: bool| -> Option<RemoteLinkCollider> {
             let shape = LinkShape::from_shape(c.shape())?;
             let p = if local {

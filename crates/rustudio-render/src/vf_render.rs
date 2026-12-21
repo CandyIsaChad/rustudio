@@ -71,8 +71,8 @@ impl Layers {
 
     /// Part `r`'s draws changed (`set_item`).
     pub(super) fn prepare(&mut self, layer: Ref, r: Ref, draws: &[super::PartDraw]) {
-        let solid_host = draws.first().is_none_or(|h| {
-            h.tex_mode != TexMode::Decal && (!shows(h) || (h.alpha >= 0.999 && h.material_id != 1584))
+        let solid_host = draws.first().is_some_and(|h| {
+            h.tex_mode != TexMode::Decal && shows(h) && h.alpha >= 0.999 && h.material_id != 1584
         });
         let mut out = Vec::with_capacity(draws.len());
         for d in draws {
@@ -664,7 +664,22 @@ impl Renderer {
         at += decal.len() as u32;
         see_runs.extend(runs(&mut surface_decals.iter().map(|e| e.1), at));
         at += surface_decals.len() as u32;
-        see_runs.extend(runs(&mut blended.iter().map(|e| e.1), at));
+        let blended_base = at;
+        for (i, e) in blended.iter().enumerate() {
+            let idx = blended_base + i as u32;
+            let is_decal = e.2.extra[3] == super::DECAL_TEX_MODE;
+            match see_runs.last_mut() {
+                Some(l)
+                    if l.1 >= blended_base
+                        && l.0 == e.1
+                        && l.2 == idx
+                        && (raw[l.1 as usize].extra[3] == super::DECAL_TEX_MODE) == is_decal =>
+                {
+                    l.2 = idx + 1;
+                }
+                _ => see_runs.push((e.1, idx, idx + 1)),
+            }
+        }
         let bg_key = (self.vf.globals_gen, self.probe.cur, self.probe.next(), self.reduced);
         let need_bg = self
             .vf

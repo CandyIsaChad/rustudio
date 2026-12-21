@@ -129,6 +129,7 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("PhysicsSettings", "AreAnchorsShown"),
     ("RenderSettings", "EditQualityLevel"),
     ("RenderSettings", "AutoFRMLevel"),
+    ("RenderSettings", "MeshPartDetailLevel"),
     ("RenderSettings", "ShowBoundingBoxes"),
     ("RenderSettings", "GraphicsMode"),
     ("RenderSettings", "FrameRateManager"),
@@ -265,8 +266,8 @@ pub fn install_hooks() {
     // The engine's view of the store (settings() items and the runtime's
     // ScriptTimeoutLength, crates/rustudio-engine/src/domains/settings_host.rs): this is that hook.
     rustudio_engine::runtime::domains::settings_host::install(&HOST);
-    // Physics and Play read Studio Settings from below the engine crate
-    // through rustudio_settings (core): this is that reader.
+    // Physics, Rendering, and Play read Studio Settings from below the engine crate
+    // through rustudio_settings (core): these are those readers.
     rustudio_core::rustudio_settings::install_studio_flag(|class, prop| match get(class, prop) {
         Some(Val::Bool(b)) => Some(b),
         _ => None,
@@ -864,6 +865,8 @@ pub struct Dialog {
     pub open_manage_addons_requested: bool,
     /// Set by the Addons section's "Customize Theme…" button.
     pub open_theme_customizer_requested: bool,
+    /// Set by the bottom bar's "Import from Studio…" button.
+    pub open_import_studio_requested: bool,
     #[cfg(target_arch = "wasm32")]
     web_debug_tag: Option<String>,
     #[cfg(target_arch = "wasm32")]
@@ -1055,8 +1058,14 @@ impl Dialog {
         };
         let by = full.max.y - 22.0;
         let rw = ui.fonts_mut(|f| f.layout_no_wrap("Reset all settings".into(), font.clone(), c::text()).size().x) + 10.0;
-        if button(ui, Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0)), "studio_settings_reset", "Reset all settings") {
+        let reset_r = Rect::from_center_size(Pos2::new(full.min.x + 4.0 + rw / 2.0, by), Vec2::new(rw, 24.0));
+        if button(ui, reset_r, "studio_settings_reset", "Reset all settings") {
             self.confirm_reset = true;
+        }
+        let iw = ui.fonts_mut(|f| f.layout_no_wrap("Import from Studio…".into(), font.clone(), c::text()).size().x) + 12.0;
+        let import_r = Rect::from_center_size(Pos2::new(reset_r.max.x + 8.0 + iw / 2.0, by), Vec2::new(iw, 24.0));
+        if button(ui, import_r, "studio_settings_import", "Import from Studio…") {
+            self.open_import_studio_requested = true;
         }
         let close_r = Rect::from_center_size(Pos2::new(full.max.x - 4.0 - 37.0, by), Vec2::new(74.0, 24.0));
         self.hits.push((Hit::Close, close_r));
@@ -1671,6 +1680,15 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
+                        if matches!(
+                            o.key,
+                            "resolution" | "detail" | "ssao" | "shadows" | "grass" | "bloom" | "idle"
+                        ) && rs::performance_value("quality") == "automatic"
+                            && rs::overridden_by(rs::opt("quality")).is_none()
+                        {
+                            rs::set_choice("quality", "manual", "manual");
+                        }
+
                         if o.key == "rotation_lock" {
                             crate::android_bridge::set_orientation(rs::rotation_lock_mode());
                             rs::flush();
@@ -2257,6 +2275,10 @@ mod tests {
         for (c, p) in super::HAS_EFFECT {
             assert!(super::index(c, p).is_some(), "{c}.{p}");
         }
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "EditQualityLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "FrameRateManager").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "AutoFRMLevel").unwrap()]));
+        assert!(super::has_effect(&super::DEFS[super::index("RenderSettings", "MeshPartDetailLevel").unwrap()]));
     }
 
     use super::*;

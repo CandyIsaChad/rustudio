@@ -705,8 +705,8 @@ pub fn globals(
         lamp1: lamp1.extend(1.0).to_array(),
         ssao: {
             // Studio's SSAOParams.xy: half the projection's diagonal.
-            let f = 1.0 / (cam.fov_deg.to_radians() * 0.5).tan();
             let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+            let f = 1.0 / (cam.vertical_fov_rad(aspect) * 0.5).tan();
             let ao_intensity = f32_of(get("AmbientOcclusionIntensity"))
                 .filter(|v| v.is_finite())
                 .unwrap_or(1.0)
@@ -782,7 +782,7 @@ pub fn globals(
         crate::postfx::TonemapMode::Default
     };
     let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
-    let tan_y = (cam.fov_deg.to_radians() * 0.5).tan().max(1e-4);
+    let tan_y = (cam.vertical_fov_rad(aspect) * 0.5).tan().max(1e-4);
     let tan_x = tan_y * aspect;
     let sun_u = sun.normalize_or_zero();
     let cam_fwd = cam.forward();
@@ -827,6 +827,7 @@ pub fn globals(
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
         moon_texture_token,
+        fxaa_allowed: true,
     };
     FrameLighting {
         globals,
@@ -834,7 +835,10 @@ pub fn globals(
         sun: light_dir,
         sun_true: sun,
         shadows: shadows && light_irr > 0.0,
-        shadow_softness: f32_of(get("ShadowSoftness")).unwrap_or(mech::SHADOW_SOFTNESS).clamp(0.0, mech::SHADOW_SOFTNESS_MAX),
+        shadow_softness: f32_of(get("ShadowSoftness"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(mech::SHADOW_SOFTNESS)
+            .clamp(0.0, mech::SHADOW_SOFTNESS_MAX),
     }
 }
 

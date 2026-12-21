@@ -278,7 +278,7 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
                 | "Reflectance"
                 | "Locked"
         );
-    let plain_gui_read = matches!(
+    let plain_gui_read = (matches!(
         c,
         "Frame" | "TextLabel" | "TextButton" | "ImageLabel" | "ImageButton" | "ScrollingFrame" | "CanvasGroup"
     ) && (matches!(
@@ -296,7 +296,23 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
             | "ClipsDescendants"
             | "Active"
     ) || (matches!(c, "TextLabel" | "TextButton")
-        && matches!(key, "Text" | "TextColor3" | "TextTransparency" | "TextSize" | "TextScaled" | "TextWrapped")));
+        && matches!(
+            key,
+            "Text"
+                | "TextColor3"
+                | "TextTransparency"
+                | "TextSize"
+                | "TextScaled"
+                | "TextWrapped"
+                | "TextStrokeTransparency"
+                | "TextStrokeColor3"
+        ))
+        || (matches!(c, "ImageLabel" | "ImageButton")
+            && matches!(key, "ImageTransparency" | "ImageColor3" | "ImageRectOffset" | "ImageRectSize"))
+        || (c == "CanvasGroup" && matches!(key, "GroupTransparency" | "GroupColor3"))))
+        || (c == "UIStroke" && matches!(key, "Thickness" | "Transparency" | "Color" | "Enabled"))
+        || (c == "UIGradient" && matches!(key, "Offset" | "Rotation" | "Enabled"))
+        || (c == "UIScale" && key == "Scale");
     if plain_basepart_read || plain_gui_read {
         domains_bits = 0;
     }
@@ -332,7 +348,16 @@ fn compute(class: rbx_dom_weak::Ustr, key: &str) -> Route {
     // A plain read can still have a setter: Studio clamps these writes
     // independently of the values accepted by a StyleRule.
     let ni_ext = if plain_gui_read {
-        matches!(key, "AnchorPoint" | "BorderSizePixel" | "TextSize" | "ZIndex")
+        matches!(
+            key,
+            "AnchorPoint"
+                | "BorderSizePixel"
+                | "TextSize"
+                | "ZIndex"
+                | "ImageTransparency"
+                | "GroupTransparency"
+                | "Scale"
+        )
     } else {
         domains::ext_newindex_claims(c, key)
     };
@@ -992,6 +1017,66 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                     return 1;
                 }
             }
+            if key == "ReducedMotionEnabled" && class == "GuiService" && !rt.restricted {
+                if let Some(on) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    w.d().dom.get_by_ref(r).is_some().then_some(w.reduced_motion_enabled)
+                })
+                .flatten()
+                {
+                    ffi::lua_pushboolean(l, on as _);
+                    return 1;
+                }
+            }
+            if key == "ViewportSize" && class == "Camera" && !rt.restricted {
+                if let Some(vs) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    (w.side == Side::Client
+                        && w.camera_screened == Some((w.d().id, r))
+                        && w.input.view_size[0] > 0.0
+                        && w.input.view_size[1] > 0.0)
+                        .then_some(w.input.view_size)
+                })
+                .flatten()
+                {
+                    crate::ltypes::vector2_push(l, crate::ltypes::LVector2(glam::Vec2::new(vs[0], vs[1])));
+                    return 1;
+                }
+            }
+            if key == "Transparency"
+                && !rt.restricted
+                && matches!(
+                    class.as_str(),
+                    "Frame"
+                        | "TextLabel"
+                        | "TextButton"
+                        | "TextBox"
+                        | "ImageLabel"
+                        | "ImageButton"
+                        | "ScrollingFrame"
+                        | "CanvasGroup"
+                        | "ViewportFrame"
+                )
+            {
+                if let Some(n) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                    let d = w.d();
+                    let i = d.dom.get_by_ref(r)?;
+                    let k = rustudio_core::ukey!("BackgroundTransparency");
+                    match i.properties.get(&k) {
+                        Some(Variant::Float32(f)) => Some(*f as f64),
+                        Some(Variant::Float64(f)) => Some(*f),
+                        None => match d.prop_key(r, k) {
+                            Some(Variant::Float32(f)) => Some(f as f64),
+                            Some(Variant::Float64(f)) => Some(f),
+                            _ => Some(0.0),
+                        },
+                        _ => None,
+                    }
+                })
+                .flatten()
+                {
+                    ffi::lua_pushnumber(l, n);
+                    return 1;
+                }
+            }
             if matches!(key, "AbsoluteSize" | "AbsolutePosition" | "AbsoluteRotation")
                 && !rt.restricted
                 && matches!(
@@ -1037,7 +1122,7 @@ unsafe fn fast_index(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> std
                         && w.abs_seen
                             .get(&r)
                             .is_some_and(|s| s.size == [0.0; 2] && s.pos == [0.0; 2]);
-                    if !keep_zero && w.abs_seen.get(&r) != Some(&b) {
+                    if !keep_zero && w.abs_seen.get(&r).is_none_or(|&prev| !ext::abs_box_same(prev, b)) {
                         w.abs_seen.insert(r, b);
                     }
                     super::server_gui::note_read(w, r);
@@ -1329,6 +1414,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if w.listening.contains(&r)
                             || w.listening.contains(&parent)
                             || w.item_changed
+                            || w.has_actors
                             || (w.side == Side::Server && w.has_peer)
                             || w.watches_class(class)
                             || doc::is_a(class.as_str(), "BasePart")
@@ -1370,6 +1456,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             if !w.now.is_empty()
                                 || w.mode == RunMode::Edit
                                 || w.item_changed
+                                || w.has_actors
                                 || (w.side == Side::Server && w.has_peer)
                                 || w.authority.next_gen_replication
                                 || w.destroyed.contains(&r)
@@ -1433,6 +1520,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         | "UIPadding"
                         | "UICorner"
                         | "UIStroke"
+                        | "UIGradient"
                         | "UIAspectRatioConstraint"
                         | "UISizeConstraint"
                         | "UIScale"
@@ -1461,6 +1549,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if !w.now.is_empty()
                             || w.mode == RunMode::Edit
                             || w.item_changed
+                            || w.has_actors
                             || (w.side == Side::Server && w.has_peer)
                             || w.authority.next_gen_replication
                             || w.destroyed.contains(&r)
@@ -1554,10 +1643,138 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if indexed {
                             return false;
                         }
+                        let component = doc::is_a(class.as_str(), "UIComponent");
                         let d = w.dm();
                         d.dom.transfer_within(r, new_parent);
                         d.mark_tree(r);
                         w.structure_changed = true;
+                        if old_parent.is_some() {
+                            ext::invalidate_layout_parent(w, old_parent, component);
+                        }
+                        true
+                    });
+                    if done == Some(true) {
+                        return 0;
+                    }
+                }
+            } else if key == "Transform"
+                && matches!(class.as_str(), "Motor6D" | "Bone" | "AnimationConstraint")
+                && ffi::lua_type(l, 3) == ffi::LUA_TUSERDATA
+            {
+                if let Some(FastVal::CFrame(x)) = fast_val_at(l, 3) {
+                    let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                        if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed || w.has_actors {
+                            return false;
+                        }
+                        let k = rustudio_core::ukey!("Transform");
+                        let stored = Variant::CFrame(x.to_cframe());
+                        let d = w.dm();
+                        let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                        if inst.properties.get(&k) == Some(&stored) {
+                            return true;
+                        }
+                        inst.properties.insert(k, stored);
+                        d.mark_prop(r, k);
+                        true
+                    });
+                    if done == Some(true) {
+                        return 0;
+                    }
+                }
+            } else if key == "Transparency"
+                && ffi::lua_type(l, 3) == ffi::LUA_TNUMBER
+                && matches!(
+                    class.as_str(),
+                    "Frame"
+                        | "TextLabel"
+                        | "TextButton"
+                        | "TextBox"
+                        | "ImageLabel"
+                        | "ImageButton"
+                        | "ScrollingFrame"
+                        | "CanvasGroup"
+                        | "ViewportFrame"
+                )
+            {
+                let n = ffi::lua_tonumber(l, 3) as f32;
+                let is_text = matches!(class.as_str(), "TextLabel" | "TextButton" | "TextBox");
+                let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                    if !w.now.is_empty()
+                        || w.mode == RunMode::Edit
+                        || w.item_changed
+                        || w.has_actors
+                        || (w.side == Side::Server && w.has_peer)
+                    {
+                        return false;
+                    }
+                    if w.listening.contains(&r) {
+                        let listened = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
+                            s.has_prop_changed_listener(r, "BackgroundTransparency")
+                                || (is_text && s.has_prop_changed_listener(r, "TextTransparency"))
+                                || s.has_prop_changed_listener(r, "Transparency")
+                        })
+                        .unwrap_or(true);
+                        if listened {
+                            return false;
+                        }
+                    }
+                    let k_bg = rustudio_core::ukey!("BackgroundTransparency");
+                    let k_txt = rustudio_core::ukey!("TextTransparency");
+                    let v = Variant::Float32(n);
+                    let d = w.dm();
+                    let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                    let mut bg_changed = false;
+                    let mut txt_changed = false;
+                    if inst.properties.get(&k_bg) != Some(&v) {
+                        inst.properties.insert(k_bg, v.clone());
+                        bg_changed = true;
+                    }
+                    if is_text && inst.properties.get(&k_txt) != Some(&v) {
+                        inst.properties.insert(k_txt, v);
+                        txt_changed = true;
+                    }
+                    if bg_changed {
+                        d.mark_prop(r, k_bg);
+                    }
+                    if txt_changed {
+                        d.mark_prop(r, k_txt);
+                    }
+                    true
+                });
+                if done == Some(true) {
+                    return 0;
+                }
+            } else if key == "Scale" && class == "UIScale" && ffi::lua_type(l, 3) == ffi::LUA_TNUMBER {
+                let n = ffi::lua_tonumber(l, 3);
+                if n.is_finite() {
+                    let clamped = n.clamp(1e-7_f32 as f64, 1000.0) as f32;
+                    let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
+                        if !w.now.is_empty()
+                            || w.mode == RunMode::Edit
+                            || w.item_changed
+                            || w.has_actors
+                            || (w.side == Side::Server && w.has_peer)
+                        {
+                            return false;
+                        }
+                        if w.listening.contains(&r) {
+                            let listened = Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| {
+                                s.has_prop_changed_listener(r, "Scale")
+                            })
+                            .unwrap_or(true);
+                            if listened {
+                                return false;
+                            }
+                        }
+                        let k = rustudio_core::ukey!("Scale");
+                        let v = Variant::Float32(clamped);
+                        let d = w.dm();
+                        let Some(inst) = d.dom.get_by_ref_mut(r) else { return false };
+                        if inst.properties.get(&k) == Some(&v) {
+                            return true;
+                        }
+                        inst.properties.insert(k, v);
+                        d.mark_prop(r, k);
                         true
                     });
                     if done == Some(true) {
@@ -1567,7 +1784,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             } else if key != "Parent" && key != "Brightness" {
                 if let Some(val) = fast_val_at(l, 3) {
                     let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
-                        typed_write_direct(w, r, class, key, atom, val)
+                        typed_write_direct(l, w, r, class, key, atom, val)
                     });
                     if done == Some(true) {
                         return 0;
@@ -1883,6 +2100,31 @@ unsafe fn fast_namecall(
                                 }
                             }
                         }
+                    }
+                    ("IsClient" | "IsServer" | "IsStudio" | "IsRunning" | "IsRunMode" | "IsEdit", 1)
+                        if inline_class == "RunService" =>
+                    {
+                        if let Some(val) = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| match name {
+                            "IsClient" => w.side == Side::Client || w.mode == RunMode::Edit,
+                            "IsServer" => w.side == Side::Server,
+                            "IsStudio" => w.is_studio,
+                            "IsRunning" => w.mode != RunMode::Edit,
+                            "IsRunMode" => w.mode == RunMode::Run,
+                            _ => w.mode == RunMode::Edit,
+                        }) {
+                            ffi::lua_pushboolean(l, val as _);
+                            return 1;
+                        }
+                    }
+                    ("GetServerTimeNow", 1) if inline_class == "Workspace" => {
+                        let fixed = Lua::rs_fast_app_ref::<SLOT_WORLD, World, _>(l, |w| {
+                            (!w.realtime && fixed_dt_env_active()).then(|| 1_767_225_600.0 + w.time)
+                        })
+                        .flatten();
+                        let t = fixed.unwrap_or_else(rustudio_core::sim_clock::epoch_secs)
+                            + game_clock_spent();
+                        ffi::lua_pushnumber(l, t);
+                        return 1;
                     }
                     ("GetService" | "FindService", 2)
                         if inline_class == "DataModel" && ffi::lua_type(l, 2) == ffi::LUA_TSTRING =>
@@ -2379,6 +2621,7 @@ unsafe fn fast_namecall(
                                                 | "UIPadding"
                                                 | "UICorner"
                                                 | "UIStroke"
+                                                | "UIGradient"
                                                 | "UIAspectRatioConstraint"
                                                 | "UISizeConstraint"
                                                 | "UIScale"
@@ -2436,10 +2679,12 @@ unsafe fn fast_namecall(
                                     return false;
                                 }
                                 if parent.is_some() {
+                                    let component = doc::is_a(inline_class.as_str(), "UIComponent");
                                     let d = w.dm();
                                     d.dom.transfer_within(r, Ref::none());
                                     d.mark_tree(r);
                                     w.structure_changed = true;
+                                    ext::invalidate_layout_parent(w, parent, component);
                                 }
                                 w.destroyed.insert(r);
                                 true
@@ -3094,5 +3339,97 @@ mod fast_traversal_tests {
         let out = rt.leave().output;
         assert!(out.iter().all(|(lvl, _)| *lvl != Level::Error), "{out:?}");
         assert!(out.iter().any(|(_, s)| s.starts_with("fast traversal ok")), "{out:?}");
+    }
+
+    #[test]
+    fn fast_gui_clamped_and_listened_writes_preserve_parity() {
+        let mut d = Document::new_place();
+        let root = d.dom.root_ref();
+        let sss = d.find_child(root, "ServerScriptService").unwrap();
+        let script = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("FastGuiParity").with_property(
+                "Source",
+                r#"
+                    local sg = Instance.new("ScreenGui")
+                    sg.Parent = game:GetService("StarterGui")
+
+                    local img = Instance.new("ImageLabel")
+                    img.Parent = sg
+                    img.ImageTransparency = -0.5
+                    assert(img.ImageTransparency == 0, "ImageTransparency clamp low")
+                    img.ImageTransparency = 2.5
+                    assert(img.ImageTransparency == 1, "ImageTransparency clamp high")
+                    img.ImageTransparency = 0.25
+                    assert(img.ImageTransparency == 0.25, "ImageTransparency mid")
+
+                    local cg = Instance.new("CanvasGroup")
+                    cg.Parent = sg
+                    cg.GroupTransparency = 3.0
+                    assert(cg.GroupTransparency == 1, "GroupTransparency clamp high")
+                    cg.GroupTransparency = -1.0
+                    assert(cg.GroupTransparency == 0, "GroupTransparency clamp low")
+
+                    local lbl = Instance.new("TextLabel")
+                    lbl.Parent = sg
+                    lbl.TextSize = 0
+                    assert(lbl.TextSize == 1, "TextSize clamp low")
+                    lbl.TextSize = 250
+                    assert(lbl.TextSize == 100, "TextSize clamp high")
+                    lbl.TextSize = 24.9
+                    assert(lbl.TextSize == 24, "TextSize trunc")
+                    lbl.AnchorPoint = Vector2.new(-0.5, 1.5)
+                    assert(lbl.AnchorPoint == Vector2.new(0, 1), "AnchorPoint clamp")
+                    lbl.BorderSizePixel = -4
+                    assert(lbl.BorderSizePixel == 0, "BorderSizePixel low")
+                    lbl.BorderSizePixel = 150
+                    assert(lbl.BorderSizePixel == 100, "BorderSizePixel high")
+                    lbl.ZIndex = 7.9
+                    assert(lbl.ZIndex == 7, "ZIndex trunc")
+
+                    -- Unrelated listener on Frame must not break Size fast path or suppress Size listener.
+                    local f = Instance.new("Frame")
+                    f.Parent = sg
+                    local abs_conn = f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() end)
+                    f.Size = UDim2.fromOffset(123, 45)
+                    assert(f.Size == UDim2.fromOffset(123, 45), "Frame.Size with unrelated listener")
+                    local size_fires = 0
+                    f:GetPropertyChangedSignal("Size"):Connect(function() size_fires += 1 end)
+                    f.Size = UDim2.fromOffset(200, 80)
+                    task.wait()
+                    assert(size_fires == 1, "Frame.Size listener must still fire")
+                    abs_conn:Disconnect()
+
+                    -- UIStroke and UIGradient writes + parent/destroy fast paths.
+                    local stroke = Instance.new("UIStroke")
+                    stroke.Thickness = 3.5
+                    stroke.Transparency = 0.25
+                    stroke.Color = Color3.fromRGB(10, 20, 30)
+                    stroke.Parent = f
+                    assert(stroke.Thickness == 3.5 and stroke.Transparency == 0.25)
+
+                    local grad = Instance.new("UIGradient")
+                    grad.Offset = Vector2.new(0.5, -0.25)
+                    grad.Rotation = 90
+                    grad.Parent = f
+                    assert(grad.Offset == Vector2.new(0.5, -0.25) and grad.Rotation == 90)
+                    grad:Destroy()
+                    assert(grad.Parent == nil)
+
+                    print("fast gui parity ok")
+                "#
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(script);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().all(|(lvl, _)| *lvl != Level::Error), "{out:?}");
+        assert!(out.iter().any(|(_, s)| s.starts_with("fast gui parity ok")), "{out:?}");
     }
 }

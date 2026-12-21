@@ -190,8 +190,9 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
-    /// `Reader::Media`, `Reader::Highlights`, `Reader::ForceFields`), and
+    /// Tags marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
+    /// marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
+    /// `Reader::Highlights`, `Reader::ForceFields`), and
     /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
     filtered: [Option<Vec<Mark>>; FILTERED_READERS],
@@ -282,6 +283,10 @@ pub struct Document {
     /// Bumped when tree structure or style-relevant properties (Name, Tags,
     /// Attributes, Selector, Priority, StyleSheet) change.
     pub style_revision: u64,
+    /// Bumped when tree structure or per-instance selector/link properties
+    /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
+    /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
+    pub selector_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -479,7 +484,10 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
             | "ShortsAccessoryOverride" | "SweaterAccessoryOverride" | "TShirtAccessoryOverride",
         ) => Some(Variant::Int64(-1)),
         ("Camera" | "ViewportCamera", "OrthographicSize") => Some(Variant::Float32(35.0)),
-        ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera" | "ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera", "HeadLocked") => Some(Variant::Bool(true)),
+        ("Camera", "HeadScale") => Some(Variant::Float32(1.0)),
+        ("Camera", "VRTiltAndRollEnabled") => Some(Variant::Bool(false)),
         // An asset number, not a content id.
         ("CharacterMesh", "MeshId" | "BaseTextureId" | "OverlayTextureId") => Some(Variant::Int64(0)),
         ("DataStoreGetOptions", "UseCache") => Some(Variant::Bool(true)),
@@ -1384,51 +1392,130 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
-/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
-/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
-/// `false` for `root` itself, descendants of `root`, and removed/limbo
-/// instances that are no longer in `d.dom`.
-fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+
+/// Single upward walk classifying `r` relative to the DataModel root:
+/// `(in_unsaved_service, is_orphan_in_dom, in_plugin_tree)`.
+/// Replaces pairs of separate upward walks (`in_unsaved_service` +
+/// `is_orphan_in_dom` / `in_plugin_tree`) on every `mark_prop` / `mark_tree`.
+#[inline]
+fn classify_tree_pos(d: &Document, r: Ref) -> (bool, bool, bool) {
     let root = d.dom.root_ref();
     if r == root {
-        return false;
+        return (false, false, false);
     }
-    let Some(mut inst) = d.dom.get_by_ref(r) else {
-        return false;
+    let Some(first) = d.dom.get_by_ref(r) else {
+        return (false, false, false);
     };
+    let mut cur = r;
+    let mut inst = first;
     loop {
         let p = inst.parent();
         if p == root {
-            return false;
+            let unsaved = UNSAVED_SERVICES.contains(&inst.class.as_str())
+                || (cur == r && is_service(inst.class.as_str()));
+            return (unsaved, false, false);
         }
         if p.is_none() {
-            return true;
+            return (false, true, inst.class.as_str() == "Plugin");
         }
         match d.dom.get_by_ref(p) {
-            Some(parent_inst) => inst = parent_inst,
-            None => return true,
+            Some(pi) => {
+                cur = p;
+                inst = pi;
+            }
+            None => return (false, true, false),
         }
     }
 }
 
-/// True when `r` is a `Plugin` orphan root or a descendant of one.
-fn in_plugin_tree(d: &Document, r: Ref) -> bool {
-    let root = d.dom.root_ref();
-    if r == root {
+/// True for pure 2D GUI / Style classes that never contain or act as 3D parts,
+/// joints, humanoids, animations, sounds, videos, highlights, forcefields, or
+/// players/teams/chat services.
+#[inline]
+pub fn is_pure_gui_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Frame"
+            | "TextLabel"
+            | "TextButton"
+            | "TextBox"
+            | "ImageLabel"
+            | "ImageButton"
+            | "ScrollingFrame"
+            | "CanvasGroup"
+            | "ScreenGui"
+            | "UICorner"
+            | "UIStroke"
+            | "UIShadow"
+            | "UIGradient"
+            | "UIPadding"
+            | "UIScale"
+            | "UIListLayout"
+            | "UIGridLayout"
+            | "UITableLayout"
+            | "UIPageLayout"
+            | "UISizeConstraint"
+            | "UIAspectRatioConstraint"
+            | "UITextSizeConstraint"
+            | "UIFlexItem"
+            | "UIDragDetector"
+            | "UIBlur"
+            | "Path2D"
+            | "ParticleEmitter2D"
+            | "StyleSheet"
+            | "StyleRule"
+            | "StyleLink"
+            | "StyleQuery"
+            | "StyleDerive"
+    )
+}
+
+/// Bounded check (<= 32 nodes) for whether `r` and all its descendants are
+/// pure 2D GUI / Style classes so `Mark::Tree(r)` can skip 3D-only filtered
+/// journal slots (`Query`, `ModelParts`, `Anim`, `Media`, `Highlights`,
+/// `ForceFields`, `AnimatorBindings`, `ClientSim`, `PlayersChat`, `TouchInterest`).
+fn is_pure_gui_subtree(d: &Document, r: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    if !is_pure_gui_class(inst.class.as_str()) {
         return false;
     }
-    let mut cur = r;
-    while let Some(inst) = d.dom.get_by_ref(cur) {
-        let p = inst.parent();
-        if p == root {
+    if inst.children().is_empty() {
+        return true;
+    }
+    let mut stack = [Ref::none(); 32];
+    let mut top = 0usize;
+    let mut visited = 1usize;
+    for &c in inst.children() {
+        if top >= stack.len() {
             return false;
         }
-        if p.is_none() {
-            return inst.class.as_str() == "Plugin";
-        }
-        cur = p;
+        stack[top] = c;
+        top += 1;
     }
-    false
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        visited += 1;
+        if visited > 32 {
+            return false;
+        }
+        let Some(ci) = d.dom.get_by_ref(cur) else {
+            return false;
+        };
+        if !is_pure_gui_class(ci.class.as_str()) {
+            return false;
+        }
+        for &ch in ci.children() {
+            if top >= stack.len() {
+                return false;
+            }
+            stack[top] = ch;
+            top += 1;
+        }
+    }
+    true
 }
 
 // ------------------------------------------- property readers (shared)
@@ -1982,6 +2069,7 @@ impl Document {
             place_tree_revision: 0,
             place_attributes_revision: 0,
             style_revision: 0,
+            selector_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -2011,19 +2099,47 @@ impl Document {
 
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
+        let (in_unsaved, is_orphan, _) = classify_tree_pos(self, r);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    /// Batch-friendly `mark_prop` sharing `(parent, in_unsaved, is_orphan, in_plugin)`
+    /// across sibling instances in `Delta::apply`.
+    pub fn mark_prop_cached(&mut self, r: Ref, name: Ustr, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, is_orphan, _) = self.classify_cached(r, cache);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    #[inline]
+    fn classify_cached(&self, r: Ref, cache: &mut (Ref, bool, bool, bool)) -> (bool, bool, bool) {
+        let root = self.dom.root_ref();
+        if let Some(inst) = self.dom.get_by_ref(r) {
+            let p = inst.parent();
+            if p.is_some() && p != root && p == cache.0 {
+                return (cache.1, cache.2, cache.3);
+            }
+            let res = classify_tree_pos(self, r);
+            if p.is_some() && p != root {
+                *cache = (p, res.0, res.1, res.2);
+            }
+            res
+        } else {
+            (false, false, false)
+        }
+    }
+
+    #[inline]
+    fn mark_prop_classified(&mut self, r: Ref, name: Ustr, in_unsaved: bool, is_orphan: bool) {
         self.revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let s = name.as_str();
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        let pure_gui = class.is_some_and(is_pure_gui_class);
         let is_local_only = in_unsaved
-            || is_orphan_in_dom(self, r)
-            || self.dom.get_by_ref(r).is_some_and(|i| {
-                i.class.as_str() == "Camera"
-                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
-                    || (s == "Transform"
-                        && matches!(
-                            i.class.as_str(),
-                            "Motor6D" | "AnimationConstraint" | "Bone"
-                        ))
+            || is_orphan
+            || class.is_some_and(|c| {
+                c == "Camera"
+                    || (c == "Workspace" && s == "CurrentCamera")
+                    || (s == "Transform" && matches!(c, "Motor6D" | "AnimationConstraint" | "Bone"))
             });
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -2039,10 +2155,13 @@ impl Document {
             self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
+        if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
+            self.selector_revision += 1;
+        }
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
             self.push_style_mark(mark);
         }
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
     }
 
     /// Fast-path `mark_prop(r, "CFrame")` for a non-service `BasePart` (used by
@@ -2243,12 +2362,33 @@ impl Document {
 
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
+        let (in_unsaved, _, in_plugin) = classify_tree_pos(self, r);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Batch-friendly `mark_tree` sharing parent classification across siblings
+    /// in `Delta::apply`.
+    pub fn mark_tree_cached(&mut self, r: Ref, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, _, in_plugin) = self.classify_cached(r, cache);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Fast `mark_tree` for a node already detached to `Parent = nil` during
+    /// `detach_descendants` (zero ancestor walks; pure-GUI leaves skip 3D filtered slots).
+    pub fn mark_tree_orphan(&mut self, r: Ref, pure_gui: bool) {
+        self.mark_tree_classified(r, false, false, pure_gui);
+    }
+
+    #[inline]
+    fn mark_tree_classified(&mut self, r: Ref, in_unsaved: bool, in_plugin: bool, pure_gui: bool) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let is_local_only = in_unsaved
-            || in_plugin_tree(self, r)
+            || in_plugin
             || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -2259,7 +2399,7 @@ impl Document {
         }
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
     }
 
     /// Notes a tree move that stayed entirely outside the DataModel (unparented
@@ -2277,6 +2417,7 @@ impl Document {
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
         self.reset_general_marks();
     }
@@ -2328,7 +2469,7 @@ impl Document {
         self.journal.styles.replace(Vec::new()).map_or(Marks::All, Marks::Some)
     }
 
-    fn push_mark(&mut self, m: Mark) {
+    fn push_mark_ex(&mut self, m: Mark, pure_gui: bool) {
         let j = &mut self.journal;
         let push_slot = |slot: &mut Option<Vec<Mark>>| {
             if let Some(marks) = slot.as_mut() {
@@ -2341,13 +2482,21 @@ impl Document {
         };
         match m {
             Mark::Tree(_) => {
-                for slot in &mut j.filtered {
-                    push_slot(slot);
+                if pure_gui {
+                    // Pure 2D GUI / Style subtrees only affect `Reader::Tags`
+                    // among the filtered slots (never 3D Query, ModelParts,
+                    // Anim, Media, Highlights, ForceFields, ClientSim, etc.).
+                    push_slot(&mut j.filtered[1]);
+                } else {
+                    for slot in &mut j.filtered {
+                        push_slot(slot);
+                    }
                 }
             }
             Mark::Prop(_, name) => {
                 let s = name.as_str();
-                if j.filtered[0].is_some()
+                if !pure_gui
+                    && j.filtered[0].is_some()
                     && matches!(
                         s,
                         "CFrame"
@@ -2371,6 +2520,11 @@ impl Document {
                     && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
                 {
                     push_slot(&mut j.filtered[3]);
+                }
+                if j.filtered[4].is_some()
+                    && matches!(s, "SoundId" | "AudioContent")
+                {
+                    push_slot(&mut j.filtered[4]);
                 }
                 if j.filtered[7].is_some()
                     && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
@@ -2409,6 +2563,22 @@ impl Document {
             return;
         }
         j.marks.push(m);
+    }
+
+    /// Returns true if `reader` has unread marks or must rebuild (`Marks::All`).
+    /// Cheap O(1) check used to skip redundant same-frame `sync_roots` calls.
+    pub fn has_marks_for(&self, reader: Reader) -> bool {
+        if let Some(slot) = filtered_slot(reader) {
+            return match &self.journal.filtered[slot] {
+                Some(q) => !q.is_empty(),
+                None => true,
+            };
+        }
+        let j = &self.journal;
+        match j.read[reader as usize] {
+            Some(pos) if pos >= j.base => (pos - j.base) < j.marks.len() as u64,
+            _ => true,
+        }
     }
 
     /// The marks `reader` hasn't seen yet (All on its first call, or when it
@@ -6879,6 +7049,20 @@ impl ClassIndex {
     /// Brings the index up to date with `d`; `want` picks classes. Returns
     /// whether the membership changed.
     pub fn update(&mut self, d: &mut Document, want: impl Fn(&str) -> bool) -> bool {
+        self.update_watching_prop(d, want, &[]).0
+    }
+
+    /// Like [`Self::update`], additionally returning `(membership_changed, destroyed, prop_dirty)`:
+    /// - `destroyed`: whether any DOM destroy occurred since the last update (or a full scan ran).
+    /// - `prop_dirty`: `None` on a full rescan (caller should inspect all indexed items), or
+    ///   `Some(refs)` listing only items whose `watch_props` changed or that were touched by a
+    ///   `Mark::Tree` since the last update.
+    pub fn update_watching_prop(
+        &mut self,
+        d: &mut Document,
+        want: impl Fn(&str) -> bool,
+        watch_props: &[Ustr],
+    ) -> (bool, bool, Option<Vec<Ref>>) {
         let cur_destroy = d.destroy_revision();
         let marks = d.marks_for(self.reader);
         let marks = match marks {
@@ -6895,44 +7079,59 @@ impl ClassIndex {
                 self.destroy_rev = cur_destroy;
                 self.set = list.iter().copied().collect();
                 self.list = list;
-                return changed;
+                return (changed, true, None);
             }
         };
         let mut changed = false;
         let mut removed = false;
+        let mut dirty: Vec<Ref> = Vec::new();
         for m in marks {
-            let Mark::Tree(t) = m else { continue };
-            let Some(inst) = d.dom.get_by_ref(t) else {
-                // Limbo and freed instances are pruned from the live list below.
-                continue;
-            };
-            if inst.children().is_empty() {
-                let r = inst.referent();
-                if want(inst.class.as_str()) {
-                    if self.set.insert(r) {
-                        self.list.push(r);
-                        changed = true;
+            match m {
+                Mark::Tree(t) => {
+                    let Some(inst) = d.dom.get_by_ref(t) else {
+                        // Limbo and freed instances are pruned from the live list below.
+                        continue;
+                    };
+                    if inst.children().is_empty() {
+                        let r = inst.referent();
+                        if want(inst.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if !watch_props.is_empty() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
+                        continue;
                     }
-                } else if self.set.remove(&r) {
-                    removed = true;
-                }
-                continue;
-            }
-            for instance in d.dom.descendants_of(t) {
-                let r = instance.referent();
-                if want(instance.class.as_str()) {
-                    if self.set.insert(r) {
-                        self.list.push(r);
-                        changed = true;
+                    for instance in d.dom.descendants_of(t) {
+                        let r = instance.referent();
+                        if want(instance.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if !watch_props.is_empty() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
                     }
-                } else if self.set.remove(&r) {
-                    removed = true;
                 }
+                Mark::Prop(r, key) if watch_props.contains(&key) => {
+                    dirty.push(r);
+                }
+                _ => {}
             }
         }
         // Only scan the live list when something was actually removed from the DOM
         // (ordinary reparents keep every referent in `d.dom`).
-        if removed || self.destroy_rev != cur_destroy {
+        let destroyed = removed || self.destroy_rev != cur_destroy;
+        if destroyed {
             self.destroy_rev = cur_destroy;
             let before = self.list.len();
             self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
@@ -6941,7 +7140,7 @@ impl ClassIndex {
                 changed = true;
             }
         }
-        changed
+        (changed, destroyed, Some(dirty))
     }
 }
 
@@ -10622,5 +10821,32 @@ mod spill_tests {
             doc.prop(mp, "MeshSize"),
             Some(Variant::Vector3(Vector3::new(3.0, 5.0, 2.0)))
         );
+    }
+
+    #[test]
+    fn media_reader_receives_sound_id_and_audio_content_prop_marks() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let snd = doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("S"));
+        let mut idx = ClassIndex::new(Reader::Media);
+        let keys = [ustr("SoundId"), ustr("AudioContent")];
+        // Initial full scan primes Reader::Media's filtered slot.
+        let (_, _, dirty0) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert!(dirty0.is_none());
+
+        // Unrelated property does not dirty Media.
+        doc.mark_prop(snd, ustr("Volume"));
+        let (_, _, dirty1) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty1, Some(vec![]));
+
+        // SoundId and AudioContent marks must reach Reader::Media incrementally.
+        doc.mark_prop(snd, ustr("SoundId"));
+        let (_, _, dirty2) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty2, Some(vec![snd]));
+
+        doc.mark_prop(snd, ustr("AudioContent"));
+        let (_, _, dirty3) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty3, Some(vec![snd]));
     }
 }

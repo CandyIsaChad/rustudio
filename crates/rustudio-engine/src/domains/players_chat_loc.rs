@@ -1450,27 +1450,39 @@ pub fn auto_localize(d: &Document, r: Ref, source: &str) -> Option<String> {
     if source.is_empty() {
         return None;
     }
+    static K_AUTO_LOCALIZE: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::Ustr::from("AutoLocalize"));
+    static K_ROOT_LOC_TABLE: std::sync::LazyLock<rbx_dom_weak::Ustr> =
+        std::sync::LazyLock::new(|| rbx_dom_weak::Ustr::from("RootLocalizationTable"));
     let svc = d.find_child(d.dom.root_ref(), "LocalizationService")?;
     let is_table = |x: Ref| d.dom.get_by_ref(x).is_some_and(|i| i.class == "LocalizationTable");
-    // Walk ancestors for `AutoLocalize == false` and optional `RootLocalizationTable`.
+    // Walk ancestors once using direct property map lookups (avoids repeated
+    // `dom.get_by_ref` + `Ustr::from` hashing on every text label each walk).
     let mut root_table: Option<Ref> = None;
     let mut cur = r;
     for _ in 0..64 {
         if cur.is_none() {
             break;
         }
-        if matches!(d.prop(cur, "AutoLocalize"), Some(Variant::Bool(false))) {
+        let Some(inst) = d.dom.get_by_ref(cur) else { break };
+        if matches!(inst.properties.get(&*K_AUTO_LOCALIZE), Some(Variant::Bool(false))) {
             return None;
         }
         if root_table.is_none() {
-            if let Some(Variant::Ref(t)) = d.prop(cur, "RootLocalizationTable") {
-                if t.is_some() && is_table(t) {
-                    root_table = Some(t);
+            if let Some(Variant::Ref(t)) = inst.properties.get(&*K_ROOT_LOC_TABLE) {
+                if t.is_some() && is_table(*t) {
+                    root_table = Some(*t);
                 }
             }
         }
-        let Some(p) = d.dom.get_by_ref(cur).map(|i| i.parent()) else { break };
-        cur = p;
+        cur = inst.parent();
+    }
+    // Fast-exit before allocating when neither a RootLocalizationTable nor any
+    // LocalizationTable under LocalizationService exists.
+    let svc_inst = d.dom.get_by_ref(svc);
+    let svc_has_table = svc_inst.is_some_and(|si| si.children().iter().any(|&c| is_table(c)));
+    if root_table.is_none() && !svc_has_table {
+        return None;
     }
     // Collect candidate tables (RootLocalizationTable chain or LocalizationService children).
     let mut tables: Vec<Ref> = Vec::new();
@@ -1481,7 +1493,7 @@ pub fn auto_localize(d: &Document, r: Ref, source: &str) -> Option<String> {
             let p = d.dom.get_by_ref(x).map(|i| i.parent()).unwrap_or(Ref::none());
             c = (p.is_some() && is_table(p)).then_some(p);
         }
-    } else if let Some(si) = d.dom.get_by_ref(svc) {
+    } else if let Some(si) = svc_inst {
         let mut stack: Vec<Ref> = si.children().iter().rev().copied().filter(|&c| is_table(c)).collect();
         while let Some(t) = stack.pop() {
             tables.push(t);

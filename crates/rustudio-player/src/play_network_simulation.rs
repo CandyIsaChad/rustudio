@@ -27,6 +27,10 @@ impl Frame {
     pub(super) fn states(&self) -> &[(Ref, Option<State>)] {
         &self.states
     }
+
+    pub(super) fn velocities(&self) -> &[(Ref, Option<Vec3>)] {
+        &self.velocities
+    }
 }
 
 // Diff the already-filtered client mirror. Roots, limbs and loose parts
@@ -116,6 +120,14 @@ impl Guest {
         &self.states
     }
 
+    pub(super) fn velocity_of(&self, sr: Ref) -> Vec3 {
+        self.velocities.get(&sr).copied().unwrap_or(Vec3::ZERO)
+    }
+
+    pub(super) fn velocities(&self) -> &FxHashMap<Ref, Vec3> {
+        &self.velocities
+    }
+
     pub(super) fn receive(&mut self, frame: Frame, own: Option<Ref>) {
         self.state_sim_gen = self.state_sim_gen.max(frame.state_sim_gen);
         for (id, value) in frame.velocities {
@@ -173,7 +185,12 @@ impl Guest {
     /// the guest client `World` before `PreSimulation` / `Stepped` run so
     /// scripts reading `AssemblyLinearVelocity` or `Humanoid:GetState()` see
     /// the freshest host step instead of a 1-frame-stale snapshot.
-    pub(super) fn publish_pre_sim(&self, game: &mut Game) {
+    ///
+    /// When `char_vel_overlay` carries a sub-host-tick projection for the local
+    /// character root (from a client `LinearVelocity` mover or velocity write
+    /// between 60 Hz host steps), it overrides the stale host velocity for that
+    /// part until the next host simulation update arrives.
+    pub(super) fn publish_pre_sim(&self, game: &mut Game, char_vel_overlay: Option<(Ref, Vec3)>) {
         let Some(s) = game.play.as_mut() else { return };
         let client_own = s.client_sim.own_motion(&s.map.c2s);
         let mut client_velocities = rustc_hash::FxHashMap::with_capacity_and_hasher(
@@ -186,6 +203,11 @@ impl Guest {
             }
         }
         client_velocities.extend(client_own.iter().map(|(r, m)| (*r, m.0)));
+        if let Some((sr, v)) = char_vel_overlay {
+            if let Some(&cr) = s.map.s2c.get(&sr) {
+                client_velocities.insert(cr, v);
+            }
+        }
         let mut client_states = HashMap::with_capacity(self.states.len());
         for (sr, st) in &self.states {
             if let Some(&cr) = s.map.s2c.get(sr) {
@@ -291,7 +313,6 @@ mod tests {
             hum_events: vec![],
             server_out: Default::default(),
             sim_frames: None,
-            guest_sim_dt: None,
         };
         guest.prepare(&mut phase);
         assert_eq!(phase.hum_events.len(), 3);

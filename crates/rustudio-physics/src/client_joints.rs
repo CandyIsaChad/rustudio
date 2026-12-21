@@ -753,13 +753,34 @@ impl ClientJoints {
                 for m in marks {
                     match m {
                         doc::Mark::Tree(t) => {
-                            rest_dirty = true;
-                            structure = true;
-                            for r in cd.subtree(t) {
-                                if wanted(cd, r) {
-                                    self.joints.insert(r);
-                                } else {
-                                    self.joints.remove(&r);
+                            // Only invalidate `rest_static` when this tree change
+                            // actually alters `self.joints` or touches a tracked
+                            // joint/part/attachment in `self.rest_reads` (skipping
+                            // unrelated VFX/UI/sound/non-jointed subtrees).
+                            let in_dom_or_limbo = cd.instance_any(t).is_some();
+                            if !in_dom_or_limbo {
+                                if self.joints.contains(&t)
+                                    || self.rest_reads.contains(&t)
+                                    || self.joints.iter().any(|j| !cd.exists(*j))
+                                {
+                                    rest_dirty = true;
+                                    structure = true;
+                                    self.joints.retain(|j| wanted(cd, *j));
+                                }
+                            } else {
+                                for r in cd.subtree(t) {
+                                    let changed = if wanted(cd, r) {
+                                        self.joints.insert(r)
+                                    } else {
+                                        self.joints.remove(&r)
+                                    };
+                                    if changed
+                                        || self.rest_reads.contains(&r)
+                                        || cd.class_any(r).as_deref() == Some("Attachment")
+                                    {
+                                        rest_dirty = true;
+                                        structure = true;
+                                    }
                                 }
                             }
                         }
@@ -2419,6 +2440,54 @@ mod tests {
             "updated CFrame0 did not take effect: {:?}",
             pos(&d, handle)
         );
+    }
+
+    #[test]
+    fn solve_rest_skips_rebuild_on_unrelated_tree_mutations() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let anchor = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Anchor")
+                .with_property("Anchored", Variant::Bool(true))
+                .with_property("CFrame", Variant::CFrame(at(10.0, 5.0, 0.0))),
+        );
+        let child = d.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Child")
+                .with_property("Anchored", Variant::Bool(false)),
+        );
+        let _weld = d.dom.insert(
+            anchor,
+            InstanceBuilder::new("Weld")
+                .with_property("Part0", Variant::Ref(anchor))
+                .with_property("Part1", Variant::Ref(child))
+                .with_property("C0", Variant::CFrame(at(0.0, 2.0, 0.0))),
+        );
+        let pos = |d: &Document, r: Ref| cframe(d, r, ukey!("CFrame")).unwrap().pos;
+        let c2s = rustudio_core::RefMap::default();
+        let mut cj = ClientJoints::default();
+        d.mark_all();
+        cj.solve(&mut d, &c2s);
+        assert!((pos(&d, child) - Vec3::new(10.0, 7.0, 0.0)).length() < 1e-4);
+        assert!(cj.rest_static.is_some());
+
+        // Inserting and removing an unrelated VFX folder/part must keep `rest_static` intact.
+        let vfx = d.dom.insert(ws, InstanceBuilder::new("Part").with_name("Vfx"));
+        d.mark_tree(vfx);
+        cj.solve(&mut d, &c2s);
+        assert!(cj.rest_static.is_some(), "unrelated part creation must not drop rest_static");
+        d.dom.destroy(vfx);
+        d.mark_tree(vfx);
+        cj.solve(&mut d, &c2s);
+        assert!(cj.rest_static.is_some(), "unrelated part removal must not drop rest_static");
+
+        // Moving the anchored part must still update the welded child immediately.
+        d.set_prop_live(anchor, ustr("CFrame"), Variant::CFrame(at(20.0, 5.0, 0.0)));
+        cj.solve(&mut d, &c2s);
+        assert!((pos(&d, child) - Vec3::new(20.0, 7.0, 0.0)).length() < 1e-4);
     }
 
     /// Timing of 200 characters' poses with every limb's Transform changing

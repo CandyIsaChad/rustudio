@@ -367,6 +367,19 @@ pub struct AddAttributeDialog {
     pub name: String,
     pub attr_type: AttributeType,
     pub focus_requested: bool,
+    /// Global-space rect of the Attributes band (or `+` button) that opened
+    /// this popover, anchoring it like a context menu under the Attributes
+    /// section on desktop.
+    pub anchor_rect: Option<Rect>,
+    /// `egui::Context::cumulative_pass_nr()` when opened so the opening click
+    /// on `+` cannot dismiss the popover on the same pass.
+    pub opened_pass: u64,
+    /// Last rendered outer height of the popover, keeping flip-above placement
+    /// flush and clamped to the viewport.
+    pub last_height: Option<f32>,
+    /// Locked vertical placement (`true` = above anchor, `false` = below) so
+    /// inline validation messages never cause the popover to jump mid-edit.
+    pub place_above: Option<bool>,
 }
 
 impl Default for AddAttributeDialog {
@@ -375,6 +388,10 @@ impl Default for AddAttributeDialog {
             name: String::new(),
             attr_type: AttributeType::String,
             focus_requested: true,
+            anchor_rect: None,
+            opened_pass: 0,
+            last_height: None,
+            place_above: None,
         }
     }
 }
@@ -1590,16 +1607,22 @@ impl Editor {
         let sel = self.game.doc.selection.clone();
         let Some(&first) = sel.first() else {
             self.hud.property_rows = 0;
+            self.props.add_attr_dialog = None;
             return;
         };
         let Some(class) = self.game.doc.class_of(first).map(|c| c.to_string()) else {
+            self.props.add_attr_dialog = None;
             return;
         };
         if self.props.active_for != Some(first) {
+            let switched_target = self.props.active_for.is_some();
             self.props.active_for = Some(first);
             self.props.active_row = None;
             self.props.editing = None;
             self.props.select_all_pending = false;
+            if switched_target {
+                self.props.add_attr_dialog = None;
+            }
         }
         let can_collide = !matches!(self.game.doc.prop(first, "CanCollide"), Some(Variant::Bool(false)));
         let mut cats = self
@@ -1715,7 +1738,7 @@ impl Editor {
         self.hud.property_rows = self.props.drawn.len();
         let ctx = ui.ctx().clone();
         self.color_editors_ui(&ctx, &mut edits);
-        self.add_attribute_dialog_ui(&ctx, first, &mut edits);
+        self.add_attribute_dialog_ui(&ctx, &sel, &mut edits);
         self.apply_prop_edits(&sel, first, edits);
         self.apply_addon_doc_commands();
     }
@@ -1750,6 +1773,14 @@ impl Editor {
         } else {
             (r, None)
         };
+        if name == "Attributes" {
+            let to_global = p
+                .ui
+                .ctx()
+                .layer_transform_to_global(p.ui.layer_id())
+                .unwrap_or_default();
+            self.ui_rects.insert("props.attrs_band", to_global * r);
+        }
         let mut resp = p.ui.interact(band_rect, p.ui.id().with(("prop_band", name)), Sense::click());
         resp.set_intrinsic_size(size);
         let painter = p.ui.painter();
@@ -2124,6 +2155,26 @@ impl Editor {
         let parent_is_root = self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         match name {
             "FieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Float32(self.game.cam.fov_deg)),
+            "OrthographicSize" if class == "Camera" && self.edit_camera() == Some(r) => {
+                self.game.cam.ortho.map(|(size, _)| Variant::Float32(size)).or_else(|| self.game.doc.prop(r, name))
+            }
+            "DiagonalFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
+                let aspect = self.game.viewport_rect.width().max(1.0) / self.game.viewport_rect.height().max(1.0);
+                let vrad = self.game.cam.vertical_fov_rad(aspect);
+                Some(Variant::Float32(rustudio_render::camera::diagonal_fov_deg(vrad, aspect)))
+            }
+            "MaxAxisFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
+                let aspect = self.game.viewport_rect.width().max(1.0) / self.game.viewport_rect.height().max(1.0);
+                let vrad = self.game.cam.vertical_fov_rad(aspect);
+                Some(Variant::Float32(rustudio_render::camera::max_axis_fov_deg(vrad, aspect)))
+            }
+            "NearPlaneZ" if class == "Camera" && self.edit_camera() == Some(r) => {
+                Some(Variant::Float32(-rustudio_core::mech::NEAR))
+            }
+            "ViewportSize" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Vector2(Vector2::new(
+                self.game.viewport_rect.width().max(1.0),
+                self.game.viewport_rect.height().max(1.0),
+            ))),
             "ClassName" => Some(Variant::String(class.to_string())),
             "Name" => self.game.doc.dom.get_by_ref(r).map(|i| Variant::String(i.name.clone())),
             "Parent" if parent_is_root => Some(Variant::String(self.game.doc.title.clone())),
@@ -2676,15 +2727,7 @@ impl Editor {
                     Variant::EnumItem(e) => (Some(e.ty.clone()), e.value),
                     _ => unreachable!(),
                 };
-                let items: Vec<(String, u32)> = ty
-                    .as_deref()
-                    .and_then(|t| doc::db().enums.get(t))
-                    .map(|e| {
-                        let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
-                        v.sort_by_key(|(_, n)| *n);
-                        v
-                    })
-                    .unwrap_or_default();
+                let items: Vec<(String, u32)> = ty.as_deref().map(enum_items_for).unwrap_or_default();
                 let cur_name = if mixed {
                     String::new()
                 } else {
@@ -4293,24 +4336,43 @@ impl Editor {
         use crate::color_editors::{brick_popup_ui, color_dialog_ui, BrickPick, DialogOut};
         if let Some(mut pop) = self.props.brick_popup.take() {
             let first = self.game.doc.selection.first().copied();
-            let current = first.and_then(|r| match self.game.doc.prop(r, &pop.prop) {
-                Some(Variant::BrickColor(b)) => Some(b),
-                _ => match self.game.doc.prop(r, "Color") {
-                    Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
+            let attr_name = pop.prop.strip_prefix("attr:").map(str::to_string);
+            let current = if let Some(aname) = &attr_name {
+                first.and_then(|r| match self.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => match a.get(aname.as_str()) {
+                        Some(Variant::BrickColor(b)) => Some(*b),
+                        _ => None,
+                    },
                     _ => None,
-                },
-            });
+                })
+            } else {
+                first.and_then(|r| match self.game.doc.prop(r, &pop.prop) {
+                    Some(Variant::BrickColor(b)) => Some(b),
+                    _ => match self.game.doc.prop(r, "Color") {
+                        Some(Variant::Color3uint8(c)) => Some(nearest_brick([c.r, c.g, c.b])),
+                        _ => None,
+                    },
+                })
+            };
             self.ui_rects.insert("brick.popup", Rect::from_min_size(crate::color_editors::popup_origin(ctx, &pop), crate::color_editors::POPUP_SIZE));
             match brick_popup_ui(ctx, &mut pop, current, self.game.frame_no) {
                 BrickPick::None => self.props.brick_popup = Some(pop),
                 BrickPick::Close => {}
-                BrickPick::Picked(b) => edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b))),
+                BrickPick::Picked(b) => {
+                    if let Some(aname) = attr_name {
+                        edits.push(Edit::SetAttribute(aname, Variant::BrickColor(b)));
+                    } else {
+                        edits.push(Edit::Prop(pop.prop.clone(), Variant::BrickColor(b)));
+                    }
+                }
                 BrickPick::MoreColors => {
-                    // Studio's More Colors opens the colour dialog on Color.
-                    let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
-                    let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
-                    let prop = prop.to_string();
-                    self.open_color_dialog(&prop, rgb);
+                    if attr_name.is_none() {
+                        // Studio's More Colors opens the colour dialog on Color.
+                        let rgb = current.map(rustudio_render::scene::brick_rgb).unwrap_or([163, 162, 165]);
+                        let prop = if first.and_then(|r| self.game.doc.class_of(r)).is_some_and(|c| doc::is_a(&c, "BasePart")) { "Color" } else { pop.prop.as_str() };
+                        let prop = prop.to_string();
+                        self.open_color_dialog(&prop, rgb);
+                    }
                 }
             }
         }
@@ -4548,7 +4610,20 @@ impl Editor {
             self.props.folded.remove("Attributes");
             self.props.editing = None;
             self.props.select_all_pending = false;
-            self.props.add_attr_dialog = Some(AddAttributeDialog::default());
+            if self.props.add_attr_dialog.is_some() {
+                self.props.add_attr_dialog = None;
+            } else {
+                let anchor = self
+                    .ui_rects
+                    .get("props.attrs_band")
+                    .copied()
+                    .or_else(|| self.ui_rects.get("props.attrs_plus").copied());
+                self.props.add_attr_dialog = Some(AddAttributeDialog {
+                    anchor_rect: anchor,
+                    opened_pass: p.ui.ctx().cumulative_pass_nr(),
+                    ..AddAttributeDialog::default()
+                });
+            }
             p.ui.ctx().request_repaint();
         }
         if self.props.folded.contains("Attributes") {
@@ -4577,6 +4652,19 @@ impl Editor {
             let key = format!("attr:{k}");
             let (r, vr, resp) = Self::cells(p, &key);
             Self::name_text(p, r, 0.0, &k, text(), None);
+            let mixed = {
+                let sel = &self.game.doc.selection;
+                sel.len() > 1
+                    && sel.iter().any(|&other| {
+                        other != first
+                            && match self.game.doc.prop(other, "Attributes") {
+                                Some(Variant::Attributes(oa)) => {
+                                    oa.get(k.as_str()).is_none_or(|ov| !variant_eq(&val, ov))
+                                }
+                                _ => true,
+                            }
+                    })
+            };
             let del_r = Rect::from_min_max(
                 Pos2::new((vr.max.x - del_w).max(vr.min.x), vr.min.y),
                 vr.max,
@@ -4612,18 +4700,25 @@ impl Editor {
                         Vec2::splat(bsize),
                     );
                     let painter = p.ui.painter();
+                    let checked = !mixed && *b;
                     painter.rect_filled(
                         box_r,
                         2.0,
-                        if *b { rustudio_engine::theme::accent() } else { dropdown_bg(resp.hovered()) },
+                        if checked {
+                            rustudio_engine::theme::accent()
+                        } else if mixed {
+                            box_off()
+                        } else {
+                            dropdown_bg(resp.hovered())
+                        },
                     );
                     painter.rect_stroke(
                         box_r,
                         2.0,
-                        Stroke::new(1.0, if *b { rustudio_engine::theme::accent() } else { grid_line() }),
+                        Stroke::new(1.0, if checked { rustudio_engine::theme::accent() } else { grid_line() }),
                         egui::StrokeKind::Inside,
                     );
-                    if *b {
+                    if checked {
                         rustudio_engine::ti::paint(
                             painter,
                             box_r.shrink(2.0),
@@ -4632,43 +4727,69 @@ impl Editor {
                         );
                     }
                     if clicked_val {
-                        edits.push(Edit::SetAttribute(k, Variant::Bool(!*b)));
+                        edits.push(Edit::SetAttribute(k.clone(), Variant::Bool(if mixed { true } else { !*b })));
+                    }
+                }
+                Variant::BrickColor(bc) => {
+                    let mut label_r = val_r;
+                    if val_r.width() > 24.0 {
+                        let rgb = rustudio_render::scene::brick_rgb(*bc);
+                        let sw = Rect::from_min_size(
+                            Pos2::new(val_r.min.x, val_r.center().y - 6.0),
+                            Vec2::splat(12.0),
+                        );
+                        p.ui.painter().rect_filled(
+                            sw,
+                            2.0,
+                            if mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) },
+                        );
+                        p.ui.painter().rect_stroke(sw, 2.0, Stroke::new(1.0, grid_line()), egui::StrokeKind::Inside);
+                        label_r = Rect::from_min_max(Pos2::new(sw.max.x + 5.0, val_r.min.y), val_r.max);
+                    }
+                    let shown = if mixed { String::new() } else { bc.to_string() };
+                    Self::value_label(p, label_r, &shown, text());
+                    if clicked_val {
+                        self.props.brick_popup = Some(crate::color_editors::BrickPopup {
+                            prop: key.clone(),
+                            origin: vr.left_bottom() + Vec2::new(0.0, 1.0),
+                            opened_frame: self.game.frame_no,
+                            hovered: None,
+                        });
                     }
                 }
                 _ => {
                     let mut edit_r = val_r;
-                    let swatch_rgb = match &val {
-                        Variant::Color3(c) => Some([
-                            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
-                            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
-                            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
-                        ]),
-                        Variant::BrickColor(bc) => {
-                            let c = bc.to_color3uint8();
-                            Some([c.r, c.g, c.b])
-                        }
-                        _ => None,
-                    };
-                    if let Some([cr, cg, cb]) = swatch_rgb {
+                    if let Variant::Color3(c) = &val {
                         if val_r.width() > 24.0 {
+                            let cr = (c.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let cg = (c.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            let cb = (c.b.clamp(0.0, 1.0) * 255.0).round() as u8;
                             let sw = Rect::from_min_size(
                                 Pos2::new(val_r.min.x, val_r.center().y - 6.0),
                                 Vec2::splat(12.0),
                             );
-                            p.ui.painter().rect_filled(sw, 2.0, Color32::from_rgb(cr, cg, cb));
+                            p.ui.painter().rect_filled(
+                                sw,
+                                2.0,
+                                if mixed { box_off() } else { Color32::from_rgb(cr, cg, cb) },
+                            );
                             p.ui.painter().rect_stroke(sw, 2.0, Stroke::new(1.0, grid_line()), egui::StrokeKind::Inside);
                             edit_r = Rect::from_min_max(Pos2::new(sw.max.x + 5.0, val_r.min.y), val_r.max);
                         }
                     }
-                    let shown = match &val {
-                        Variant::String(s) => s.clone(),
-                        _ => value_text(&self.game.doc, &val),
+                    let shown = if mixed {
+                        String::new()
+                    } else {
+                        match &val {
+                            Variant::String(s) => s.clone(),
+                            _ => value_text(&self.game.doc, &val),
+                        }
                     };
                     let editable = !matches!(val, Variant::Font(_));
                     if editable {
                         if let Some(t) = self.text_cell(p, &key, edit_r, &shown, false, clicked_val) {
                             if let Some(parsed) = parse_attribute_value(&val, &t) {
-                                edits.push(Edit::SetAttribute(k, parsed));
+                                edits.push(Edit::SetAttribute(k.clone(), parsed));
                             }
                         }
                     } else {
@@ -4676,126 +4797,291 @@ impl Editor {
                     }
                 }
             }
+            resp.context_menu(|ui| {
+                if ui.button("Delete Attribute").clicked() {
+                    if self.props.editing.as_ref().is_some_and(|(ek, _)| ek == &key) {
+                        self.props.editing = None;
+                    }
+                    edits.push(Edit::RemoveAttribute(k.clone()));
+                    ui.close();
+                }
+            });
         }
     }
 
-    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, first: Ref, edits: &mut Vec<Edit>) {
+    fn add_attribute_popup_geometry(ctx: &egui::Context, dlg: &mut AddAttributeDialog) -> (Pos2, f32) {
+        let screen = ctx.content_rect();
+        let insets = crate::android_bridge::safe_insets_for(ctx);
+        let ime_h = crate::android_bridge::ime_height_for(ctx);
+        let pad = 6.0;
+        let safe = Rect::from_min_max(
+            Pos2::new(screen.min.x + insets[0] + pad, screen.min.y + insets[1] + pad),
+            Pos2::new(
+                (screen.max.x - insets[2] - pad).max(screen.min.x + insets[0] + pad + 1.0),
+                (screen.max.y - ime_h.max(insets[3]) - pad).max(screen.min.y + insets[1] + pad + 1.0),
+            ),
+        );
+        let est_h = dlg.last_height.unwrap_or(146.0);
+        let touch = is_touch_properties_input();
+
+        if !touch {
+            if let Some(anchor) = dlg.anchor_rect {
+                let max_w = safe.width().min(300.0);
+                let popup_w = if anchor.width() >= 200.0 {
+                    anchor.width().clamp(240.0_f32.min(max_w), max_w)
+                } else {
+                    268.0_f32.min(max_w)
+                };
+                let max_x = (safe.max.x - popup_w).max(safe.min.x);
+                let x = (anchor.max.x - popup_w).clamp(safe.min.x, max_x);
+                let gap = 2.0;
+                let space_below = safe.max.y - (anchor.max.y + gap);
+                let space_above = (anchor.min.y - gap) - safe.min.y;
+                let place_above = *dlg
+                    .place_above
+                    .get_or_insert_with(|| space_below < est_h && space_above > space_below);
+                let desired_y = if place_above {
+                    anchor.min.y - gap - est_h
+                } else {
+                    anchor.max.y + gap
+                };
+                let max_y = (safe.max.y - est_h).max(safe.min.y);
+                let y = desired_y.clamp(safe.min.y, max_y);
+                return (Pos2::new(x.round(), y.round()), popup_w);
+            }
+        }
+
+        let max_w = safe.width().min(320.0);
+        let popup_w = (safe.width() - 12.0).clamp(240.0_f32.min(max_w), max_w);
+        let max_x = (safe.max.x - popup_w).max(safe.min.x);
+        let max_y = (safe.max.y - est_h).max(safe.min.y);
+        let x = (safe.center().x - popup_w * 0.5).clamp(safe.min.x, max_x);
+        let y = (safe.center().y - est_h * 0.5).clamp(safe.min.y, max_y);
+        (Pos2::new(x.round(), y.round()), popup_w)
+    }
+
+    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, sel: &[Ref], edits: &mut Vec<Edit>) {
         let Some(mut dlg) = self.props.add_attr_dialog.take() else {
             return;
         };
         let existing_duplicate = {
             let trimmed = dlg.name.trim();
             !trimmed.is_empty()
-                && matches!(
-                    self.game.doc.prop(first, "Attributes"),
-                    Some(Variant::Attributes(a)) if a.get(trimmed).is_some()
-                )
+                && sel.iter().any(|&r| {
+                    matches!(
+                        self.game.doc.prop(r, "Attributes"),
+                        Some(Variant::Attributes(a)) if a.get(trimmed).is_some()
+                    )
+                })
         };
-        let screen = ctx.content_rect();
-        let insets = crate::android_bridge::safe_insets_for(ctx);
-        let ime_h = crate::android_bridge::ime_height_for(ctx);
-        let usable_h = (screen.height() - insets[1] - ime_h.max(insets[3]) - 24.0).max(160.0);
-        let center_y = screen.min.y + insets[1] + usable_h * 0.5;
-        let center = Pos2::new(screen.center().x, center_y);
-        let win_w = (screen.width() - insets[0] - insets[2] - 24.0).clamp(240.0, 320.0);
+        let (popup_pos, popup_w) = Self::add_attribute_popup_geometry(ctx, &mut dlg);
+        let popup_id = egui::Id::new("props_add_attribute_dialog");
+        let name_id = egui::Id::new("props_add_attr_name");
 
-        let mut keep_open = true;
         let mut submit = false;
         let mut cancel = false;
+        let mut combo_open_before = false;
+        let mut combo_open_after = false;
+        let mut combo_popup_id = egui::Id::NULL;
+        let mut was_sizing_pass = false;
+        let mut name_field_rect = None;
+        let mut type_btn_rect = None;
+        let mut save_btn_rect = None;
 
-        egui::Window::new("Add Attribute")
-            .id(egui::Id::new("props_add_attribute_dialog"))
+        let frame = egui::Frame::popup(&ctx.global_style())
+            .fill(rustudio_engine::theme::panel())
+            .stroke(Stroke::new(1.0, rustudio_engine::theme::divider()))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::same(10))
+            .shadow(egui::Shadow {
+                offset: [0, 4],
+                blur: 14,
+                spread: 0,
+                color: Color32::from_black_alpha(if is_dark_theme() { 110 } else { 42 }),
+            });
+        let inner_w = (popup_w - frame.total_margin().sum().x).max(160.0);
+
+        let area_resp = egui::Area::new(popup_id)
             .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(win_w, 0.0))
-            .pivot(egui::Align2::CENTER_CENTER)
-            .default_pos(center)
-            .open(&mut keep_open)
+            .movable(false)
+            .fade_in(false)
+            .pivot(egui::Align2::LEFT_TOP)
+            .fixed_pos(popup_pos)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                let name_id = egui::Id::new("props_add_attr_name");
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(48.0, 24.0), egui::Label::new("Name"));
-                    let resp = ui.add_sized(
-                        Vec2::new((ui.available_width()).max(120.0), 24.0),
-                        egui::TextEdit::singleline(&mut dlg.name)
-                            .id(name_id)
-                            .hint_text("AttributeName"),
-                    );
-                    if dlg.focus_requested {
-                        dlg.focus_requested = false;
-                        resp.request_focus();
-                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
-                        crate::android_bridge::show_keyboard_now();
-                    } else if resp.clicked() || resp.gained_focus() {
-                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
-                        crate::android_bridge::show_keyboard_now();
-                    } else if resp.has_focus() {
-                        ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
-                    }
-                });
+                was_sizing_pass = ui.is_sizing_pass();
+                frame.show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.spacing_mut().item_spacing.y = 7.0;
 
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(48.0, 24.0), egui::Label::new("Type"));
-                    egui::ComboBox::from_id_salt("props_add_attr_type")
-                        .width(ui.available_width().max(120.0))
-                        .selected_text(dlg.attr_type.label())
-                        .show_ui(ui, |ui| {
-                            for ty in AttributeType::ALL {
-                                ui.selectable_value(&mut dlg.attr_type, ty, ty.label());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Add Attribute")
+                                .font(FontId::new(FONT, egui::FontFamily::Name("bold".into())))
+                                .color(text()),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                            let cresp = cresp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Close");
+                            if cresp.hovered() {
+                                ui.painter().rect_filled(cr, 3.0, rustudio_engine::theme::hover_bg());
+                            }
+                            rustudio_engine::ti::paint(
+                                ui.painter(),
+                                Rect::from_center_size(cr.center(), Vec2::splat(12.0)),
+                                "x",
+                                text(),
+                            );
+                            if cresp.clicked() {
+                                cancel = true;
                             }
                         });
-                });
+                    });
+                    ui.separator();
 
-                let trimmed = dlg.name.trim();
-                let validation = validate_attribute_name(trimmed).and_then(|()| {
-                    if existing_duplicate {
-                        Err(format!("Attribute \"{trimmed}\" already exists."))
-                    } else {
-                        Ok(())
-                    }
-                });
-                let can_save = validation.is_ok();
-                if !trimmed.is_empty() {
-                    if let Err(msg) = &validation {
-                        ui.label(egui::RichText::new(msg).size(11.5).color(rustudio_engine::theme::error()));
-                    }
-                }
+                    let label_w = 44.0;
+                    let field_w = (inner_w - label_w - ui.spacing().item_spacing.x).max(110.0);
 
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    cancel = true;
-                }
-                if can_save && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit = true;
-                }
+                    ui.horizontal(|ui| {
+                        ui.add_sized(Vec2::new(label_w, 24.0), egui::Label::new("Name"));
+                        let resp = ui.add_sized(
+                            Vec2::new(field_w, 24.0),
+                            egui::TextEdit::singleline(&mut dlg.name)
+                                .id(name_id)
+                                .hint_text("AttributeName"),
+                        );
+                        name_field_rect = Some(resp.rect);
+                        if dlg.focus_requested && !ui.is_sizing_pass() {
+                            dlg.focus_requested = false;
+                            resp.request_focus();
+                            ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                            crate::android_bridge::show_keyboard_now();
+                        } else if resp.clicked() || resp.gained_focus() {
+                            ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                            crate::android_bridge::show_keyboard_now();
+                        } else if resp.has_focus() {
+                            ensure_ime_output(ui.ctx(), resp.rect, ui.clip_rect());
+                        }
+                    });
 
-                ui.add_space(4.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(can_save, egui::Button::new("Save").min_size(Vec2::new(68.0, 26.0)))
-                        .clicked()
-                    {
-                        submit = true;
+                    ui.horizontal(|ui| {
+                        ui.add_sized(Vec2::new(label_w, 24.0), egui::Label::new("Type"));
+                        let combo_id = ui.make_persistent_id(egui::IdSalt::new("props_add_attr_type"));
+                        combo_open_before = egui::ComboBox::is_open(ui.ctx(), combo_id);
+                        let combo_resp = egui::ComboBox::from_id_salt("props_add_attr_type")
+                            .width(field_w)
+                            .height(260.0)
+                            .selected_text(dlg.attr_type.label())
+                            .show_ui(ui, |ui| {
+                                for ty in AttributeType::ALL {
+                                    ui.selectable_value(&mut dlg.attr_type, ty, ty.label());
+                                }
+                            });
+                        debug_assert_eq!(combo_id, combo_resp.response.id);
+                        combo_popup_id = combo_resp.response.id.with("popup");
+                        combo_open_after = egui::ComboBox::is_open(ui.ctx(), combo_resp.response.id);
+                        type_btn_rect = Some(combo_resp.response.rect);
+                    });
+
+                    let trimmed = dlg.name.trim();
+                    let validation = validate_attribute_name(trimmed).and_then(|()| {
+                        if existing_duplicate {
+                            Err(format!("Attribute \"{trimmed}\" already exists."))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let can_save = validation.is_ok();
+                    if !trimmed.is_empty() {
+                        if let Err(msg) = &validation {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(11.5)
+                                    .color(rustudio_engine::theme::error()),
+                            );
+                        }
                     }
-                    if ui
-                        .add(egui::Button::new("Cancel").min_size(Vec2::new(68.0, 26.0)))
-                        .clicked()
-                    {
+
+                    let combo_was_active = combo_open_before || combo_open_after;
+                    if !combo_was_active && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel = true;
                     }
+                    if can_save && !combo_was_active && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+
+                    ui.add_space(2.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_resp = ui.add_enabled(
+                            can_save,
+                            egui::Button::new("Save").min_size(Vec2::new(64.0, 24.0)),
+                        );
+                        save_btn_rect = Some(save_resp.rect);
+                        if save_resp.clicked() {
+                            submit = true;
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").min_size(Vec2::new(64.0, 24.0)))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
                 });
             });
+
+        let popup_rect = area_resp.response.rect;
+        if !was_sizing_pass && popup_rect.height() > 1.0 {
+            dlg.last_height = Some(popup_rect.height());
+        }
+        self.ui_rects.insert("props.add_attr_popup", popup_rect);
+        if let Some(r) = name_field_rect {
+            self.ui_rects.insert("props.add_attr_name", r);
+        }
+        if let Some(r) = type_btn_rect {
+            self.ui_rects.insert("props.add_attr_type_btn", r);
+        }
+        if let Some(r) = save_btn_rect {
+            self.ui_rects.insert("props.add_attr_save", r);
+        }
+
+        let combo_active = combo_open_before || combo_open_after;
+        if !combo_active && !submit && !cancel && ctx.cumulative_pass_nr() > dlg.opened_pass {
+            let pressed_pos = ctx.input(|i| {
+                i.pointer
+                    .any_pressed()
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            });
+            if let Some(pos) = pressed_pos {
+                let in_popup = popup_rect.contains(pos);
+                let in_touch_menu =
+                    crate::touch_text_menu::overlay_owns_pointer(ctx, name_id, Some(pos));
+                let in_plus = self
+                    .ui_rects
+                    .get("props.attrs_plus")
+                    .is_some_and(|r| r.contains(pos));
+                if !in_popup && !in_touch_menu && !in_plus {
+                    cancel = true;
+                }
+            }
+        }
 
         if submit {
             let trimmed = dlg.name.trim().to_string();
             if validate_attribute_name(&trimmed).is_ok() && !existing_duplicate {
+                if combo_popup_id != egui::Id::NULL {
+                    egui::Popup::close_id(ctx, combo_popup_id);
+                }
                 edits.push(Edit::SetAttribute(trimmed, dlg.attr_type.default_variant()));
                 return;
             }
         }
-        if keep_open && !cancel {
+        if !cancel {
             self.props.add_attr_dialog = Some(dlg);
+        } else if combo_popup_id != egui::Id::NULL {
+            egui::Popup::close_id(ctx, combo_popup_id);
         }
     }
 
@@ -4865,6 +5151,7 @@ impl Editor {
         let doc = &self.game.doc;
         let Some(marks) = doc.marks_since(since) else { return };
         let cam = &mut self.game.cam;
+        let mut sync_projection = false;
         for mark in marks {
             let doc::Mark::Prop(r, name) = mark else { continue };
             if *r != camera { continue }
@@ -4883,12 +5170,18 @@ impl Editor {
                     }
                 }
                 "FieldOfView" => {
-                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")) {
+                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")).filter(|v| v.is_finite()) {
                         cam.fov_deg = fov.clamp(1.0, 120.0);
                     }
                 }
+                "ProjectionType" | "OrthographicMode" | "OrthographicSize" | "ViewStretch" | "FieldOfViewMode" => {
+                    sync_projection = true;
+                }
                 _ => {}
             }
+        }
+        if sync_projection {
+            self.game.apply_camera_projection_from_doc();
         }
     }
 
@@ -4909,6 +5202,47 @@ impl Editor {
                     {
                         if self.game.doc.reparent(sel, target) > 0 {
                             self.explorer.expanded.insert(target);
+                        }
+                    }
+                }
+                Edit::Prop(name, Variant::Float32(deg))
+                    if matches!(name.as_str(), "DiagonalFieldOfView" | "MaxAxisFieldOfView")
+                        && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
+                {
+                    if deg.is_finite() {
+                        let aspect = self.game.viewport_rect.width().max(1.0)
+                            / self.game.viewport_rect.height().max(1.0);
+                        let vrad = if name == "DiagonalFieldOfView" {
+                            rustudio_render::camera::vertical_rad_from_diagonal_deg(deg, aspect)
+                        } else {
+                            rustudio_render::camera::vertical_rad_from_max_axis_deg(deg, aspect)
+                        };
+                        let fov = (vrad * (180.0 / std::f32::consts::PI)).clamp(1.0, 120.0);
+                        let changes: Vec<_> = sel
+                            .iter()
+                            .copied()
+                            .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                            .map(|r| (r, ustr("FieldOfView"), Variant::Float32(fov)))
+                            .collect();
+                        if !changes.is_empty() {
+                            self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                        }
+                    }
+                }
+                Edit::Prop(name, Variant::Float32(size))
+                    if name == "OrthographicSize"
+                        && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
+                {
+                    if size.is_finite() {
+                        let clamped = size.clamp(0.001, 100_000.0);
+                        let changes: Vec<_> = sel
+                            .iter()
+                            .copied()
+                            .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                            .map(|r| (r, ustr("OrthographicSize"), Variant::Float32(clamped)))
+                            .collect();
+                        if !changes.is_empty() {
+                            self.game.doc.set_props("Set OrthographicSize", changes, None);
                         }
                     }
                 }
@@ -5116,7 +5450,7 @@ impl Editor {
                             let val = match (&v, self.game.doc.class_of(*r)) {
                                 // Same bounds as the Camera.FieldOfView Luau setter.
                                 (Variant::Float32(f), Some(c)) if c == "Camera" && name == "FieldOfView" => {
-                                    Variant::Float32(f.clamp(1.0, 120.0))
+                                    Variant::Float32(rustudio_render::camera::sanitize_fov_deg(*f))
                                 }
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
@@ -5189,9 +5523,26 @@ impl Editor {
                 }
                 Edit::RemoveAttribute(name) => {
                     let label = format!("Remove Attribute {name}");
-                    self.edit_attributes(sel, &label, |attrs| {
-                        attrs.remove(name.as_str());
-                    });
+                    let key = ustr("Attributes");
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .filter_map(|&r| {
+                            let Some(Variant::Attributes(a)) =
+                                self.game.doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&key))
+                            else {
+                                return None;
+                            };
+                            if a.get(name.as_str()).is_none() {
+                                return None;
+                            }
+                            let mut attrs = a.clone();
+                            attrs.remove(name.as_str());
+                            Some((r, key, Variant::Attributes(attrs)))
+                        })
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&label, changes, None);
+                    }
                 }
             }
             self.follow_camera_edits(since);
@@ -5880,14 +6231,49 @@ fn normalize_asset_uri(t: &str) -> String {
     }
 }
 
-/// The enum type of `class.prop` from the reflection database.
+/// The enum type of `class.prop`, consulting the reflection database first and
+/// falling back to `api-dump.json` for newer Roblox enums (`ProjectionType`,
+/// `OrthographicMode`, `FieldOfViewMode`, etc.).
 fn enum_type_of(class: &str, prop: &str) -> Option<String> {
     let db = doc::db();
-    let desc = db.classes.get(class)?;
-    db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
-        rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
-        _ => None,
-    })
+    if let Some(desc) = db.classes.get(class) {
+        if let Some(e) = db.superclasses_iter(desc).find_map(|c| match &c.properties.get(prop)?.data_type {
+            rbx_reflection::DataType::Enum(e) => Some(e.to_string()),
+            _ => None,
+        }) {
+            return Some(e);
+        }
+    }
+    let api = rustudio_core::api::get()?;
+    let mut cur = Some(class);
+    while let Some(c) = cur {
+        let cls = api.classes.get(c)?;
+        if let Some(m) = cls.members.get(prop) {
+            if let Some((cat, ty)) = &m.value_type {
+                if cat == "Enum" {
+                    return Some(ty.clone());
+                }
+            }
+        }
+        cur = cls.superclass.as_deref();
+    }
+    None
+}
+
+/// Enum items `(name, value)` sorted by numeric value, consulting the
+/// reflection database first and falling back to `api-dump.json`.
+fn enum_items_for(ty: &str) -> Vec<(String, u32)> {
+    if let Some(e) = doc::db().enums.get(ty) {
+        let mut v: Vec<(String, u32)> = e.items.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        v.sort_by_key(|(_, n)| *n);
+        return v;
+    }
+    if let Some(items) = rustudio_core::api::get().and_then(|api| api.enums.get(ty)) {
+        let mut v = items.clone();
+        v.sort_by_key(|(_, n)| *n);
+        return v;
+    }
+    Vec::new()
 }
 
 /// Parses an attribute text edit back into the same `Variant` type.
@@ -5912,7 +6298,9 @@ fn parse_attribute_value(old: &Variant, raw: &str) -> Option<Variant> {
             if let Ok(num) = t.parse::<u16>() {
                 BrickColor::from_number(num).map(Variant::BrickColor)
             } else {
-                BrickColor::from_name(t).map(Variant::BrickColor)
+                BrickColor::from_name(t)
+                    .map(Variant::BrickColor)
+                    .or_else(|| parse_like(old, raw))
             }
         }
         _ => parse_like(old, raw),
@@ -5934,6 +6322,31 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
         Variant::Vector2(_) => {
             let p = parse_nums(t, 2)?;
             Variant::Vector2(Vector2::new(p[0], p[1]))
+        }
+        Variant::Vector3(_) => {
+            let v = parse_v3(t)?;
+            Variant::Vector3(Vector3::new(v.x, v.y, v.z))
+        }
+        Variant::Color3(_) | Variant::Color3uint8(_) => {
+            let n = parse_nums(t, 3)?;
+            let c = [
+                n[0].clamp(0.0, 255.0) as u8,
+                n[1].clamp(0.0, 255.0) as u8,
+                n[2].clamp(0.0, 255.0) as u8,
+            ];
+            color_variant(old, c)
+        }
+        Variant::BrickColor(_) => {
+            let bc = t
+                .parse::<u16>()
+                .ok()
+                .and_then(BrickColor::from_number)
+                .or_else(|| {
+                    (1u16..=1032)
+                        .filter_map(BrickColor::from_number)
+                        .find(|b| b.to_string().eq_ignore_ascii_case(t))
+                })?;
+            Variant::BrickColor(bc)
         }
         Variant::Vector2int16(_) => {
             let p = parse_nums(t, 2)?;
@@ -7777,6 +8190,7 @@ mod tests {
         ed.game.doc = rustudio_core::doc::Document::new_place();
         let ws = ed.game.doc.workspace().unwrap();
         let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPart"));
+        let part_b = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPartB"));
         ed.game.doc.selection = vec![part];
 
         // Validation rules match Roblox's SetAttribute rules.
@@ -7834,7 +8248,7 @@ mod tests {
             assert!(stored.is_some(), "attribute {name} should be stored");
         }
 
-        // Inline value parsing & editing + undo/redo.
+        // Inline value parsing & editing + multi-selection + undo/redo.
         let edited_num = super::parse_attribute_value(&Variant::Float64(0.0), "42.5").unwrap();
         assert_eq!(edited_num, Variant::Float64(42.5));
         assert_eq!(
@@ -7854,22 +8268,30 @@ mod tests {
             Some(Variant::BrickColor(BrickColor::BrightRed))
         );
 
-        ed.apply_prop_edits(&[part], part, vec![super::Edit::SetAttribute("Attr_number".into(), edited_num.clone())]);
-        assert_eq!(
-            match ed.game.doc.prop(part, "Attributes") {
-                Some(Variant::Attributes(a)) => a.get("Attr_number").cloned(),
-                _ => None,
-            },
-            Some(Variant::Float64(42.5))
+        ed.apply_prop_edits(
+            &[part, part_b],
+            part,
+            vec![super::Edit::SetAttribute("Attr_number".into(), edited_num.clone())],
         );
-        ed.apply_prop_edits(&[part], part, vec![super::Edit::RemoveAttribute("Attr_number".into())]);
-        assert!(
-            match ed.game.doc.prop(part, "Attributes") {
-                Some(Variant::Attributes(a)) => a.get("Attr_number").is_none(),
-                _ => true,
-            },
-            "RemoveAttribute must remove the attribute"
-        );
+        for r in [part, part_b] {
+            assert_eq!(
+                match ed.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => a.get("Attr_number").cloned(),
+                    _ => None,
+                },
+                Some(Variant::Float64(42.5))
+            );
+        }
+        ed.apply_prop_edits(&[part, part_b], part, vec![super::Edit::RemoveAttribute("Attr_number".into())]);
+        for r in [part, part_b] {
+            assert!(
+                match ed.game.doc.prop(r, "Attributes") {
+                    Some(Variant::Attributes(a)) => a.get("Attr_number").is_none(),
+                    _ => true,
+                },
+                "RemoveAttribute must remove the attribute"
+            );
+        }
         assert!(ed.game.doc.undo().is_some());
         assert_eq!(
             match ed.game.doc.prop(part, "Attributes") {
@@ -7886,6 +8308,489 @@ mod tests {
                 _ => true,
             },
             "redo must re-apply attribute removal"
+        );
+    }
+
+    fn find_painted_text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Rect> {
+        fn walk(shape: &egui::Shape, label: &str) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, label)),
+                _ => None,
+            }
+        }
+        shapes.iter().rev().find_map(|cs| walk(&cs.shape, label))
+    }
+
+    #[test]
+    fn add_attribute_popup_anchored_below_section_dropdown_selects_type_and_saves() {
+        use rbx_dom_weak::types::{Variant, Vector3};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPartA"));
+        let part_b = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("AttrPartB"));
+        ed.game.doc.selection = vec![part, part_b];
+
+        // Fold standard categories so Attributes sits visibly in the upper half of Properties.
+        for cat in crate::props_layout::rows("Part", true) {
+            if !cat.collapsed {
+                ed.props.folded.insert(cat.name);
+            }
+        }
+        ed.props.folded.insert("Tags".into());
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let panel_rect = egui::Rect::from_min_max(egui::pos2(960.0, 40.0), egui::pos2(1280.0, 700.0));
+
+        let run_frame = |ed: &mut crate::app::Editor, events: Vec<egui::Event>| -> egui::FullOutput {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events = events;
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Area::new(egui::Id::new("test_props_dock"))
+                    .fixed_pos(panel_rect.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(panel_rect.size());
+                        ui.set_max_size(panel_rect.size());
+                        ed.docked_panel(ui, crate::app::Tab::Properties, crate::app::Editor::properties_ui);
+                    });
+            });
+            out.textures_delta.clear();
+            out
+        };
+
+        let click_at = |ed: &mut crate::app::Editor, pos: egui::Pos2| -> egui::FullOutput {
+            let _ = run_frame(
+                ed,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                ed,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+        };
+
+        // 1. Render Properties (2 frames so the test dock Area completes its initial sizing pass) and click Attributes '+'.
+        let _ = run_frame(ed, vec![]);
+        let _ = run_frame(ed, vec![]);
+        let plus_rect = *ed.ui_rects.get("props.attrs_plus").expect("attrs_plus rect");
+        let attrs_band = *ed.ui_rects.get("props.attrs_band").expect("attrs_band rect");
+        let _ = click_at(ed, plus_rect.center());
+        assert!(ed.props.add_attr_dialog.is_some(), "clicking '+' must open Add Attribute popover");
+
+        // Complete initial Area sizing pass.
+        let _ = run_frame(ed, vec![]);
+        let _ = run_frame(ed, vec![]);
+        let popup_rect = *ed.ui_rects.get("props.add_attr_popup").expect("add_attr_popup rect");
+        assert!(
+            popup_rect.min.y >= attrs_band.max.y && popup_rect.min.y <= attrs_band.max.y + 8.0,
+            "popover should open directly under Attributes band: band={attrs_band:?}, popup={popup_rect:?}"
+        );
+        assert!(
+            popup_rect.min.x >= screen.min.x
+                && popup_rect.max.x <= screen.max.x
+                && popup_rect.min.y >= screen.min.y
+                && popup_rect.max.y <= screen.max.y,
+            "popover must stay clamped inside screen: popup={popup_rect:?}"
+        );
+
+        // 2. Click Type dropdown and verify it opens cleanly and stays above the popover over 4 frames.
+        let type_btn = *ed.ui_rects.get("props.add_attr_type_btn").expect("add_attr_type_btn rect");
+        let _ = click_at(ed, type_btn.center());
+
+        let popover_layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("props_add_attribute_dialog"),
+        );
+        let mut last_out = None;
+        for frame_i in 0..4 {
+            let hover_pos = egui::pos2(type_btn.center().x, type_btn.max.y + 24.0 + frame_i as f32 * 4.0);
+            let out = run_frame(ed, vec![egui::Event::PointerMoved(hover_pos)]);
+            assert!(
+                ed.props.add_attr_dialog.is_some(),
+                "popover must stay open while dropdown is open (frame {frame_i})"
+            );
+            assert!(
+                egui::Popup::is_any_open(&ctx),
+                "Type ComboBox dropdown must stay open without flickering (frame {frame_i})"
+            );
+            let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+            let popover_idx = layers.iter().position(|l| *l == popover_layer).expect("popover layer present");
+            let combo_idx = layers
+                .iter()
+                .rposition(|l| l.order == egui::Order::Foreground && *l != popover_layer)
+                .expect("combo popup layer present");
+            assert!(
+                combo_idx > popover_idx,
+                "Type dropdown layer must stay strictly above Add Attribute popover (frame {frame_i}): {layers:?}"
+            );
+            last_out = Some(out);
+        }
+
+        // 3. Click 'Vector3' in the Type dropdown and assert attr_type updates without dismissing the popover.
+        let out = last_out.expect("dropdown frame output");
+        let vec3_rect = find_painted_text_rect(&out.shapes, "Vector3")
+            .expect("Vector3 option must be painted inside open Type dropdown");
+        let _ = click_at(ed, vec3_rect.center());
+        let _ = run_frame(ed, vec![]);
+        assert!(
+            ed.props.add_attr_dialog.is_some(),
+            "clicking a Type dropdown item must not prematurely dismiss the Add Attribute popover"
+        );
+        assert_eq!(
+            ed.props.add_attr_dialog.as_ref().unwrap().attr_type,
+            super::AttributeType::Vector3,
+            "clicking Vector3 in the dropdown must update dialog.attr_type"
+        );
+        assert!(
+            !egui::Popup::is_any_open(&ctx),
+            "Type dropdown must close cleanly after picking an option"
+        );
+
+        // 4. Click the Name input inside the popover, type a name, and click Save;
+        //    proves clicks on the popover remain fully responsive after using the dropdown.
+        let name_rect = *ed.ui_rects.get("props.add_attr_name").expect("add_attr_name rect");
+        let _ = click_at(ed, name_rect.center());
+        let _ = run_frame(ed, vec![egui::Event::Text("LaunchVel".into())]);
+        let _ = run_frame(ed, vec![]);
+        assert_eq!(
+            ed.props.add_attr_dialog.as_ref().unwrap().name,
+            "LaunchVel",
+            "typing into Name field after using dropdown must work"
+        );
+
+        let save_btn = *ed.ui_rects.get("props.add_attr_save").expect("add_attr_save rect");
+        let _ = click_at(ed, save_btn.center());
+        assert!(
+            ed.props.add_attr_dialog.is_none(),
+            "clicking Save must close the Add Attribute popover"
+        );
+        for r in [part, part_b] {
+            let stored = match ed.game.doc.prop(r, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get("LaunchVel").cloned(),
+                _ => None,
+            };
+            assert_eq!(
+                stored,
+                Some(Variant::Vector3(Vector3::new(0.0, 0.0, 0.0))),
+                "Save must create the Vector3 attribute on every selected instance"
+            );
+        }
+    }
+
+    #[test]
+    fn add_attribute_popup_flips_above_near_bottom_escape_and_click_outside_dismiss() {
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("BottomAttrPart"));
+        ed.game.doc.selection = vec![part];
+
+        // Fold all standard categories and place a short panel at the bottom of the screen
+        // so the Attributes band has no room below it and must flip above.
+        for cat in crate::props_layout::rows("Part", true) {
+            if !cat.collapsed {
+                ed.props.folded.insert(cat.name);
+            }
+        }
+        ed.props.folded.insert("Tags".into());
+
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        // Panel top is measured after the first layout so the Attributes band lands ~50 px above the screen bottom.
+        let panel_top = std::cell::Cell::new(0.0_f32);
+
+        let run_frame = |ed: &mut crate::app::Editor, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events = events;
+            let top = panel_top.get();
+            let panel = egui::Rect::from_min_max(egui::pos2(960.0, top), egui::pos2(1280.0, screen.max.y));
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Area::new(egui::Id::new("test_props_dock_bottom"))
+                    .fixed_pos(panel.min)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(panel.size());
+                        ui.set_max_size(panel.size());
+                        ed.docked_panel(ui, crate::app::Tab::Properties, crate::app::Editor::properties_ui);
+                    });
+            });
+            out.textures_delta.clear();
+        };
+
+        let click_at = |ed: &mut crate::app::Editor, pos: egui::Pos2| {
+            run_frame(
+                ed,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            run_frame(
+                ed,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        };
+
+        run_frame(ed, vec![]);
+        run_frame(ed, vec![]);
+        let band_offset = ed.ui_rects.get("props.attrs_band").expect("attrs_band rect").min.y - panel_top.get();
+        panel_top.set((screen.max.y - 75.0 - band_offset).max(0.0));
+        run_frame(ed, vec![]);
+        run_frame(ed, vec![]);
+        let plus_rect = *ed.ui_rects.get("props.attrs_plus").expect("attrs_plus rect");
+        let attrs_band = *ed.ui_rects.get("props.attrs_band").expect("attrs_band rect");
+        assert!(
+            attrs_band.max.y <= screen.max.y && screen.max.y - attrs_band.max.y < 100.0,
+            "test setup must place Attributes band visibly near bottom edge: {attrs_band:?}"
+        );
+
+        click_at(ed, plus_rect.center());
+        run_frame(ed, vec![]);
+        run_frame(ed, vec![]);
+        assert!(ed.props.add_attr_dialog.is_some());
+        let popup_rect = *ed.ui_rects.get("props.add_attr_popup").expect("add_attr_popup rect");
+        assert!(
+            popup_rect.max.y <= attrs_band.min.y + 1.0,
+            "popover near bottom must flip above Attributes band: band={attrs_band:?}, popup={popup_rect:?}"
+        );
+        assert!(
+            popup_rect.min.y >= screen.min.y && popup_rect.max.y <= screen.max.y,
+            "flipped popover must stay clamped inside screen: {popup_rect:?}"
+        );
+
+        // Open Type dropdown, then press Escape: only dropdown closes, popover stays open.
+        let type_btn = *ed.ui_rects.get("props.add_attr_type_btn").expect("type_btn rect");
+        click_at(ed, type_btn.center());
+        run_frame(ed, vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        run_frame(
+            ed,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(ed, vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx), "Escape must close open Type dropdown");
+        assert!(
+            ed.props.add_attr_dialog.is_some(),
+            "Escape while Type dropdown is open must keep Add Attribute popover open"
+        );
+
+        // Clicking outside while dropdown is closed dismisses the popover cleanly.
+        click_at(ed, egui::pos2(100.0, 100.0));
+        assert!(
+            ed.props.add_attr_dialog.is_none(),
+            "clicking outside while dropdown is closed must dismiss Add Attribute popover"
+        );
+
+        // Re-open with '+' and click '+' again to verify clean toggle-close.
+        click_at(ed, plus_rect.center());
+        run_frame(ed, vec![]);
+        assert!(ed.props.add_attr_dialog.is_some());
+        click_at(ed, plus_rect.center());
+        assert!(
+            ed.props.add_attr_dialog.is_none(),
+            "clicking '+' while popover is open must toggle it closed cleanly"
+        );
+    }
+
+    #[test]
+    fn camera_orthographic_enums_resolve_and_sync_edit_viewport() {
+        use rbx_dom_weak::types::{Enum, Variant};
+
+        assert_eq!(super::enum_type_of("Camera", "ProjectionType").as_deref(), Some("ProjectionType"));
+        assert_eq!(super::enum_type_of("Camera", "OrthographicMode").as_deref(), Some("OrthographicMode"));
+        assert_eq!(super::enum_type_of("Camera", "FieldOfViewMode").as_deref(), Some("FieldOfViewMode"));
+
+        let proj_items = super::enum_items_for("ProjectionType");
+        assert!(proj_items.iter().any(|(n, v)| n == "Perspective" && *v == 0), "{proj_items:?}");
+        assert!(proj_items.iter().any(|(n, v)| n == "Orthographic" && *v == 1), "{proj_items:?}");
+
+        let ortho_items = super::enum_items_for("OrthographicMode");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Vertical" && *v == 0), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Horizontal" && *v == 1), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "Diagonal" && *v == 2), "{ortho_items:?}");
+        assert!(ortho_items.iter().any(|(n, v)| n == "MaxAxis" && *v == 3), "{ortho_items:?}");
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let cam = ed.game.doc.ensure_current_camera().expect("CurrentCamera");
+        assert_eq!(ed.game.cam.ortho, None);
+
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![
+                super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(1))),
+                super::Edit::Prop("OrthographicMode".into(), Variant::Enum(Enum::from_u32(2))),
+                super::Edit::Prop("OrthographicSize".into(), Variant::Float32(48.0)),
+                super::Edit::Prop("ViewStretch".into(), Variant::Float32(1.25)),
+                super::Edit::Prop("FieldOfViewMode".into(), Variant::Enum(Enum::from_u32(2))),
+            ],
+        );
+        assert_eq!(ed.game.cam.ortho, Some((48.0, 2)));
+        assert!((ed.game.cam.stretch - 1.25).abs() < 1e-5);
+        assert_eq!(ed.game.cam.fov_mode, 2);
+
+        // Orthographic wheel zoom scales OrthographicSize instead of moving along the view ray.
+        let before_pos = ed.game.cam.pos;
+        ed.game.cam.zoom_toward(ed.game.cam.forward(), 2.0, false, &Default::default());
+        assert_eq!(ed.game.cam.pos, before_pos);
+        let zoomed_size = ed.game.cam.ortho.unwrap().0;
+        assert!(zoomed_size < 48.0, "zooming in should reduce OrthographicSize, got {zoomed_size}");
+
+        // Switching back to Perspective clears cam.ortho.
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(0)))],
+        );
+        assert_eq!(ed.game.cam.ortho, None);
+
+        // DiagonalFieldOfView / MaxAxisFieldOfView round-trip through FieldOfView
+        // identically across FieldOfViewMode without double-conversion.
+        ed.game.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("MaxAxisFieldOfView".into(), Variant::Float32(95.0))],
+        );
+        let Variant::Float32(read_max) = ed.prop_value(cam, "Camera", "MaxAxisFieldOfView").unwrap() else {
+            panic!("expected Float32 MaxAxisFieldOfView");
+        };
+        assert!((read_max - 95.0).abs() < 1e-2, "MaxAxisFieldOfView round-trip drifted: {read_max}");
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("DiagonalFieldOfView".into(), Variant::Float32(104.0))],
+        );
+        let Variant::Float32(read_diag) = ed.prop_value(cam, "Camera", "DiagonalFieldOfView").unwrap() else {
+            panic!("expected Float32 DiagonalFieldOfView");
+        };
+        assert!((read_diag - 104.0).abs() < 1e-2, "DiagonalFieldOfView round-trip drifted: {read_diag}");
+    }
+
+    #[test]
+    fn multi_select_attributes_detects_duplicate_on_non_first_and_skips_empty_remove_writes() {
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_empty = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("NoAttrs"));
+        let mut attrs_b = Attributes::new();
+        attrs_b.insert("SharedKey".into(), Variant::Float64(7.0));
+        let part_with_attr = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("HasAttr")
+                .with_property("Attributes", Variant::Attributes(attrs_b)),
+        );
+
+        // 1. Add Attribute duplicate detection must inspect all selected instances, not just `first`.
+        ed.props.add_attr_dialog = Some(super::AddAttributeDialog {
+            name: "SharedKey".into(),
+            attr_type: super::AttributeType::Number,
+            focus_requested: false,
+            ..Default::default()
+        });
+        let mut edits = Vec::new();
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                ed.add_attribute_dialog_ui(&ctx, &[part_empty, part_with_attr], &mut edits);
+            });
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        assert!(
+            find_painted_text_rect(&last_shapes, "Attribute \"SharedKey\" already exists.").is_some(),
+            "duplicate warning must appear when a non-first selected instance already has the attribute"
+        );
+        assert!(edits.is_empty(), "duplicate attribute must not submit edits");
+
+        // 2. RemoveAttribute across multi-selection must not emit an empty Attributes property
+        // on instances that had `None`.
+        ed.apply_prop_edits(
+            &[part_empty, part_with_attr],
+            part_empty,
+            vec![super::Edit::RemoveAttribute("SharedKey".into())],
+        );
+        assert!(
+            ed.game
+                .doc
+                .dom
+                .get_by_ref(part_empty)
+                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr("Attributes")))
+                .is_none(),
+            "RemoveAttribute must not create an empty Attributes variant on instances without Attributes"
+        );
+        assert!(
+            match ed.game.doc.prop(part_with_attr, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get("SharedKey").is_none(),
+                _ => false,
+            },
+            "RemoveAttribute must still remove SharedKey from part_with_attr"
         );
     }
 

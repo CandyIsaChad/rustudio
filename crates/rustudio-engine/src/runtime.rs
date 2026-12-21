@@ -229,9 +229,94 @@ pub struct PeerVelWrite {
     pub observed_sim_gen: u64,
 }
 
+/// Who authoritatively simulates a networked peer's character assembly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerCharMode {
+    #[default]
+    ServerOwned,
+    ClientOwned,
+}
+
+/// Host -> Guest authoritative ownership grant / teleport fence staged on `PlayPeer`.
+#[derive(Clone, Debug)]
+pub struct PeerCharGrant {
+    /// Server `Ref` of `Player.Character` Model (remapped to wire ref in `Peer::publish`).
+    pub model: Ref,
+    /// Server `Ref` of `HumanoidRootPart` (remapped to wire ref in `Peer::publish`).
+    pub root: Ref,
+    pub epoch: u64,
+    pub mode: PeerCharMode,
+    pub pose: Xform,
+    pub lin_vel: Vec3,
+    pub ang_vel: Vec3,
+    pub state: rustudio_core::body::State,
+    pub snap_pose: bool,
+}
+
+/// Host -> Guest server-authored velocity/impulse write on a ClientOwned character.
+#[derive(Clone, Debug)]
+pub enum PeerCharImpulse {
+    SetLinear { model: Ref, vel: Vec3 },
+    AddLinear { model: Ref, delta: Vec3 },
+    SetAngular { model: Ref, vel: Vec3 },
+    AddAngular { model: Ref, delta: Vec3 },
+}
+
+/// Guest -> Host validated character physics sample staged on `PlayPeer`.
+#[derive(Clone, Debug)]
+pub struct PeerCharPose {
+    pub model: Ref,
+    pub epoch: u64,
+    pub root_pose: Xform,
+    pub lin_vel: Vec3,
+    pub ang_vel: Vec3,
+    pub state: rustudio_core::body::State,
+    pub state_changes: Vec<(rustudio_core::body::State, rustudio_core::body::State)>,
+    pub running_speed: Option<f32>,
+    pub move_event: Option<(rustudio_core::body::State, f32)>,
+    pub limb_poses: Vec<(Ref, Xform)>,
+    pub died: bool,
+    pub sub_positions: Vec<Vec3>,
+}
+
+/// Per-peer host-side ownership state for a Classic client-owned character.
+#[derive(Default)]
+pub struct PeerCharOwner {
+    pub epoch: u64,
+    pub acked_epoch: u64,
+    pub mode: PeerCharMode,
+    pub character: Option<Ref>,
+    pub root: Option<Ref>,
+    /// Last pose applied from client (or server grant) to detect server script CFrame writes.
+    pub last_applied_root: Option<Xform>,
+    /// Latest validated pose received from the owning client since last host step.
+    pub latest_pose: Option<PeerCharPose>,
+    /// Intermediate swept positions accumulated across multiple poses in one host tick.
+    pub pending_sub_positions: Vec<Vec3>,
+    /// Active client-reported replicated touch pairs `(server_char_part, server_other_part)`.
+    pub active_client_touch_pairs: rustc_hash::FxHashSet<(Ref, Ref)>,
+    /// Pending ownership grant / teleport to emit in the next `Peer::publish`.
+    pub pending_grant: Option<PeerCharGrant>,
+    /// Pending server velocity / impulse writes to emit in the next `Peer::publish`.
+    pub pending_impulses: Vec<PeerCharImpulse>,
+}
+
+impl PeerCharOwner {
+    /// True when the owning peer is actively simulating its own character at the
+    /// current epoch and host `Change::Moved` echoes for its parts should be suppressed.
+    pub fn suppress_moved_echo(&self) -> bool {
+        self.mode == PeerCharMode::ClientOwned
+            && self.acked_epoch == self.epoch
+            && self.pending_grant.is_none()
+            && self.character.is_some()
+    }
+}
+
 /// calls run exactly once, in the connected player's process.
 #[derive(Default)]
 pub struct PlayPeer {
+    /// Host-side client-owned character replication & epoch fence state.
+    pub char_owner: PeerCharOwner,
     pub persistent_loaded: bool,
     pub touches: Vec<PlayTouch>,
     pub hum_events: Vec<PlayHumanoidEvent>,
@@ -411,6 +496,11 @@ side {
     actor_disconnects: Vec<(Option<Ref>, (Ref, rbx_dom_weak::Ustr), u64)>,
     /// A privileged DataModel:Shutdown call asks the host to end Play.
     pub shutdown_requested: bool,
+    /// Cached `UserGameSettings.ReducedMotion` mirrored to `GuiService.ReducedMotionEnabled`.
+    pub reduced_motion_enabled: bool,
+    /// Cached `(doc_id, camera_ref)` for a client camera already verified as screened,
+    /// enabling zero-lock `Camera.ViewportSize` reads on the hot path.
+    pub camera_screened: Option<(u64, Ref)>,
     pub doc: Option<Document>,
     pub mode: RunMode,
     pub side: Side,
@@ -471,7 +561,7 @@ side {
     /// UIGridLayout / UIListLayout's items when the first of them left the
     /// GUI then: the layout isn't run again before the frame
     /// (`ext::record_detached_gui_placements`).
-    pub layout_left: (u64, rustc_hash::FxHashMap<Ref, [f32; 4]>),
+    pub layout_left: (u64, rustc_hash::FxHashMap<Ref, (Ref, [f32; 4])>),
     /// Tools whose `Equipped`/`Unequipped` was already fired synchronously in `set_parent_opts`.
     pub equipped_fired: rustc_hash::FxHashSet<Ref>,
     /// A Play client's own grips for its server, by the scheduler step each
@@ -579,6 +669,10 @@ side {
     /// `Some((base, true))` for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`),
     /// and `None` for pure absolute property assignments.
     pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<(Vec3, bool)>>,
+    /// Per-write `(velocity_requests_index, part, base_vel)` recorded immediately before
+    /// each `ApplyImpulse` / `ApplyImpulseAtPosition` push on both Server and guest VMs so
+    /// multiple impulses on the same part in one tick coalesce without double-applying.
+    pub velocity_impulse_bases: Vec<(usize, Ref, Vec3)>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -1849,6 +1943,20 @@ impl Signals {
         })
     }
 
+    /// Whether `r` has any active `Changed` or `Changed:<prop>` connection or waiter.
+    #[inline]
+    pub(crate) fn has_prop_changed_listener(&self, r: Ref, prop: &str) -> bool {
+        let Some(names) = self.conn_names.get(&r) else { return false };
+        names.iter().any(|&name| {
+            let s = name.as_str();
+            let matches = s == "Changed"
+                || s.strip_prefix("Changed:").is_some_and(|p| p == prop);
+            matches
+                && (self.conns.get(&(r, name)).is_some_and(|v| !v.is_empty())
+                    || self.waiters.get(&(r, name)).is_some_and(|v| !v.is_empty()))
+        })
+    }
+
     /// Whether `cur` has any active ancestry listener (`DescendantAdded`/`DescendantRemoving`,
     /// plus `ChildAdded`/`ChildRemoved` when `direct` is true) in `conns` or `waiters`.
     #[inline]
@@ -2320,6 +2428,8 @@ impl World {
             stitch: Default::default(),
             doc,
             shutdown_requested: false,
+            reduced_motion_enabled: false,
+            camera_screened: None,
             mode,
             side: Side::Server,
             has_peer: false,
@@ -2383,6 +2493,7 @@ impl World {
             velocity_requests: Vec::new(),
             velocity_reads: Default::default(),
             velocity_write_bases: Default::default(),
+            velocity_impulse_bases: Vec::new(),
             died: Vec::new(),
             walking: Default::default(),
             load_character: Vec::new(),
@@ -2477,6 +2588,9 @@ impl World {
     }
 
     pub fn note_guest_velocity_assign(&mut self, part: Ref, read_base: Option<Vec3>) {
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
+        }
         if self.guest_writes.is_none() {
             return;
         }
@@ -2500,12 +2614,97 @@ impl World {
     }
 
     pub fn note_guest_velocity_impulse(&mut self, part: Ref, base: Vec3) {
-        if self.guest_writes.is_none() {
-            return;
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
         }
+        let idx = self.velocity_requests.len();
+        self.velocity_impulse_bases.retain(|&(i, _, _)| i < idx);
+        self.velocity_impulse_bases.push((idx, part, base));
         self.velocity_write_bases
             .entry(part)
             .or_insert(Some((base, true)));
+    }
+
+    /// Drains `velocity_requests` targeting owned characters (`find_owner(part) -> Some((slot_idx, model))`)
+    /// and coalesces consecutive impulses / assignments per `(slot_idx, model)`:
+    /// - `(slot_idx, model, true, delta)`: additive linear delta (`AddLinear`)
+    /// - `(slot_idx, model, false, vel)`: absolute linear velocity (`SetLinear`)
+    ///
+    /// Any part where `find_owner(part)` returns `None` remains in `self.velocity_requests` untouched.
+    pub fn take_owned_velocity_impulses(
+        &mut self,
+        mut find_owner: impl FnMut(Ref) -> Option<(usize, Ref)>,
+    ) -> Vec<(usize, Ref, bool, Vec3)> {
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
+        }
+        if self.velocity_requests.is_empty() {
+            self.velocity_impulse_bases.clear();
+            return Vec::new();
+        }
+        let reqs = std::mem::take(&mut self.velocity_requests);
+        let imp_bases = std::mem::take(&mut self.velocity_impulse_bases);
+        let mut imp_cursor = 0usize;
+        let mut keep = Vec::new();
+        let mut keep_imp = Vec::new();
+        let mut out: Vec<(usize, Ref, bool, Vec3)> = Vec::new();
+        let mut consumed_parts: rustc_hash::FxHashSet<Ref> = Default::default();
+        let mut kept_parts: rustc_hash::FxHashSet<Ref> = Default::default();
+
+        for (idx, (r, v)) in reqs.into_iter().enumerate() {
+            while imp_cursor < imp_bases.len() && imp_bases[imp_cursor].0 < idx {
+                imp_cursor += 1;
+            }
+            let imp_base = if imp_cursor < imp_bases.len()
+                && imp_bases[imp_cursor].0 == idx
+                && imp_bases[imp_cursor].1 == r
+            {
+                let b = imp_bases[imp_cursor].2;
+                imp_cursor += 1;
+                Some(b)
+            } else {
+                None
+            };
+
+            if let Some((slot_idx, model)) = find_owner(r) {
+                consumed_parts.insert(r);
+                if !v.is_finite() {
+                    continue;
+                }
+                let (is_add, vec) = match imp_base {
+                    Some(base) if base.is_finite() => (true, v - base),
+                    _ => (false, v),
+                };
+                if !vec.is_finite() {
+                    continue;
+                }
+                if let Some(entry) = out.iter_mut().find(|(s, m, _, _)| *s == slot_idx && *m == model) {
+                    if is_add {
+                        entry.3 += vec;
+                    } else {
+                        entry.2 = false;
+                        entry.3 = vec;
+                    }
+                } else {
+                    out.push((slot_idx, model, is_add, vec));
+                }
+            } else {
+                let new_idx = keep.len();
+                keep.push((r, v));
+                kept_parts.insert(r);
+                if let Some(base) = imp_base {
+                    keep_imp.push((new_idx, r, base));
+                }
+            }
+        }
+
+        self.velocity_requests = keep;
+        self.velocity_impulse_bases = keep_imp;
+        if !consumed_parts.is_empty() {
+            self.velocity_write_bases
+                .retain(|r, _| !consumed_parts.contains(r) || kept_parts.contains(r));
+        }
+        out
     }
 
     pub fn d(&self) -> &Document {
@@ -4364,14 +4563,38 @@ fn method_fn(
         cache(lua)?.methods.insert((base, cache_key), f.clone());
         return Ok(f);
     }
-    let raw = lua.create_function(move |lua, args: MultiValue| {
-        crate::lua_bridge::site(lua, "call", name);
-        let r = rustudio_core::bench::api_timed("call", name, || {
-            checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| call_method(lua, name, args)))
-        });
-        signal_timing::flush_immediate(lua);
-        r
-    })?;
+    // Hot read-only RunService predicates (130+ calls/frame in typical games):
+    // skip generic `call_method` string dispatch, MultiValue allocation, and
+    // signal flushing while preserving exact `member_self` validation.
+    let raw = if base == "RunService"
+        && matches!(name, "IsClient" | "IsServer" | "IsStudio" | "IsRunning" | "IsRunMode" | "IsEdit")
+    {
+        lua.create_function(move |lua, args: MultiValue| {
+            crate::lua_bridge::site(lua, "call", name);
+            rustudio_core::bench::api_timed("call", name, || {
+                checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| {
+                    let w = world(lua)?;
+                    Ok(MultiValue::from_iter([Value::Boolean(match name {
+                        "IsClient" => w.side == Side::Client || w.mode == RunMode::Edit,
+                        "IsServer" => w.side == Side::Server,
+                        "IsStudio" => w.is_studio,
+                        "IsRunning" => w.mode != RunMode::Edit,
+                        "IsRunMode" => w.mode == RunMode::Run,
+                        _ => w.mode == RunMode::Edit,
+                    })]))
+                }))
+            })
+        })?
+    } else {
+        lua.create_function(move |lua, args: MultiValue| {
+            crate::lua_bridge::site(lua, "call", name);
+            let r = rustudio_core::bench::api_timed("call", name, || {
+                checked(lua, member_self(lua, &args, base, cache_key).and_then(|_| call_method(lua, name, args)))
+            });
+            signal_timing::flush_immediate(lua);
+            r
+        })?
+    };
     let f = crate::cmeta::instance_method(lua, cache_key, Some(raw), None)?;
     cache(lua)?.methods.insert((base, cache_key), f.clone());
     Ok(f)
@@ -5433,8 +5656,12 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
     {
         crate::spatial_grid::on_prop_written(lua, w.d(), r, canon);
         if carry.is_some() {
-            drop(w);
-            return Some(carry_assembly(lua, r, carry).map(|_| true));
+            let needs_carry = !w.walking.is_empty()
+                || domains::world::part::with_graph(w.d(), |g| g.has_joints(r));
+            if needs_carry {
+                drop(w);
+                return Some(carry_assembly(lua, r, carry).map(|_| true));
+            }
         }
         return Some(Ok(true));
     }
@@ -5450,6 +5677,7 @@ pub(crate) fn typed_write(lua: &Lua, r: Ref, key: &str, atom: i32, val: FastVal<
 /// without `with_current_state`, `ReentrantMutex`, `Arc`, or `catch_unwind`.
 /// Returns `true` when completed, `false` to fall back to `typed_write` / `newindex_entry`.
 pub(crate) fn typed_write_direct(
+    l: *mut mlua::ffi::lua_State,
     w: &mut World,
     r: Ref,
     class_u: rbx_dom_weak::Ustr,
@@ -5457,7 +5685,12 @@ pub(crate) fn typed_write_direct(
     atom: i32,
     val: FastVal<'_>,
 ) -> bool {
-    if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed || (w.side == Side::Server && w.has_peer) {
+    if !w.now.is_empty()
+        || w.mode == RunMode::Edit
+        || w.item_changed
+        || w.has_actors
+        || (w.side == Side::Server && w.has_peer)
+    {
         return false;
     }
     let route = routes::route(class_u, key, atom);
@@ -5475,16 +5708,45 @@ pub(crate) fn typed_write_direct(
     {
         return false;
     }
-    let ext_bypass = key == "CFrame"
-        && doc::is_a(class_u.as_str(), "BasePart")
-        && matches!(
-            val,
-            FastVal::CFrame(x)
-                if x.pos.is_finite()
-                    && x.rot.x_axis.is_finite()
-                    && x.rot.y_axis.is_finite()
-                    && x.rot.z_axis.is_finite()
-        );
+    let class = class_u.as_str();
+    let gui_ext_val: Option<Variant> = if route.ni_ext {
+        match (class, key, val) {
+            ("ImageLabel" | "ImageButton" | "ViewportFrame", "ImageTransparency", FastVal::Num(n))
+            | ("CanvasGroup", "GroupTransparency", FastVal::Num(n))
+                if n.is_finite() =>
+            {
+                Some(Variant::Float32((n as f32).clamp(0.0, 1.0)))
+            }
+            ("TextLabel" | "TextButton" | "TextBox", "TextSize", FastVal::Num(n)) if n.is_finite() => {
+                Some(Variant::Float32(roblox_i32(n).clamp(1, 100) as f32))
+            }
+            (_, "AnchorPoint", FastVal::Vec2(v))
+                if v.x.is_finite() && v.y.is_finite() && doc::is_a(class, "GuiObject") =>
+            {
+                Some(Variant::Vector2(Vector2::new(v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0))))
+            }
+            (_, "BorderSizePixel", FastVal::Num(n)) if n.is_finite() && doc::is_a(class, "GuiObject") => {
+                Some(Variant::Int32(roblox_i32(n).clamp(0, 100)))
+            }
+            (_, "ZIndex", FastVal::Num(n)) if n.is_finite() && doc::is_a(class, "GuiObject") => {
+                Some(Variant::Int32(roblox_i32(n)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let ext_bypass = gui_ext_val.is_some()
+        || (key == "CFrame"
+            && is_base_part
+            && matches!(
+                val,
+                FastVal::CFrame(x)
+                    if x.pos.is_finite()
+                        && x.rot.x_axis.is_finite()
+                        && x.rot.y_axis.is_finite()
+                        && x.rot.z_axis.is_finite()
+            ));
     if route.restricted
         || route.ni_domains != 0
         || (route.ni_ext && !ext_bypass)
@@ -5499,7 +5761,6 @@ pub(crate) fn typed_write_direct(
     {
         return false;
     }
-    let class = class_u.as_str();
     if route.set_part {
         let FastVal::Vec3(v) = val else { return false };
         if key != "Position"
@@ -5566,11 +5827,14 @@ pub(crate) fn typed_write_direct(
         }
         return false;
     }
-    let value = match (ty, val) {
-        (VariantType::Float32, FastVal::Num(n)) => {
-            let f = n as f32;
-            Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
-        }
+    let value = if let Some(v) = gui_ext_val {
+        v
+    } else {
+        match (ty, val) {
+            (VariantType::Float32, FastVal::Num(n)) => {
+                let f = n as f32;
+                Variant::Float32(mech::setter_clamp(class, canon, f).unwrap_or(f))
+            }
         (VariantType::Float64, FastVal::Num(n)) => Variant::Float64(n),
         (VariantType::Int32, FastVal::Num(n)) => {
             let i = roblox_i32(n);
@@ -5600,10 +5864,11 @@ pub(crate) fn typed_write_direct(
             stored_color_for(class, canon, c3, uint8)
         }
         (VariantType::UDim, FastVal::UDim(x)) => Variant::UDim(UDim::new(x.scale, x.offset)),
-        (VariantType::UDim2, FastVal::UDim2(x)) => {
-            Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
+            (VariantType::UDim2, FastVal::UDim2(x)) => {
+                Variant::UDim2(UDim2::new(UDim::new(x.x.scale, x.x.offset), UDim::new(x.y.scale, x.y.offset)))
+            }
+            _ => return false,
         }
-        _ => return false,
     };
     if inst.properties.get(&info.canon) == Some(&value)
         || (matches!(value, Variant::CFrame(_)) && w.d().prop_key(r, info.canon).as_ref() == Some(&value))
@@ -5611,7 +5876,37 @@ pub(crate) fn typed_write_direct(
         return true;
     }
     if w.listening.contains(&r) {
-        return false;
+        // Instances with unrelated listeners (e.g. Destroying, AbsoluteSize, Activated)
+        // still take the fast path for plain non-twin properties when nobody listens to
+        // Changed or GetPropertyChangedSignal(canon).
+        let twin_or_special = match canon {
+            "Size" => is_base_part,
+            "Color" => is_base_part || doc::is_a(class, "GuiBase3d") || class == "SurfaceAppearance",
+            "Scale" => class == "Model",
+            "CustomPhysicalProperties"
+            | "PlaybackSpeed"
+            | "Character"
+            | "CFrame"
+            | "Material"
+            | "Massless"
+            | "Anchored"
+            | "Value"
+            | "TeamColor"
+            | "Neutral"
+            | "RobloxLocked"
+            | "WorldPivotData" => true,
+            _ => canon.ends_with("Content") || doc::content_twin(canon).is_some(),
+        };
+        if twin_or_special {
+            return false;
+        }
+        let listened = unsafe {
+            Lua::rs_fast_app_ref::<SLOT_SIGNALS, Signals, _>(l, |s| s.has_prop_changed_listener(r, canon))
+                .unwrap_or(true)
+        };
+        if listened {
+            return false;
+        }
     }
     if canon == "CFrame" && is_base_part && !unparented_part_xf {
         if domains::world::part::with_graph(w.d(), |g| g.has_joints(r)) {
@@ -5629,16 +5924,30 @@ pub(crate) fn typed_write_direct(
                     | "Frame"
                     | "TextLabel"
                     | "TextButton"
+                    | "TextBox"
                     | "ImageLabel"
                     | "ImageButton"
                     | "ScrollingFrame"
                     | "CanvasGroup"
+                    | "ViewportFrame"
+                    | "BillboardGui"
+                    | "SurfaceGui"
                     | "Folder"
                     | "UIListLayout"
                     | "UIGridLayout"
                     | "UIPadding"
                     | "UICorner"
                     | "UIStroke"
+                    | "UIScale"
+                    | "UIGradient"
+                    | "Part"
+                    | "MeshPart"
+                    | "WedgePart"
+                    | "CornerWedgePart"
+                    | "TrussPart"
+                    | "UnionOperation"
+                    | "Decal"
+                    | "Texture"
                     | "IntValue"
                     | "NumberValue"
                     | "BoolValue"
@@ -6488,6 +6797,7 @@ struct SubtreeFlags {
     has_humanoid: bool,
     has_script: bool,
     has_tags: bool,
+    has_non_pure_gui: bool,
     is_team_or_player: bool,
     is_tool_root: bool,
 }
@@ -6528,7 +6838,7 @@ fn set_parent_opts(
         return moved;
     }
     enum Desc {
-        Small([Ref; 4], u8),
+        Small([Ref; 8], u8),
         Tree(Vec<Ref>),
     }
     impl Desc {
@@ -6707,37 +7017,43 @@ fn set_parent_opts(
         // Collect subtree into stack buffer (<= 4 nodes, e.g. MeshPart + SurfaceAppearance)
         // and compute class/tag flags in one pass so non-matching hooks skip in O(1).
         let tags_key = rustudio_core::ukey!("Tags");
+        let root_pure_gui = doc::is_pure_gui_class(class_str);
         let mut flags = SubtreeFlags {
-            is_team_or_player: matches!(class_str, "Team" | "Teams" | "Players" | "Player"),
-            is_tool_root: doc::is_a(class_str, "Tool"),
+            is_team_or_player: !root_pure_gui && matches!(class_str, "Team" | "Teams" | "Players" | "Player"),
+            is_tool_root: !root_pure_gui && doc::is_a(class_str, "Tool"),
             ..SubtreeFlags::default()
         };
         let note_inst = |i: &rbx_dom_weak::Instance, flags: &mut SubtreeFlags| {
             let c = i.class.as_str();
-            if doc::is_a(c, "BasePart") {
-                flags.has_part = true;
-            } else if c == "SurfaceAppearance" {
-                // Common leaf child on streamed MeshParts: none of the flags apply.
+            if doc::is_pure_gui_class(c) {
+                // Pure-GUI classes are never BasePart/Joint/Constraint/Tool/Sound/Explosion/Humanoid/Script.
             } else {
-                if c == "WeldConstraint" {
-                    flags.has_weld_constraint = true;
-                    flags.has_joint = true;
-                } else if (doc::is_a(c, "JointInstance") && c != "VelocityMotor")
-                    || (doc::is_a(c, "Constraint") && c != "NoCollisionConstraint")
-                {
-                    flags.has_joint = true;
-                }
-                if doc::is_a(c, "Tool") {
-                    flags.has_tool = true;
-                }
-                if c == "Sound" {
-                    flags.has_sound = true;
-                } else if c == "Explosion" {
-                    flags.has_explosion = true;
-                } else if c == "Humanoid" {
-                    flags.has_humanoid = true;
-                } else if c == "Script" || c == "LocalScript" {
-                    flags.has_script = true;
+                flags.has_non_pure_gui = true;
+                if doc::is_a(c, "BasePart") {
+                    flags.has_part = true;
+                } else if c == "SurfaceAppearance" {
+                    // Common leaf child on streamed MeshParts: none of the flags apply.
+                } else {
+                    if c == "WeldConstraint" {
+                        flags.has_weld_constraint = true;
+                        flags.has_joint = true;
+                    } else if (doc::is_a(c, "JointInstance") && c != "VelocityMotor")
+                        || (doc::is_a(c, "Constraint") && c != "NoCollisionConstraint")
+                    {
+                        flags.has_joint = true;
+                    }
+                    if doc::is_a(c, "Tool") {
+                        flags.has_tool = true;
+                    }
+                    if c == "Sound" {
+                        flags.has_sound = true;
+                    } else if c == "Explosion" {
+                        flags.has_explosion = true;
+                    } else if c == "Humanoid" {
+                        flags.has_humanoid = true;
+                    } else if c == "Script" || c == "LocalScript" {
+                        flags.has_script = true;
+                    }
                 }
             }
             if !flags.has_tags
@@ -6749,14 +7065,14 @@ fn set_parent_opts(
         let descendants = {
             let d = w.d();
             let simple_small = d.dom.get_by_ref(r).filter(|inst| {
-                inst.children().len() <= 3
+                inst.children().len() <= 7
                     && inst
                         .children()
                         .iter()
                         .all(|c| d.dom.get_by_ref(*c).is_some_and(|ci| ci.children().is_empty()))
             });
             if let Some(inst) = simple_small {
-                let mut buf = [Ref::none(); 4];
+                let mut buf = [Ref::none(); 8];
                 buf[0] = r;
                 note_inst(inst, &mut flags);
                 let mut n = 1u8;
@@ -6829,6 +7145,8 @@ fn set_parent_opts(
             && !matches!(class_str, "Camera" | "Plugin")
         {
             w.dm().mark_tree_detached();
+        } else if new_parent.is_none() && !matches!(class_str, "Camera" | "Plugin") {
+            w.dm().mark_tree_orphan(r, !flags.has_non_pure_gui);
         } else {
             w.dm().mark_tree(r);
         }
@@ -7559,7 +7877,15 @@ fn fire_parent_signals_fast(
     now_in: bool,
     flags: SubtreeFlags,
 ) -> mlua::Result<()> {
-    let tagged_moved: Vec<(Ref, Vec<String>)> = if flags.has_tags && was_in != now_in {
+    // Only scan/fire CollectionService TagAdded/TagRemoved signals when
+    // something is actually listening on CollectionService.
+    let cs = if flags.has_tags && was_in != now_in {
+        get_service(lua, "CollectionService", false)?
+            .filter(|c| world(lua).is_ok_and(|w| w.listening.contains(c)))
+    } else {
+        None
+    };
+    let tagged_moved: Vec<(Ref, Vec<String>)> = if cs.is_some() {
         let w = world(lua)?;
         let key = rustudio_core::ukey!("Tags");
         descendants
@@ -7573,11 +7899,6 @@ fn fire_parent_signals_fast(
             .collect()
     } else {
         Vec::new()
-    };
-    let cs = if tagged_moved.is_empty() {
-        None
-    } else {
-        get_service(lua, "CollectionService", false)?
     };
     // Stack-backed ancestor listener list (most trees have <= 8 listening ancestors).
     struct ListenList {
@@ -7728,17 +8049,27 @@ fn fire_parent_signals_fast(
     if watched && (was_in || now_in) {
         let mut small_hits = [0usize; 16];
         let mut overflow_hits = Vec::new();
-        for &d in descendants {
-            let n = class_watch_hits_into(&mut *world(lua)?, d, &mut small_hits, &mut overflow_hits);
-            if n > 0 {
-                let v = value_of(d)?;
-                for &i in small_hits[..n].iter().chain(overflow_hits.iter()) {
-                    if was_in {
-                        watch_out.push((root, format!("ClassRemoving:{i}"), v.clone()));
-                    }
-                    if now_in {
-                        watch_in.push((root, format!("ClassAdded:{i}"), v.clone()));
-                    }
+        let mut matched: Vec<(Ref, Vec<usize>)> = Vec::new();
+        {
+            let mut w = world(lua)?;
+            for &d in descendants {
+                let n = class_watch_hits_into(&mut w, d, &mut small_hits, &mut overflow_hits);
+                if n > 0 {
+                    let mut idxs = Vec::with_capacity(n + overflow_hits.len());
+                    idxs.extend_from_slice(&small_hits[..n]);
+                    idxs.extend_from_slice(&overflow_hits);
+                    matched.push((d, idxs));
+                }
+            }
+        }
+        for (d, idxs) in matched {
+            let v = value_of(d)?;
+            for i in idxs {
+                if was_in {
+                    watch_out.push((root, format!("ClassRemoving:{i}"), v.clone()));
+                }
+                if now_in {
+                    watch_in.push((root, format!("ClassAdded:{i}"), v.clone()));
                 }
             }
         }
@@ -8191,9 +8522,10 @@ fn store_prop_in_world(
         let silent = reported == Some(None)
             || name == "Transform" && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone" | "AnimationConstraint"));
         let name = reported.flatten().unwrap_or(name);
-        // Nobody listening to this instance or to game.ItemChanged
-        // (services' on_fire), telemetry off: both fires below would do nothing.
-        if silent || (!w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on()) {
+        // Nobody listening to this instance, no cross-Actor listeners, no
+        // game.ItemChanged (services' on_fire), telemetry off: both fires below
+        // would do nothing.
+        if silent || (!w.listening.contains(&r) && !w.item_changed && !w.has_actors && !rustudio_core::telemetry::on()) {
             if let Some(rg) = right_grip {
                 store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
             } else {
@@ -11016,7 +11348,9 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     {
         let mut w = world(lua)?;
-        w.fire(r, "Destroying", vec![]);
+        if w.listening.contains(&r) {
+            w.fire(r, "Destroying", vec![]);
+        }
         // One replicated op for the subtree: Studio's server sends one
         // DestroyInstance item and the client runs Destroy on its copy
         // (DeserializedDestroyInstanceItem),
@@ -11056,6 +11390,7 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
             w.dm().note_script_destroyed(r);
         }
         w.signal_mode == signal_timing::SignalMode::Immediate
+            && !w.listening.is_empty()
             && w.d().dom.descendants_of(r).any(|i| {
                 let d = i.referent();
                 w.listening.contains(&d) && hears(lua, d, "AncestryChanged")
@@ -11117,7 +11452,8 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
         let key = rustudio_core::ukey!("PrimaryPart");
         for x in std::iter::once(r).chain(order.iter().map(|x| x.0)) {
             let holds = w.d().dom.get_by_ref(x).is_some_and(|i| {
-                doc::is_a(&i.class, "Model") && matches!(i.properties.get(&key), Some(Variant::Ref(p)) if p.is_some())
+                matches!(i.properties.get(&key), Some(Variant::Ref(p)) if p.is_some())
+                    && doc::is_a(&i.class, "Model")
             });
             if holds {
                 if let Some(i) = w.dm().dom.get_by_ref_mut(x) {
@@ -11136,14 +11472,22 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
                 !remove
             });
         }
-        let stopped_scripts = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
-            .filter(|x| w.started.contains(x))
-            .collect();
-        let listened: Vec<_> = std::iter::once(r)
-            .chain(order.iter().map(|x| x.0))
-            .filter(|x| w.listening.contains(x))
-            .collect();
+        let stopped_scripts: HashSet<Ref> = if w.started.is_empty() {
+            HashSet::new()
+        } else {
+            std::iter::once(r)
+                .chain(order.iter().map(|x| x.0))
+                .filter(|x| w.started.contains(x))
+                .collect()
+        };
+        let listened: Vec<_> = if w.listening.is_empty() {
+            Vec::new()
+        } else {
+            std::iter::once(r)
+                .chain(order.iter().map(|x| x.0))
+                .filter(|x| w.listening.contains(x))
+                .collect()
+        };
         for &x in &listened {
             w.forget_layout_listener(x);
             w.abs_seen.remove(&x);
@@ -11200,8 +11544,12 @@ pub(crate) fn destroy_inst(lua: &Lua, r: Ref) -> mlua::Result<()> {
     }
     if let Ok(mut c) = cache(lua) {
         if !c.callbacks.is_empty() {
-            let gone: rustc_hash::FxHashSet<Ref> = std::iter::once(r).chain(order.iter().map(|x| x.0)).collect();
-            c.callbacks.retain(|(inst, _), _| !gone.contains(inst));
+            if order.len() < 16 {
+                c.callbacks.retain(|(inst, _), _| *inst != r && !order.iter().any(|(d, _)| d == inst));
+            } else {
+                let gone: rustc_hash::FxHashSet<Ref> = std::iter::once(r).chain(order.iter().map(|x| x.0)).collect();
+                c.callbacks.retain(|(inst, _), _| !gone.contains(inst));
+            }
         }
     }
     // A running Script destroyed with its model also loses its connections
@@ -11254,24 +11602,29 @@ fn detach_quiet_leaf_prefix(lua: &Lua, w: &mut World, parent: Ref, first: Ref) -
 /// made only where someone listens (or, for Changed, game.ItemChanged
 /// does). Returns the descendants in pre-order with their old parents.
 fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
-    let (order, listens, item_changed) = {
+    let (order, any_listens, item_changed) = {
         let mut w = world(lua)?;
         let order = w.dm().dom.detach_descendants(r);
-        for (d, _) in &order {
-            w.orphans.insert(*d);
-            // Each one is a root of its own now: readers (scene, physics,
-            // GUI) see it leave through its own mark.
-            w.dm().mark_tree(*d);
+        for &(d, _) in &order {
+            w.orphans.insert(d);
+            // Each one is a detached root now (parent = nil, no children left):
+            // mark directly without walking up to DataModel root or flooding 3D slots.
+            let pure_gui = w
+                .d()
+                .dom
+                .get_by_ref(d)
+                .is_some_and(|i| doc::is_pure_gui_class(i.class.as_str()));
+            w.dm().mark_tree_orphan(d, pure_gui);
         }
         if !order.is_empty() {
             w.structure_changed = true;
         }
-        let listens: Vec<bool> = order
-            .iter()
-            .map(|(d, p)| w.listening.contains(d) || w.listening.contains(p))
-            .collect();
+        let any_listens = !w.listening.is_empty()
+            && order
+                .iter()
+                .any(|(d, p)| w.listening.contains(d) || w.listening.contains(p));
         let item_changed = w.item_changed;
-        (order, listens, item_changed)
+        (order, any_listens, item_changed)
     };
     // (a Tool leaving the LocalPlayer's Character with it: cas_tool_event)
     let cas_candidates: Vec<(usize, Ref, Ref)> = {
@@ -11302,9 +11655,16 @@ fn detach_descendants(lua: &Lua, r: Ref) -> mlua::Result<Vec<(Ref, Ref)>> {
         }
     }
     let any_cas = !cas.is_empty() && cas.iter().any(Option::is_some);
-    if !item_changed && !any_cas && !listens.iter().any(|x| *x) {
+    if !item_changed && !any_cas && !any_listens {
         return Ok(order);
     }
+    let listens: Vec<bool> = {
+        let w = world(lua)?;
+        order
+            .iter()
+            .map(|(d, p)| w.listening.contains(d) || w.listening.contains(p))
+            .collect()
+    };
     // Pre-order: each subtree is a contiguous run order[i..end[i]].
     let n = order.len();
     let mut end = vec![n; n];
@@ -16742,6 +17102,18 @@ fn resolve_require_alias(lua: &Lua, ctx: Ref, raw_alias: &str, full_path: &str) 
         if let Some(mut w) = self.lua.app_data_mut::<World>() {
             w.fire(r, name, args);
         }
+    }
+
+    /// Returns true if any script or actor is currently listening to `event` on `r`.
+    #[inline]
+    pub fn hears_event(&self, r: Ref, event: &str) -> bool {
+        let listening = self
+            .lua
+            .try_app_data_ref::<World>()
+            .ok()
+            .flatten()
+            .is_some_and(|w| w.listening.contains(&r) || w.has_actors);
+        listening && hears(&self.lua, r, event)
     }
 
     pub fn fire_at_seq(&self, r: Ref, name: &str, args: Vec<Value>, seq: u64) {
@@ -22206,6 +22578,89 @@ mod tests {
     }
 
     #[test]
+    fn draw_time_restyle_catchup_applies_tag_changes_without_one_frame_flicker() {
+        let mut d = Document::new_place();
+        d.ensure_services();
+        let rt = Runtime::new().unwrap();
+        let mut w = World::new(d, RunMode::Play);
+        w.side = Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local CS = game:GetService("CollectionService")
+                local pg = game:GetService("Players").LocalPlayer or Instance.new("Folder", workspace)
+                local sg = Instance.new("ScreenGui", workspace)
+                local sheet = Instance.new("StyleSheet", sg)
+                local base_rule = Instance.new("StyleRule", sheet)
+                base_rule.Selector = "Frame"
+                base_rule:SetProperty("BackgroundTransparency", 0.0)
+                local active_rule = Instance.new("StyleRule", sheet)
+                active_rule.Selector = ".Active"
+                active_rule:SetProperty("BackgroundTransparency", 0.5)
+                local link = Instance.new("StyleLink", sg)
+                link.StyleSheet = sheet
+                local frame = Instance.new("Frame", sg)
+                _G._frame = frame
+                _G._active_rule = active_rule
+                "#,
+            )
+            .exec()
+            .unwrap();
+        // PreRender style pass resolves base style.
+        domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+        domains::gui_input::flush_style_signals(&rt.lua);
+        rt.lua
+            .load(r#"assert(math.abs(_G._frame:GetStyled("BackgroundTransparency") - 0.0) < 1e-4)"#)
+            .exec()
+            .unwrap();
+
+        // Simulate a RenderStepped callback adding a CollectionService tag:
+        // draw-time catch-up `restyle(0)` must apply the `.Active` style on the same frame.
+        rt.lua
+            .load(r#"game:GetService("CollectionService"):AddTag(_G._frame, "Active")"#)
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle(&rt.lua);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.5) < 1e-4, "tag style must apply in draw-time catch-up, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Conversely, a StyleRule property edit alone in RenderStepped still defers to next PreRender.
+        rt.lua
+            .load(r#"_G._active_rule:SetProperty("BackgroundTransparency", 0.8)"#)
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle(&rt.lua);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.5) < 1e-4, "rule edit alone must stay deferred until next PreRender, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        domains::gui_input::restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.lua
+            .load(
+                r#"
+                local bt = _G._frame:GetStyled("BackgroundTransparency")
+                assert(math.abs(bt - 0.8) < 1e-4, "next PreRender must apply rule edit, got " .. tostring(bt))
+                "#,
+            )
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
     fn json_decode_keeps_subnormal_numbers() {
         // (REE float_flush "json 0000000000000001 000012688B70E62B")
         let out = run(r#"
@@ -26867,5 +27322,104 @@ mod error_and_keycode_tests {
         let taken = take_game_clock_spent(60.0);
         assert!((taken - 0.15).abs() < 1e-4, "expected 0.15s taken, got {taken}");
         assert_eq!(game_clock_spent(), 0.0);
+    }
+
+    #[test]
+    fn take_owned_velocity_impulses_coalesces_and_preserves_unowned() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let char_model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Char"));
+        let hrp = doc.dom.insert(char_model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let npc = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("NpcPart"));
+
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Server;
+        assert!(w.guest_writes.is_none(), "Server VM has guest_writes == None");
+        let owner = |p: Ref| (p == hrp).then_some((0usize, char_model));
+
+        // 1. Single impulse on Server VM must emit additive delta (not SetLinear).
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 2.0, 0.0)));
+        w.note_guest_velocity_impulse(npc, Vec3::new(1.0, 0.0, 0.0));
+        w.velocity_requests.push((npc, Vec3::new(4.0, 0.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, true, Vec3::new(5.0, 2.0, 0.0))]);
+        assert_eq!(w.velocity_requests, vec![(npc, Vec3::new(4.0, 0.0, 0.0))]);
+        // Drain unowned part as play.rs does at end of frame.
+        w.velocity_requests.clear();
+        w.velocity_write_bases.clear();
+
+        // 2. Two impulses on the same part in one tick must sum cleanly (no double-apply!).
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 0.0, 0.0)));
+        w.note_guest_velocity_impulse(hrp, Vec3::new(15.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(18.0, 4.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, true, Vec3::new(8.0, 4.0, 0.0))]);
+        assert!(w.velocity_requests.is_empty());
+
+        // 3. Set followed by ApplyImpulse adds impulse onto the Set value (SetLinear).
+        w.velocity_requests.push((hrp, Vec3::new(20.0, 0.0, 0.0)));
+        w.note_guest_velocity_impulse(hrp, Vec3::new(20.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(25.0, 3.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, false, Vec3::new(25.0, 3.0, 0.0))]);
+
+        // 4. ApplyImpulse followed by Set replaces prior impulse with absolute SetLinear.
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 0.0, 0.0)));
+        w.velocity_requests.push((hrp, Vec3::new(30.0, -2.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, false, Vec3::new(30.0, -2.0, 0.0))]);
+    }
+
+    #[test]
+    fn fast_newindex_does_not_bypass_cross_actor_listeners() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let sg = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_name("Sg"));
+        let frame = doc.dom.insert(sg, InstanceBuilder::new("Frame").with_name("Box"));
+        let scale = doc.dom.insert(frame, InstanceBuilder::new("UIScale").with_name("Scale"));
+        let actor = doc.dom.insert(root, InstanceBuilder::new("Actor").with_name("Worker"));
+        let mut w = World::new(doc, RunMode::Play);
+        w.has_actors = true;
+        // Register cross-actor listeners (NOT in `w.listening` on the main VM!).
+        w.actor_listeners
+            .entry((frame, "Changed:BackgroundTransparency".to_string()))
+            .or_default()
+            .insert(Some(actor), 1);
+        w.actor_listeners
+            .entry((scale, "Changed:Scale".to_string()))
+            .or_default()
+            .insert(Some(actor), 2);
+        w.actor_listeners
+            .entry((frame, "Changed:Size".to_string()))
+            .or_default()
+            .insert(Some(actor), 3);
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        // Each write hits a distinct fast_newindex / typed_write_direct branch; with
+        // `w.has_actors == true`, every one must bail out to the full path and queue
+        // an event for the listening Actor VM.
+        rt.lua.load("game.Sg.Box.Transparency = 0.5").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor BackgroundTransparency event dropped"
+        );
+        rt.lua.load("game.Sg.Box.Scale.Scale = 2").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor UIScale.Scale event dropped"
+        );
+        rt.lua.load("game.Sg.Box.Size = UDim2.fromOffset(50, 50)").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor Size event dropped"
+        );
     }
 }

@@ -429,12 +429,17 @@ impl Walk<'_, '_> {
     /// children).
     pub(super) fn particles(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let emitters: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "ParticleEmitter2D"))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut emitters: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "ParticleEmitter2D") {
+                emitters.push(c);
+            }
+        }
         // (particles move every frame)
-        if !emitters.is_empty() { self.gui.no_cache = Some("particles2d"); }
+        if !emitters.is_empty() {
+            self.gui.no_cache = Some("particles2d");
+        }
         for em in emitters {
             self.emitter(em, rect, me);
         }
@@ -623,16 +628,23 @@ impl Walk<'_, '_> {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && !boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && !boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
         let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         let mut parent_hole: Option<Vec<Pos2>> = None;
@@ -658,6 +670,7 @@ impl Walk<'_, '_> {
             let outset = 1.5 * blur;
             let outer_rect = base.expand(outset);
             if me.aff.is_id() && !outer_rect.intersects(me.clip) {
+                self.note_cull(outer_rect);
                 continue;
             }
             let a_eff = a_prop * shadow_attenuation(base.width(), base.height(), blur);
@@ -724,18 +737,26 @@ impl Walk<'_, '_> {
             return;
         }
         if me.aff.is_id() && !rect.intersects(me.clip) {
+            self.note_cull(rect);
             return;
         }
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true) && boolp(d, *c, "Inset", false))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 0)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && boolp(d, c, "Inset", false)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 0
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = rect.width().min(rect.height());
         let host_corner = corner.map(|r| r.clamp(0.0, 0.5 * short));
         for sh in shadows {
@@ -824,18 +845,25 @@ impl Walk<'_, '_> {
         pos: Pos2,
         galley: &Arc<egui::Galley>,
         me: &Down,
+        text_alpha: f32,
     ) {
         let d = self.input.doc;
-        let mut shadows: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "UIShadow"))
-            .filter(|c| boolp(d, *c, "Enabled", true))
-            .filter(|c| enum_u32(eff_prop(d, *c, "Mode")).unwrap_or(0) == 1)
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut shadows: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "UIShadow")
+                && boolp(d, c, "Enabled", true)
+                && enum_u32(eff_prop(d, c, "Mode")).unwrap_or(0) == 1
+            {
+                shadows.push(c);
+            }
+        }
         if shadows.is_empty() {
             return;
         }
-        shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        if shadows.len() > 1 {
+            shadows.sort_by_key(|c| num(d, *c, "ZIndex", -1.0) as i32);
+        }
         let short = box_rect.width().min(box_rect.height());
         for sh in shadows {
             let a = (1.0 - num(d, sh, "Transparency", 0.0)).clamp(0.0, 1.0) * me.alpha;
@@ -857,11 +885,11 @@ impl Walk<'_, '_> {
                 let sc = rgba(ct, a);
                 let g = match &grad {
                     Some(gl) => recolor_galley(galley, base_pos, None, |p, orig| {
-                        let oa = orig.a() as f32 / 255.0;
+                        let oa = (orig.a() as f32 / 255.0) * text_alpha;
                         gl.tint(p, rgba(ct, a * oa))
                     }),
                     None => recolor_galley(galley, base_pos, None, |_, orig| {
-                        rgba(ct, a * (orig.a() as f32 / 255.0))
+                        rgba(ct, a * (orig.a() as f32 / 255.0) * text_alpha)
                     }),
                 };
                 self.push_item(Shape::Text(egui::epaint::TextShape::new(base_pos, g, sc)), me);
@@ -878,11 +906,11 @@ impl Walk<'_, '_> {
                     let sc = rgba(ct, tap_a);
                     let g = match &grad {
                         Some(gl) => recolor_galley(galley, at, None, |p, orig| {
-                            let oa = orig.a() as f32 / 255.0;
+                            let oa = (orig.a() as f32 / 255.0) * text_alpha;
                             gl.tint(p, rgba(ct, tap_a * oa))
                         }),
                         None => recolor_galley(galley, at, None, |_, orig| {
-                            rgba(ct, tap_a * (orig.a() as f32 / 255.0))
+                            rgba(ct, tap_a * (orig.a() as f32 / 255.0) * text_alpha)
                         }),
                     };
                     self.push_item(Shape::Text(egui::epaint::TextShape::new(at, g, sc)), me);
@@ -1127,15 +1155,21 @@ impl Walk<'_, '_> {
     /// anti-aliased thick ribbon with round joins/caps, and optional child `UIGradient`).
     pub(super) fn paths2d(&mut self, host: Ref, rect: Rect, me: &Down) {
         let d = self.input.doc;
-        let mut paths: Vec<Ref> = children(d, host)
-            .into_iter()
-            .filter(|c| d.class_of(*c).is_some_and(|k| k == "Path2D"))
-            .filter(|c| boolp(d, *c, "Visible", true))
-            .collect();
+        let Some(inst) = d.dom.get_by_ref(host) else { return };
+        let mut paths: Vec<Ref> = Vec::new();
+        for &c in inst.children() {
+            if d.dom.get_by_ref(c).is_some_and(|ci| ci.class.as_str() == "Path2D")
+                && boolp(d, c, "Visible", true)
+            {
+                paths.push(c);
+            }
+        }
         if paths.is_empty() {
             return;
         }
-        paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        if paths.len() > 1 {
+            paths.sort_by_key(|c| num(d, *c, "ZIndex", 1.0) as i32);
+        }
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         for p2d in paths {
             let pts_data = {
@@ -1245,36 +1279,94 @@ impl Walk<'_, '_> {
         }
 
         let font_tex_size = self.ctx.fonts(|f| f.font_image_size());
-        let mut tess = egui::epaint::Tessellator::new(
-            ppp,
-            egui::epaint::TessellationOptions::default(),
-            font_tex_size,
-            vec![],
-        );
+        let mut tess: Option<egui::epaint::Tessellator> = None;
         let mut meshes: Vec<Mesh> = Vec::with_capacity(sub_items.len());
         for it in &sub_items {
             let clip_r = it.clip.intersect(rect);
             if clip_r.width() <= 0.0 || clip_r.height() <= 0.0 {
                 continue;
             }
-            let prims = tess.tessellate_shapes(vec![egui::epaint::ClippedShape {
-                clip_rect: Rect::EVERYTHING,
-                shape: it.shape.clone(),
-            }]);
-            for cp in prims {
-                let egui::epaint::Primitive::Mesh(mut m) = cp.primitive else { continue };
-                if !it.aff.is_id() {
-                    for v in &mut m.vertices {
-                        v.pos = it.aff.apply(v.pos);
+            // Reuse pre-tessellated unclipped mesh when available (populated by
+            // Scroll-relative `Memo`s or prior walks) instead of re-tessellating.
+            let base_opt = it.tess.get_or_init(|| {
+                let base_mesh = match &it.shape {
+                    Shape::Mesh(src) => {
+                        if src.is_empty() {
+                            return None;
+                        }
+                        if it.aff.is_id() {
+                            Arc::clone(src)
+                        } else {
+                            let mut m = (**src).clone();
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                            Arc::new(m)
+                        }
                     }
+                    _ => {
+                        let t = tess.get_or_insert_with(|| {
+                            egui::epaint::Tessellator::new(
+                                ppp,
+                                egui::epaint::TessellationOptions::default(),
+                                font_tex_size,
+                                vec![],
+                            )
+                        });
+                        let mut m = Mesh::default();
+                        t.tessellate_shape(it.shape.clone(), &mut m);
+                        if m.is_empty() {
+                            return None;
+                        }
+                        if !it.aff.is_id() {
+                            for v in &mut m.vertices {
+                                v.pos = it.aff.apply(v.pos);
+                            }
+                        }
+                        Arc::new(m)
+                    }
+                };
+                let b = base_mesh.calc_bounds();
+                if !b.is_positive() {
+                    return None;
                 }
-                let mut m = clip_mesh(m, clip_r);
-                if let Some(planes) = &it.rot_clips {
-                    m = clip_mesh_planes(m, planes);
+                Some(walk::CachedTess {
+                    raw_b: b,
+                    cull_b: b.expand(1.0 / ppp),
+                    base_mesh,
+                    clipped_at_zero: None,
+                })
+            });
+            let Some(ct) = base_opt else {
+                continue;
+            };
+            let shifted_cull = if it.offset == egui::Vec2::ZERO {
+                ct.cull_b
+            } else {
+                ct.cull_b.translate(it.offset)
+            };
+            if !shifted_cull.intersects(clip_r) {
+                continue;
+            }
+            let shifted_raw = if it.offset == egui::Vec2::ZERO {
+                ct.raw_b
+            } else {
+                ct.raw_b.translate(it.offset)
+            };
+            let mut m = (*ct.base_mesh).clone();
+            if it.offset != egui::Vec2::ZERO {
+                for v in &mut m.vertices {
+                    v.pos += it.offset;
                 }
-                if !m.indices.is_empty() {
-                    meshes.push(m);
-                }
+            }
+            if !clip_r.contains_rect(shifted_raw) {
+                m = clip_mesh(m, clip_r);
+            }
+            if let Some(planes) = &it.rot_clips {
+                m = clip_mesh_planes(m, planes);
+            }
+            if !m.indices.is_empty() {
+                meshes.push(m);
             }
         }
 
@@ -1303,6 +1395,7 @@ impl Walk<'_, '_> {
         if direct_opaque_clip {
             if let Some(old) = self.gui.canvas_groups.remove(&r) {
                 self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
             }
             if let Some(old) = self.gui.gpu_canvas_groups.remove(&r) {
                 self.gui.gpu_canvas_by_tex.remove(&old.tex_id);
@@ -1320,6 +1413,20 @@ impl Walk<'_, '_> {
             return;
         }
 
+        // Convert meshes to group-local coordinates `(0, 0)..rect.size()` and hash
+        // them (including nested CanvasGroup revisions and EditableImage / VideoFrame
+        // generations) so scrolling a `CanvasGroup` preserves both GPU offscreen
+        // targets (0 GPU render passes) and CPU fallback textures (0 software
+        // rasterization) while mutating nested content always invalidates the parent.
+        let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
+        let origin_shift = rect.min.to_vec2();
+        for m in &mut meshes {
+            for v in &mut m.vertices {
+                v.pos -= origin_shift;
+            }
+        }
+        let content_hash = self.gui.canvas_group_content_hash(&meshes);
+
         // True GPU offscreen compositing for both ScreenGui and World GUI
         // CanvasGroups whenever a wgpu RenderState is available: handles
         // ViewportFrame, VideoFrame, nested CanvasGroups, UICorner SDF masking,
@@ -1328,12 +1435,13 @@ impl Walk<'_, '_> {
         if let Some(rs) = self.input.render_state {
             if let Some(old) = self.gui.canvas_groups.remove(&r) {
                 self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
             }
             let is_world = self.screen.is_none();
             let max_dim = rs.device.limits().max_texture_dimension_2d.min(4096) as f32;
             let gw = (rect.width() * ppp).ceil().clamp(1.0, max_dim) as u32;
             let gh = (rect.height() * ppp).ceil().clamp(1.0, max_dim) as u32;
-            let clamped = clamp_corner_radii(rect, corner);
+            let clamped = clamp_corner_radii(local_rect, corner);
             let dynamic = meshes.iter().any(|m| match m.texture_id {
                 egui::TextureId::User(_) => self
                     .gui
@@ -1343,10 +1451,28 @@ impl Walk<'_, '_> {
                     .map_or(true, |t| t.job.dynamic),
                 _ => false,
             });
+            let child_dirty = meshes.iter().any(|m| match m.texture_id {
+                egui::TextureId::User(_) => self
+                    .gui
+                    .gpu_canvas_by_tex
+                    .get(&m.texture_id)
+                    .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                    .is_some_and(|t| t.job.dirty.load(std::sync::atomic::Ordering::Acquire)),
+                _ => false,
+            });
             let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
+            let cur_atlas_h = self.ctx.fonts(|f| f.font_image_size()[1]);
             let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
                 Some(t) if t.size == [gw, gh] && t.world == is_world => {
-                    t.update_job(rect, clamped, arc_meshes, dynamic);
+                    t.update_job(
+                        local_rect,
+                        clamped,
+                        arc_meshes,
+                        dynamic,
+                        child_dirty,
+                        content_hash,
+                        cur_atlas_h,
+                    );
                     t.tex_id
                 }
                 _ => {
@@ -1356,11 +1482,13 @@ impl Walk<'_, '_> {
                     let target = super::canvas_gpu::GpuCanvasTarget::new(
                         rs,
                         [gw, gh],
-                        rect,
+                        local_rect,
                         clamped,
                         arc_meshes,
                         dynamic,
                         is_world,
+                        content_hash,
+                        cur_atlas_h,
                     );
                     let id = target.tex_id;
                     self.gui.gpu_canvas_groups.insert(r, target);
@@ -1407,6 +1535,7 @@ impl Walk<'_, '_> {
         if has_gpu_only_tex {
             if let Some(old) = self.gui.canvas_groups.remove(&r) {
                 self.gui.canvas_group_cpu.remove(&old.id());
+                self.gui.canvas_group_cpu_key.remove(&r);
             }
             if a <= 1e-4 {
                 return;
@@ -1414,6 +1543,9 @@ impl Walk<'_, '_> {
             let has_corner = corner.iter().any(|&rad| rad >= 0.5);
             let grad = gradient.map(|g| Grad::new(d, g, rect));
             for mut m in meshes {
+                for v in &mut m.vertices {
+                    v.pos += origin_shift;
+                }
                 if has_corner {
                     m = clip_mesh_rounded(m, rect, corner);
                     if m.indices.is_empty() {
@@ -1439,76 +1571,89 @@ impl Walk<'_, '_> {
             return;
         }
 
-        let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
-        let mut font_img_cache: Option<egui::ColorImage> = None;
+        let clamped_local = clamp_corner_radii(local_rect, corner);
+        let cpu_key = ([bw, bh], clamped_local.map(f32::to_bits), content_hash);
+        let tex_id = if self.gui.canvas_group_cpu_key.get(&r) == Some(&cpu_key) {
+            self.gui.canvas_groups.get(&r).map(|h| h.id())
+        } else {
+            None
+        };
+        let tex_id = match tex_id {
+            Some(id) => id,
+            None => {
+                let mut pixels = vec![Color32::TRANSPARENT; bw * bh];
+                let mut font_img_cache: Option<egui::ColorImage> = None;
 
-        for m in &meshes {
-            let is_font = m.texture_id == egui::TextureId::Managed(0);
-            let img_ref: Option<&egui::ColorImage> = if is_font {
-                let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
-                if has_non_white {
-                    Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
-                } else {
-                    None
+                for m in &meshes {
+                    let is_font = m.texture_id == egui::TextureId::Managed(0);
+                    let img_ref: Option<&egui::ColorImage> = if is_font {
+                        let has_non_white = m.vertices.iter().any(|v| v.uv != egui::epaint::WHITE_UV);
+                        if has_non_white {
+                            Some(font_img_cache.get_or_insert_with(|| self.ctx.fonts(|f| f.image())))
+                        } else {
+                            None
+                        }
+                    } else if let Some((_, img)) = self.gui.shadow_lut.as_ref().filter(|(h, _)| h.id() == m.texture_id) {
+                        Some(img.as_ref())
+                    } else {
+                        self.gui
+                            .tex_to_id
+                            .get(&m.texture_id)
+                            .and_then(|id| self.gui.images_cpu.get(id))
+                            .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
+                            .map(|arc| arc.as_ref())
+                    };
+
+                    rasterize_mesh_premul(m, Pos2::ZERO, sx, sy, bw, bh, img_ref, &mut pixels);
                 }
-            } else if let Some((_, img)) = self.gui.shadow_lut.as_ref().filter(|(h, _)| h.id() == m.texture_id) {
-                Some(img.as_ref())
-            } else {
-                self.gui
-                    .tex_to_id
-                    .get(&m.texture_id)
-                    .and_then(|id| self.gui.images_cpu.get(id))
-                    .or_else(|| self.gui.canvas_group_cpu.get(&m.texture_id))
-                    .map(|arc| arc.as_ref())
-            };
 
-            rasterize_mesh_premul(m, rect.min, sx, sy, bw, bh, img_ref, &mut pixels);
-        }
-
-        // Apply per-pixel anti-aliased UICorner SDF mask to the composited buffer.
-        if corner.iter().any(|&rad| rad >= 0.5) {
-            let clamped = clamp_corner_radii(rect, corner);
-            let px_per_pt = sx.min(sy);
-            for py in 0..bh {
-                let wy = rect.min.y + (py as f32 + 0.5) / sy;
-                for px in 0..bw {
-                    let wx = rect.min.x + (px as f32 + 0.5) / sx;
-                    let sdf = rounded_rect_sdf(rect, clamped, Pos2::new(wx, wy));
-                    if sdf >= 0.5 / px_per_pt {
-                        pixels[py * bw + px] = Color32::TRANSPARENT;
-                    } else if sdf > -0.5 / px_per_pt {
-                        let cov = (0.5 - sdf * px_per_pt).clamp(0.0, 1.0);
-                        let p = pixels[py * bw + px];
-                        pixels[py * bw + px] = Color32::from_rgba_premultiplied(
-                            (p.r() as f32 * cov).round() as u8,
-                            (p.g() as f32 * cov).round() as u8,
-                            (p.b() as f32 * cov).round() as u8,
-                            (p.a() as f32 * cov).round() as u8,
-                        );
+                // Apply per-pixel anti-aliased UICorner SDF mask to the composited buffer.
+                if corner.iter().any(|&rad| rad >= 0.5) {
+                    let px_per_pt = sx.min(sy);
+                    for py in 0..bh {
+                        let wy = (py as f32 + 0.5) / sy;
+                        for px in 0..bw {
+                            let wx = (px as f32 + 0.5) / sx;
+                            let sdf = rounded_rect_sdf(local_rect, clamped_local, Pos2::new(wx, wy));
+                            if sdf >= 0.5 / px_per_pt {
+                                pixels[py * bw + px] = Color32::TRANSPARENT;
+                            } else if sdf > -0.5 / px_per_pt {
+                                let cov = (0.5 - sdf * px_per_pt).clamp(0.0, 1.0);
+                                let p = pixels[py * bw + px];
+                                pixels[py * bw + px] = Color32::from_rgba_premultiplied(
+                                    (p.r() as f32 * cov).round() as u8,
+                                    (p.g() as f32 * cov).round() as u8,
+                                    (p.b() as f32 * cov).round() as u8,
+                                    (p.a() as f32 * cov).round() as u8,
+                                );
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        let img = egui::ColorImage::new([bw, bh], pixels);
-        let cpu_img = Arc::new(img.clone());
-        let tex_id = match self.gui.canvas_groups.get_mut(&r) {
-            Some(h) => {
-                h.set(img, egui::TextureOptions::LINEAR);
-                h.id()
-            }
-            None => {
-                let h = self.ctx.load_texture(
-                    format!("canvas-group:{r:?}"),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                );
-                let id = h.id();
-                self.gui.canvas_groups.insert(r, h);
+                let img = egui::ColorImage::new([bw, bh], pixels);
+                let cpu_img = Arc::new(img.clone());
+                let id = match self.gui.canvas_groups.get_mut(&r) {
+                    Some(h) => {
+                        h.set(img, egui::TextureOptions::LINEAR);
+                        h.id()
+                    }
+                    None => {
+                        let h = self.ctx.load_texture(
+                            format!("canvas-group:{r:?}"),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        let id = h.id();
+                        self.gui.canvas_groups.insert(r, h);
+                        id
+                    }
+                };
+                self.gui.canvas_group_cpu.insert(id, cpu_img);
+                self.gui.canvas_group_cpu_key.insert(r, cpu_key);
                 id
             }
         };
-        self.gui.canvas_group_cpu.insert(tex_id, cpu_img);
 
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let mesh = match gradient {
@@ -1527,7 +1672,21 @@ impl Walk<'_, '_> {
 
     fn push_item(&mut self, shape: Shape, dn: &Down) {
         self.seq += 1;
-        self.items.push(Item { shape, clip: dn.clip, rot_clips: self.gui.rot_clips_arc.clone(), aff: dn.aff, z: dn.z, seq: self.seq, by: self.cur, tess: Default::default() });
+        let local_bounds = shape.visual_bounding_rect();
+        let inner_clip = self.current_inner_clip();
+        self.items.push(Item {
+            shape,
+            local_bounds,
+            clip: dn.clip,
+            inner_clip,
+            rot_clips: self.gui.rot_clips_arc.clone(),
+            aff: dn.aff,
+            offset: egui::Vec2::ZERO,
+            z: dn.z,
+            seq: self.seq,
+            by: self.cur,
+            tess: Default::default(),
+        });
     }
 }
 
@@ -1768,6 +1927,73 @@ fn rasterize_mesh_premul(
     }
 }
 
+impl Gui {
+    /// Computes the content hash of local-space `CanvasGroup` child meshes,
+    /// mixing nested GPU/CPU `CanvasGroup` revisions and in-place-updated
+    /// `EditableImage` / `VideoFrame` generations so mutating nested content
+    /// always invalidates enclosing `CanvasGroup` caches even when `TextureId`
+    /// handles are reused in place.
+    pub(super) fn canvas_group_content_hash(&self, meshes: &[Mesh]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        meshes.len().hash(&mut h);
+        for m in meshes {
+            m.texture_id.hash(&mut h);
+            match m.texture_id {
+                egui::TextureId::User(_) => {
+                    if let Some(t) = self
+                        .gpu_canvas_by_tex
+                        .get(&m.texture_id)
+                        .and_then(|c| self.gpu_canvas_groups.get(c))
+                    {
+                        0xC6u8.hash(&mut h);
+                        t.content_hash.hash(&mut h);
+                        t.size.hash(&mut h);
+                        t.atlas_height.hash(&mut h);
+                        t.job.radii.map(f32::to_bits).hash(&mut h);
+                        t.job.dynamic.hash(&mut h);
+                    }
+                }
+                egui::TextureId::Managed(id) if id != 0 => {
+                    if self.canvas_group_cpu.contains_key(&m.texture_id) {
+                        0xC5u8.hash(&mut h);
+                        let child_key = self
+                            .canvas_groups
+                            .iter()
+                            .find(|(_, th)| th.id() == m.texture_id)
+                            .and_then(|(&cr, _)| self.canvas_group_cpu_key.get(&cr));
+                        child_key.hash(&mut h);
+                    }
+                    if let Some(et) = self
+                        .editable_images
+                        .iter()
+                        .flat_map(|map| map.values())
+                        .find(|et| et.handle.id() == m.texture_id)
+                    {
+                        0xE1u8.hash(&mut h);
+                        et.gen.hash(&mut h);
+                        et.size.hash(&mut h);
+                    }
+                }
+                _ => {}
+            }
+            m.indices.len().hash(&mut h);
+            m.vertices.len().hash(&mut h);
+            for v in &m.vertices {
+                v.pos.x.to_bits().hash(&mut h);
+                v.pos.y.to_bits().hash(&mut h);
+                v.uv.x.to_bits().hash(&mut h);
+                v.uv.y.to_bits().hash(&mut h);
+                v.color.to_array().hash(&mut h);
+            }
+            for &idx in &m.indices {
+                idx.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+}
+
 fn blur_supported(doc: &Document, mut node: Ref) -> bool {
     while let Some(inst) = doc.dom.get_by_ref(node) {
         match inst.class.as_str() {
@@ -1825,5 +2051,36 @@ mod blur_tests {
         let rect_k = shadow_attenuation(200.0, 40.0, 40.0);
         assert!((rect_k - 0.8072).abs() < 0.002, "rect_k={rect_k}");
         assert!((shadow_attenuation(40.0, 200.0, 40.0) - rect_k).abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_group_content_hash_tracks_editable_image_and_video_generations() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let img = egui::ColorImage::filled([4, 4], Color32::RED);
+        let handle = ctx.load_texture("editable-test", img, egui::TextureOptions::LINEAR);
+        let tex_id = handle.id();
+        gui.editable_images[0].insert(
+            "editable://test".to_string(),
+            EditableTex {
+                handle,
+                size: [4, 4],
+                base_bytes: 64,
+                gen: 1,
+            },
+        );
+        let mut mesh = Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(16.0, 16.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let h1 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_eq!(h1, gui.canvas_group_content_hash(&[mesh.clone()]));
+        // Advancing EditableImage / VideoFrame generation in place (same TextureId & mesh)
+        // must change the enclosing CanvasGroup content_hash.
+        gui.editable_images[0].get_mut("editable://test").unwrap().gen = 2;
+        let h2 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_ne!(h1, h2, "in-place EditableImage/VideoFrame gen bump must invalidate CanvasGroup hash");
     }
 }

@@ -227,7 +227,7 @@ fn store_points(lua: &Lua, r: Ref, v: Vec<LPath2DControlPoint>) {
     {
         let mut sh = crate::gui::share();
         sh.path2d.insert(r, shared_pts);
-        sh.path2d_rev = sh.path2d_rev.wrapping_add(1);
+        crate::gui::push_path2d_dirty(&mut sh, r);
     }
 }
 
