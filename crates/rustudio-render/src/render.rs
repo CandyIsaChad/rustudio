@@ -2501,6 +2501,153 @@ mod cull_tests {
     }
 
     #[test]
+    fn transparent_host_decals_respect_glass_and_opaque_wall_decals() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 90.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let mut frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: None,
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: false,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+            lines: &[],
+            sky: false,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+        };
+
+        let quad = [
+            (-0.5f32, -0.5f32),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+        ];
+        let front_quad = r.add_mesh(
+            &rs.device,
+            &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+            &[Vec3::Z; 6],
+            &quad.map(|(x, y)| glam::Vec2::new(x + 0.5, 0.5 - y)),
+        );
+        let blue_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[40, 80, 255, 255]);
+        let green_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[20, 240, 40, 255]);
+        let red_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[255, 20, 20, 255]);
+
+        let make_decal = |host: PartDraw, tex: u32| PartDraw {
+            custom_mesh: Some(front_quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Decal,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            ..host
+        };
+
+        // Opaque back wall at z = -14 with a solid-host contrasting blue Texture.
+        let wall_host = PartDraw {
+            color: [0.15, 0.15, 0.15],
+            alpha: 1.0,
+            ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -14.0), Vec3::new(40.0, 40.0, 0.2))
+        };
+        let wall_decal = make_decal(wall_host, blue_tex);
+        r.set_item(Ref::new(), vec![wall_host, wall_decal]);
+
+        // Refractive Material::Glass pane (Transparency = 0.5) at z = -10.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                material: 3.0,
+                material_id: 1568,
+                alpha: 0.5,
+                color: [0.25, 0.25, 0.3],
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -10.0), Vec3::new(24.0, 24.0, 0.2))
+            }],
+        );
+
+        // Foreground Transparency == 1 bright green Decal in front of Glass (z = -8, left side).
+        let fg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-2.5, 0.0, -8.0), Vec3::new(3.5, 4.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![fg_host, make_decal(fg_host, green_tex)]);
+
+        // Background Transparency == 1 bright red Decal behind Glass (z = -12, right side).
+        let bg_ref = Ref::new();
+        let bg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(3.5, 0.0, -12.0), Vec3::new(5.0, 6.0, 0.2))
+        };
+        let bg_draws = vec![bg_host, make_decal(bg_host, red_tex)];
+
+        let sample = |img: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 96 + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        for quality in [Some(crate::quality::Profile::at(1)), None] {
+            frame.quality = quality;
+
+            r.set_item(bg_ref, vec![]);
+            r.render_with_effects(&rs, [96, 96], &frame, None);
+            r.finish_frame(&rs);
+            let without_bg = r.read_frame(&rs).unwrap().2;
+
+            r.set_item(bg_ref, bg_draws.clone());
+            r.render_with_effects(&rs, [96, 96], &frame, None);
+            r.finish_frame(&rs);
+            let with_bg = r.read_frame(&rs).unwrap().2;
+
+            // (a) Foreground green decal at (-2.5, 0, -8) -> pixel ~(33, 48) draws in front of
+            // Glass and back-wall blue texture.
+            let fg_px = sample(&with_bg, 33, 48);
+            assert!(
+                fg_px[1] > fg_px[0].saturating_add(60) && fg_px[1] > fg_px[2].saturating_add(60),
+                "quality={quality:?}: foreground Transparency==1 green decal should composite in front of Glass and back-wall texture, got rgb={fg_px:?}",
+            );
+
+            // (b) Background red decal at (3.5, 0, -12) -> pixel ~(62, 48) is occluded behind Glass
+            // via water_depth (must not leak red through Glass).
+            let bg_with = sample(&with_bg, 62, 48);
+            let bg_without = sample(&without_bg, 62, 48);
+            for ch in 0..3 {
+                let diff = (bg_with[ch] as i32 - bg_without[ch] as i32).abs();
+                assert!(
+                    diff <= 2,
+                    "quality={quality:?}: background Transparency==1 red decal leaked behind Glass (ch={ch}, with={bg_with:?}, without={bg_without:?})",
+                );
+            }
+
+            // (c) Glass pane outside foreground decal -> pixel (48, 12) shows refracted back wall
+            // + blue back-wall texture cleanly.
+            let glass_px = sample(&with_bg, 48, 12);
+            assert!(
+                glass_px[2] > glass_px[0].saturating_add(30) && glass_px[2] > glass_px[1].saturating_add(20),
+                "quality={quality:?}: Glass pane should refract opaque back wall + blue back-wall texture cleanly, got rgb={glass_px:?}",
+            );
+        }
+    }
+
+    #[test]
     fn pixel_probe_captures_passes_and_shader_fragments() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
@@ -12054,9 +12201,21 @@ impl Renderer {
                 continue;
             };
             let hl_glass = self.highlighted_glass.contains(&r);
-            let solid_host = item.draws.first().is_none_or(|h| {
+            let host_visible = item
+                .draws
+                .first()
+                .is_some_and(|h| h.tex_mode != TexMode::Decal && shows_for(h, hl_glass));
+            // Only decals hosted on a visible, opaque, non-ForceField part
+            // (`Transparency == 0`) sit on geometry that wrote opaque depth and
+            // belong in the pre-refraction `surface_decals` pass. Decals on
+            // invisible (`Transparency >= 1`) or semi-transparent hosts sort in
+            // `blended` after Glass/Water so foreground decals composite over
+            // Glass behind them and behind-Glass decals are occluded by Glass depth.
+            let solid_host = item.draws.first().is_some_and(|h| {
                 h.tex_mode != TexMode::Decal
-                    && (!shows_for(h, hl_glass) || (h.alpha >= 0.999 && h.material_id != 1584))
+                    && shows_for(h, hl_glass)
+                    && h.alpha >= 0.999
+                    && h.material_id != 1584
             });
             for d in &item.draws {
                 let rad = radius_of(d);
@@ -12130,7 +12289,17 @@ impl Renderer {
                         surface_decals.push((dist, draw_key(d), raw))
                     }
                     None => {
-                        let depth = (d.xf.pos - cam).dot(blend_axis);
+                        let sort_pos = if !host_visible && d.tex_mode == TexMode::Decal {
+                            self.meshes
+                                .get(mesh_slot(d))
+                                .and_then(|m| m.bounds)
+                                .map_or(d.xf.pos, |(lo, hi)| {
+                                    d.xf.pos + d.xf.rot * ((lo + hi) * 0.5 * d.size)
+                                })
+                        } else {
+                            d.xf.pos
+                        };
+                        let depth = (sort_pos - cam).dot(blend_axis);
                         blended.push((depth, draw_key(d), raw));
                     }
                 }
@@ -12220,7 +12389,21 @@ impl Renderer {
         let (blend_cast_runs, blend_cast_cutout_runs) = blend_casters(&blended, base);
         let glass_end = base + glass_count as u32;
         let mut blend_runs = runs(&mut blended[..glass_count].iter().map(|e| e.1), base);
-        blend_runs.extend(runs(&mut blended[glass_count..].iter().map(|e| e.1), glass_end));
+        for (i, e) in blended[glass_count..].iter().enumerate() {
+            let at = glass_end + i as u32;
+            let is_decal = e.2.extra[3] == DECAL_TEX_MODE;
+            match blend_runs.last_mut() {
+                Some(l)
+                    if l.1 >= glass_end
+                        && l.0 == e.1
+                        && l.2 == at
+                        && (raw[l.1 as usize].extra[3] == DECAL_TEX_MODE) == is_decal =>
+                {
+                    l.2 = at + 1;
+                }
+                _ => blend_runs.push((e.1, at, at + 1)),
+            }
+        }
         base += blended.len() as u32;
         let water_runs = runs(&mut water.iter().map(|e| e.0), base);
         // (the shadow-only casters follow the water)
@@ -13496,9 +13679,10 @@ impl Renderer {
         // single-sample glass snapshot holds the same reversed Z as a float.
         let fx_depth_copy = fx.is_some() && crate::gpu_caps::depth_loads_as_float(device);
         // Only seed the secondary depth buffer when another translucent
-        // surface can overlap a refractor. The single surface + FX fast path
-        // needs only the surface depth.
-        let layered = (has_water && !blended.is_empty()) || (refract_glass && blended.len() > 1);
+        // surface can overlap a refractor and `water_depth` is available.
+        // The single surface + FX fast path needs only the surface depth.
+        let want_layered = (has_water && !blended.is_empty()) || (refract_glass && blended.len() > 1);
+        let layered = want_layered && target.water_depth(device).is_some();
         let prepared = fx.and_then(|f| {
             let depths: Vec<_> = blended[glass_count..].iter().map(|d| d.0).collect();
             let effects = self.world_gui[sample_slot(samples)].as_mut()?;
