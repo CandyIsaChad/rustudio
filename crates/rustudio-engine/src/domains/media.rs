@@ -2162,13 +2162,15 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
         .unwrap_or_else(|| rustudio_core::doc::ClassIndex::new(rustudio_core::doc::Reader::Media));
     // (the same membership as at the last scan: the same lists, kept)
     let sound_id_key = rustudio_core::ukey!("SoundId");
+    let audio_content_key = rustudio_core::ukey!("AudioContent");
+    let watch_keys = [sound_id_key, audio_content_key];
     let (wires, nodes, sounds, destroyed, dirty_sounds) = {
         let mut w = world(lua)?;
         let d = w.dm();
         let (changed, destroyed, dirty) = index.update_watching_prop(
             d,
             |c| c == "Wire" || WIRABLE.contains(&c) || matches!(c, "Sound" | "VideoFrame"),
-            Some(sound_id_key),
+            &watch_keys,
         );
         let mut m = media(lua)?;
         let mut sounds = std::mem::take(&mut m.sounds);
@@ -2220,17 +2222,25 @@ fn refresh(lua: &Lua, force: bool) -> mlua::Result<()> {
                 continue;
             }
             let seen = m.sound_assets.get(&r).map(String::as_str);
-            let stored = d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&sound_id_key)? {
-                Variant::String(s) => Some(s.as_str()),
-                Variant::ContentId(c) => Some(c.as_str()),
-                Variant::Content(c) => Some(c.as_uri().unwrap_or("")),
-                _ => None,
-            });
+            let read_str = |key| {
+                d.dom.get_by_ref(r).and_then(|i| match i.properties.get(&key)? {
+                    Variant::String(s) => Some(s.as_str()),
+                    Variant::ContentId(c) => Some(c.as_str()),
+                    Variant::Content(c) => Some(c.as_uri().unwrap_or("")),
+                    _ => None,
+                })
+            };
+            let stored = read_str(sound_id_key)
+                .filter(|s| !s.is_empty())
+                .or_else(|| read_str(audio_content_key).filter(|s| !s.is_empty()))
+                .or_else(|| read_str(sound_id_key))
+                .or_else(|| read_str(audio_content_key));
             match stored {
                 Some(id) if seen == Some(id) => {}
                 Some(id) => out.push((r, id.to_string())),
                 None => {
-                    let id = pstr(d, r, "SoundId");
+                    let sid = pstr(d, r, "SoundId");
+                    let id = if sid.is_empty() { pstr(d, r, "AudioContent") } else { sid };
                     if seen != Some(id.as_str()) {
                         out.push((r, id));
                     }
@@ -4671,5 +4681,65 @@ mod graph_tests {
         assert!(cache.get("d").is_some(), "newly inserted sound should stay cached");
         assert!(cache.get("c").is_none(), "least recently used sound should be evicted");
         assert!(cache.total_bytes() <= 10000);
+    }
+
+    #[test]
+    fn incremental_media_scan_detects_direct_dom_sound_id_and_audio_content_changes() {
+        use rbx_dom_weak::InstanceBuilder;
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let snd = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Sound")
+                .with_name("BgMusic")
+                .with_property("SoundId", Variant::String("rbxassetid://1001".into())),
+        );
+        rt.enter(World::new(doc, RunMode::Play));
+        rt.bind_globals().unwrap();
+
+        // Prime initial full scan.
+        refresh(&rt.lua, true).unwrap();
+        assert_eq!(
+            media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+            Some("rbxassetid://1001")
+        );
+
+        // Simulate replication / Properties edit / Undo-Redo writing SoundId directly on Document.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            d.dom
+                .get_by_ref_mut(snd)
+                .unwrap()
+                .properties
+                .insert(ustr("SoundId"), Variant::String("rbxassetid://2002".into()));
+            d.mark_prop(snd, ustr("SoundId"));
+        }
+        refresh(&rt.lua, true).unwrap();
+        assert_eq!(
+            media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+            Some("rbxassetid://2002"),
+            "incremental scan must pick up replicated/edited SoundId"
+        );
+
+        // Clearing SoundId and setting AudioContent directly on Document must also be picked up.
+        {
+            let mut w = world(&rt.lua).unwrap();
+            let d = w.dm();
+            let props = &mut d.dom.get_by_ref_mut(snd).unwrap().properties;
+            props.insert(ustr("SoundId"), Variant::String(String::new()));
+            props.insert(
+                ustr("AudioContent"),
+                Variant::Content(rbx_dom_weak::types::Content::from_uri("rbxassetid://3003")),
+            );
+            d.mark_prop(snd, ustr("AudioContent"));
+        }
+        refresh(&rt.lua, true).unwrap();
+        assert_eq!(
+            media(&rt.lua).unwrap().sound_assets.get(&snd).map(String::as_str),
+            Some("rbxassetid://3003"),
+            "incremental scan must pick up replicated/edited AudioContent"
+        );
     }
 }

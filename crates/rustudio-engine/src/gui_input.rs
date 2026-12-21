@@ -1817,6 +1817,8 @@ impl Gui {
         if self.memo_frames % 600 == 0 {
             self.memo.retain(|r, _| d.exists(*r));
             self.scroll_cache.retain(|r, _| d.exists(*r));
+            self.node_cache.retain(|r, _| d.exists(*r));
+            self.node_mod_parent.retain(|r, host| d.exists(*r) && d.exists(*host));
             self.hover_visual.retain(|r| d.exists(*r));
             self.canvas_groups.retain(|r, h| {
                 let keep = d.exists(*r);

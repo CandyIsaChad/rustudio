@@ -234,6 +234,7 @@ struct TextVariantKey {
     rect_h: u32,
     line_height: u32,
     text_size: u32,
+    scaled_max_floor: u32,
     tsc_bounds: Option<(u32, u32)>,
     flags: u32,
     ppp: u32,
@@ -288,8 +289,8 @@ struct TextSizeVariant {
     stroke_galley: Option<([u32; 2], Arc<egui::Galley>)>,
     /// Cached fill `UIGradient`-recolored galley keyed by local gradient geometry.
     grad_galley: Option<(GradGalleyKey, Arc<egui::Galley>)>,
-    /// Cached stroke `UIGradient`-recolored galley keyed by `(stroke_key, GradGalleyKey)`.
-    stroke_grad_galley: Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)>,
+    /// Cached stroke `UIGradient`-recolored galley keyed by `(stroke_grad_key, GradGalleyKey)`.
+    stroke_grad_galley: Option<([u32; 6], GradGalleyKey, Arc<egui::Galley>)>,
 }
 
 struct CachedTextNode {
@@ -1414,6 +1415,11 @@ pub(super) struct ScrollLayoutCache {
     kids: Vec<Ref>,
     /// True if `r` has any `Path2D` children (those fall back to full `paths2d`).
     has_paths2d: bool,
+    /// `auto_bases` and `carries` entries produced by `AutomaticCanvasSize` and
+    /// `place_children` for descendants of this `ScrollingFrame`, restored on
+    /// `CanvasPosition`-only scroll hits so newly revealed children lay out accurately.
+    auto_bases: Vec<(Ref, egui::Vec2)>,
+    carries: Vec<(Ref, [Option<f32>; 2])>,
     /// Inner canvas dimensions `(width, height)` that `placed_local` was computed for.
     inner_size: [u32; 2],
     child_basis: Option<[u32; 2]>,
@@ -1743,6 +1749,8 @@ impl Walk<'_, '_> {
         Vec<(Ref, GuiBox)>,
         Vec<(Ref, Ref)>,
         Vec<Ref>,
+        Vec<(Ref, egui::Vec2)>,
+        Vec<(Ref, [Option<f32>; 2])>,
         bool,
     ) {
         let reads_from = self.gui.walk_reads.len();
@@ -1819,6 +1827,34 @@ impl Walk<'_, '_> {
             let laid_sz = self.gui.laid_sizes.get(&k).copied();
             placed_local.insert(k, (rc.translate(inv_origin), laid_sz));
         }
+        let is_under_parent = |mut r: Ref| -> bool {
+            for _ in 0..64 {
+                let Some(i) = d.dom.get_by_ref(r) else { return false };
+                let p = i.parent();
+                if p == parent {
+                    return true;
+                }
+                if p.is_none() {
+                    return false;
+                }
+                r = p;
+            }
+            false
+        };
+        let saved_auto_bases: Vec<(Ref, egui::Vec2)> = self
+            .gui
+            .auto_bases
+            .iter()
+            .filter(|&(&r, _)| is_under_parent(r))
+            .map(|(&r, &b)| (r, b))
+            .collect();
+        let saved_carries: Vec<(Ref, [Option<f32>; 2])> = self
+            .gui
+            .carries
+            .iter()
+            .filter(|&(&r, _)| is_under_parent(r))
+            .map(|(&r, &c)| (r, c))
+            .collect();
         let mut sorted = kids;
         if !self.global_z && sorted.len() > 1 {
             sorted.sort_by_cached_key(|&k| self.gui.node_of(d, k).map_or(1, |n| n.z_index));
@@ -1833,7 +1869,16 @@ impl Walk<'_, '_> {
         if has_paths2d {
             self.paths2d(parent, content, &dn);
         }
-        (sorted, placed_local, layout_boxes, header_reads, header_kids, has_paths2d)
+        (
+            sorted,
+            placed_local,
+            layout_boxes,
+            header_reads,
+            header_kids,
+            saved_auto_bases,
+            saved_carries,
+            has_paths2d,
+        )
     }
 
     /// Computes layout slots and their content extent without visiting or painting the slots.
@@ -5701,6 +5746,12 @@ impl Walk<'_, '_> {
                     self.gui.layout.insert(lr, lb);
                     self.boxes.push((lr, lb));
                 }
+                for &(ar, ab) in &sc.auto_bases {
+                    self.gui.auto_bases.insert(ar, ab);
+                }
+                for &(cr, cc) in &sc.carries {
+                    self.gui.carries.insert(cr, cc);
+                }
                 for &k in &sc.sorted_kids {
                     let laid = sc.placed_local.get(&k).map(|&(local_rect, laid_sz)| {
                         if let Some(sz) = laid_sz {
@@ -5715,10 +5766,18 @@ impl Walk<'_, '_> {
                 }
                 self.gui.scroll_cache.insert(r, sc);
             } else {
-        let (sorted_kids, placed_local, layout_boxes, reads, kids, has_paths2d) =
-            self.children_in_scroll(r, inner_canvas, child_me, child_basis);
-        if !self.gui.memo_off && self.gui.rot_clips.is_empty() && self.gui.no_cache.is_none() {
-            self.gui.scroll_cache.insert(
+                let (
+                    sorted_kids,
+                    placed_local,
+                    layout_boxes,
+                    reads,
+                    kids,
+                    auto_bases,
+                    carries,
+                    has_paths2d,
+                ) = self.children_in_scroll(r, inner_canvas, child_me, child_basis);
+                if !self.gui.memo_off && self.gui.rot_clips.is_empty() && self.gui.no_cache.is_none() {
+                    self.gui.scroll_cache.insert(
                         r,
                         ScrollLayoutCache {
                             frame_size: frame_bits,
@@ -5740,6 +5799,8 @@ impl Walk<'_, '_> {
                             layout_boxes,
                             reads,
                             kids,
+                            auto_bases,
+                            carries,
                             has_paths2d,
                             inner_size: inner_bits,
                             child_basis: basis_bits,
@@ -6623,13 +6684,17 @@ impl Walk<'_, '_> {
             } else if scaled && !rich && !truncate {
                 (v.key.rect_w == key_rect_w
                     && v.key.rect_h == key_rect_h
+                    && v.key.scaled_max_floor == scaled_max_floor.to_bits()
                     && v.fit_bracket.is_none_or(|fb| fb.max_size == scaled_max_floor))
                     || (v.galley.rows.len() <= 1
                         && v.fit_bracket.is_some_and(|fb| {
                             fb.matches(rect.size(), scaled_max_floor, ppp, v.galley.size().x)
                         }))
             } else {
-                v.key.rect_w == key_rect_w && v.key.rect_h == key_rect_h
+                v.key.rect_w == key_rect_w
+                    && v.key.rect_h == key_rect_h
+                    && (v.fit_bracket.is_some()
+                        || v.key.scaled_max_floor == scaled_max_floor.to_bits())
             }
         };
         // Check `CachedTextNode`: hit both content + size variant (O(1) across up
@@ -6645,7 +6710,7 @@ impl Walk<'_, '_> {
             Arc<egui::Galley>,
             Option<([u32; 2], Arc<egui::Galley>)>,
             Option<(GradGalleyKey, Arc<egui::Galley>)>,
-            Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)>,
+            Option<([u32; 6], GradGalleyKey, Arc<egui::Galley>)>,
         )> = None;
         if can_node_cache {
             let mut probe_cache = |s: &str| {
@@ -6678,7 +6743,7 @@ impl Walk<'_, '_> {
         let mut matched_variant_idx: Option<usize> = None;
         let mut cached_stroke_galley: Option<([u32; 2], Arc<egui::Galley>)> = None;
         let mut cached_grad_galley: Option<(GradGalleyKey, Arc<egui::Galley>)> = None;
-        let mut cached_stroke_grad_galley: Option<([u32; 2], GradGalleyKey, Arc<egui::Galley>)> = None;
+        let mut cached_stroke_grad_galley: Option<([u32; 6], GradGalleyKey, Arc<egui::Galley>)> = None;
         let (size, has_custom_size, at_end_width, runs, run_fonts, galley) = if let Some((
             vi,
             sz,
@@ -6967,6 +7032,7 @@ impl Walk<'_, '_> {
                     rect_h: key_rect_h,
                     line_height: line_height.to_bits(),
                     text_size: key_text_size,
+                    scaled_max_floor: scaled_max_floor.to_bits(),
                     tsc_bounds: key_tsc,
                     flags: node_flags,
                     ppp: ppp.to_bits(),
@@ -7221,6 +7287,14 @@ impl Walk<'_, '_> {
                 (1.0 - base_st).clamp(0.0, 1.0) * alpha,
             );
             let stroke_key = [base_th.to_bits(), base_join as u32];
+            let stroke_grad_key = [
+                base_th.to_bits(),
+                base_join as u32,
+                base_sc[0].to_bits(),
+                base_sc[1].to_bits(),
+                base_sc[2].to_bits(),
+                base_st.to_bits(),
+            ];
             let prior_cached_stroke = cached_stroke_galley.take();
             let mut stroke_fresh = false;
             let ring_opt = if uniform_plain_stroke && base_th > 0.0 && base_st < 1.0 {
@@ -7347,7 +7421,7 @@ impl Walk<'_, '_> {
                     let base_t = uniform_plain_stroke.then_some(plain_stroke_color);
                     let ring = if let Some((_, _, sg)) = cached_stroke_grad_galley
                         .as_ref()
-                        .filter(|(sk, gk, _)| stroke_fresh && *sk == stroke_key && gl.galley_key_matches(gk, pos, base_t))
+                        .filter(|(sk, gk, _)| stroke_fresh && *sk == stroke_grad_key && gl.galley_key_matches(gk, pos, base_t))
                     {
                         sg.clone()
                     } else {
@@ -7355,7 +7429,7 @@ impl Walk<'_, '_> {
                         if stroke_fresh {
                             if let Some(vi) = matched_variant_idx {
                                 if let Some(v) = self.gui.text_fit.nodes.get_mut(&r).and_then(|cn| cn.variants.get_mut(vi)) {
-                                    v.stroke_grad_galley = Some((stroke_key, gl.galley_key(pos, base_t), colored.clone()));
+                                    v.stroke_grad_galley = Some((stroke_grad_key, gl.galley_key(pos, base_t), colored.clone()));
                                 }
                             }
                         }
@@ -10113,6 +10187,25 @@ mod layout_tests {
         let px = outer_img.pixels[10 * outer_img.size[0] + 10];
         // Red frame at 50% inner GroupTransparency should remain red (g=0, b=0) with ~50% alpha, not white.
         assert!(px.r() > 100 && px.g() == 0 && px.b() == 0 && px.a() > 100 && px.a() < 150, "unexpected pixel: {px:?}");
+
+        // Mutating the inner CanvasGroup's child in place reuses the inner TextureId;
+        // the outer CanvasGroup must detect the inner content_hash change and re-composite.
+        let child_frame = doc.dom.get_by_ref(inner).unwrap().children()[0];
+        doc.dom
+            .get_by_ref_mut(child_frame)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("BackgroundColor3"), Variant::Color3(Color3::new(0.0, 0.0, 1.0)));
+        doc.mark_prop(child_frame, rbx_dom_weak::ustr("BackgroundColor3"));
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        let outer_id2 = gui.canvas_groups[&outer].id();
+        let outer_img2 = gui.canvas_group_cpu.get(&outer_id2).expect("outer CPU mirror after update");
+        let px2 = outer_img2.pixels[10 * outer_img2.size[0] + 10];
+        assert!(
+            px2.b() > 100 && px2.r() == 0 && px2.g() == 0 && px2.a() > 100 && px2.a() < 150,
+            "outer CanvasGroup stayed frozen after inner mutation: {px2:?}"
+        );
     }
 
     #[test]

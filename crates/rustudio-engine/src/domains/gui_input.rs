@@ -2323,8 +2323,20 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                         }
                     }
                 }
+                let mut dep_stack: Vec<Ref> = Vec::new();
                 for r in departed {
-                    watch.tree_members.remove(&r);
+                    dep_stack.push(r);
+                    while let Some(x) = dep_stack.pop() {
+                        if x != r && watch.tree_roots.contains(&x) {
+                            continue;
+                        }
+                        watch.tree_members.remove(&x);
+                        if let Some(inst) = d.dom.get_by_ref(x) {
+                            if !style_match::skip_non_ui_class(inst.class.as_str()) {
+                                dep_stack.extend_from_slice(inst.children());
+                            }
+                        }
+                    }
                 }
                 // (each joined subtree's members → the nearest root above
                 // them, as style_watch_reset records them)
@@ -4350,5 +4362,107 @@ mod prompt_ui_tests {
             .load(r#"assert(game:GetService("GuiService").ReducedMotionEnabled == false)"#)
             .exec()
             .unwrap();
+    }
+
+    #[test]
+    fn style_watch_departed_subtree_clears_descendants_and_last_link_teardown_fires_signals() {
+        let rt = crate::runtime::Runtime::new().unwrap();
+        let doc = Document::new_place();
+        let mut w = crate::runtime::World::new(doc, crate::runtime::RunMode::Play);
+        w.side = crate::runtime::Side::Client;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                local sgui = game:GetService("StarterGui")
+                local sg1 = Instance.new("ScreenGui")
+                sg1.Name = "Sg1"
+                sg1.Parent = sgui
+                local sg2 = Instance.new("ScreenGui")
+                sg2.Name = "Sg2"
+                sg2.Parent = sgui
+
+                local sh1 = Instance.new("StyleSheet")
+                sh1.Parent = game:GetService("ReplicatedStorage")
+                local r1 = Instance.new("StyleRule")
+                r1.Selector = ".TagA"
+                r1:SetProperty("BackgroundTransparency", 0.25)
+                r1.Parent = sh1
+
+                local link1 = Instance.new("StyleLink")
+                link1.StyleSheet = sh1
+                link1.Parent = sg1
+
+                local container = Instance.new("Frame")
+                container.Name = "Container"
+                container.Parent = sg1
+                local child = Instance.new("Frame")
+                child.Name = "Leaf"
+                child:AddTag("TagA")
+                child.Parent = container
+
+                _G.sp_fires = 0
+                child:GetStyledPropertyChangedSignal("BackgroundTransparency"):Connect(function()
+                    _G.sp_fires += 1
+                end)
+                _G.sg1, _G.sg2, _G.container, _G.child, _G.link1 = sg1, sg2, container, child, link1
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        // Step 1: initial native style pass applies TagA to child under sg1.
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        let t1: f64 = rt.lua.load("return _G.child:GetStyled('BackgroundTransparency')").eval().unwrap();
+        assert!((t1 - 0.25).abs() < 1e-4, "expected styled 0.25, got {t1}");
+
+        // Reparent `container` OUT of watched sg1 into unwatched sg2 (with descendant `child`),
+        // then restyle so `style_watch_changed` processes `container` departing sg1.
+        rt.lua.load("_G.container.Parent = _G.sg2").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+
+        // Attach a NEW StyleLink to `container` (under sg2) and mutate a tag on `child`:
+        // if `child` leaked in `watch.tree_members`, `style_watch_reset` would skip `child`'s subtree!
+        rt.lua
+            .load(
+                r#"
+                local sh2 = Instance.new("StyleSheet")
+                sh2.Parent = game:GetService("ReplicatedStorage")
+                local r2 = Instance.new("StyleRule")
+                r2.Selector = ".TagB"
+                r2:SetProperty("BackgroundTransparency", 0.75)
+                r2.Parent = sh2
+                local link2 = Instance.new("StyleLink")
+                link2.StyleSheet = sh2
+                link2.Parent = _G.container
+                _G.link2 = link2
+                "#,
+            )
+            .exec()
+            .unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        rt.lua.load("_G.child:AddTag('TagB')").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        rt.dispatch();
+        let t2: f64 = rt.lua.load("return _G.child:GetStyled('BackgroundTransparency')").eval().unwrap();
+        assert!(
+            (t2 - 0.75).abs() < 1e-4,
+            "departed descendant leaked in tree_members and missed TagB restyle: got {t2}"
+        );
+
+        // Removing ALL StyleLinks in native fast mode must fire StyledPropertyChanged teardown signals!
+        rt.lua.load("_G.sp_fires = 0; _G.link1:Destroy(); _G.link2:Destroy()").exec().unwrap();
+        restyle_dt(&rt.lua, 1.0 / 60.0);
+        flush_style_signals(&rt.lua);
+        rt.dispatch();
+        let teardown_fires: i64 = rt.lua.globals().get("sp_fires").unwrap();
+        assert!(
+            teardown_fires >= 1,
+            "removing last StyleLink in native fast mode must fire StyledProp teardown signal"
+        );
     }
 }

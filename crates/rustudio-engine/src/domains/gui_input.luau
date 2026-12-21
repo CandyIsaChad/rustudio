@@ -3328,7 +3328,8 @@ function step_styles(style_rev, w, h, hover_sig)
     flush_sel_err()
     local links = tracked.StyleLink
     if next(links) == nil and next(styled) == nil and next(pseudo_kids) == nil then
-        if G.style_engine_clear(true) or next(watched_sheets) or next(match_cache) then
+        local cleared, sigs = G.style_engine_clear(true, true)
+        if cleared or next(watched_sheets) or next(match_cache) then
             table.clear(watched_sheets)
             table.clear(sheet_cache)
             table.clear(match_cache)
@@ -3337,6 +3338,19 @@ function step_styles(style_rev, w, h, hover_sig)
             table.clear(last_ran)
             watched_tree, watched_sheet_list = {}, {}
             G.style_watch_reset({}, {})
+        end
+        if sigs then
+            for _, entry in sigs do
+                local inst, ch_props = entry[1], entry[2]
+                if SQ.defer then
+                    table.insert(SQ.sp, entry)
+                else
+                    fire(inst, "StyledPropertiesChanged")
+                    if ch_props then
+                        for _, k in ch_props do fire(inst, "StyledProp:" .. k) end
+                    end
+                end
+            end
         end
         active_links = nil
         styles_dirty = false
@@ -3426,9 +3440,11 @@ function step_styles(style_rev, w, h, hover_sig)
             if string.find(e.sel, "@", 1, true) then at_query = true end
         end
         rule_state.sheet_gen = (rule_state.sheet_gen or 0) + 1
-        local derives = {}
-        for i = 2, #sheets do table.insert(derives, sheets[i]) end
-        G.style_engine_sync_sheet(sheet, rules, rank, kids, derives)
+        local derive_map = {}
+        for _, s in sheets do
+            derive_map[s] = methods["StyleSheet.GetDerives"](s)
+        end
+        G.style_engine_sync_sheet(sheet, rules, rank, kids, derive_map)
         mm = { rules = rules, sheets = sheets, anchored = anchored, order = order, rank = rank, specs = specs, tok = {}, has_query = has_query, at_query = at_query, kids = kids, sheet_gen = rule_state.sheet_gen }
         sheet_cache[sheet] = mm
         return mm

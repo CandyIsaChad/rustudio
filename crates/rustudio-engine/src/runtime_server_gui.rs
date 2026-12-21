@@ -86,8 +86,9 @@ pub(crate) fn note_layout_change(w: &mut World, r: Ref) {
         return;
     }
     if let Some(&root) = w.server_gui.laid_root.get(&r) {
-        w.server_gui.dirty_roots.insert(root);
-        return;
+        if w.server_gui.roots.contains(&root) {
+            w.server_gui.dirty_roots.insert(root);
+        }
     }
     if let Some(root) = enclosing_layer_collector(w.d(), r) {
         if w.server_gui.roots.contains(&root) {
@@ -116,22 +117,26 @@ fn in_data_model(d: &doc::Document, r: Ref) -> bool {
     false
 }
 
-fn owning_tracked_root(
+fn mark_owning_tracked_roots(
     d: &doc::Document,
     roots: &rustc_hash::FxHashSet<Ref>,
     laid_root: &rustc_hash::FxHashMap<Ref, Ref>,
+    dirty_roots: &mut rustc_hash::FxHashSet<Ref>,
     r: Ref,
-) -> Option<Ref> {
+) {
     if roots.contains(&r) {
-        return Some(r);
+        dirty_roots.insert(r);
     }
-    if let Some(&root) = laid_root.get(&r) {
-        if roots.contains(&root) {
-            return Some(root);
+    if let Some(&old_root) = laid_root.get(&r) {
+        if roots.contains(&old_root) {
+            dirty_roots.insert(old_root);
         }
     }
-    let root = enclosing_layer_collector(d, r)?;
-    roots.contains(&root).then_some(root)
+    if let Some(cur_root) = enclosing_layer_collector(d, r) {
+        if roots.contains(&cur_root) {
+            dirty_roots.insert(cur_root);
+        }
+    }
 }
 
 /// The frame's layout of the trees scripts read: fires Changed for every
@@ -195,14 +200,10 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
                             if name.as_str() != "Name" && !props.contains(&name) {
                                 continue;
                             }
-                            if let Some(root) = owning_tracked_root(d, &server_gui.roots, &server_gui.laid_root, r) {
-                                dirty_roots.insert(root);
-                            }
+                            mark_owning_tracked_roots(d, &server_gui.roots, &server_gui.laid_root, &mut dirty_roots, r);
                         }
                         doc::Mark::Tree(r) => {
-                            if let Some(root) = owning_tracked_root(d, &server_gui.roots, &server_gui.laid_root, r) {
-                                dirty_roots.insert(root);
-                            }
+                            mark_owning_tracked_roots(d, &server_gui.roots, &server_gui.laid_root, &mut dirty_roots, r);
                         }
                     }
                 }
@@ -220,9 +221,7 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
                 let r = match *mark {
                     doc::Mark::Prop(r, _) | doc::Mark::Tree(r) => r,
                 };
-                if let Some(root) = owning_tracked_root(d, &server_gui.roots, &server_gui.laid_root, r) {
-                    dirty_roots.insert(root);
-                }
+                mark_owning_tracked_roots(d, &server_gui.roots, &server_gui.laid_root, &mut dirty_roots, r);
             }
         }
         if all_dirty {
@@ -248,7 +247,8 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
             w.server_gui.layout_passes += 1;
         }
         let mut fires: Vec<(Ref, &'static str)> = Vec::new();
-        for root in dirty_roots {
+        let mut seen_all: rustc_hash::FxHashSet<Ref> = Default::default();
+        for &root in &dirty_roots {
             let drawn = w.input.gui_layout.get(&root).map(|b| b.size);
             w.server_gui.root_drawn.insert(root, drawn);
             let mut guis = Vec::new();
@@ -263,9 +263,8 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
                     stack.extend(i.children().iter().rev().copied());
                 }
             }
-            let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(guis.len(), Default::default());
             for r in guis {
-                seen.insert(r);
+                seen_all.insert(r);
                 let now = abs_now(&mut w, r);
                 let was = w.server_gui.laid.get(&r).copied().unwrap_or(AbsBox { pos: [0.0; 2], size: [0.0; 2], rot: 0.0 });
                 if was.pos != now.pos {
@@ -280,17 +279,19 @@ pub fn step(lua: &Lua) -> mlua::Result<()> {
                 w.server_gui.laid.insert(r, now);
                 w.server_gui.laid_root.insert(r, root);
             }
-            // Prune descendants removed from this root so stale entries do not accumulate.
-            let sg = &mut w.server_gui;
-            sg.laid_root.retain(|r, owning| {
-                if *owning == root && !seen.contains(r) {
-                    sg.laid.remove(r);
-                    false
-                } else {
-                    true
-                }
-            });
         }
+        // Prune descendants removed from dirty roots after all dirty roots have been
+        // updated, so cross-collector reparents update `laid_root` deterministically
+        // without order-dependent clobbering.
+        let sg = &mut w.server_gui;
+        sg.laid_root.retain(|r, owning| {
+            if dirty_roots.contains(owning) && !seen_all.contains(r) {
+                sg.laid.remove(r);
+                false
+            } else {
+                true
+            }
+        });
         fires
     };
     if fires.is_empty() {
@@ -400,5 +401,61 @@ mod tests {
         rt.step_tasks(1.0 / 60.0);
         rt.dispatch();
         assert_eq!(rt.lua.globals().get::<i64>("size_fires").unwrap(), 4);
+    }
+
+    #[test]
+    fn server_gui_cross_collector_reparent_updates_both_roots() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let sg1 = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_name("Sg1"));
+        let sg2 = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_name("Sg2"));
+        let scale2 = doc.dom.insert(sg2, InstanceBuilder::new("UIScale").with_name("Scale2"));
+        let frame = doc.dom.insert(sg1, InstanceBuilder::new("Frame").with_name("Mover"));
+        let _ = (scale2, frame);
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Server;
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+        rt.lua
+            .load(
+                r#"
+                game.Sg2.Scale2.Scale = 2
+                local f = game.Sg1.Mover
+                f.Size = UDim2.fromOffset(100, 50)
+                _G.size_fires = 0
+                f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                    _G.size_fires += 1
+                end)
+                -- Track both ScreenGuis.
+                local _ = game.Sg1.AbsoluteSize
+                local _ = game.Sg2.AbsoluteSize
+                "#,
+            )
+            .exec()
+            .unwrap();
+        rt.step_tasks(1.0 / 60.0);
+        rt.dispatch();
+        assert_eq!(rt.lua.globals().get::<i64>("size_fires").unwrap(), 1);
+        assert_eq!(
+            rt.world_mut().unwrap().server_gui.laid.get(&frame).map(|b| b.size),
+            Some([100.0, 50.0])
+        );
+
+        // Reparent Mover from Sg1 (scale 1) into Sg2 (scale 2): Sg2 MUST be marked dirty
+        // even though Mover's stale `laid_root` still pointed to Sg1!
+        rt.lua.load("game.Sg1.Mover.Parent = game.Sg2").exec().unwrap();
+        rt.step_tasks(1.0 / 60.0);
+        rt.dispatch();
+        assert_eq!(
+            rt.world_mut().unwrap().server_gui.laid.get(&frame).map(|b| b.size),
+            Some([200.0, 100.0]),
+            "reparented frame must re-layout under new ScreenGui"
+        );
+        assert_eq!(
+            rt.world_mut().unwrap().server_gui.laid_root.get(&frame).copied(),
+            Some(sg2)
+        );
+        assert_eq!(rt.lua.globals().get::<i64>("size_fires").unwrap(), 2);
     }
 }

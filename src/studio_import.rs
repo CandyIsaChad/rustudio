@@ -449,8 +449,7 @@ fn scan_detected_source(src: &DetectedStudioSource) -> ImportPreview {
     }
 
     if let Some(reg_path) = &src.wine_user_reg {
-        if let Ok(text) = std::fs::read_to_string(reg_path) {
-            let reg = parse_wine_user_reg(&text);
+        if let Ok(reg) = parse_wine_user_reg_file(reg_path) {
             if reg.theme.is_some() || reg.move_snap.is_some() || reg.rotate_snap.is_some() {
                 preview.sources_read.push(reg_path.display().to_string());
             }
@@ -467,8 +466,8 @@ fn scan_detected_source(src: &DetectedStudioSource) -> ImportPreview {
     }
 
     if let Some(plist_path) = &src.macos_plist {
-        if let Ok(text) = std::fs::read_to_string(plist_path) {
-            let pl = parse_macos_plist_xml(&text);
+        if let Ok(bytes) = std::fs::read(plist_path) {
+            let pl = parse_macos_plist_bytes(&bytes);
             if pl.theme.is_some() || pl.move_snap.is_some() || pl.rotate_snap.is_some() {
                 preview.sources_read.push(plist_path.display().to_string());
             }
@@ -496,7 +495,12 @@ fn scan_detected_source(src: &DetectedStudioSource) -> ImportPreview {
         collect_ribbon_tabs_from_dir(dir, &mut preview, &mut seen_tab_names);
     }
 
-    // Derive Theme from imported Studio.Theme enum if not already set from registry/plist.
+    derive_theme_from_settings(&mut preview);
+    preview
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn derive_theme_from_settings(preview: &mut ImportPreview) {
     if preview.theme.is_none() {
         for (cls, prop, val) in &preview.studio_settings {
             if cls == "Studio" && prop == "Theme" {
@@ -510,8 +514,6 @@ fn scan_detected_source(src: &DetectedStudioSource) -> ImportPreview {
             }
         }
     }
-
-    preview
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -538,46 +540,57 @@ fn scan_custom_path(path: &Path) -> ImportPreview {
     }
 
     let mut preview = ImportPreview::default();
-    let Ok(text) = std::fs::read_to_string(path) else {
-        preview.warnings.push(format!("Could not read {}", path.display()));
-        return preview;
-    };
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
-        "xml" => {
-            preview.sources_read.push(path.display().to_string());
-            preview.studio_settings = parse_studio_settings_xml(&text);
-        }
-        "json" => {
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("CustomTab");
-            if let Some(tab) = parse_custom_ribbon_tab_json(id, &text) {
+        "xml" => match std::fs::read_to_string(path) {
+            Ok(text) => {
                 preview.sources_read.push(path.display().to_string());
-                preview.custom_tabs.push(tab);
-            } else {
-                preview.warnings.push(format!("{} is not a recognized Studio ribbon tab JSON.", path.display()));
+                preview.studio_settings = parse_studio_settings_xml(&text);
+                derive_theme_from_settings(&mut preview);
             }
-        }
-        "plist" => {
-            let pl = parse_macos_plist_xml(&text);
-            preview.theme = pl.theme;
-            preview.move_snap = pl.move_snap;
-            preview.rotate_snap = pl.rotate_snap;
-            preview.sources_read.push(path.display().to_string());
-        }
-        "reg" => {
-            let reg = parse_wine_user_reg(&text);
-            preview.theme = reg.theme;
-            preview.move_snap = reg.move_snap;
-            preview.rotate_snap = reg.rotate_snap;
-            preview.sources_read.push(path.display().to_string());
-        }
+            Err(e) => preview.warnings.push(format!("Could not read {}: {e}", path.display())),
+        },
+        "json" => match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let id = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("CustomTab");
+                if let Some(tab) = parse_custom_ribbon_tab_json(id, &text) {
+                    preview.sources_read.push(path.display().to_string());
+                    preview.custom_tabs.push(tab);
+                } else {
+                    preview.warnings.push(format!(
+                        "{} is not a recognized Studio ribbon tab JSON.",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) => preview.warnings.push(format!("Could not read {}: {e}", path.display())),
+        },
+        "plist" => match std::fs::read(path) {
+            Ok(bytes) => {
+                let pl = parse_macos_plist_bytes(&bytes);
+                preview.theme = pl.theme;
+                preview.move_snap = pl.move_snap;
+                preview.rotate_snap = pl.rotate_snap;
+                preview.sources_read.push(path.display().to_string());
+            }
+            Err(e) => preview.warnings.push(format!("Could not read {}: {e}", path.display())),
+        },
+        "reg" => match parse_wine_user_reg_file(path) {
+            Ok(reg) => {
+                preview.theme = reg.theme;
+                preview.move_snap = reg.move_snap;
+                preview.rotate_snap = reg.rotate_snap;
+                preview.sources_read.push(path.display().to_string());
+            }
+            Err(e) => preview.warnings.push(format!("Could not read {}: {e}", path.display())),
+        },
         _ => {
             preview.warnings.push(format!("Unsupported file type: {}", path.display()));
         }
@@ -629,19 +642,83 @@ pub struct ExtraPrefs {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
-/// Extracts an XML attribute value `attr="..."` from a tag header slice.
+/// Unwraps `<![CDATA[...]]>` literally, otherwise XML-unescapes trimmed text.
+fn unwrap_xml_text(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        inner.to_string()
+    } else {
+        unescape_xml(trimmed)
+    }
+}
+
+/// Extracts an anchored XML attribute value `attr="..."` or `attr='...'` from a tag header slice.
 fn xml_attr<'a>(tag_header: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let start = tag_header.find(&needle)? + needle.len();
-    let end = tag_header[start..].find('"')?;
-    Some(&tag_header[start..start + end])
+    let bytes = tag_header.as_bytes();
+    let mut i = 0;
+    // Skip leading tag name if present (e.g. `string name="Foo"`).
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    // If the header started directly with `attr=...` (tag name already stripped), start at 0.
+    if tag_header[..i].contains('=') {
+        i = 0;
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let name = &tag_header[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            break;
+        }
+        let quote = bytes[i];
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = &tag_header[val_start..i];
+        i += 1;
+        if name == attr {
+            return Some(val);
+        }
+    }
+    None
 }
 
 /// Maps Studio XML class/property name aliases onto Rustudio's `studio_settings::DEFS`.
@@ -708,7 +785,7 @@ fn parse_studio_font_str(raw: &str) -> Option<(String, f64)> {
 }
 
 fn convert_xml_prop(def: &studio_settings::Def, tag: &str, body: &str) -> Option<Val> {
-    let text = unescape_xml(body.trim());
+    let text = unwrap_xml_text(body);
     match def.kind {
         Kind::Bool => match text.to_ascii_lowercase().as_str() {
             "true" | "1" => Some(Val::Bool(true)),
@@ -730,7 +807,8 @@ fn convert_xml_prop(def: &studio_settings::Def, tag: &str, body: &str) -> Option
         }
         Kind::Color => parse_xml_color3(body).map(Val::Color),
         Kind::Font => parse_studio_font_str(&text).map(|(f, pt)| Val::Font(f, pt)),
-        Kind::Str | Kind::Dir if matches!(tag, "string" | "ProtectedString") => Some(Val::Str(text)),
+        Kind::Str if matches!(tag, "string" | "ProtectedString") => Some(Val::Str(text)),
+        Kind::Dir => None,
         _ => None,
     }
 }
@@ -787,7 +865,7 @@ pub fn parse_studio_settings_xml(xml: &str) -> Vec<(String, String, Val)> {
             let Some(prop_name_raw) = xml_attr(header, "name") else { continue };
             let prop_name = unescape_xml(prop_name_raw);
             let Some(def) = resolve_studio_def(class, &prop_name) else { continue };
-            if matches!(def.kind, Kind::ReadOnly) {
+            if matches!(def.kind, Kind::ReadOnly | Kind::Dir) {
                 continue;
             }
             if let Some(val) = convert_xml_prop(def, tag_name, body) {
@@ -801,19 +879,72 @@ pub fn parse_studio_settings_xml(xml: &str) -> Vec<(String, String, Val)> {
     out
 }
 
-/// Parses safe UI preferences from a Wine/Vinegar `user.reg` under
-/// `[Software\\Roblox\\RobloxStudio]`. Never reads credentials or tokens.
-pub fn parse_wine_user_reg(reg: &str) -> ExtraPrefs {
+fn apply_extra_pref_str(prefs: &mut ExtraPrefs, key: &str, val: &str) {
+    if key.eq_ignore_ascii_case("Theme")
+        || key.eq_ignore_ascii_case("UITheme")
+        || key.eq_ignore_ascii_case("Studio.Theme")
+    {
+        if val.eq_ignore_ascii_case("Dark") {
+            prefs.theme = Some("Dark".into());
+        } else if val.eq_ignore_ascii_case("Light") {
+            prefs.theme = Some("Light".into());
+        }
+    } else if key.eq_ignore_ascii_case("MoveGridSize") || key.eq_ignore_ascii_case("GridSize") {
+        if let Ok(n) = val.parse::<f32>() {
+            if n.is_finite() && n > 0.0 && n <= 1000.0 {
+                prefs.move_snap = Some(n);
+            }
+        }
+    } else if key.eq_ignore_ascii_case("RotateGridSize")
+        || key.eq_ignore_ascii_case("RotateIncrement")
+    {
+        if let Ok(n) = val.parse::<f32>() {
+            if n.is_finite() && n > 0.0 && n <= 360.0 {
+                prefs.rotate_snap = Some(n);
+            }
+        }
+    }
+}
+
+fn apply_extra_pref_num(prefs: &mut ExtraPrefs, key: &str, val: f64) {
+    if !val.is_finite() {
+        return;
+    }
+    if key.eq_ignore_ascii_case("MoveGridSize") || key.eq_ignore_ascii_case("GridSize") {
+        let n = val as f32;
+        if n.is_finite() && n > 0.0 && n <= 1000.0 {
+            prefs.move_snap = Some(n);
+        }
+    } else if key.eq_ignore_ascii_case("RotateGridSize")
+        || key.eq_ignore_ascii_case("RotateIncrement")
+    {
+        let n = val as f32;
+        if n.is_finite() && n > 0.0 && n <= 360.0 {
+            prefs.rotate_snap = Some(n);
+        }
+    }
+}
+
+/// Streams a Wine/Vinegar `user.reg` line-by-line so unrelated sections are never
+/// buffered in full, matching only the exact `[Software\\Roblox\\RobloxStudio]`
+/// section (including Wine's optional trailing Unix timestamp).
+pub fn parse_wine_user_reg_reader<R: std::io::BufRead>(mut reader: R) -> ExtraPrefs {
     let mut prefs = ExtraPrefs::default();
     let mut in_studio_section = false;
-    for line in reg.lines() {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let lower = trimmed.to_ascii_lowercase();
-            in_studio_section = lower.contains("software\\\\roblox\\\\robloxstudio")
-                && !lower.contains("auth")
-                && !lower.contains("cookie")
-                && !lower.contains("credential");
+        if let Some((section, _trailing)) =
+            trimmed.strip_prefix('[').and_then(|s| s.split_once(']'))
+        {
+            in_studio_section = section
+                .trim()
+                .eq_ignore_ascii_case("software\\\\roblox\\\\robloxstudio");
             continue;
         }
         if !in_studio_section {
@@ -822,27 +953,21 @@ pub fn parse_wine_user_reg(reg: &str) -> ExtraPrefs {
         let Some((k, v)) = trimmed.split_once('=') else { continue };
         let key = k.trim().trim_matches('"');
         let val = v.trim().trim_matches('"');
-        if key.eq_ignore_ascii_case("Theme") || key.eq_ignore_ascii_case("UITheme") {
-            if val.eq_ignore_ascii_case("Dark") {
-                prefs.theme = Some("Dark".into());
-            } else if val.eq_ignore_ascii_case("Light") {
-                prefs.theme = Some("Light".into());
-            }
-        } else if key.eq_ignore_ascii_case("MoveGridSize") || key.eq_ignore_ascii_case("GridSize") {
-            if let Ok(n) = val.parse::<f32>() {
-                if n.is_finite() && n > 0.0 && n <= 1000.0 {
-                    prefs.move_snap = Some(n);
-                }
-            }
-        } else if key.eq_ignore_ascii_case("RotateGridSize") || key.eq_ignore_ascii_case("RotateIncrement") {
-            if let Ok(n) = val.parse::<f32>() {
-                if n.is_finite() && n > 0.0 && n <= 360.0 {
-                    prefs.rotate_snap = Some(n);
-                }
-            }
-        }
+        apply_extra_pref_str(&mut prefs, key, val);
     }
     prefs
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_wine_user_reg_file(path: &Path) -> std::io::Result<ExtraPrefs> {
+    let file = std::fs::File::open(path)?;
+    Ok(parse_wine_user_reg_reader(std::io::BufReader::new(file)))
+}
+
+/// Parses safe UI preferences from a Wine/Vinegar `user.reg` under the exact
+/// `[Software\\Roblox\\RobloxStudio]` section.
+pub fn parse_wine_user_reg(reg: &str) -> ExtraPrefs {
+    parse_wine_user_reg_reader(std::io::Cursor::new(reg.as_bytes()))
 }
 
 /// Parses safe UI preferences from an XML macOS `com.roblox.RobloxStudio.plist`.
@@ -852,39 +977,244 @@ pub fn parse_macos_plist_xml(plist: &str) -> ExtraPrefs {
     while let Some(ks) = rest.find("<key>") {
         let after = &rest[ks + 5..];
         let Some(ke) = after.find("</key>") else { break };
-        let key = after[..ke].trim();
+        let key = unescape_xml(after[..ke].trim());
         rest = &after[ke + 6..];
         let trimmed = rest.trim_start();
         let next_val = if let Some(s) = trimmed.strip_prefix("<string>") {
-            s.find("</string>").map(|e| s[..e].trim())
+            s.find("</string>").map(|e| unescape_xml(s[..e].trim()))
         } else if let Some(s) = trimmed.strip_prefix("<real>") {
-            s.find("</real>").map(|e| s[..e].trim())
+            s.find("</real>").map(|e| s[..e].trim().to_string())
         } else if let Some(s) = trimmed.strip_prefix("<integer>") {
-            s.find("</integer>").map(|e| s[..e].trim())
+            s.find("</integer>").map(|e| s[..e].trim().to_string())
         } else {
             None
         };
         let Some(val) = next_val else { continue };
-        if key.eq_ignore_ascii_case("Theme") || key.eq_ignore_ascii_case("Studio.Theme") {
-            if val.eq_ignore_ascii_case("Dark") {
-                prefs.theme = Some("Dark".into());
-            } else if val.eq_ignore_ascii_case("Light") {
-                prefs.theme = Some("Light".into());
-            }
-        } else if key.eq_ignore_ascii_case("MoveGridSize") || key.eq_ignore_ascii_case("GridSize") {
-            if let Ok(n) = val.parse::<f32>() {
-                if n.is_finite() && n > 0.0 && n <= 1000.0 {
-                    prefs.move_snap = Some(n);
+        apply_extra_pref_str(&mut prefs, &key, &val);
+    }
+    prefs
+}
+
+/// Parses safe UI preferences from either a binary (`bplist00`) or XML macOS `.plist`.
+pub fn parse_macos_plist_bytes(bytes: &[u8]) -> ExtraPrefs {
+    if bytes.starts_with(b"bplist00") {
+        parse_macos_plist_binary(bytes)
+    } else {
+        std::str::from_utf8(bytes)
+            .ok()
+            .map(parse_macos_plist_xml)
+            .unwrap_or_default()
+    }
+}
+
+/// Pure-Rust, bounded `bplist00` decoder for top-level dict keys (`Theme`,
+/// `Studio.Theme`, `MoveGridSize`, `GridSize`, `RotateGridSize`, `RotateIncrement`).
+fn parse_macos_plist_binary(bytes: &[u8]) -> ExtraPrefs {
+    const MAX_OBJECTS: u64 = 1_000_000;
+    const MAX_STRING_LEN: usize = 65_536;
+
+    fn read_be_uint(slice: &[u8]) -> Option<u64> {
+        if slice.is_empty() || slice.len() > 8 {
+            return None;
+        }
+        let mut acc = 0u64;
+        for &b in slice {
+            acc = (acc << 8) | u64::from(b);
+        }
+        Some(acc)
+    }
+
+    fn read_len_info(bytes: &[u8], limit: usize, lo: u8, pos: &mut usize) -> Option<usize> {
+        if lo < 0x0F {
+            return Some(lo as usize);
+        }
+        if *pos >= limit {
+            return None;
+        }
+        let marker = bytes[*pos];
+        *pos += 1;
+        if marker & 0xF0 != 0x10 {
+            return None;
+        }
+        let pow = (marker & 0x0F) as u32;
+        if pow > 3 {
+            return None;
+        }
+        let nbytes = 1usize << pow;
+        let end = pos.checked_add(nbytes)?;
+        if end > limit {
+            return None;
+        }
+        let n = read_be_uint(&bytes[*pos..end])?;
+        *pos = end;
+        usize::try_from(n).ok()
+    }
+
+    enum BplistScalar {
+        Str(String),
+        Num(f64),
+        Bool,
+    }
+
+    let mut prefs = ExtraPrefs::default();
+    if bytes.len() < 40 || !bytes.starts_with(b"bplist00") {
+        return prefs;
+    }
+    let trailer_start = bytes.len() - 32;
+    let trailer = &bytes[trailer_start..];
+    let offset_int_size = trailer[6] as usize;
+    let object_ref_size = trailer[7] as usize;
+    if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(object_ref_size, 1 | 2 | 4 | 8) {
+        return prefs;
+    }
+    let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap());
+    let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap());
+    let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().unwrap());
+    if num_objects == 0 || num_objects > MAX_OBJECTS || top_object >= num_objects {
+        return prefs;
+    }
+    let Some(off_tbl_start) = usize::try_from(offset_table_offset).ok() else {
+        return prefs;
+    };
+    let Some(off_tbl_bytes) = usize::try_from(num_objects)
+        .ok()
+        .and_then(|n| n.checked_mul(offset_int_size))
+    else {
+        return prefs;
+    };
+    let Some(off_tbl_end) = off_tbl_start.checked_add(off_tbl_bytes) else {
+        return prefs;
+    };
+    if off_tbl_start < 8 || off_tbl_end > trailer_start {
+        return prefs;
+    }
+
+    let object_offset = |idx: u64| -> Option<usize> {
+        if idx >= num_objects {
+            return None;
+        }
+        let slot = off_tbl_start.checked_add(usize::try_from(idx).ok()?.checked_mul(offset_int_size)?)?;
+        let off = read_be_uint(&bytes[slot..slot + offset_int_size])?;
+        let off_usize = usize::try_from(off).ok()?;
+        (off_usize >= 8 && off_usize < off_tbl_start).then_some(off_usize)
+    };
+
+    let decode_scalar = |idx: u64| -> Option<BplistScalar> {
+        let mut pos = object_offset(idx)?;
+        let marker = bytes[pos];
+        pos += 1;
+        let hi = marker & 0xF0;
+        let lo = marker & 0x0F;
+        match hi {
+            0x00 => match lo {
+                0x08 | 0x09 => Some(BplistScalar::Bool),
+                _ => None,
+            },
+            0x10 => {
+                let pow = lo as u32;
+                if pow > 4 {
+                    return None;
                 }
-            }
-        } else if key.eq_ignore_ascii_case("RotateGridSize") {
-            if let Ok(n) = val.parse::<f32>() {
-                if n.is_finite() && n > 0.0 && n <= 360.0 {
-                    prefs.rotate_snap = Some(n);
+                let nbytes = 1usize << pow;
+                let end = pos.checked_add(nbytes)?;
+                if end > off_tbl_start {
+                    return None;
                 }
+                let s = &bytes[pos..end];
+                let num = match nbytes {
+                    1 | 2 | 4 => read_be_uint(s)? as f64,
+                    8 => i64::from_be_bytes(s.try_into().ok()?) as f64,
+                    16 => i128::from_be_bytes(s.try_into().ok()?) as f64,
+                    _ => return None,
+                };
+                Some(BplistScalar::Num(num))
             }
+            0x20 => {
+                let nbytes = 1usize << (lo as u32).min(4);
+                let end = pos.checked_add(nbytes)?;
+                if end > off_tbl_start {
+                    return None;
+                }
+                let s = &bytes[pos..end];
+                let num = match nbytes {
+                    4 => f32::from_be_bytes(s.try_into().ok()?) as f64,
+                    8 => f64::from_be_bytes(s.try_into().ok()?) ,
+                    _ => return None,
+                };
+                Some(BplistScalar::Num(num))
+            }
+            0x50 => {
+                let count = read_len_info(bytes, off_tbl_start, lo, &mut pos)?;
+                if count > MAX_STRING_LEN {
+                    return None;
+                }
+                let end = pos.checked_add(count)?;
+                if end > off_tbl_start {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&bytes[pos..end]).into_owned();
+                Some(BplistScalar::Str(s))
+            }
+            0x60 => {
+                let count = read_len_info(bytes, off_tbl_start, lo, &mut pos)?;
+                if count > MAX_STRING_LEN {
+                    return None;
+                }
+                let nbytes = count.checked_mul(2)?;
+                let end = pos.checked_add(nbytes)?;
+                if end > off_tbl_start {
+                    return None;
+                }
+                let units: Vec<u16> = bytes[pos..end]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                Some(BplistScalar::Str(String::from_utf16(&units).ok()?))
+            }
+            _ => None,
+        }
+    };
+
+    let Some(mut top_pos) = object_offset(top_object) else {
+        return prefs;
+    };
+    let top_marker = bytes[top_pos];
+    top_pos += 1;
+    if top_marker & 0xF0 != 0xD0 {
+        return prefs;
+    }
+    let Some(pair_count) = read_len_info(bytes, off_tbl_start, top_marker & 0x0F, &mut top_pos) else {
+        return prefs;
+    };
+    if pair_count as u64 > num_objects {
+        return prefs;
+    }
+    let Some(refs_block) = pair_count.checked_mul(object_ref_size) else {
+        return prefs;
+    };
+    let Some(vals_start) = top_pos.checked_add(refs_block) else {
+        return prefs;
+    };
+    let Some(vals_end) = vals_start.checked_add(refs_block) else {
+        return prefs;
+    };
+    if vals_end > off_tbl_start {
+        return prefs;
+    }
+
+    for i in 0..pair_count {
+        let k_off = top_pos + i * object_ref_size;
+        let v_off = vals_start + i * object_ref_size;
+        let Some(k_ref) = read_be_uint(&bytes[k_off..k_off + object_ref_size]) else { continue };
+        let Some(v_ref) = read_be_uint(&bytes[v_off..v_off + object_ref_size]) else { continue };
+        let Some(BplistScalar::Str(key)) = decode_scalar(k_ref) else { continue };
+        match decode_scalar(v_ref) {
+            Some(BplistScalar::Str(s)) => apply_extra_pref_str(&mut prefs, &key, &s),
+            Some(BplistScalar::Num(n)) => apply_extra_pref_num(&mut prefs, &key, n),
+            Some(BplistScalar::Bool) | None => {}
         }
     }
+
     prefs
 }
 
@@ -995,26 +1325,41 @@ pub fn apply_import(
 ) -> ImportSummary {
     let mut summary = ImportSummary::default();
 
+    let mut need_settings_flush = false;
     if import_settings {
         for (cls, prop, val) in &preview.studio_settings {
+            // `Studio.Theme` is gated by the Theme checkbox so unchecking Theme never
+            // mutates Studio.Theme behind the user's back.
+            if cls == "Studio" && prop == "Theme" {
+                continue;
+            }
             if studio_settings::set(cls, prop, val.clone()) {
                 summary.settings_applied += 1;
+                need_settings_flush = true;
             }
         }
-        studio_settings::flush();
     }
 
     if import_theme {
         if let Some(theme_name) = &preview.theme {
-            let target_id = if theme_name.eq_ignore_ascii_case("Light") {
+            let is_light = theme_name.eq_ignore_ascii_case("Light");
+            let target_id = if is_light {
                 rustudio_addons::STUDIO_LIGHT_THEME_ID
             } else {
                 rustudio_addons::DEFAULT_UI_THEME_ID
             };
+            let theme_enum = if is_light { 1 } else { 2 };
+            if studio_settings::set("Studio", "Theme", Val::Enum(theme_enum)) {
+                need_settings_flush = true;
+            }
             if crate::addons::select_ui_theme(target_id) {
                 summary.theme_applied = Some(theme_name.clone());
             }
         }
+    }
+
+    if need_settings_flush {
+        studio_settings::flush();
     }
 
     if import_snap {
@@ -1150,7 +1495,11 @@ impl crate::app::Editor {
                 ui.add_space(6.0);
 
                 let p = &self.ui.studio_import.preview;
-                let n_settings = p.studio_settings.len();
+                let n_settings = p
+                    .studio_settings
+                    .iter()
+                    .filter(|(c, k, _)| !(c == "Studio" && k == "Theme"))
+                    .count();
                 let n_tabs = p.custom_tabs.len();
                 let theme_lbl = p
                     .theme
@@ -1442,5 +1791,157 @@ mod tests {
         // Re-importing same tab name updates in place rather than duplicating.
         let _ = apply_import(ed, &preview, false, false, false, true);
         assert_eq!(ed.ui.custom_tabs.len(), 1);
+    }
+
+    #[test]
+    fn xml_import_excludes_dir_handles_cdata_single_quotes_and_amp_order() {
+        let xml = r#"<roblox version="4">
+  <Item class='Studio'>
+    <Properties>
+      <string fullname="Ignored" name='PluginsDir'>C:\users\tester\AppData\Local\Roblox\Plugins</string>
+      <string name="Rulers"><![CDATA[80, 120 &lt;raw]]></string>
+      <string name="Font">Fira Mono,11,-1,5,50,0,0,0,0,0</string>
+      <token name='Theme'>1</token>
+    </Properties>
+  </Item>
+</roblox>"#;
+        let parsed = parse_studio_settings_xml(xml);
+        let find = |c: &str, p: &str| {
+            parsed
+                .iter()
+                .find(|(cls, prop, _)| cls == c && prop == p)
+                .map(|(_, _, v)| v.clone())
+        };
+        assert_eq!(find("Studio", "PluginsDir"), None, "Kind::Dir must be excluded");
+        assert_eq!(
+            find("Studio", "Rulers"),
+            Some(Val::Str("80, 120 &lt;raw".into())),
+            "CDATA must unwrap literally"
+        );
+        assert_eq!(find("Studio", "Font"), Some(Val::Font("Fira Mono".into(), 11.0)));
+        assert_eq!(find("Studio", "Theme"), Some(Val::Enum(1)));
+
+        // &amp; must be replaced LAST so &amp;lt; becomes &lt; rather than <.
+        assert_eq!(unescape_xml("&amp;lt;b&amp;gt;"), "&lt;b&gt;");
+        // Anchored xml_attr must not match `fullname` when searching for `name`.
+        assert_eq!(xml_attr(r#"string fullname="Wrong" name='Right'"#, "name"), Some("Right"));
+    }
+
+    #[test]
+    fn wine_reg_parses_trailing_timestamp_and_matches_exact_studio_section() {
+        let reg = r#"WINE REGISTRY Version 2
+
+[Software\\Roblox\\RobloxStudioBrowser] 1731000001
+"Theme"="Light"
+"MoveGridSize"="9.0"
+
+[Software\\Roblox\\RobloxStudio\\Auth] 1731000002
+"Theme"="Light"
+
+[Software\\Roblox\\RobloxStudio] 1731000000
+"Theme"="Dark"
+"MoveGridSize"="0.5"
+"RotateIncrement"="30"
+"#;
+        let r = parse_wine_user_reg(reg);
+        assert_eq!(r.theme.as_deref(), Some("Dark"));
+        assert_eq!(r.move_snap, Some(0.5));
+        assert_eq!(r.rotate_snap, Some(30.0));
+    }
+
+    #[test]
+    fn macos_plist_binary_bplist00_and_xml_rotate_increment() {
+        // Build a real `bplist00` binary plist fixture containing:
+        //   { "Theme": "Dark" (UTF-16BE), "MoveGridSize": 0.25 (f64), "RotateIncrement": 15 (int) }
+        let mut buf: Vec<u8> = b"bplist00".to_vec();
+        let mut offsets: Vec<u8> = Vec::new();
+
+        // Object 0: top-level dict with 3 pairs: keys [1, 2, 3], vals [4, 5, 6]
+        offsets.push(buf.len() as u8);
+        buf.extend_from_slice(&[0xD3, 1, 2, 3, 4, 5, 6]);
+
+        // Object 1: ASCII "Theme"
+        offsets.push(buf.len() as u8);
+        buf.push(0x55);
+        buf.extend_from_slice(b"Theme");
+
+        // Object 2: ASCII "MoveGridSize"
+        offsets.push(buf.len() as u8);
+        buf.push(0x5C);
+        buf.extend_from_slice(b"MoveGridSize");
+
+        // Object 3: ASCII "RotateIncrement" (15 chars -> extended length 0x5F, 0x10, 15)
+        offsets.push(buf.len() as u8);
+        buf.extend_from_slice(&[0x5F, 0x10, 15]);
+        buf.extend_from_slice(b"RotateIncrement");
+
+        // Object 4: UTF-16BE "Dark"
+        offsets.push(buf.len() as u8);
+        buf.push(0x64);
+        for ch in "Dark".encode_utf16() {
+            buf.extend_from_slice(&ch.to_be_bytes());
+        }
+
+        // Object 5: f64 0.25
+        offsets.push(buf.len() as u8);
+        buf.push(0x23);
+        buf.extend_from_slice(&0.25f64.to_be_bytes());
+
+        // Object 6: 1-byte int 15
+        offsets.push(buf.len() as u8);
+        buf.extend_from_slice(&[0x10, 15]);
+
+        let offset_table_offset = buf.len() as u64;
+        buf.extend_from_slice(&offsets);
+
+        // 32-byte bplist00 trailer
+        buf.extend_from_slice(&[0u8; 6]);
+        buf.push(1); // offset_int_size
+        buf.push(1); // object_ref_size
+        buf.extend_from_slice(&(offsets.len() as u64).to_be_bytes()); // num_objects
+        buf.extend_from_slice(&0u64.to_be_bytes()); // top_object
+        buf.extend_from_slice(&offset_table_offset.to_be_bytes());
+
+        let pl = parse_macos_plist_bytes(&buf);
+        assert_eq!(pl.theme.as_deref(), Some("Dark"));
+        assert_eq!(pl.move_snap, Some(0.25));
+        assert_eq!(pl.rotate_snap, Some(15.0));
+
+        // Truncated/corrupt bplist must never panic.
+        assert_eq!(parse_macos_plist_bytes(b"bplist00bad"), ExtraPrefs::default());
+
+        // XML plist must also recognize RotateIncrement.
+        let xml = r#"<plist version="1.0"><dict>
+            <key>RotateIncrement</key><real>22.5</real>
+        </dict></plist>"#;
+        assert_eq!(parse_macos_plist_bytes(xml.as_bytes()).rotate_snap, Some(22.5));
+    }
+
+    #[test]
+    fn single_xml_preview_derives_theme_and_apply_respects_theme_checkbox() {
+        let xml = r#"<roblox version="4"><Item class="Studio"><Properties>
+            <float name="Camera Speed">4.5</float>
+            <token name="Theme">1</token>
+        </Properties></Item></roblox>"#;
+        let mut preview = ImportPreview {
+            studio_settings: parse_studio_settings_xml(xml),
+            ..Default::default()
+        };
+        derive_theme_from_settings(&mut preview);
+        assert_eq!(preview.theme.as_deref(), Some("Light"));
+
+        // Verify map_studio_control still maps Color -> "color" (rendered via color_quick_button).
+        let color_ctrl = CustomRibbonControl {
+            id: "ColorSplitButton".into(),
+            kind: "SplitButton".into(),
+            action_plugin: None,
+            action_item: Some("Color".into()),
+            setting_item: None,
+            label: "Color".into(),
+        };
+        assert!(matches!(
+            map_studio_control(&color_ctrl),
+            MappedControl::Action { action: "color", .. }
+        ));
     }
 }

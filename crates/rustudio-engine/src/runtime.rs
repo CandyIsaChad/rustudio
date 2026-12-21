@@ -669,6 +669,10 @@ side {
     /// `Some((base, true))` for true additive impulses (`ApplyImpulse` / `ApplyImpulseAtPosition`),
     /// and `None` for pure absolute property assignments.
     pub velocity_write_bases: rustc_hash::FxHashMap<Ref, Option<(Vec3, bool)>>,
+    /// Per-write `(velocity_requests_index, part, base_vel)` recorded immediately before
+    /// each `ApplyImpulse` / `ApplyImpulseAtPosition` push on both Server and guest VMs so
+    /// multiple impulses on the same part in one tick coalesce without double-applying.
+    pub velocity_impulse_bases: Vec<(usize, Ref, Vec3)>,
     /// Humanoids that died this frame.
     pub died: Vec<Ref>,
     /// Humanoids walking to a MoveTo point (or WalkToPoint) this side asked
@@ -2489,6 +2493,7 @@ impl World {
             velocity_requests: Vec::new(),
             velocity_reads: Default::default(),
             velocity_write_bases: Default::default(),
+            velocity_impulse_bases: Vec::new(),
             died: Vec::new(),
             walking: Default::default(),
             load_character: Vec::new(),
@@ -2583,6 +2588,9 @@ impl World {
     }
 
     pub fn note_guest_velocity_assign(&mut self, part: Ref, read_base: Option<Vec3>) {
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
+        }
         if self.guest_writes.is_none() {
             return;
         }
@@ -2606,12 +2614,97 @@ impl World {
     }
 
     pub fn note_guest_velocity_impulse(&mut self, part: Ref, base: Vec3) {
-        if self.guest_writes.is_none() {
-            return;
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
         }
+        let idx = self.velocity_requests.len();
+        self.velocity_impulse_bases.retain(|&(i, _, _)| i < idx);
+        self.velocity_impulse_bases.push((idx, part, base));
         self.velocity_write_bases
             .entry(part)
             .or_insert(Some((base, true)));
+    }
+
+    /// Drains `velocity_requests` targeting owned characters (`find_owner(part) -> Some((slot_idx, model))`)
+    /// and coalesces consecutive impulses / assignments per `(slot_idx, model)`:
+    /// - `(slot_idx, model, true, delta)`: additive linear delta (`AddLinear`)
+    /// - `(slot_idx, model, false, vel)`: absolute linear velocity (`SetLinear`)
+    ///
+    /// Any part where `find_owner(part)` returns `None` remains in `self.velocity_requests` untouched.
+    pub fn take_owned_velocity_impulses(
+        &mut self,
+        mut find_owner: impl FnMut(Ref) -> Option<(usize, Ref)>,
+    ) -> Vec<(usize, Ref, bool, Vec3)> {
+        if self.velocity_write_bases.is_empty() {
+            self.velocity_impulse_bases.clear();
+        }
+        if self.velocity_requests.is_empty() {
+            self.velocity_impulse_bases.clear();
+            return Vec::new();
+        }
+        let reqs = std::mem::take(&mut self.velocity_requests);
+        let imp_bases = std::mem::take(&mut self.velocity_impulse_bases);
+        let mut imp_cursor = 0usize;
+        let mut keep = Vec::new();
+        let mut keep_imp = Vec::new();
+        let mut out: Vec<(usize, Ref, bool, Vec3)> = Vec::new();
+        let mut consumed_parts: rustc_hash::FxHashSet<Ref> = Default::default();
+        let mut kept_parts: rustc_hash::FxHashSet<Ref> = Default::default();
+
+        for (idx, (r, v)) in reqs.into_iter().enumerate() {
+            while imp_cursor < imp_bases.len() && imp_bases[imp_cursor].0 < idx {
+                imp_cursor += 1;
+            }
+            let imp_base = if imp_cursor < imp_bases.len()
+                && imp_bases[imp_cursor].0 == idx
+                && imp_bases[imp_cursor].1 == r
+            {
+                let b = imp_bases[imp_cursor].2;
+                imp_cursor += 1;
+                Some(b)
+            } else {
+                None
+            };
+
+            if let Some((slot_idx, model)) = find_owner(r) {
+                consumed_parts.insert(r);
+                if !v.is_finite() {
+                    continue;
+                }
+                let (is_add, vec) = match imp_base {
+                    Some(base) if base.is_finite() => (true, v - base),
+                    _ => (false, v),
+                };
+                if !vec.is_finite() {
+                    continue;
+                }
+                if let Some(entry) = out.iter_mut().find(|(s, m, _, _)| *s == slot_idx && *m == model) {
+                    if is_add {
+                        entry.3 += vec;
+                    } else {
+                        entry.2 = false;
+                        entry.3 = vec;
+                    }
+                } else {
+                    out.push((slot_idx, model, is_add, vec));
+                }
+            } else {
+                let new_idx = keep.len();
+                keep.push((r, v));
+                kept_parts.insert(r);
+                if let Some(base) = imp_base {
+                    keep_imp.push((new_idx, r, base));
+                }
+            }
+        }
+
+        self.velocity_requests = keep;
+        self.velocity_impulse_bases = keep_imp;
+        if !consumed_parts.is_empty() {
+            self.velocity_write_bases
+                .retain(|r, _| !consumed_parts.contains(r) || kept_parts.contains(r));
+        }
+        out
     }
 
     pub fn d(&self) -> &Document {
@@ -5592,7 +5685,12 @@ pub(crate) fn typed_write_direct(
     atom: i32,
     val: FastVal<'_>,
 ) -> bool {
-    if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed || (w.side == Side::Server && w.has_peer) {
+    if !w.now.is_empty()
+        || w.mode == RunMode::Edit
+        || w.item_changed
+        || w.has_actors
+        || (w.side == Side::Server && w.has_peer)
+    {
         return false;
     }
     let route = routes::route(class_u, key, atom);
@@ -8424,9 +8522,10 @@ fn store_prop_in_world(
         let silent = reported == Some(None)
             || name == "Transform" && w.d().class_of(r).is_some_and(|c| matches!(c.as_str(), "Motor6D" | "Bone" | "AnimationConstraint"));
         let name = reported.flatten().unwrap_or(name);
-        // Nobody listening to this instance or to game.ItemChanged
-        // (services' on_fire), telemetry off: both fires below would do nothing.
-        if silent || (!w.listening.contains(&r) && !w.item_changed && !rustudio_core::telemetry::on()) {
+        // Nobody listening to this instance, no cross-Actor listeners, no
+        // game.ItemChanged (services' on_fire), telemetry off: both fires below
+        // would do nothing.
+        if silent || (!w.listening.contains(&r) && !w.item_changed && !w.has_actors && !rustudio_core::telemetry::on()) {
             if let Some(rg) = right_grip {
                 store_prop_in_world(lua, w, rg, ustr("C1"), v, pose_joints)?;
             } else {
@@ -27223,5 +27322,104 @@ mod error_and_keycode_tests {
         let taken = take_game_clock_spent(60.0);
         assert!((taken - 0.15).abs() < 1e-4, "expected 0.15s taken, got {taken}");
         assert_eq!(game_clock_spent(), 0.0);
+    }
+
+    #[test]
+    fn take_owned_velocity_impulses_coalesces_and_preserves_unowned() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let char_model = doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Char"));
+        let hrp = doc.dom.insert(char_model, InstanceBuilder::new("Part").with_name("HumanoidRootPart"));
+        let npc = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("NpcPart"));
+
+        let mut w = World::new(doc, RunMode::Play);
+        w.side = Side::Server;
+        assert!(w.guest_writes.is_none(), "Server VM has guest_writes == None");
+        let owner = |p: Ref| (p == hrp).then_some((0usize, char_model));
+
+        // 1. Single impulse on Server VM must emit additive delta (not SetLinear).
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 2.0, 0.0)));
+        w.note_guest_velocity_impulse(npc, Vec3::new(1.0, 0.0, 0.0));
+        w.velocity_requests.push((npc, Vec3::new(4.0, 0.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, true, Vec3::new(5.0, 2.0, 0.0))]);
+        assert_eq!(w.velocity_requests, vec![(npc, Vec3::new(4.0, 0.0, 0.0))]);
+        // Drain unowned part as play.rs does at end of frame.
+        w.velocity_requests.clear();
+        w.velocity_write_bases.clear();
+
+        // 2. Two impulses on the same part in one tick must sum cleanly (no double-apply!).
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 0.0, 0.0)));
+        w.note_guest_velocity_impulse(hrp, Vec3::new(15.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(18.0, 4.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, true, Vec3::new(8.0, 4.0, 0.0))]);
+        assert!(w.velocity_requests.is_empty());
+
+        // 3. Set followed by ApplyImpulse adds impulse onto the Set value (SetLinear).
+        w.velocity_requests.push((hrp, Vec3::new(20.0, 0.0, 0.0)));
+        w.note_guest_velocity_impulse(hrp, Vec3::new(20.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(25.0, 3.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, false, Vec3::new(25.0, 3.0, 0.0))]);
+
+        // 4. ApplyImpulse followed by Set replaces prior impulse with absolute SetLinear.
+        w.note_guest_velocity_impulse(hrp, Vec3::new(10.0, 0.0, 0.0));
+        w.velocity_requests.push((hrp, Vec3::new(15.0, 0.0, 0.0)));
+        w.velocity_requests.push((hrp, Vec3::new(30.0, -2.0, 0.0)));
+        let res = w.take_owned_velocity_impulses(owner);
+        assert_eq!(res, vec![(0, char_model, false, Vec3::new(30.0, -2.0, 0.0))]);
+    }
+
+    #[test]
+    fn fast_newindex_does_not_bypass_cross_actor_listeners() {
+        let rt = Runtime::new().unwrap();
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let sg = doc.dom.insert(root, InstanceBuilder::new("ScreenGui").with_name("Sg"));
+        let frame = doc.dom.insert(sg, InstanceBuilder::new("Frame").with_name("Box"));
+        let scale = doc.dom.insert(frame, InstanceBuilder::new("UIScale").with_name("Scale"));
+        let actor = doc.dom.insert(root, InstanceBuilder::new("Actor").with_name("Worker"));
+        let mut w = World::new(doc, RunMode::Play);
+        w.has_actors = true;
+        // Register cross-actor listeners (NOT in `w.listening` on the main VM!).
+        w.actor_listeners
+            .entry((frame, "Changed:BackgroundTransparency".to_string()))
+            .or_default()
+            .insert(Some(actor), 1);
+        w.actor_listeners
+            .entry((scale, "Changed:Scale".to_string()))
+            .or_default()
+            .insert(Some(actor), 2);
+        w.actor_listeners
+            .entry((frame, "Changed:Size".to_string()))
+            .or_default()
+            .insert(Some(actor), 3);
+        rt.enter(w);
+        rt.bind_globals().unwrap();
+
+        // Each write hits a distinct fast_newindex / typed_write_direct branch; with
+        // `w.has_actors == true`, every one must bail out to the full path and queue
+        // an event for the listening Actor VM.
+        rt.lua.load("game.Sg.Box.Transparency = 0.5").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor BackgroundTransparency event dropped"
+        );
+        rt.lua.load("game.Sg.Box.Scale.Scale = 2").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor UIScale.Scale event dropped"
+        );
+        rt.lua.load("game.Sg.Box.Size = UDim2.fromOffset(50, 50)").exec().unwrap();
+        assert_eq!(
+            std::mem::take(&mut rt.world_mut().unwrap().actor_events).len(),
+            1,
+            "cross-Actor Size event dropped"
+        );
     }
 }

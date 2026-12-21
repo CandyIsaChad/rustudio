@@ -1586,8 +1586,12 @@ impl Editor {
                         match crate::studio_import::map_studio_control(ctrl) {
                             crate::studio_import::MappedControl::Separator => divider(ui),
                             crate::studio_import::MappedControl::Action { icon, label, action } => {
-                                let (_, on) = self.action_state(action);
-                                self.rb(ui, icon, label, action, on == Some(true), a);
+                                if action == "color" {
+                                    self.color_quick_button(ui);
+                                } else {
+                                    let (_, on) = self.action_state(action);
+                                    self.rb(ui, icon, label, action, on == Some(true), a);
+                                }
                             }
                             crate::studio_import::MappedControl::Unmapped => {
                                 let _ = ribbon_button_tinted(ui, "puzzle", None, &ctrl.label, false, false)

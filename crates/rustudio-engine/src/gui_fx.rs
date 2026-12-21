@@ -1414,32 +1414,18 @@ impl Walk<'_, '_> {
         }
 
         // Convert meshes to group-local coordinates `(0, 0)..rect.size()` and hash
-        // them so scrolling a `CanvasGroup` preserves both GPU offscreen targets
-        // (0 GPU render passes) and CPU fallback textures (0 software rasterization).
+        // them (including nested CanvasGroup revisions and EditableImage / VideoFrame
+        // generations) so scrolling a `CanvasGroup` preserves both GPU offscreen
+        // targets (0 GPU render passes) and CPU fallback textures (0 software
+        // rasterization) while mutating nested content always invalidates the parent.
         let local_rect = Rect::from_min_size(Pos2::ZERO, rect.size());
         let origin_shift = rect.min.to_vec2();
-        let content_hash = {
-            use std::hash::{Hash, Hasher};
-            let mut h = rustc_hash::FxHasher::default();
-            meshes.len().hash(&mut h);
-            for m in &mut meshes {
-                m.texture_id.hash(&mut h);
-                m.indices.len().hash(&mut h);
-                m.vertices.len().hash(&mut h);
-                for v in &mut m.vertices {
-                    v.pos -= origin_shift;
-                    v.pos.x.to_bits().hash(&mut h);
-                    v.pos.y.to_bits().hash(&mut h);
-                    v.uv.x.to_bits().hash(&mut h);
-                    v.uv.y.to_bits().hash(&mut h);
-                    v.color.to_array().hash(&mut h);
-                }
-                for &idx in &m.indices {
-                    idx.hash(&mut h);
-                }
+        for m in &mut meshes {
+            for v in &mut m.vertices {
+                v.pos -= origin_shift;
             }
-            h.finish()
-        };
+        }
+        let content_hash = self.gui.canvas_group_content_hash(&meshes);
 
         // True GPU offscreen compositing for both ScreenGui and World GUI
         // CanvasGroups whenever a wgpu RenderState is available: handles
@@ -1465,11 +1451,28 @@ impl Walk<'_, '_> {
                     .map_or(true, |t| t.job.dynamic),
                 _ => false,
             });
+            let child_dirty = meshes.iter().any(|m| match m.texture_id {
+                egui::TextureId::User(_) => self
+                    .gui
+                    .gpu_canvas_by_tex
+                    .get(&m.texture_id)
+                    .and_then(|c| self.gui.gpu_canvas_groups.get(c))
+                    .is_some_and(|t| t.job.dirty.load(std::sync::atomic::Ordering::Acquire)),
+                _ => false,
+            });
             let arc_meshes: Vec<Arc<Mesh>> = meshes.into_iter().map(Arc::new).collect();
             let cur_atlas_h = self.ctx.fonts(|f| f.font_image_size()[1]);
             let tex_id = match self.gui.gpu_canvas_groups.get_mut(&r) {
                 Some(t) if t.size == [gw, gh] && t.world == is_world => {
-                    t.update_job(local_rect, clamped, arc_meshes, dynamic, content_hash, cur_atlas_h);
+                    t.update_job(
+                        local_rect,
+                        clamped,
+                        arc_meshes,
+                        dynamic,
+                        child_dirty,
+                        content_hash,
+                        cur_atlas_h,
+                    );
                     t.tex_id
                 }
                 _ => {
@@ -1924,6 +1927,73 @@ fn rasterize_mesh_premul(
     }
 }
 
+impl Gui {
+    /// Computes the content hash of local-space `CanvasGroup` child meshes,
+    /// mixing nested GPU/CPU `CanvasGroup` revisions and in-place-updated
+    /// `EditableImage` / `VideoFrame` generations so mutating nested content
+    /// always invalidates enclosing `CanvasGroup` caches even when `TextureId`
+    /// handles are reused in place.
+    pub(super) fn canvas_group_content_hash(&self, meshes: &[Mesh]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        meshes.len().hash(&mut h);
+        for m in meshes {
+            m.texture_id.hash(&mut h);
+            match m.texture_id {
+                egui::TextureId::User(_) => {
+                    if let Some(t) = self
+                        .gpu_canvas_by_tex
+                        .get(&m.texture_id)
+                        .and_then(|c| self.gpu_canvas_groups.get(c))
+                    {
+                        0xC6u8.hash(&mut h);
+                        t.content_hash.hash(&mut h);
+                        t.size.hash(&mut h);
+                        t.atlas_height.hash(&mut h);
+                        t.job.radii.map(f32::to_bits).hash(&mut h);
+                        t.job.dynamic.hash(&mut h);
+                    }
+                }
+                egui::TextureId::Managed(id) if id != 0 => {
+                    if self.canvas_group_cpu.contains_key(&m.texture_id) {
+                        0xC5u8.hash(&mut h);
+                        let child_key = self
+                            .canvas_groups
+                            .iter()
+                            .find(|(_, th)| th.id() == m.texture_id)
+                            .and_then(|(&cr, _)| self.canvas_group_cpu_key.get(&cr));
+                        child_key.hash(&mut h);
+                    }
+                    if let Some(et) = self
+                        .editable_images
+                        .iter()
+                        .flat_map(|map| map.values())
+                        .find(|et| et.handle.id() == m.texture_id)
+                    {
+                        0xE1u8.hash(&mut h);
+                        et.gen.hash(&mut h);
+                        et.size.hash(&mut h);
+                    }
+                }
+                _ => {}
+            }
+            m.indices.len().hash(&mut h);
+            m.vertices.len().hash(&mut h);
+            for v in &m.vertices {
+                v.pos.x.to_bits().hash(&mut h);
+                v.pos.y.to_bits().hash(&mut h);
+                v.uv.x.to_bits().hash(&mut h);
+                v.uv.y.to_bits().hash(&mut h);
+                v.color.to_array().hash(&mut h);
+            }
+            for &idx in &m.indices {
+                idx.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+}
+
 fn blur_supported(doc: &Document, mut node: Ref) -> bool {
     while let Some(inst) = doc.dom.get_by_ref(node) {
         match inst.class.as_str() {
@@ -1981,5 +2051,36 @@ mod blur_tests {
         let rect_k = shadow_attenuation(200.0, 40.0, 40.0);
         assert!((rect_k - 0.8072).abs() < 0.002, "rect_k={rect_k}");
         assert!((shadow_attenuation(40.0, 200.0, 40.0) - rect_k).abs() < 1e-6);
+    }
+
+    #[test]
+    fn canvas_group_content_hash_tracks_editable_image_and_video_generations() {
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let img = egui::ColorImage::filled([4, 4], Color32::RED);
+        let handle = ctx.load_texture("editable-test", img, egui::TextureOptions::LINEAR);
+        let tex_id = handle.id();
+        gui.editable_images[0].insert(
+            "editable://test".to_string(),
+            EditableTex {
+                handle,
+                size: [4, 4],
+                base_bytes: 64,
+                gen: 1,
+            },
+        );
+        let mut mesh = Mesh::with_texture(tex_id);
+        mesh.add_rect_with_uv(
+            Rect::from_min_size(Pos2::ZERO, egui::vec2(16.0, 16.0)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        let h1 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_eq!(h1, gui.canvas_group_content_hash(&[mesh.clone()]));
+        // Advancing EditableImage / VideoFrame generation in place (same TextureId & mesh)
+        // must change the enclosing CanvasGroup content_hash.
+        gui.editable_images[0].get_mut("editable://test").unwrap().gen = 2;
+        let h2 = gui.canvas_group_content_hash(&[mesh.clone()]);
+        assert_ne!(h1, h2, "in-place EditableImage/VideoFrame gen bump must invalidate CanvasGroup hash");
     }
 }

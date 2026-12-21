@@ -226,14 +226,19 @@ impl Inputs {
             }
             self.gui_layout.remove(&g);
         }
-        for (g, root_box, boxes) in delta.updated {
-            if let Some(old_refs) = self.gui_layout_by_root.remove(&g) {
+        // Two-pass update: first clear all old refs + root boxes for every updated
+        // collector so a child reparented across collectors in the same frame cannot
+        // have its newly inserted box wiped by the old collector's cleanup, and so a
+        // `None` `root_box` removes any stale entry for `g`.
+        for (g, _, _) in &delta.updated {
+            if let Some(old_refs) = self.gui_layout_by_root.remove(g) {
                 for r in old_refs {
-                    if r != g {
-                        self.gui_layout.remove(&r);
-                    }
+                    self.gui_layout.remove(&r);
                 }
             }
+            self.gui_layout.remove(g);
+        }
+        for (g, root_box, boxes) in delta.updated {
             if let Some(rb) = root_box {
                 self.gui_layout.insert(g, rb);
             }
@@ -7119,12 +7124,12 @@ pub(crate) fn record_detached_gui_placements(w: &mut World, r: Ref, old_parent: 
     // every sibling's pre-removal slot in `w.layout_left`, so subsequent removals
     // skip `abs_now(holder)` and sibling child-list scans completely.
     let stamp = w.time.to_bits();
-    if w.layout_left.0 == stamp {
-        if let Some((saved_holder, p)) = w.layout_left.1.remove(&r) {
-            if saved_holder == old_parent {
-                w.kept_gui_pos.insert(r, p);
-                return;
-            }
+    if w.layout_left.0 == stamp
+        && w.layout_left.1.get(&r).is_some_and(|&(saved_holder, _)| saved_holder == old_parent)
+    {
+        if let Some((_, p)) = w.layout_left.1.remove(&r) {
+            w.kept_gui_pos.insert(r, p);
+            return;
         }
     }
     let holder = {
@@ -12052,7 +12057,14 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                 .unwrap_or(1.0)
                 .max(1e-4) as f32;
             let mut w = world(lua)?;
-            let v = w.velocities.get(&this).copied().unwrap_or(Vec3::ZERO);
+            let v = w
+                .velocity_requests
+                .iter()
+                .rev()
+                .find(|(r, _)| *r == this)
+                .map(|(_, v)| *v)
+                .or_else(|| w.velocities.get(&this).copied())
+                .unwrap_or(Vec3::ZERO);
             w.note_guest_velocity_impulse(this, v);
             w.velocity_requests.push((this, v + imp / mass));
             none()
@@ -17570,5 +17582,49 @@ print("READY")
         rt.dispatch();
         let fires_after: i64 = rt.lua.globals().get("size_fires").unwrap();
         assert_eq!(fires_after, 1, "real resize must still fire AbsoluteSize");
+    }
+
+    #[test]
+    fn apply_gui_layout_delta_handles_cross_collector_reparent_and_none_root_box() {
+        use std::sync::Arc;
+        let mut inp = Inputs::default();
+        let sg_a = Ref::new();
+        let sg_b = Ref::new();
+        let child = Ref::new();
+        let box_a = crate::gui::GuiBox { pos: [0.0, 0.0], size: [800.0, 600.0], rot: 0.0, ..Default::default() };
+        let box_b = crate::gui::GuiBox { pos: [0.0, 0.0], size: [400.0, 300.0], rot: 0.0, ..Default::default() };
+        let child_old = crate::gui::GuiBox { pos: [10.0, 10.0], size: [50.0, 50.0], rot: 0.0, ..Default::default() };
+        let child_new = crate::gui::GuiBox { pos: [20.0, 30.0], size: [80.0, 40.0], rot: 0.0, ..Default::default() };
+
+        // Frame 1: child lives under sg_a, sg_b is empty.
+        inp.apply_gui_layout_delta(crate::gui::GuiLayoutDelta {
+            reset: true,
+            removed: vec![],
+            updated: vec![
+                (sg_a, Some(box_a), Arc::from([(child, child_old)])),
+                (sg_b, Some(box_b), Arc::from([])),
+            ],
+        });
+        assert_eq!(inp.gui_layout.get(&child).map(|b| b.size), Some([50.0, 50.0]));
+
+        // Frame 2: child reparented from sg_a -> sg_b, with sg_b listed BEFORE sg_a in delta.updated!
+        // Also sg_a now has `root_box == None` (e.g. disabled/empty), which must clear sg_a's stale root box.
+        inp.apply_gui_layout_delta(crate::gui::GuiLayoutDelta {
+            reset: false,
+            removed: vec![],
+            updated: vec![
+                (sg_b, Some(box_b), Arc::from([(child, child_new)])),
+                (sg_a, None, Arc::from([])),
+            ],
+        });
+        assert_eq!(
+            inp.gui_layout.get(&child).map(|b| b.size),
+            Some([80.0, 40.0]),
+            "cross-collector reparent must preserve child's new box regardless of updated order"
+        );
+        assert!(
+            !inp.gui_layout.contains_key(&sg_a),
+            "None root_box must remove stale entry for collector"
+        );
     }
 }

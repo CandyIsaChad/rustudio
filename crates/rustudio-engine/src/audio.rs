@@ -371,14 +371,18 @@ impl Iterator for PcmLoopSource {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let looped = self.ctl.looped.load(Ordering::Relaxed);
-        let end = if looped { self.loop_end } else { self.play_end };
-        if self.pos >= end {
-            if !looped || self.loop_start >= end {
-                return None;
+        // Only check end/wrap on stereo frame boundaries (even sample index) so a live
+        // `Looped` toggle between Left and Right samples never inverts L/R channels.
+        if self.pos & 1 == 0 {
+            let looped = self.ctl.looped.load(Ordering::Relaxed);
+            let end = if looped { self.loop_end } else { self.play_end };
+            if self.pos >= end {
+                if !looped || self.loop_start >= end {
+                    return None;
+                }
+                self.pos = self.loop_start;
+                self.ctl.loops.fetch_add(1, Ordering::Relaxed);
             }
-            self.pos = self.loop_start;
-            self.ctl.loops.fetch_add(1, Ordering::Relaxed);
         }
         let s = *self.samples.get(self.pos)?;
         self.pos += 1;
@@ -2431,5 +2435,41 @@ impl Source for GraphSource {
     }
     fn total_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+#[cfg(test)]
+mod pcm_loop_source_tests {
+    use super::*;
+
+    #[test]
+    fn live_looped_toggle_mid_frame_preserves_stereo_channel_alignment() {
+        // 4 stereo frames: Left = +1.0, Right = -1.0.
+        let samples: Arc<[f32]> = Arc::from([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0]);
+        let ctl = Arc::new(Ctl {
+            looped: AtomicBool::new(false),
+            loops: AtomicU64::new(0),
+        });
+        // play_end = 8 (4 frames), loop region = frames 0..2 (samples 0..4).
+        let mut src = PcmLoopSource {
+            samples,
+            ctl: ctl.clone(),
+            pos: 4, // start at frame 2 (past loop_end=4, before play_end=8)
+            play_end: 8,
+            loop_start: 0,
+            loop_end: 4,
+        };
+        // Pull Left sample of frame 2 (pos 4 -> 5, now odd!).
+        assert_eq!(src.next(), Some(1.0));
+        // Toggle Looped ON mid-frame while pos == 5 >= loop_end (4).
+        ctl.looped.store(true, Ordering::Relaxed);
+        // Must finish Right sample of frame 2 (-1.0) before wrapping to loop_start (0),
+        // rather than wrapping immediately and emitting Left (+1.0) in the Right slot!
+        assert_eq!(src.next(), Some(-1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 0);
+        // Next frame boundary wraps cleanly to loop_start=0: Left (+1.0), Right (-1.0).
+        assert_eq!(src.next(), Some(1.0));
+        assert_eq!(ctl.loops.load(Ordering::Relaxed), 1);
+        assert_eq!(src.next(), Some(-1.0));
     }
 }

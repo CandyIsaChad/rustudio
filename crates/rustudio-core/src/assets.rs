@@ -3146,6 +3146,7 @@ fn content_blocking_inner(id: &str, paths: bool) -> Result<Arc<Vec<u8>>, String>
 /// Scripts use it so an asset load never stalls a frame (Roblox loads
 /// animations the same way: a track's Length is 0 until its asset arrives).
 pub fn public_prefetch(id: u64) -> Fetch {
+    sync_place_context();
     // Fast path: already Pending or permanently/recently Failed in PREFETCH_STATES.
     // Avoids formatting "rbxassetid://…", stat'ing disk, and ping-ponging CONTENT_STATUS
     // from Failed(3) -> Loading(1) -> Failed(3) on every frame while downloads drain.

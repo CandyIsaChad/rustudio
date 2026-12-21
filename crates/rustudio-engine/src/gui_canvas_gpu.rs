@@ -182,19 +182,23 @@ impl GpuCanvasTarget {
     }
 
     /// Updates the offscreen job only if the local-space geometry, size, radii,
-    /// or dynamic state actually changed; scrolling a `CanvasGroup` leaves its
-    /// local-space render target intact with 0 GPU render passes.
+    /// dynamic state, or child dirty state actually changed; scrolling a
+    /// `CanvasGroup` leaves its local-space render target intact with 0 GPU
+    /// render passes.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_job(
         &mut self,
         rect: egui::Rect,
         radii: [f32; 4],
         meshes: Vec<Arc<Mesh>>,
         dynamic: bool,
+        force_dirty: bool,
         content_hash: u64,
         atlas_height: usize,
     ) {
         if !dynamic
             && !self.job.dynamic
+            && !force_dirty
             && self.content_hash == content_hash
             && self.atlas_height == atlas_height
             && self.job.rect == rect
@@ -219,9 +223,13 @@ impl GpuCanvasTarget {
     /// Scales font-atlas V coordinates idempotently when egui's font atlas grows
     /// vertically from `self.atlas_height` to `cur_atlas_height`. Targets already
     /// tessellated at `cur_atlas_height` (e.g. composited after mid-frame growth)
-    /// are left untouched.
+    /// are left untouched, and `self.atlas_height == 0` (post-reset invalidation
+    /// sentinel) is preserved until the next full walk rebuilds UVs.
     pub(crate) fn rescale_font_uvs_to(&mut self, cur_atlas_height: usize) {
-        if cur_atlas_height <= self.atlas_height || self.atlas_height == 0 {
+        if self.atlas_height == 0 {
+            return;
+        }
+        if cur_atlas_height <= self.atlas_height {
             if cur_atlas_height > 0 {
                 self.atlas_height = cur_atlas_height;
             }
@@ -1081,5 +1089,25 @@ mod tests {
         assert_eq!(target.atlas_height, 1024);
         target.rescale_font_uvs_to(1024);
         assert!((target.job.meshes[0].vertices[0].uv.y - 0.4).abs() < 1e-6);
+
+        // Post-reset invalidation sentinel (`atlas_height == 0`) must survive `rescale_font_uvs_to`.
+        target.invalidate_font_atlas();
+        assert_eq!(target.atlas_height, 0);
+        target.rescale_font_uvs_to(2048);
+        assert_eq!(target.atlas_height, 0, "sentinel 0 must not be overwritten");
+
+        // Next `update_job` at atlas_height=2048 must rebuild rather than early-return.
+        target.job.dirty.store(false, Ordering::Release);
+        target.update_job(rect, [0.0; 4], vec![], false, false, 1, 2048);
+        assert_eq!(target.atlas_height, 2048);
+        assert!(target.job.dirty.load(Ordering::Acquire));
+
+        // When a nested child CanvasGroup is dirty (`force_dirty == true`), `update_job`
+        // must re-dirty the parent even if local geometry hashes match.
+        target.job.dirty.store(false, Ordering::Release);
+        target.update_job(rect, [0.0; 4], vec![], false, false, 1, 2048);
+        assert!(!target.job.dirty.load(Ordering::Acquire), "unchanged static target stays clean");
+        target.update_job(rect, [0.0; 4], vec![], false, true, 1, 2048);
+        assert!(target.job.dirty.load(Ordering::Acquire), "dirty child forces parent re-composite");
     }
 }

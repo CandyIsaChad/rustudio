@@ -421,7 +421,9 @@ struct NativeSheetRule {
 
 struct NativeSheet {
     rules: Vec<NativeSheetRule>,
-    derive_sheets: Vec<Ref>,
+    /// Per-sheet direct `StyleDerive` list in ascending `(Priority, child_order)` order
+    /// (matching `StyleSheet:GetDerives()`).
+    derive_map: FxHashMap<Ref, Vec<Ref>>,
     token_cache: FxHashMap<(Ref, String), Option<StyleRawVal>>,
 }
 
@@ -523,12 +525,22 @@ fn resolve_token_native(
         }
     }
     if let Some(sh) = found_sheet {
+        // Walk only `sh`'s own StyleDerive chain (BFS, iterating each sheet's derives
+        // in reverse order `for i = #ds, 1, -1`) so higher-priority/later derives win
+        // and sibling or deriving sheets never leak into `sh`'s token scope.
         let mut seen_sheets: FxHashSet<Ref> = FxHashSet::default();
         seen_sheets.insert(sh);
-        for &ds in &sheet.derive_sheets {
-            if seen_sheets.insert(ds) {
-                scope.push(ds);
+        let mut qi = scope.len() - 1;
+        while qi < scope.len() {
+            let cur_sh = scope[qi];
+            if let Some(ds) = sheet.derive_map.get(&cur_sh) {
+                for &dref in ds.iter().rev() {
+                    if seen_sheets.insert(dref) {
+                        scope.push(dref);
+                    }
+                }
             }
+            qi += 1;
         }
     }
 
@@ -859,14 +871,20 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
                         }
                         rules.push(NativeSheetRule { rule_ref, rank, kids });
                     }
-                    let dn = derives_tbl.raw_len();
-                    let mut derive_sheets = Vec::with_capacity(dn);
-                    for i in 1..=dn {
-                        if let Ok(dv) = derives_tbl.raw_get::<Value>(i) {
-                            if let Some(dr) = opt_inst(&dv) {
-                                derive_sheets.push(dr);
+                    let mut derive_map: FxHashMap<Ref, Vec<Ref>> = FxHashMap::default();
+                    for pair in derives_tbl.pairs::<Value, Table>() {
+                        let Ok((sk, list)) = pair else { continue };
+                        let Some(sref) = opt_inst(&sk) else { continue };
+                        let dn = list.raw_len();
+                        let mut ds = Vec::with_capacity(dn);
+                        for i in 1..=dn {
+                            if let Ok(dv) = list.raw_get::<Value>(i) {
+                                if let Some(dr) = opt_inst(&dv) {
+                                    ds.push(dr);
+                                }
                             }
                         }
+                        derive_map.insert(sref, ds);
                     }
                     let mut eng = eng.borrow_mut();
                     let can_fast = rules.iter().all(|sr| {
@@ -878,7 +896,7 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
                         sheet_ref,
                         NativeSheet {
                             rules,
-                            derive_sheets,
+                            derive_map,
                             token_cache: FxHashMap::default(),
                         },
                     );
@@ -916,12 +934,14 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
     }
 
     // Clear native engine state (called when all StyleLinks go away or when
-    // falling back to Lua StyleTransition mode).
+    // falling back to Lua StyleTransition mode). When `emit_sigs` is true,
+    // returns `(was_active, sigs)` so Luau fires `StyledPropertiesChanged` /
+    // `StyledProp:*` teardown signals for listened instances before clearing.
     {
         let eng = engine.clone();
         g.set(
             "style_engine_clear",
-            lua.create_function(move |lua, drop_overlay: bool| {
+            lua.create_function(move |lua, (drop_overlay, emit_sigs): (bool, Option<bool>)| {
                 let mut eng = eng.borrow_mut();
                 let was_active = eng.active_fast;
                 eng.active_fast = false;
@@ -929,14 +949,85 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
                 let mut dels = Vec::new();
                 let mut mods = Vec::new();
                 let mut marks = Vec::new();
+                let mut signals_out: Vec<(Ref, Option<Vec<String>>)> = Vec::new();
                 if drop_overlay && was_active {
-                    for &r in eng.styled.keys() {
-                        dels.push((r, None));
-                        marks.push(rustudio_core::doc::Mark::Tree(r));
-                    }
-                    for &host in eng.pseudos.keys() {
-                        mods.push((host, Vec::new()));
-                        marks.push(rustudio_core::doc::Mark::Tree(host));
+                    let want_sigs = emit_sigs.unwrap_or(false);
+                    if want_sigs {
+                        if let Ok(w) = world(lua) {
+                            let d = w.d();
+                            let mut signaled: FxHashSet<Ref> = FxHashSet::default();
+                            for (&r, vals) in &eng.styled {
+                                dels.push((r, None));
+                                marks.push(rustudio_core::doc::Mark::Tree(r));
+                                if w.listening.contains(&r) {
+                                    if let Some(inst) = d.dom.get_by_ref(r) {
+                                        let cls = inst.class.as_str();
+                                        let mut changed_props: Option<Vec<String>> = None;
+                                        if eng.reached.get(&r) == Some(&true) {
+                                            let watched = crate::runtime::watched_style_props(lua, r)?;
+                                            changed_props = (!watched.is_empty()).then_some(watched);
+                                        } else {
+                                            for (k, prev_v) in vals {
+                                                let own_v = inst
+                                                    .properties
+                                                    .get(k)
+                                                    .cloned()
+                                                    .or_else(|| doc::class_default(cls, k.as_str()));
+                                                let same = own_v
+                                                    .as_ref()
+                                                    .is_some_and(|b| variant_eq_style(prev_v, b));
+                                                if !same {
+                                                    changed_props
+                                                        .get_or_insert_with(Vec::new)
+                                                        .push(k.as_str().to_string());
+                                                }
+                                            }
+                                        }
+                                        signals_out.push((r, changed_props));
+                                        signaled.insert(r);
+                                    }
+                                }
+                            }
+                            for &host in eng.pseudos.keys() {
+                                mods.push((host, Vec::new()));
+                                marks.push(rustudio_core::doc::Mark::Tree(host));
+                                if w.listening.contains(&host)
+                                    && d.dom.get_by_ref(host).is_some()
+                                    && signaled.insert(host)
+                                {
+                                    let changed_props = if eng.reached.get(&host) == Some(&true) {
+                                        let watched = crate::runtime::watched_style_props(lua, host)?;
+                                        (!watched.is_empty()).then_some(watched)
+                                    } else {
+                                        None
+                                    };
+                                    signals_out.push((host, changed_props));
+                                }
+                            }
+                            for (&r, &was_inside) in &eng.reached {
+                                if was_inside
+                                    && w.listening.contains(&r)
+                                    && d.dom.get_by_ref(r).is_some()
+                                    && signaled.insert(r)
+                                {
+                                    let watched = crate::runtime::watched_style_props(lua, r)?;
+                                    let changed_props = (!watched.is_empty()).then_some(watched);
+                                    signals_out.push((r, changed_props));
+                                }
+                            }
+                            if signals_out.len() > 1 {
+                                style_match::post_order_sort_doc(d, &mut signals_out);
+                            }
+                        }
+                    } else {
+                        for &r in eng.styled.keys() {
+                            dels.push((r, None));
+                            marks.push(rustudio_core::doc::Mark::Tree(r));
+                        }
+                        for &host in eng.pseudos.keys() {
+                            mods.push((host, Vec::new()));
+                            marks.push(rustudio_core::doc::Mark::Tree(host));
+                        }
                     }
                 }
                 eng.links.clear();
@@ -953,7 +1044,21 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
                         crate::runtime::ext::note_styled_marks(&mut w, &marks);
                     }
                 }
-                Ok(was_active)
+                let sig_tbl = if signals_out.is_empty() {
+                    Value::Nil
+                } else {
+                    let t = lua.create_table_with_capacity(signals_out.len(), 0)?;
+                    for (i, (r, props)) in signals_out.into_iter().enumerate() {
+                        let row = lua.create_table_with_capacity(2, 0)?;
+                        row.raw_set(1, inst_value(lua, r)?)?;
+                        if let Some(ps) = props {
+                            row.raw_set(2, lua.create_sequence_from(ps)?)?;
+                        }
+                        t.raw_set(i + 1, row)?;
+                    }
+                    Value::Table(t)
+                };
+                Ok((was_active, sig_tbl))
             })?,
         )?;
     }
@@ -1700,4 +1805,82 @@ pub(super) fn install(lua: &Lua, g: &Table, dirty_stash: DirtyRootsStash) -> mlu
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::types::Attributes;
+
+    fn attrs_with(k: &str, v: Variant) -> Variant {
+        let mut a = Attributes::new();
+        a.insert(k.to_string(), v);
+        Variant::Attributes(a)
+    }
+
+    #[test]
+    fn resolve_token_native_respects_reverse_derive_priority_and_isolates_siblings() {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+
+        let root_sh = d.dom.insert(
+            rs,
+            InstanceBuilder::new("StyleSheet")
+                .with_name("Root")
+                .with_property("Attributes", attrs_with("RootOnly", Variant::Float32(99.0))),
+        );
+        let root_rule = d.dom.insert(root_sh, InstanceBuilder::new("StyleRule").with_name("RootRule"));
+
+        let sib_a = d.dom.insert(
+            rs,
+            InstanceBuilder::new("StyleSheet")
+                .with_name("SibA")
+                .with_property("Attributes", attrs_with("Shared", Variant::Float32(10.0))),
+        );
+        let sib_a_rule = d.dom.insert(sib_a, InstanceBuilder::new("StyleRule").with_name("SibARule"));
+
+        let sib_b = d.dom.insert(
+            rs,
+            InstanceBuilder::new("StyleSheet")
+                .with_name("SibB")
+                .with_property("Attributes", {
+                    let mut a = Attributes::new();
+                    a.insert("Shared".into(), Variant::Float32(20.0));
+                    a.insert("SibBOnly".into(), Variant::Float32(77.0));
+                    Variant::Attributes(a)
+                }),
+        );
+
+        let mut derive_map: FxHashMap<Ref, Vec<Ref>> = FxHashMap::default();
+        // Root derives SibA (lower priority) then SibB (higher priority).
+        derive_map.insert(root_sh, vec![sib_a, sib_b]);
+        derive_map.insert(sib_a, vec![]);
+        derive_map.insert(sib_b, vec![]);
+        let mut sheet = NativeSheet {
+            rules: Vec::new(),
+            derive_map,
+            token_cache: FxHashMap::default(),
+        };
+
+        // 1. Reverse StyleDerive priority: SibB (later/higher priority) overrides SibA!
+        match resolve_token_native(&d, &mut sheet, root_rule, "$Shared") {
+            Some(StyleRawVal::Num(n)) => assert_eq!(n, 20.0, "later StyleDerive must win"),
+            other => panic!("expected Num(20.0), got {other:?}"),
+        }
+
+        // 2. Sibling isolation: SibA's rule must NOT see SibB's `$SibBOnly` nor Root's `$RootOnly`.
+        match resolve_token_native(&d, &mut sheet, sib_a_rule, "$SibBOnly") {
+            Some(StyleRawVal::Str(s)) => assert_eq!(s, "$SibBOnly", "sibling sheet token leaked into SibA"),
+            other => panic!("expected unresolved Str(\"$SibBOnly\"), got {other:?}"),
+        }
+        match resolve_token_native(&d, &mut sheet, sib_a_rule, "$RootOnly") {
+            Some(StyleRawVal::Str(s)) => assert_eq!(s, "$RootOnly", "deriving sheet token leaked into SibA"),
+            other => panic!("expected unresolved Str(\"$RootOnly\"), got {other:?}"),
+        }
+        // SibA's rule still sees its own `$Shared = 10.0`.
+        match resolve_token_native(&d, &mut sheet, sib_a_rule, "$Shared") {
+            Some(StyleRawVal::Num(n)) => assert_eq!(n, 10.0),
+            other => panic!("expected Num(10.0), got {other:?}"),
+        }
+    }
 }

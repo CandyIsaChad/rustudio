@@ -919,6 +919,11 @@ impl Painter {
             surface_state.height = height;
             surface_state.needs_reconfigure = true;
             surface_state.last_resize_at = Some(web_time::Instant::now());
+            #[cfg(target_os = "windows")]
+            self.context.request_repaint_after_for(
+                std::time::Duration::from_millis(200),
+                viewport_id,
+            );
         } else if self.render_state.is_some() {
             // Surface recreate is pending (e.g. Android rotation/resume); wake paint
             // so `paint_and_update_textures` creates the surface at the new size.
@@ -1133,6 +1138,27 @@ impl Painter {
                 &screen_descriptor,
             )
         };
+
+        // rustudio: On Windows, once the 200 ms post-resize grace window elapses
+        // (and live resizing is no longer active), clear `last_resize_at` and
+        // reconfigure back to normal VSync / frame latency. While still inside
+        // the window, schedule a repaint for the remaining duration so an idle
+        // window does not remain stuck in resize mode indefinitely.
+        #[cfg(target_os = "windows")]
+        if let Some(t) = surface_state.last_resize_at {
+            const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+            let elapsed = t.elapsed();
+            if !surface_state.resizing && elapsed >= RESIZE_SETTLE {
+                surface_state.last_resize_at = None;
+                surface_state.needs_reconfigure = true;
+            } else if !surface_state.resizing {
+                let remaining = RESIZE_SETTLE.saturating_sub(elapsed);
+                self.context.request_repaint_after_for(
+                    remaining.max(std::time::Duration::from_millis(1)),
+                    viewport_id,
+                );
+            }
+        }
 
         if surface_state.needs_reconfigure {
             if !Self::configure_surface(surface_state, render_state, &self.config.surface) {

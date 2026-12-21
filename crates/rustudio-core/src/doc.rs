@@ -190,8 +190,9 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
-    /// `Reader::Media`, `Reader::Highlights`, `Reader::ForceFields`), and
+    /// Tags marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
+    /// marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
+    /// `Reader::Highlights`, `Reader::ForceFields`), and
     /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
     filtered: [Option<Vec<Mark>>; FILTERED_READERS],
@@ -2519,6 +2520,11 @@ impl Document {
                     && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
                 {
                     push_slot(&mut j.filtered[3]);
+                }
+                if j.filtered[4].is_some()
+                    && matches!(s, "SoundId" | "AudioContent")
+                {
+                    push_slot(&mut j.filtered[4]);
                 }
                 if j.filtered[7].is_some()
                     && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
@@ -7043,19 +7049,19 @@ impl ClassIndex {
     /// Brings the index up to date with `d`; `want` picks classes. Returns
     /// whether the membership changed.
     pub fn update(&mut self, d: &mut Document, want: impl Fn(&str) -> bool) -> bool {
-        self.update_watching_prop(d, want, None).0
+        self.update_watching_prop(d, want, &[]).0
     }
 
     /// Like [`Self::update`], additionally returning `(membership_changed, destroyed, prop_dirty)`:
     /// - `destroyed`: whether any DOM destroy occurred since the last update (or a full scan ran).
     /// - `prop_dirty`: `None` on a full rescan (caller should inspect all indexed items), or
-    ///   `Some(refs)` listing only items whose `watch_prop` changed or that were touched by a
+    ///   `Some(refs)` listing only items whose `watch_props` changed or that were touched by a
     ///   `Mark::Tree` since the last update.
     pub fn update_watching_prop(
         &mut self,
         d: &mut Document,
         want: impl Fn(&str) -> bool,
-        watch_prop: Option<Ustr>,
+        watch_props: &[Ustr],
     ) -> (bool, bool, Option<Vec<Ref>>) {
         let cur_destroy = d.destroy_revision();
         let marks = d.marks_for(self.reader);
@@ -7093,7 +7099,7 @@ impl ClassIndex {
                                 self.list.push(r);
                                 changed = true;
                             }
-                            if watch_prop.is_some() {
+                            if !watch_props.is_empty() {
                                 dirty.push(r);
                             }
                         } else if self.set.remove(&r) {
@@ -7108,7 +7114,7 @@ impl ClassIndex {
                                 self.list.push(r);
                                 changed = true;
                             }
-                            if watch_prop.is_some() {
+                            if !watch_props.is_empty() {
                                 dirty.push(r);
                             }
                         } else if self.set.remove(&r) {
@@ -7116,7 +7122,7 @@ impl ClassIndex {
                         }
                     }
                 }
-                Mark::Prop(r, key) if watch_prop == Some(key) => {
+                Mark::Prop(r, key) if watch_props.contains(&key) => {
                     dirty.push(r);
                 }
                 _ => {}
@@ -10815,5 +10821,32 @@ mod spill_tests {
             doc.prop(mp, "MeshSize"),
             Some(Variant::Vector3(Vector3::new(3.0, 5.0, 2.0)))
         );
+    }
+
+    #[test]
+    fn media_reader_receives_sound_id_and_audio_content_prop_marks() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let snd = doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("S"));
+        let mut idx = ClassIndex::new(Reader::Media);
+        let keys = [ustr("SoundId"), ustr("AudioContent")];
+        // Initial full scan primes Reader::Media's filtered slot.
+        let (_, _, dirty0) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert!(dirty0.is_none());
+
+        // Unrelated property does not dirty Media.
+        doc.mark_prop(snd, ustr("Volume"));
+        let (_, _, dirty1) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty1, Some(vec![]));
+
+        // SoundId and AudioContent marks must reach Reader::Media incrementally.
+        doc.mark_prop(snd, ustr("SoundId"));
+        let (_, _, dirty2) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty2, Some(vec![snd]));
+
+        doc.mark_prop(snd, ustr("AudioContent"));
+        let (_, _, dirty3) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty3, Some(vec![snd]));
     }
 }

@@ -1414,6 +1414,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if w.listening.contains(&r)
                             || w.listening.contains(&parent)
                             || w.item_changed
+                            || w.has_actors
                             || (w.side == Side::Server && w.has_peer)
                             || w.watches_class(class)
                             || doc::is_a(class.as_str(), "BasePart")
@@ -1455,6 +1456,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                             if !w.now.is_empty()
                                 || w.mode == RunMode::Edit
                                 || w.item_changed
+                                || w.has_actors
                                 || (w.side == Side::Server && w.has_peer)
                                 || w.authority.next_gen_replication
                                 || w.destroyed.contains(&r)
@@ -1547,6 +1549,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if !w.now.is_empty()
                             || w.mode == RunMode::Edit
                             || w.item_changed
+                            || w.has_actors
                             || (w.side == Side::Server && w.has_peer)
                             || w.authority.next_gen_replication
                             || w.destroyed.contains(&r)
@@ -1660,7 +1663,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
             {
                 if let Some(FastVal::CFrame(x)) = fast_val_at(l, 3) {
                     let done = Lua::rs_fast_app_mut::<SLOT_WORLD, World, _>(l, |w| {
-                        if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed {
+                        if !w.now.is_empty() || w.mode == RunMode::Edit || w.item_changed || w.has_actors {
                             return false;
                         }
                         let k = rustudio_core::ukey!("Transform");
@@ -1699,6 +1702,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                     if !w.now.is_empty()
                         || w.mode == RunMode::Edit
                         || w.item_changed
+                        || w.has_actors
                         || (w.side == Side::Server && w.has_peer)
                     {
                         return false;
@@ -1748,6 +1752,7 @@ unsafe fn fast_newindex(l: *mut mlua::ffi::lua_State, atom: std::ffi::c_int) -> 
                         if !w.now.is_empty()
                             || w.mode == RunMode::Edit
                             || w.item_changed
+                            || w.has_actors
                             || (w.side == Side::Server && w.has_peer)
                         {
                             return false;
