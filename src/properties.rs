@@ -1738,7 +1738,7 @@ impl Editor {
         self.hud.property_rows = self.props.drawn.len();
         let ctx = ui.ctx().clone();
         self.color_editors_ui(&ctx, &mut edits);
-        self.add_attribute_dialog_ui(&ctx, first, &mut edits);
+        self.add_attribute_dialog_ui(&ctx, &sel, &mut edits);
         self.apply_prop_edits(&sel, first, edits);
         self.apply_addon_doc_commands();
     }
@@ -2159,19 +2159,14 @@ impl Editor {
                 self.game.cam.ortho.map(|(size, _)| Variant::Float32(size)).or_else(|| self.game.doc.prop(r, name))
             }
             "DiagonalFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
-                let w = self.game.viewport_rect.width().max(1.0);
-                let h = self.game.viewport_rect.height().max(1.0);
-                let a = w / h;
-                let t = (self.game.cam.fov_deg.to_radians() * 0.5).tan();
-                let deg = (t * (1.0 + a * a).sqrt()).atan() * 2.0 * (180.0 / std::f32::consts::PI);
-                Some(Variant::Float32(deg))
+                let aspect = self.game.viewport_rect.width().max(1.0) / self.game.viewport_rect.height().max(1.0);
+                let vrad = self.game.cam.vertical_fov_rad(aspect);
+                Some(Variant::Float32(rustudio_render::camera::diagonal_fov_deg(vrad, aspect)))
             }
             "MaxAxisFieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => {
-                let w = self.game.viewport_rect.width().max(1.0);
-                let h = self.game.viewport_rect.height().max(1.0);
-                let t = (self.game.cam.fov_deg.to_radians() * 0.5).tan();
-                let deg = (t * (w / h).max(1.0)).atan() * 2.0 * (180.0 / std::f32::consts::PI);
-                Some(Variant::Float32(deg))
+                let aspect = self.game.viewport_rect.width().max(1.0) / self.game.viewport_rect.height().max(1.0);
+                let vrad = self.game.cam.vertical_fov_rad(aspect);
+                Some(Variant::Float32(rustudio_render::camera::max_axis_fov_deg(vrad, aspect)))
             }
             "NearPlaneZ" if class == "Camera" && self.edit_camera() == Some(r) => {
                 Some(Variant::Float32(-rustudio_core::mech::NEAR))
@@ -4865,17 +4860,19 @@ impl Editor {
         (Pos2::new(x.round(), y.round()), popup_w)
     }
 
-    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, first: Ref, edits: &mut Vec<Edit>) {
+    fn add_attribute_dialog_ui(&mut self, ctx: &egui::Context, sel: &[Ref], edits: &mut Vec<Edit>) {
         let Some(mut dlg) = self.props.add_attr_dialog.take() else {
             return;
         };
         let existing_duplicate = {
             let trimmed = dlg.name.trim();
             !trimmed.is_empty()
-                && matches!(
-                    self.game.doc.prop(first, "Attributes"),
-                    Some(Variant::Attributes(a)) if a.get(trimmed).is_some()
-                )
+                && sel.iter().any(|&r| {
+                    matches!(
+                        self.game.doc.prop(r, "Attributes"),
+                        Some(Variant::Attributes(a)) if a.get(trimmed).is_some()
+                    )
+                })
         };
         let (popup_pos, popup_w) = Self::add_attribute_popup_geometry(ctx, &mut dlg);
         let popup_id = egui::Id::new("props_add_attribute_dialog");
@@ -5173,7 +5170,7 @@ impl Editor {
                     }
                 }
                 "FieldOfView" => {
-                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")) {
+                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")).filter(|v| v.is_finite()) {
                         cam.fov_deg = fov.clamp(1.0, 120.0);
                     }
                 }
@@ -5212,41 +5209,41 @@ impl Editor {
                     if matches!(name.as_str(), "DiagonalFieldOfView" | "MaxAxisFieldOfView")
                         && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
                 {
-                    let w = self.game.viewport_rect.width().max(1.0);
-                    let h = self.game.viewport_rect.height().max(1.0);
-                    let a = w / h;
-                    let t = (deg.clamp(1.0, 179.0).to_radians() * 0.5).tan();
-                    let vert_tan = if name == "DiagonalFieldOfView" {
-                        t / (1.0 + a * a).sqrt()
-                    } else if a > 1.0 {
-                        t / a
-                    } else {
-                        t
-                    };
-                    let fov = (vert_tan.atan() * 2.0 * (180.0 / std::f32::consts::PI)).clamp(1.0, 120.0);
-                    let changes: Vec<_> = sel
-                        .iter()
-                        .copied()
-                        .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
-                        .map(|r| (r, ustr("FieldOfView"), Variant::Float32(fov)))
-                        .collect();
-                    if !changes.is_empty() {
-                        self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                    if deg.is_finite() {
+                        let aspect = self.game.viewport_rect.width().max(1.0)
+                            / self.game.viewport_rect.height().max(1.0);
+                        let vrad = if name == "DiagonalFieldOfView" {
+                            rustudio_render::camera::vertical_rad_from_diagonal_deg(deg, aspect)
+                        } else {
+                            rustudio_render::camera::vertical_rad_from_max_axis_deg(deg, aspect)
+                        };
+                        let fov = (vrad * (180.0 / std::f32::consts::PI)).clamp(1.0, 120.0);
+                        let changes: Vec<_> = sel
+                            .iter()
+                            .copied()
+                            .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                            .map(|r| (r, ustr("FieldOfView"), Variant::Float32(fov)))
+                            .collect();
+                        if !changes.is_empty() {
+                            self.game.doc.set_props(&format!("Set {name}"), changes, None);
+                        }
                     }
                 }
                 Edit::Prop(name, Variant::Float32(size))
                     if name == "OrthographicSize"
                         && self.game.doc.class_of(first).as_deref() == Some("Camera") =>
                 {
-                    let clamped = size.clamp(0.001, 100_000.0);
-                    let changes: Vec<_> = sel
-                        .iter()
-                        .copied()
-                        .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
-                        .map(|r| (r, ustr("OrthographicSize"), Variant::Float32(clamped)))
-                        .collect();
-                    if !changes.is_empty() {
-                        self.game.doc.set_props("Set OrthographicSize", changes, None);
+                    if size.is_finite() {
+                        let clamped = size.clamp(0.001, 100_000.0);
+                        let changes: Vec<_> = sel
+                            .iter()
+                            .copied()
+                            .filter(|r| self.game.doc.class_of(*r).as_deref() == Some("Camera"))
+                            .map(|r| (r, ustr("OrthographicSize"), Variant::Float32(clamped)))
+                            .collect();
+                        if !changes.is_empty() {
+                            self.game.doc.set_props("Set OrthographicSize", changes, None);
+                        }
                     }
                 }
                 Edit::Prop(name, v) if name == "Name" => {
@@ -5453,7 +5450,7 @@ impl Editor {
                             let val = match (&v, self.game.doc.class_of(*r)) {
                                 // Same bounds as the Camera.FieldOfView Luau setter.
                                 (Variant::Float32(f), Some(c)) if c == "Camera" && name == "FieldOfView" => {
-                                    Variant::Float32(f.clamp(1.0, 120.0))
+                                    Variant::Float32(rustudio_render::camera::sanitize_fov_deg(*f))
                                 }
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
@@ -5526,9 +5523,26 @@ impl Editor {
                 }
                 Edit::RemoveAttribute(name) => {
                     let label = format!("Remove Attribute {name}");
-                    self.edit_attributes(sel, &label, |attrs| {
-                        attrs.remove(name.as_str());
-                    });
+                    let key = ustr("Attributes");
+                    let changes: Vec<_> = sel
+                        .iter()
+                        .filter_map(|&r| {
+                            let Some(Variant::Attributes(a)) =
+                                self.game.doc.dom.get_by_ref(r).and_then(|i| i.properties.get(&key))
+                            else {
+                                return None;
+                            };
+                            if a.get(name.as_str()).is_none() {
+                                return None;
+                            }
+                            let mut attrs = a.clone();
+                            attrs.remove(name.as_str());
+                            Some((r, key, Variant::Attributes(attrs)))
+                        })
+                        .collect();
+                    if !changes.is_empty() {
+                        self.game.doc.set_props(&label, changes, None);
+                    }
                 }
             }
             self.follow_camera_edits(since);
@@ -8686,6 +8700,98 @@ mod tests {
             vec![super::Edit::Prop("ProjectionType".into(), Variant::Enum(Enum::from_u32(0)))],
         );
         assert_eq!(ed.game.cam.ortho, None);
+
+        // DiagonalFieldOfView / MaxAxisFieldOfView round-trip through FieldOfView
+        // identically across FieldOfViewMode without double-conversion.
+        ed.game.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("MaxAxisFieldOfView".into(), Variant::Float32(95.0))],
+        );
+        let Variant::Float32(read_max) = ed.prop_value(cam, "Camera", "MaxAxisFieldOfView").unwrap() else {
+            panic!("expected Float32 MaxAxisFieldOfView");
+        };
+        assert!((read_max - 95.0).abs() < 1e-2, "MaxAxisFieldOfView round-trip drifted: {read_max}");
+        ed.apply_prop_edits(
+            &[cam],
+            cam,
+            vec![super::Edit::Prop("DiagonalFieldOfView".into(), Variant::Float32(104.0))],
+        );
+        let Variant::Float32(read_diag) = ed.prop_value(cam, "Camera", "DiagonalFieldOfView").unwrap() else {
+            panic!("expected Float32 DiagonalFieldOfView");
+        };
+        assert!((read_diag - 104.0).abs() < 1e-2, "DiagonalFieldOfView round-trip drifted: {read_diag}");
+    }
+
+    #[test]
+    fn multi_select_attributes_detects_duplicate_on_non_first_and_skips_empty_remove_writes() {
+        use rbx_dom_weak::types::{Attributes, Variant};
+        use rbx_dom_weak::InstanceBuilder;
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let part_empty = ed.game.doc.insert(ws, InstanceBuilder::new("Part").with_name("NoAttrs"));
+        let mut attrs_b = Attributes::new();
+        attrs_b.insert("SharedKey".into(), Variant::Float64(7.0));
+        let part_with_attr = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("HasAttr")
+                .with_property("Attributes", Variant::Attributes(attrs_b)),
+        );
+
+        // 1. Add Attribute duplicate detection must inspect all selected instances, not just `first`.
+        ed.props.add_attr_dialog = Some(super::AddAttributeDialog {
+            name: "SharedKey".into(),
+            attr_type: super::AttributeType::Number,
+            focus_requested: false,
+            ..Default::default()
+        });
+        let mut edits = Vec::new();
+        let mut last_shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                ed.add_attribute_dialog_ui(&ctx, &[part_empty, part_with_attr], &mut edits);
+            });
+            out.textures_delta.clear();
+            last_shapes = out.shapes;
+        }
+        assert!(
+            find_painted_text_rect(&last_shapes, "Attribute \"SharedKey\" already exists.").is_some(),
+            "duplicate warning must appear when a non-first selected instance already has the attribute"
+        );
+        assert!(edits.is_empty(), "duplicate attribute must not submit edits");
+
+        // 2. RemoveAttribute across multi-selection must not emit an empty Attributes property
+        // on instances that had `None`.
+        ed.apply_prop_edits(
+            &[part_empty, part_with_attr],
+            part_empty,
+            vec![super::Edit::RemoveAttribute("SharedKey".into())],
+        );
+        assert!(
+            ed.game
+                .doc
+                .dom
+                .get_by_ref(part_empty)
+                .and_then(|i| i.properties.get(&rbx_dom_weak::ustr("Attributes")))
+                .is_none(),
+            "RemoveAttribute must not create an empty Attributes variant on instances without Attributes"
+        );
+        assert!(
+            match ed.game.doc.prop(part_with_attr, "Attributes") {
+                Some(Variant::Attributes(a)) => a.get("SharedKey").is_none(),
+                _ => false,
+            },
+            "RemoveAttribute must still remove SharedKey from part_with_attr"
+        );
     }
 
     #[test]

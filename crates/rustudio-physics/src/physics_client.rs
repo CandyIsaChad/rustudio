@@ -39,6 +39,9 @@ const NEAR_MARGIN: f32 = 6.0;
 /// floor rays, ladder probes, and fast walks always have nearby colliders ready.
 const NEAR_MARGIN_CHAR: f32 = 16.0;
 const NEAR_LEAD_S: f32 = 0.5;
+/// Upper bound on velocity-based query expansion (studs) so extreme flings
+/// cannot explode broadphase query volumes.
+const BROAD_MAX_LEAD_MARGIN: f32 = 256.0;
 /// Spatial hash cell size (studs) for `ClientBroadphase`.
 const BROAD_CELL_SIZE: f32 = 32.0;
 /// Maximum cells spanned along any single axis before a large part (baseplate,
@@ -74,6 +77,24 @@ impl ClientBroadphase {
             (v.y / BROAD_CELL_SIZE).floor() as i32,
             (v.z / BROAD_CELL_SIZE).floor() as i32,
         ]
+    }
+
+    #[inline]
+    fn cell_span_ok(c0: [i32; 3], c1: [i32; 3]) -> bool {
+        let dx = i64::from(c1[0]) - i64::from(c0[0]);
+        let dy = i64::from(c1[1]) - i64::from(c0[1]);
+        let dz = i64::from(c1[2]) - i64::from(c0[2]);
+        let max = i64::from(BROAD_MAX_CELLS_AXIS);
+        (0..max).contains(&dx) && (0..max).contains(&dy) && (0..max).contains(&dz)
+    }
+
+    #[inline]
+    fn clamped_lead_margin(speed: f32) -> f32 {
+        if speed.is_finite() && speed > 0.0 {
+            (speed * NEAR_LEAD_S).min(BROAD_MAX_LEAD_MARGIN)
+        } else {
+            0.0
+        }
     }
 
     fn part_aabb(cd: &Document, r: Ref) -> Option<(Vec3, Vec3)> {
@@ -136,10 +157,7 @@ impl ClientBroadphase {
     fn insert_into_storage(&mut self, r: Ref, lo: Vec3, hi: Vec3) -> BroadEntry {
         let c0 = Self::cell_of(lo);
         let c1 = Self::cell_of(hi);
-        let span_ok = (c1[0] - c0[0]) < BROAD_MAX_CELLS_AXIS
-            && (c1[1] - c0[1]) < BROAD_MAX_CELLS_AXIS
-            && (c1[2] - c0[2]) < BROAD_MAX_CELLS_AXIS;
-        if span_ok {
+        if Self::cell_span_ok(c0, c1) {
             for cz in c0[2]..=c1[2] {
                 for cy in c0[1]..=c1[1] {
                     for cx in c0[0]..=c1[0] {
@@ -174,10 +192,7 @@ impl ClientBroadphase {
                 }
                 let c0 = Self::cell_of(lo);
                 let c1 = Self::cell_of(hi);
-                let span_ok = (c1[0] - c0[0]) < BROAD_MAX_CELLS_AXIS
-                    && (c1[1] - c0[1]) < BROAD_MAX_CELLS_AXIS
-                    && (c1[2] - c0[2]) < BROAD_MAX_CELLS_AXIS;
-                let next_cells = span_ok.then_some((c0, c1));
+                let next_cells = Self::cell_span_ok(c0, c1).then_some((c0, c1));
                 if old.cells == next_cells {
                     if let Some(e) = self.entries.get_mut(&r) {
                         e.lo = lo;
@@ -276,30 +291,51 @@ impl ClientBroadphase {
     }
 
     fn query_aabb(&mut self, cd: &Document, ws: Ref, lo: Vec3, hi: Vec3, out: &mut HashSet<Ref>) {
-        let mut stale: Vec<Ref> = Vec::new();
-        for &r in &self.oversized {
-            let Some(&e) = self.entries.get(&r) else { continue };
-            if e.lo.cmple(hi).all() && e.hi.cmpge(lo).all() {
-                if cd.exists(r) && cd.is_ancestor(ws, r) {
-                    out.insert(r);
-                } else {
-                    stale.push(r);
-                }
-            }
+        if !(lo.is_finite() && hi.is_finite()) {
+            return;
         }
         let c0 = Self::cell_of(lo);
         let c1 = Self::cell_of(hi);
-        for cz in c0[2]..=c1[2] {
-            for cy in c0[1]..=c1[1] {
-                for cx in c0[0]..=c1[0] {
-                    let Some(bucket) = self.grid.get(&[cx, cy, cz]) else { continue };
-                    for &r in bucket {
-                        let Some(&e) = self.entries.get(&r) else { continue };
-                        if e.lo.cmple(hi).all() && e.hi.cmpge(lo).all() {
-                            if cd.exists(r) && cd.is_ancestor(ws, r) {
-                                out.insert(r);
-                            } else {
-                                stale.push(r);
+        let dx = (i64::from(c1[0]) - i64::from(c0[0]) + 1).max(0) as u64;
+        let dy = (i64::from(c1[1]) - i64::from(c0[1]) + 1).max(0) as u64;
+        let dz = (i64::from(c1[2]) - i64::from(c0[2]) + 1).max(0) as u64;
+        let spanned = dx.saturating_mul(dy).saturating_mul(dz);
+        let mut stale: Vec<Ref> = Vec::new();
+        if spanned > self.grid.len() as u64 {
+            // Spanned query volume exceeds occupied grid buckets: scan entries
+            // directly in O(entries) to stay bounded on extreme queries/flings.
+            for (&r, &e) in &self.entries {
+                if e.lo.cmple(hi).all() && e.hi.cmpge(lo).all() {
+                    if cd.exists(r) && cd.is_ancestor(ws, r) {
+                        out.insert(r);
+                    } else {
+                        stale.push(r);
+                    }
+                }
+            }
+        } else {
+            for &r in &self.oversized {
+                let Some(&e) = self.entries.get(&r) else { continue };
+                if e.lo.cmple(hi).all() && e.hi.cmpge(lo).all() {
+                    if cd.exists(r) && cd.is_ancestor(ws, r) {
+                        out.insert(r);
+                    } else {
+                        stale.push(r);
+                    }
+                }
+            }
+            for cz in c0[2]..=c1[2] {
+                for cy in c0[1]..=c1[1] {
+                    for cx in c0[0]..=c1[0] {
+                        let Some(bucket) = self.grid.get(&[cx, cy, cz]) else { continue };
+                        for &r in bucket {
+                            let Some(&e) = self.entries.get(&r) else { continue };
+                            if e.lo.cmple(hi).all() && e.hi.cmpge(lo).all() {
+                                if cd.exists(r) && cd.is_ancestor(ws, r) {
+                                    out.insert(r);
+                                } else {
+                                    stale.push(r);
+                                }
                             }
                         }
                     }
@@ -927,10 +963,12 @@ impl ClientSim {
             for hb in p.hums.by_model.values() {
                 if let Some(b) = p.world.bodies.get(hb.body) {
                     let pos = gv(b.translation());
-                    let speed = gv(b.linvel()).length();
-                    let margin = NEAR_MARGIN_CHAR + speed * NEAR_LEAD_S;
-                    let half = Vec3::new(2.0 + margin, 4.0 + margin, 2.0 + margin);
-                    regions.push((pos - half, pos + half));
+                    if pos.is_finite() {
+                        let speed = gv(b.linvel()).length();
+                        let margin = NEAR_MARGIN_CHAR + ClientBroadphase::clamped_lead_margin(speed);
+                        let half = Vec3::new(2.0 + margin, 4.0 + margin, 2.0 + margin);
+                        regions.push((pos - half, pos + half));
+                    }
                 }
             }
             for a in p.asms.values() {
@@ -949,9 +987,13 @@ impl ClientSim {
                     }
                 }
                 if let Some(bb) = bb {
-                    let speed = gv(b.linvel()).length();
-                    let pad = Vec3::splat(NEAR_MARGIN + speed * NEAR_LEAD_S);
-                    regions.push((gv(bb.mins) - pad, gv(bb.maxs) + pad));
+                    let lo = gv(bb.mins);
+                    let hi = gv(bb.maxs);
+                    if lo.is_finite() && hi.is_finite() {
+                        let speed = gv(b.linvel()).length();
+                        let pad = Vec3::splat(NEAR_MARGIN + ClientBroadphase::clamped_lead_margin(speed));
+                        regions.push((lo - pad, hi + pad));
+                    }
                 }
             }
         }
@@ -2266,5 +2308,60 @@ mod tests {
             "swept sub_positions must detect thin KillWall: {touches_swept:?}"
         );
         assert!((p.humanoid_root_shown(model).unwrap().0.pos - pose1.pos).length() < 1e-4);
+    }
+
+    #[test]
+    fn client_broadphase_handles_extreme_velocities_and_coordinates_without_overflow() {
+        use rbx_dom_weak::types::{CFrame, Vector3};
+
+        // Extreme fling velocity clamps lead margin instead of expanding thousands of cells.
+        assert_eq!(ClientBroadphase::clamped_lead_margin(10_000.0), BROAD_MAX_LEAD_MARGIN);
+        assert_eq!(ClientBroadphase::clamped_lead_margin(f32::INFINITY), 0.0);
+        assert_eq!(ClientBroadphase::clamped_lead_margin(f32::NAN), 0.0);
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let near_part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Near")
+                .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 2.0, 0.0), CFrame::identity().orientation))),
+        );
+        // Huge coordinates that saturate i32 cells when divided by BROAD_CELL_SIZE.
+        let huge_part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("HugeSpan")
+                .with_property("Size", Variant::Vector3(Vector3::new(1e12, 1e12, 1e12)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(0.0, 0.0, 0.0), CFrame::identity().orientation))),
+        );
+        let far_part = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("FarOut")
+                .with_property("Size", Variant::Vector3(Vector3::new(4.0, 4.0, 4.0)))
+                .with_property("CFrame", Variant::CFrame(CFrame::new(Vector3::new(1e15, 0.0, 0.0), CFrame::identity().orientation))),
+        );
+
+        let mut bp = ClientBroadphase::default();
+        bp.sync(&doc);
+        assert!(bp.oversized.contains(&huge_part), "extreme-span part must route to oversized without i32 overflow");
+        assert!(bp.entries.contains_key(&near_part));
+        assert!(bp.entries.contains_key(&far_part));
+
+        // Enormous query spanning extreme negative-to-positive coordinates must
+        // not overflow i32 or iterate billions of grid cells, and must fall back
+        // to scanning entries directly.
+        let mut hits = HashSet::default();
+        bp.query_aabb(&doc, ws, Vec3::splat(-1e20), Vec3::splat(1e20), &mut hits);
+        assert!(hits.contains(&near_part));
+        assert!(hits.contains(&huge_part));
+        assert!(hits.contains(&far_part));
+
+        // Non-finite query bounds must return cleanly without panicking.
+        let mut nan_hits = HashSet::default();
+        bp.query_aabb(&doc, ws, Vec3::NAN, Vec3::splat(10.0), &mut nan_hits);
+        assert!(nan_hits.is_empty());
     }
 }

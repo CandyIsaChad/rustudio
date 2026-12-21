@@ -142,7 +142,9 @@ pub fn sun_cover(active: bool) -> f32 {
 
 /// The sun's shadow softness with the clouds' share.
 pub fn shadow_softness(softness: f32, cover: f32) -> f32 {
-    (softness + 1.0 - cover).min(1.0)
+    let s = if softness.is_finite() { softness.clamp(0.0, 1.0) } else { 0.0 };
+    let c = if cover.is_finite() { cover.clamp(0.0, 1.0) } else { 0.0 };
+    (s + 1.0 - c).min(1.0)
 }
 
 #[repr(C)]

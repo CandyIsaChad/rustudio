@@ -171,14 +171,11 @@ fn ortho_half(d: &rustudio_core::doc::Document, cam: Ref, (vw, vh): (f32, f32)) 
 }
 
 fn diagonal_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let a = width / height;
-    let t = (radians * 0.5).tan();
-    (t * t * (1.0 + a * a)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::diagonal_fov_deg(radians, width / height.max(1.0))
 }
 
 fn max_axis_deg(radians: f32, (width, height): (f32, f32)) -> f32 {
-    let t = (radians * 0.5).tan();
-    (t * (width / height).max(1.0)).atan() * 2.0 * 180.0 / PI
+    rustudio_render::camera::max_axis_fov_deg(radians, width / height.max(1.0))
 }
 
 fn write_fov_radians(lua: &Lua, cam: Ref, first_prop: Option<&str>, radians: f32) -> mlua::Result<()> {
@@ -836,26 +833,26 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
         }
         "DiagonalFieldOfView" => {
             let d = view_written_f32(lua, value)?;
-            if !d.is_nan() {
+            if d.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let a = width / height;
-                let x = (d * PI / 180.0 * 0.5).tan();
-                let rad = (x / (1.0 + a * a)).sqrt().atan() * 2.0;
+                let rad = rustudio_render::camera::vertical_rad_from_diagonal_deg(d, width / height.max(1.0));
                 write_fov_radians(lua, r, Some("DiagonalFieldOfView"), rad)?;
             }
         }
         "MaxAxisFieldOfView" => {
             let m = view_written_f32(lua, value)?;
-            if !m.is_nan() {
+            if m.is_finite() {
                 let (width, height) = viewport_whole(lua, r)?;
-                let x = (m * PI / 180.0 * 0.5).tan();
-                let t = if width > height { x * (height / width) } else { x };
-                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), t.atan() * 2.0)?;
+                let rad = rustudio_render::camera::vertical_rad_from_max_axis_deg(m, width / height.max(1.0));
+                write_fov_radians(lua, r, Some("MaxAxisFieldOfView"), rad)?;
             }
         }
         // Studio clamps OrthographicSize to [0.001, 100000].
         "OrthographicSize" => {
-            store_prop(lua, r, key, Variant::Float32(number()?.clamp(0.001, 100000.0)))?;
+            let s = number()?;
+            if !s.is_nan() {
+                store_prop(lua, r, key, Variant::Float32(s.clamp(0.001, 100000.0)))?;
+            }
         }
         "ViewStretch" => {
             store_prop(lua, r, key, Variant::Float32(number()?))?;

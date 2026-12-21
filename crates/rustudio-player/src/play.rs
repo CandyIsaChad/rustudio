@@ -936,6 +936,7 @@ pub struct ClientWindowState {
     /// hotbar, topbar, Backpack/Emotes toggles).
     pub view: Option<PlayView>,
     pub viewport_rect: egui::Rect,
+    pub viewport_layer: Option<egui::LayerId>,
     pub game_grab: Option<crate::game_view::LookGrab>,
     pub cursor_hidden: bool,
     pub grab_use_confined: bool,
@@ -1017,6 +1018,7 @@ impl ClientWindowState {
             has_character: false,
             view: None,
             viewport_rect: egui::Rect::NOTHING,
+            viewport_layer: None,
             game_grab: None,
             cursor_hidden: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
@@ -8655,24 +8657,16 @@ impl Game {
         };
         let mut queued: Vec<(usize, PeerCharImpulse)> = Vec::new();
         if let Some(w) = s.server.as_mut().and_then(|sv| sv.world.as_mut()) {
-            let mut keep = Vec::new();
-            for (r, v) in std::mem::take(&mut w.velocity_requests) {
-                if let Some((slot_idx, model)) = find_owner_slot(r) {
-                    if v.is_finite() {
-                        let imp = match w.velocity_write_bases.get(&r).copied().flatten() {
-                            Some((base, true)) if base.is_finite() => PeerCharImpulse::AddLinear {
-                                model,
-                                delta: v - base,
-                            },
-                            _ => PeerCharImpulse::SetLinear { model, vel: v },
-                        };
-                        queued.push((slot_idx, imp));
-                    }
-                } else {
-                    keep.push((r, v));
+            for (slot_idx, model, is_additive, vec) in w.take_owned_velocity_impulses(&find_owner_slot) {
+                if vec.is_finite() {
+                    let imp = if is_additive {
+                        PeerCharImpulse::AddLinear { model, delta: vec }
+                    } else {
+                        PeerCharImpulse::SetLinear { model, vel: vec }
+                    };
+                    queued.push((slot_idx, imp));
                 }
             }
-            w.velocity_requests = keep;
         }
         let server_doc_id = self.doc.id;
         let spin_sets = rustudio_physics::physics::live::take_spin_sets_of(server_doc_id, |r| {
@@ -10919,6 +10913,7 @@ impl Game {
                             let mapped = |r| {
                                 s.map.c2s.contains_key(&r)
                                     && !s.client_sim.delegated(r)
+                                    && !s.client_sim.is_local_unanchored_part(r)
                                     && !client_hum_part(r)
                             };
                             for (r, v) in w.velocity_requests.extract_if(.., |(r, _)| mapped(*r)) {
@@ -16864,6 +16859,130 @@ mod autoplay_sound_tests {
             game.run_luau(Side::Server, r#"assert(#game.Players:GetPlayers() == 1)"#),
             None
         );
+        game.stop_play(&mut ());
+    }
+
+    #[test]
+    fn forward_server_char_impulses_preserves_single_and_double_apply_impulse_as_additive() {
+        use glam::Vec3;
+        use rbx_dom_weak::types::Vector3;
+        use rustudio_engine::runtime::{PeerCharImpulse, PeerCharMode};
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+        let slot = game.add_play_slot(&mut (), true).expect("add proxy slot");
+        game.swap_client(slot);
+
+        let ws = game.doc.workspace().unwrap();
+        let model = game.doc.dom.insert(ws, InstanceBuilder::new("Model").with_name("Char"));
+        let hrp = game.doc.dom.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("HumanoidRootPart")
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0))
+                .with_property("Anchored", false),
+        );
+        let loose = game.doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("UnownedPart")
+                .with_property("Anchored", false),
+        );
+
+        {
+            let s = game.play.as_mut().unwrap();
+            let peer = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+                .expect("proxy peer");
+            peer.char_owner.mode = PeerCharMode::ClientOwned;
+            peer.char_owner.character = Some(model);
+            peer.char_owner.root = Some(hrp);
+        }
+
+        // Single server ApplyImpulse: must forward as AddLinear (not SetLinear).
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local hrp = workspace.Char.HumanoidRootPart
+                    local m = hrp.AssemblyMass
+                    hrp:ApplyImpulse(Vector3.new(10 * m, 0, 0))
+                "#,
+            ),
+            None
+        );
+        game.forward_server_char_impulses();
+        {
+            let s = game.play.as_mut().unwrap();
+            let peer = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+                .unwrap();
+            assert_eq!(peer.char_owner.pending_impulses.len(), 1);
+            match peer.char_owner.pending_impulses.pop().unwrap() {
+                PeerCharImpulse::AddLinear { model: m, delta } => {
+                    assert_eq!(m, model);
+                    assert!((delta.x - 10.0).abs() < 1e-2, "expected +10 delta, got {delta:?}");
+                }
+                other => panic!("single ApplyImpulse must emit AddLinear, got {other:?}"),
+            }
+        }
+
+        // Two ApplyImpulse calls in one frame + an unrelated part velocity write:
+        // both character impulses must emit AddLinear (total delta = +15) and the
+        // unowned part's velocity request must stay in server `velocity_requests`.
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local hrp = workspace.Char.HumanoidRootPart
+                    local m = hrp.AssemblyMass
+                    hrp:ApplyImpulse(Vector3.new(6 * m, 0, 0))
+                    hrp:ApplyImpulse(Vector3.new(9 * m, 4 * m, 0))
+                    workspace.UnownedPart.AssemblyLinearVelocity = Vector3.new(1, 2, 3)
+                "#,
+            ),
+            None
+        );
+        game.forward_server_char_impulses();
+        {
+            let s = game.play.as_mut().unwrap();
+            let peer = s
+                .client
+                .as_mut()
+                .and_then(|c| c.world.as_mut())
+                .and_then(|w| w.play_peer.as_deref_mut())
+                .unwrap();
+            let mut sum = Vec3::ZERO;
+            assert!(
+                !peer.char_owner.pending_impulses.is_empty(),
+                "double ApplyImpulse must produce AddLinear impulse(s)"
+            );
+            for imp in peer.char_owner.pending_impulses.drain(..) {
+                match imp {
+                    PeerCharImpulse::AddLinear { model: m, delta } => {
+                        assert_eq!(m, model);
+                        sum += delta;
+                    }
+                    other => panic!("double ApplyImpulse must never downgrade to SetLinear: {other:?}"),
+                }
+            }
+            assert!(
+                (sum.x - 15.0).abs() < 1e-2 && (sum.y - 4.0).abs() < 1e-2,
+                "expected combined additive delta (15, 4, 0), got {sum:?}"
+            );
+            let sv_world = s.server.as_ref().unwrap().world.as_ref().unwrap();
+            assert!(
+                sv_world.velocity_requests.iter().any(|(r, _)| *r == loose),
+                "unmatched part velocity write must remain in velocity_requests"
+            );
+        }
         game.stop_play(&mut ());
     }
 }

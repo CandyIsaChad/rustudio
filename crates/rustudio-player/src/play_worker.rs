@@ -1569,6 +1569,10 @@ pub(crate) struct ThreadedPlay {
     /// `dispatch_local_clients` (handles hidden windows & unit tests where
     /// `render_client_window_opts` is not called and `frame_no` may stay 0).
     drained_since_dispatch: bool,
+    /// Set by `drain_local_clients` when any local client requests Leave /
+    /// `game:Shutdown()` so `threaded_step` can run `stop_play(host)` while
+    /// `main.play` (`saved_doc` / `saved_cam`) is still intact.
+    leave_requested: bool,
     /// Opt-in `RUSTUDIO_STALL_TRACE` timestamps for Main client-frame staleness.
     stall_last_main_at: Option<rustudio_core::time::Instant>,
     stall_last_client_apply_at: Option<rustudio_core::time::Instant>,
@@ -3487,6 +3491,7 @@ impl Game {
             last_sent_phys: Default::default(),
             last_drained_frame: 0,
             drained_since_dispatch: true,
+            leave_requested: false,
             stall_last_main_at: None,
             stall_last_client_apply_at: None,
             stall_last_emit_at: None,
@@ -3558,6 +3563,11 @@ impl Game {
     /// next step runs while the viewport reads the completed mirror.
     pub(crate) fn threaded_step(&mut self, mut keyboard: PlayKeyboard, dt: f32, host: &mut dyn GameHost) {
         let Some(mut threaded) = self.play_thread.take() else { return };
+        if threaded.leave_requested {
+            self.play_thread = Some(threaded);
+            self.stop_play(host);
+            return;
+        }
         let mut taken = EditorEdits::take(self);
         if threaded.parallel_clients {
             // 1. Dispatch frame `N`'s input FIRST so `LocalClientWorker` steps
@@ -3568,14 +3578,14 @@ impl Game {
             //    catch-up drain first so logs and deltas never accumulate.
             if !threaded.drained_since_dispatch {
                 threaded.drain_local_clients(self, None, false);
-                if self.play.is_none() {
+                if threaded.leave_requested || self.play.is_none() {
                     self.play_thread = Some(threaded);
                     self.stop_play(host);
                     return;
                 }
             }
             threaded.dispatch_local_clients(self, &mut keyboard, &mut taken);
-            if self.play.is_none() {
+            if threaded.leave_requested || self.play.is_none() {
                 self.play_thread = Some(threaded);
                 self.stop_play(host);
                 return;
@@ -4037,7 +4047,7 @@ impl ThreadedPlay {
         self.last_drained_frame = main.frame_no;
         self.drained_since_dispatch = true;
         if any_leave {
-            main.play = None;
+            self.leave_requested = true;
         }
     }
 
@@ -5072,5 +5082,70 @@ mod server_mailbox_tests {
             "#,
         );
         assert_eq!(err, None, "guest did not receive immediate post-physics jump velocity: {err:?}");
+    }
+
+    #[test]
+    fn parallel_play_leave_restores_saved_doc_and_stops_workers() {
+        use glam::Vec3;
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.play_shows_client = true;
+        game.fixed_dt = None;
+        game.doc = Document::new_place();
+        let ws = game.doc.workspace().unwrap();
+        let marker = game
+            .doc
+            .dom
+            .insert(ws, InstanceBuilder::new("Part").with_name("SavedEditMarker"));
+        let saved_cam_pos = Vec3::new(11.0, 22.0, 33.0);
+        game.cam.pos = saved_cam_pos;
+
+        game.start_play_threaded(RunMode::Play, &mut (), false, None);
+        assert!(game.play.is_some());
+        assert!(game.play_thread.as_ref().is_some_and(|t| t.parallel_clients));
+
+        game.show_play_target(Side::Client, 0, &mut ());
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_leave_before_stop = false;
+        let mut stopped = false;
+        let mut f = 0u64;
+        while std::time::Instant::now() < deadline {
+            f += 1;
+            game.frame_no = f;
+            if f == 2 {
+                // Trigger Escape-menu Leave on the parallel local client.
+                game.play.as_mut().unwrap().game.leave_request = true;
+            }
+            game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            if !game.is_playing() {
+                stopped = true;
+                break;
+            }
+            game.drain_play_clients_for_render(Some(0));
+            if game.play_thread.as_ref().is_some_and(|t| t.leave_requested) {
+                saw_leave_before_stop = true;
+                // `drain_play_clients_for_render` must keep `game.play` intact
+                // so the upcoming `threaded_step` -> `stop_play` restores `saved_doc`.
+                assert!(game.play.is_some(), "drain_local_clients must not drop PlaySession before stop_play");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(stopped, "parallel Play must stop after client Leave");
+        assert!(saw_leave_before_stop || game.play_thread.is_none());
+        assert!(game.play.is_none(), "PlaySession must be cleared by stop_play");
+        assert!(game.play_thread.is_none(), "PlayWorker and LocalClientWorker must be shut down");
+        assert!(
+            game.doc.exists(marker),
+            "saved_doc must be restored when leaving parallel Play"
+        );
+        assert!(
+            (game.cam.pos - saved_cam_pos).length() < 1e-3,
+            "saved_cam must be restored when leaving parallel Play (got {:?})",
+            game.cam.pos
+        );
     }
 }

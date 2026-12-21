@@ -55,26 +55,38 @@ pub struct PlayInput {
 #[derive(Default)]
 pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
+    press_pos: [Option<egui::Pos2>; 2],
 }
 
 impl WorldMouseButtons {
     pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
-        let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
+        let Some(index) = button.checked_sub(1).map(usize::from).filter(|&i| i < self.held.len()) else {
             return false;
         };
         if pressed {
-            if !accepts_press || *held {
+            if !accepts_press || self.held[index] {
                 return false;
             }
-            *held = true;
+            self.held[index] = true;
             true
         } else {
-            std::mem::take(held)
+            self.press_pos[index] = None;
+            std::mem::take(&mut self.held[index])
         }
     }
 
     pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn set_press_pos(&mut self, button: u8, pos: egui::Pos2) {
+        if let Some(slot) = button.checked_sub(1).and_then(|index| self.press_pos.get_mut(usize::from(index))) {
+            *slot = Some(pos);
+        }
+    }
+
+    pub(crate) fn press_pos(&self, button: u8) -> Option<egui::Pos2> {
+        button.checked_sub(1).and_then(|index| self.press_pos.get(usize::from(index))).copied().flatten()
     }
 }
 

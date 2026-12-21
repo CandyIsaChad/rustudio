@@ -1122,6 +1122,7 @@ impl Game {
                 return;
             }
             let egui_wants_kb = ctx.egui_wants_keyboard_input();
+            let egui_using_pointer = ctx.egui_is_using_pointer();
             let Some(s) = self.play.as_mut() else { return };
             let Some(idx) = s.focused_client else { return };
             let menu_here = s.focused_client.or_else(|| (!s.multi_client).then_some(0)) == Some(idx);
@@ -1132,39 +1133,42 @@ impl Game {
             }
             win.pre_captured_taps.clear();
             let pointer_delta = ctx.input(|i| i.pointer.delta());
-            ctx.input(|i| {
-                win.phys.ingest_events(&i.raw.events);
-                if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
-                    win.pending_active = true;
-                }
-                if !egui_wants_kb && win.gui.focus.is_none() {
-                    for e in &i.raw.events {
-                        if let egui::Event::Key {
-                            key,
-                            physical_key,
-                            pressed: true,
-                            repeat: false,
-                            modifiers,
-                            ..
-                        } = e
-                        {
-                            if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
-                                let phys = physical_key.unwrap_or(*key);
-                                win.pending_key_taps.push((phys, false));
-                                win.pre_captured_taps.push(phys);
+            let allow_kb = !modal_open && !core_menu && !menu_shown;
+            if allow_kb {
+                ctx.input(|i| {
+                    win.phys.ingest_events(&i.raw.events);
+                    if !i.events.is_empty() || i.pointer.delta() != egui::Vec2::ZERO {
+                        win.pending_active = true;
+                    }
+                    if !egui_wants_kb && win.gui.focus.is_none() {
+                        for e in &i.raw.events {
+                            if let egui::Event::Key {
+                                key,
+                                physical_key,
+                                pressed: true,
+                                repeat: false,
+                                modifiers,
+                                ..
+                            } = e
+                            {
+                                if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
+                                    let phys = physical_key.unwrap_or(*key);
+                                    win.pending_key_taps.push((phys, false));
+                                    win.pre_captured_taps.push(phys);
+                                }
                             }
                         }
                     }
-                }
-            });
-            let textbox = win.gui.focus.is_some();
-            win.pending_keyboard = Some(crate::play::PlayKeyboard::read(ctx, textbox, false, false));
-            if !textbox && !egui_wants_kb {
-                ctx.input_mut(|i| {
-                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
                 });
+                let textbox = win.gui.focus.is_some();
+                win.pending_keyboard = Some(crate::play::PlayKeyboard::read(ctx, textbox, false, false));
+                if !textbox && !egui_wants_kb {
+                    ctx.input_mut(|i| {
+                        i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                    });
+                }
+                win.pre_captured_frame = frame_no;
             }
-            win.pre_captured_frame = frame_no;
 
             // Forward mouse motion (locked or unlocked), scroll wheel, and
             // MB1/MB2 press/release immediately BEFORE `play_tick` so all
@@ -1174,6 +1178,18 @@ impl Game {
             let has_rect = rect != egui::Rect::NOTHING;
             let grabbed = win.game_grab.is_some();
             let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
+            let vp_layer = win.viewport_layer;
+            let point_uncovered = |p: egui::Pos2| -> bool {
+                if egui_using_pointer {
+                    return false;
+                }
+                match ctx.layer_id_at(p) {
+                    None => true,
+                    Some(l) if Some(l) == vp_layer => true,
+                    Some(l) if vp_layer.is_none() && l.order == egui::Order::Background => true,
+                    Some(_) => false,
+                }
+            };
             if allow_mouse && !free_for_ui {
                 if grab_ready && win.mouse_behavior != 0 {
                     let d = ctx.input(|i| locked_mouse_motion(&i.raw.events, pointer_delta));
@@ -1185,14 +1201,14 @@ impl Game {
                     win.pre_captured_mouse_frame = frame_no;
                 } else if has_rect && pointer_delta != egui::Vec2::ZERO {
                     let latest = ctx.input(|i| i.pointer.latest_pos());
-                    if latest.is_some_and(|p| rect.contains(p)) {
+                    if let Some(p) = latest.filter(|p| rect.contains(*p) && point_uncovered(*p)) {
                         win.pending_mouse_moved = true;
-                        win.pending_mouse_move_processed |= win.gui.pointer_over_sink();
+                        win.pending_mouse_move_processed |= win.gui.sinks_pointer_at(p);
                     }
                 }
                 if has_rect || grabbed {
                     let latest_pos = ctx.input(|i| i.pointer.latest_pos());
-                    let pointer_in_rect = latest_pos.is_some_and(|p| rect.contains(p));
+                    let pointer_in_rect = latest_pos.is_some_and(|p| rect.contains(p) && point_uncovered(p));
                     if let Some(p) = latest_pos.filter(|_| has_rect && pointer_in_rect) {
                         let ray = win.cam.ray(rect, p);
                         win.pending_input.pointer = Some(crate::play::game::Pointer {
@@ -1227,45 +1243,67 @@ impl Game {
                     }
                     // Pre-capture MB1/MB2 press & release before play_tick so
                     // InputBegan / Tool / ClickDetector / RemoteEvent fire on Frame N.
-                    let mut captured_any_btn = false;
-                    let over_gui = win.gui.pointer_over_sink();
-                    ctx.input(|i| {
-                        for e in &i.events {
-                            if let egui::Event::PointerButton { pos, button, pressed, .. } = e {
-                                let b = match button {
-                                    PointerButton::Primary => 1u8,
-                                    PointerButton::Secondary => 2u8,
-                                    _ => continue,
-                                };
-                                let was_held = win.world_mouse.is_held(b);
-                                let in_view = grabbed || (has_rect && rect.contains(*pos));
-                                if in_view || (!*pressed && was_held) {
-                                    win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
-                                    captured_any_btn = true;
-                                }
-                                if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
-                                    win.pending_input.buttons.push((b, *pressed));
-                                    captured_any_btn = true;
-                                }
-                                if has_rect && in_view {
-                                    let ray = win.cam.ray(rect, *pos);
-                                    let ptr = crate::play::game::Pointer {
-                                        origin: ray.origin,
-                                        dir: ray.dir,
-                                        hit: None,
-                                        click: None,
-                                        xy: [pos.x - rect.left(), pos.y - rect.top()],
-                                        view: [rect.width(), rect.height()],
-                                        side: rustudio_engine::runtime::Side::Client,
-                                    };
-                                    win.pending_input.pointer = Some(ptr);
-                                    if !*pressed && was_held && !over_gui {
-                                        win.pending_input.ray_clicks.push((ptr, b));
+                    // Extract events first so `point_uncovered` (`ctx.layer_id_at`) never
+                    // nests inside `ctx.input`'s Context lock.
+                    let (btn_events, input_focused, decidedly_dragging): (Vec<(egui::Pos2, u8, bool)>, bool, bool) =
+                        ctx.input(|i| {
+                            let evs = i
+                                .events
+                                .iter()
+                                .filter_map(|e| match e {
+                                    egui::Event::PointerButton { pos, button, pressed, .. } => {
+                                        let b = match button {
+                                            PointerButton::Primary => 1u8,
+                                            PointerButton::Secondary => 2u8,
+                                            _ => return None,
+                                        };
+                                        Some((*pos, b, *pressed))
                                     }
-                                }
+                                    _ => None,
+                                })
+                                .collect();
+                            (evs, i.focused, i.pointer.is_decidedly_dragging())
+                        });
+                    let mut captured_any_btn = false;
+                    for (pos, b, pressed) in btn_events {
+                        let over_gui = if grabbed {
+                            win.gui.pointer_over_sink()
+                        } else {
+                            win.gui.sinks_pointer_at(pos)
+                        };
+                        let was_held = win.world_mouse.is_held(b);
+                        let in_view = grabbed || (has_rect && rect.contains(pos) && point_uncovered(pos));
+                        if in_view || (!pressed && was_held) {
+                            win.pending_uis_mouse.push((b, pressed, over_gui || !in_view));
+                            captured_any_btn = true;
+                        }
+                        let press_origin = if pressed { None } else { win.world_mouse.press_pos(b) };
+                        if win.world_mouse.event(b, pressed, in_view && !over_gui && input_focused) {
+                            if pressed {
+                                win.world_mouse.set_press_pos(b, pos);
+                            }
+                            win.pending_input.buttons.push((b, pressed));
+                            captured_any_btn = true;
+                        }
+                        if has_rect && in_view {
+                            let ray = win.cam.ray(rect, pos);
+                            let ptr = crate::play::game::Pointer {
+                                origin: ray.origin,
+                                dir: ray.dir,
+                                hit: None,
+                                click: None,
+                                xy: [pos.x - rect.left(), pos.y - rect.top()],
+                                view: [rect.width(), rect.height()],
+                                side: rustudio_engine::runtime::Side::Client,
+                            };
+                            win.pending_input.pointer = Some(ptr);
+                            let dragged = decidedly_dragging
+                                || press_origin.is_some_and(|orig| orig.distance(pos) > 6.0);
+                            if !pressed && was_held && !over_gui && !dragged {
+                                win.pending_input.ray_clicks.push((ptr, b));
                             }
                         }
-                    });
+                    }
                     if captured_any_btn {
                         win.pre_captured_buttons_frame = frame_no;
                     }
@@ -6530,6 +6568,7 @@ impl Game {
             let now = s.time;
             let Some(win) = s.client_windows.get_mut(idx) else { return };
             win.viewport_rect = rect;
+            win.viewport_layer = Some(ui.layer_id());
             win.on_root_window = on_main_window;
 
             if focused {
@@ -8933,6 +8972,183 @@ mod decal_tests {
         assert!(win.pending_keyboard.is_some());
         assert!(win.pending_mouse_delta.x > 0.0 && win.pending_mouse_delta.y < 0.0);
         assert!(win.pending_mouse_moved);
+    }
+
+    #[test]
+    fn pre_capture_multi_window_gates_menu_keyboard_overlapping_panels_and_drag_ray_clicks() {
+        let mut game = crate::game::Game::new(None);
+        game.default_player_scripts = false;
+        game.allow_multi_window = true;
+        game.start_play(rustudio_engine::runtime::RunMode::Play, &mut (), false, None);
+        let vp_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(640.0, 480.0));
+        {
+            let s = game.play.as_mut().unwrap();
+            s.multi_window = true;
+            let mut win = crate::play::ClientWindowState::new(1, "Client".into());
+            win.viewport_rect = vp_rect;
+            s.client_windows.push(win);
+            s.focused_client = Some(0);
+        }
+
+        // 1. Open menu must suppress keyboard pre-capture.
+        let ctx = egui::Context::default();
+        game.frame_no = 10;
+        game.play.as_mut().unwrap().game.menu_open = true;
+        let raw_kb = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::W,
+                physical_key: Some(egui::Key::W),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_kb, |_ui| {
+            game.pre_capture_focused_client_input(&ctx);
+        });
+        out.textures_delta.clear();
+        {
+            let win = &game.play.as_ref().unwrap().client_windows[0];
+            assert_ne!(win.pre_captured_frame, 10, "menu_open must block keyboard pre-capture");
+            assert!(!win.phys.down(egui::Key::W));
+            assert!(win.pending_key_taps.is_empty());
+        }
+
+        // 2. Drag release (> 6px travel) must not emit ray_clicks; stationary click must emit ray_clicks.
+        game.play.as_mut().unwrap().game.menu_open = false;
+        game.frame_no = 11;
+        let raw_drag = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(100.0, 100.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(100.0, 100.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(egui::pos2(160.0, 100.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(160.0, 100.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_drag, |_ui| {
+            game.pre_capture_focused_client_input(&ctx);
+        });
+        out.textures_delta.clear();
+        assert!(
+            game.play.as_ref().unwrap().client_windows[0].pending_input.ray_clicks.is_empty(),
+            "drag release must not emit ray_clicks"
+        );
+
+        game.frame_no = 12;
+        let raw_click = egui::RawInput {
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                egui::Event::PointerButton {
+                    pos: egui::pos2(200.0, 200.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: egui::pos2(201.0, 201.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_click, |_ui| {
+            game.pre_capture_focused_client_input(&ctx);
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            game.play.as_ref().unwrap().client_windows[0].pending_input.ray_clicks.len(),
+            1,
+            "stationary click release must emit ray_clicks"
+        );
+
+        // 3. Overlapping egui Area must block unlocked click and scroll wheel pre-capture.
+        {
+            let win = &mut game.play.as_mut().unwrap().client_windows[0];
+            win.pending_input.ray_clicks.clear();
+            win.pending_wheel.clear();
+        }
+        // Warm up two passes so egui finishes the Area sizing pass and marks it interactable.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    events: vec![egui::Event::PointerMoved(egui::pos2(120.0, 120.0))],
+                    ..Default::default()
+                },
+                |_ui| {
+                    egui::Area::new(egui::Id::new("overlapping_panel_test"))
+                        .fixed_pos(egui::pos2(50.0, 50.0))
+                        .default_size(egui::vec2(200.0, 200.0))
+                        .show(&ctx, |ui| {
+                            ui.allocate_exact_size(egui::vec2(200.0, 200.0), egui::Sense::click());
+                        });
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            ctx.layer_id_at(egui::pos2(120.0, 120.0))
+                .is_some_and(|l| l.order == egui::Order::Middle),
+            "floating Area must own the pointer layer before pre_capture"
+        );
+        game.frame_no = 13;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(120.0, 120.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, 1.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(120.0, 120.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(120.0, 120.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |_ui| {
+                game.pre_capture_focused_client_input(&ctx);
+                egui::Area::new(egui::Id::new("overlapping_panel_test"))
+                    .fixed_pos(egui::pos2(50.0, 50.0))
+                    .show(&ctx, |ui| {
+                        ui.allocate_exact_size(egui::vec2(200.0, 200.0), egui::Sense::click());
+                    });
+            },
+        );
+        out.textures_delta.clear();
+        let win = &game.play.as_ref().unwrap().client_windows[0];
+        assert!(win.pending_wheel.is_empty(), "overlapping egui Area must block unlocked scroll wheel");
+        assert!(win.pending_input.ray_clicks.is_empty(), "overlapping egui Area must block unlocked clicks");
+        game.stop_play(&mut ());
     }
 
     #[test]

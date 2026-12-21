@@ -1374,24 +1374,47 @@ impl Peer {
             .char_owner
             .character
             .and_then(|m| s.map.s2c.get(&m).copied());
-        let char_grant = proxy.char_owner.pending_grant.take().and_then(|g| {
-            let cw = *s.map.s2c.get(&g.model)?;
-            let rw = *s.map.s2c.get(&g.root)?;
-            Some(wire::CharacterGrant {
-                character: cw,
-                root: rw,
-                epoch: g.epoch,
-                mode: match g.mode {
-                    rustudio_engine::runtime::PeerCharMode::ClientOwned => wire::CharOwnerMode::ClientOwned,
-                    rustudio_engine::runtime::PeerCharMode::ServerOwned => wire::CharOwnerMode::ServerOwned,
-                },
-                pose: g.pose,
-                linear_velocity: g.lin_vel.to_array(),
-                angular_velocity: g.ang_vel.to_array(),
-                state: g.state,
-                snap_pose: g.snap_pose,
-            })
-        });
+        let char_grant = if let Some(g) = proxy.char_owner.pending_grant.take() {
+            match g.mode {
+                rustudio_engine::runtime::PeerCharMode::ServerOwned => {
+                    let cw = s.map.s2c.get(&g.model).copied().unwrap_or_else(Ref::none);
+                    let rw = s.map.s2c.get(&g.root).copied().unwrap_or_else(Ref::none);
+                    Some(wire::CharacterGrant {
+                        character: cw,
+                        root: rw,
+                        epoch: g.epoch,
+                        mode: wire::CharOwnerMode::ServerOwned,
+                        pose: g.pose,
+                        linear_velocity: g.lin_vel.to_array(),
+                        angular_velocity: g.ang_vel.to_array(),
+                        state: g.state,
+                        snap_pose: g.snap_pose,
+                    })
+                }
+                rustudio_engine::runtime::PeerCharMode::ClientOwned => {
+                    if let (Some(&cw), Some(&rw)) = (s.map.s2c.get(&g.model), s.map.s2c.get(&g.root)) {
+                        Some(wire::CharacterGrant {
+                            character: cw,
+                            root: rw,
+                            epoch: g.epoch,
+                            mode: wire::CharOwnerMode::ClientOwned,
+                            pose: g.pose,
+                            linear_velocity: g.lin_vel.to_array(),
+                            angular_velocity: g.ang_vel.to_array(),
+                            state: g.state,
+                            snap_pose: g.snap_pose,
+                        })
+                    } else {
+                        // Leave ClientOwned grant queued until both model and root
+                        // exist in `s.map.s2c`.
+                        proxy.char_owner.pending_grant = Some(g);
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
         let char_impulses: Vec<wire::ServerCharImpulse> = proxy
             .char_owner
             .pending_impulses
@@ -1738,7 +1761,12 @@ impl Peer {
                             owner.pending_sub_positions.push(v);
                         }
                     }
+                    const MAX_COALESCED_STATE_CHANGES: usize = 32;
                     state_changes.extend(pose.state_changes.into_iter().take(16));
+                    if state_changes.len() > MAX_COALESCED_STATE_CHANGES {
+                        let drop_n = state_changes.len() - MAX_COALESCED_STATE_CHANGES;
+                        state_changes.drain(..drop_n);
+                    }
                     let limb_poses = pose
                         .limb_poses
                         .into_iter()
@@ -7851,6 +7879,114 @@ mod parallel_solo_parity_tests {
         assert!(
             host_wake.is_pending_for_test(),
             "RemoteEvent:FireServer() must wake PlayWorker immediately"
+        );
+    }
+
+    #[test]
+    fn character_grant_revocation_sends_without_s2c_and_client_grant_waits_for_s2c() {
+        use rustudio_engine::runtime::{PeerCharGrant, PeerCharMode};
+
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+
+        let fake_model = Ref::new();
+        let fake_root = Ref::new();
+        let make_grant = |mode: PeerCharMode, epoch: u64| PeerCharGrant {
+            model: fake_model,
+            root: fake_root,
+            epoch,
+            mode,
+            pose: Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY },
+            lin_vel: Vec3::ZERO,
+            ang_vel: Vec3::ZERO,
+            state: rustudio_core::body::State::Running,
+            snap_pose: true,
+        };
+
+        // 1. ClientOwned grant for unmapped refs must stay queued in pending_grant.
+        pair.host.swap_client(0);
+        {
+            let s = pair.host.play.as_mut().unwrap();
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.pending_grant = Some(make_grant(PeerCharMode::ClientOwned, 900));
+        }
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.swap_client(0);
+        {
+            let s = pair.host.play.as_ref().unwrap();
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert!(
+                peer.char_owner.pending_grant.is_some(),
+                "ClientOwned grant must remain queued until model and root replicate into s2c"
+            );
+        }
+
+        // 2. ServerOwned revocation for unmapped refs must transmit immediately with Ref::none().
+        {
+            let s = pair.host.play.as_mut().unwrap();
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.pending_grant = Some(make_grant(PeerCharMode::ServerOwned, 901));
+        }
+        publish_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.swap_client(0);
+        {
+            let s = pair.host.play.as_ref().unwrap();
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert!(
+                peer.char_owner.pending_grant.is_none(),
+                "ServerOwned revocation must be consumed and sent even when refs left s2c"
+            );
+        }
+        pair.guest
+            .tick_with_keyboard(&mut pair.guest_game, &mut (), &PlayKeyboard::unfocused(), 1.0 / 60.0, true)
+            .unwrap();
+        assert!(
+            !pair.guest.char_sim.is_client_owned(),
+            "guest must transition to ServerOwned after receiving revocation with Ref::none()"
+        );
+    }
+
+    #[test]
+    fn peer_receive_caps_coalesced_state_changes() {
+        use rustudio_core::body::State;
+        let mut pair = LocalSoloPair::new(|_| {});
+        pair.wait_character();
+
+        // Capture current client-owned wire refs & epoch on the host.
+        pair.host.swap_client(0);
+        let (wire_model, epoch) = {
+            let s = pair.host.play.as_ref().unwrap();
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            let sm = peer.char_owner.character.expect("character");
+            (*s.map.s2c.get(&sm).expect("wire model"), peer.char_owner.epoch)
+        };
+        let burst = vec![(State::Running, State::Freefall); 16];
+        for _ in 0..8 {
+            let msg = wire::CharacterPose {
+                character: wire_model,
+                epoch,
+                root_pose: Xform { pos: Vec3::new(0.0, 10.0, 0.0), rot: glam::Mat3::IDENTITY },
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                state: State::Freefall,
+                state_changes: burst.clone(),
+                running_speed: None,
+                move_event: None,
+                limb_poses: Vec::new(),
+                died: false,
+                sub_positions: Vec::new(),
+            };
+            pair.guest.link.send(ToHost::CharacterPose(Box::new(msg)), false).unwrap();
+        }
+        receive_local_peers(&mut pair.host, &mut pair.peers, &mut ());
+        pair.host.swap_client(0);
+        let s = pair.host.play.as_ref().unwrap();
+        let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+        let pose = peer.char_owner.latest_pose.as_ref().expect("coalesced pose");
+        assert!(
+            pose.state_changes.len() <= 32,
+            "coalesced state_changes must be capped, got {}",
+            pose.state_changes.len()
         );
     }
 }

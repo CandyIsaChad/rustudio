@@ -133,7 +133,11 @@ pub struct Cascade {
 /// so sharp values like `0.02` don't snap to a wide floor, and matches the
 /// linear formula (`softness * 1.71 + 0.05`) identically for `softness >= 0.05`.
 pub fn softness_blur_studs(softness: f32) -> f32 {
-    let s = softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX);
+    let s = if softness.is_finite() {
+        softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
     if s <= 0.0 {
         return 0.0;
     }
@@ -186,7 +190,11 @@ fn light_basis(travel: Vec3) -> (Vec3, Vec3) {
 pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softness: f32) -> [Cascade; CASCADES] {
     let travel = -sun.normalize_or(Vec3::Y);
     let (right, up) = light_basis(travel);
-    let softness = softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX);
+    let softness = if softness.is_finite() {
+        softness.clamp(0.0, mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
     let blur = softness_blur_studs(softness);
     let hyp = (tan_half[0] * tan_half[0] + tan_half[1] * tan_half[1]).sqrt();
     let origins = mech::SUN_CASCADE_ORIGINS;
@@ -700,6 +708,9 @@ impl SunShadows {
         if self.temp.is_some() {
             return true;
         }
+        if crate::gpu_health::oom_seen() {
+            return false;
+        }
         let side = self.temp_side.max(1);
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -738,6 +749,11 @@ impl SunShadows {
 
     /// Releases the intermediate blur target (e.g. when switching places).
     pub fn release_temp(&mut self) {
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        if let Some(old) = self.temp.take() {
+            old.tex.destroy();
+            return;
+        }
         self.temp = None;
     }
 

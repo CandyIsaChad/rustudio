@@ -492,6 +492,9 @@ struct PendingClientInput {
     audible: bool,
     multi_window: bool,
     queued_edits: Vec<EditorEdit>,
+    /// Preserves a Leave request arriving before the client finishes joining
+    /// so `apply_frame` never drops it while `game.play` is still `None`.
+    pending_leave: bool,
 }
 
 impl PendingClientInput {
@@ -510,6 +513,7 @@ impl PendingClientInput {
             audible: cfg.audible,
             multi_window: cfg.multi_window,
             queued_edits: Vec::new(),
+            pending_leave: false,
         }
     }
 
@@ -558,6 +562,7 @@ impl PendingClientInput {
         if !frame.edits.is_empty() {
             self.queued_edits.extend(frame.edits);
         }
+        self.pending_leave |= frame.leave;
         if let Some(s) = game.play.as_mut() {
             if let Some(w) = s.client.as_mut().and_then(|c| c.world.as_mut()) {
                 if frame.viewport != Rect::NOTHING {
@@ -598,7 +603,7 @@ impl PendingClientInput {
             p.menu_events.extend(frame.menu_events);
             p.menu.lua.extend(frame.settings);
             p.reset_request |= frame.reset;
-            p.leave_request |= frame.leave;
+            p.leave_request |= std::mem::take(&mut self.pending_leave);
             p.key_taps.extend(frame.key_taps);
             if frame.active {
                 p.last_activity = s.time;
@@ -1010,6 +1015,7 @@ fn run_client_thread(
         }
 
         let kb = pending.take_keyboard();
+        let had_play = game.play.is_some();
         let mut poll_assets_ms = 0.0f64;
         let mut tick_ms = 0.0f64;
         let step_result = {
@@ -1033,6 +1039,12 @@ fn run_client_thread(
                     pending.sync_audio(&mut game);
                     game.sync_view_size();
                 }
+                if joined && pending.pending_leave {
+                    if let Some(s) = game.play.as_mut() {
+                        s.game.leave_request = true;
+                        pending.pending_leave = false;
+                    }
+                }
                 if joined {
                     let t_cap = trace.then(Instant::now);
                     let queue_has_room = mailbox
@@ -1040,9 +1052,43 @@ fn run_client_thread(
                         .map(|mb| mb.frames.len() < MAX_QUEUED_CLIENT_SNAPSHOTS)
                         .unwrap_or(false);
                     let want_snap = (pending.needs_snapshot || !source.has_captured()) && queue_has_room;
+                    let left_session = had_play && game.play.is_none();
                     let frame = {
                         let _cap = rustudio_core::bench::scope("client_capture");
                         capture_client_frame(&mut game, &mut source, client_id, &name, want_snap)
+                            .or_else(|| {
+                                left_session.then(|| ClientPublishedFrame {
+                                    client_id,
+                                    name: name.clone(),
+                                    snapshot: None,
+                                    styled: Default::default(),
+                                    view: PlayView {
+                                        has_character: false,
+                                        skip: Default::default(),
+                                        chat_on: true,
+                                        topbar_inset: None,
+                                        backpack_on: true,
+                                        emotes_on: true,
+                                        hotbar: Default::default(),
+                                        status: Default::default(),
+                                        settings: None,
+                                        sim_steps: None,
+                                    },
+                                    mouse_behavior: 0,
+                                    mouse_icon: true,
+                                    camera_scriptable: false,
+                                    cursor_image: None,
+                                    clickable: false,
+                                    kicked: None,
+                                    core_scripts_active: false,
+                                    chat_on: true,
+                                    topbar_inset: None,
+                                    flashes: Vec::new(),
+                                    has_character: false,
+                                    leave_requested: true,
+                                    tb_ack_seq: 0,
+                                })
+                            })
                     };
                     let capture_ms = t_cap.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                     let log = std::mem::take(&mut game.log);
@@ -1055,6 +1101,7 @@ fn run_client_thread(
                         mb.published_frame = mb.published_frame.max(game.frame_no);
                         mb.last_step_secs = step_secs;
                         if let Some(frame) = frame {
+                            let is_leave = frame.leave_requested;
                             if frame.snapshot.as_ref().is_some_and(|s| s.replaces_document()) {
                                 mb.frames.clear();
                             }
@@ -1062,10 +1109,16 @@ fn run_client_thread(
                                 mb.frames.push(frame);
                             } else if let Some(last) = mb.frames.last_mut().filter(|f| f.snapshot.is_none()) {
                                 let prev_ack = last.tb_ack_seq;
+                                let prev_leave = last.leave_requested;
                                 *last = frame;
                                 last.tb_ack_seq = last.tb_ack_seq.max(prev_ack);
+                                last.leave_requested |= prev_leave;
                             } else if mb.frames.is_empty() {
                                 mb.frames.push(frame);
+                            } else if is_leave {
+                                if let Some(last) = mb.frames.last_mut() {
+                                    last.leave_requested = true;
+                                }
                             }
                         }
                         if !log.is_empty() {

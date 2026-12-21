@@ -295,6 +295,53 @@ impl ClientCharSim {
         }
     }
 
+    /// Tears down the active local character body, releases carried parts from
+    /// `p.skip`, and resets all pending/queued events and transient state.
+    fn teardown_character(&mut self, client_sim: &mut rustudio_physics::physics::client::ClientSim) {
+        if let Some(p) = client_sim.physics_mut() {
+            if self.model.is_some() {
+                p.remove_humanoid(self.model);
+            }
+            for r in self.carried.drain() {
+                p.skip.remove(&r);
+            }
+        } else {
+            self.carried.clear();
+        }
+        self.model = Ref::none();
+        self.root = Ref::none();
+        self.humanoid = Ref::none();
+        self.rig = None;
+        self.rig_key = 0;
+        self.parts_seen = 0;
+        self.dynamic = hum_glue::HumDyn::default();
+        self.ladder = None;
+        self.ladder_wait = 0;
+        self.last_speed = -1.0;
+        self.floor_material = mech::MATERIAL_AIR;
+        self.last_root = None;
+        self.active = false;
+        self.pending_snap = None;
+        self.touch_pairs.clear();
+        self.sent_wire_touch_pairs.clear();
+        self.pending_impulses.clear();
+        self.pending_hum_events.clear();
+        self.pending_client_touches.clear();
+        self.pending_wire_touches.clear();
+        self.pending_state_changes.clear();
+        self.pending_sub_positions.clear();
+        self.pending_running_speed = None;
+        self.pending_move_event = None;
+        self.pending_died = false;
+        self.last_sent_pose = None;
+        self.last_sent_pos = None;
+        self.seat = None;
+        self.unseat_grace = 0;
+        self.queued_jump = false;
+        self.queued_forced_state = None;
+        self.queued_move_target = None;
+    }
+
     /// Processes an authoritative Host `CharacterGrant` (spawn, respawn, server
     /// teleport, anchor, seat, or ownership handoff).
     pub(super) fn apply_grant(&mut self, game: &mut Game, grant: wire::CharacterGrant) {
@@ -311,22 +358,7 @@ impl ClientCharSim {
 
         let Some(s) = game.play.as_mut() else { return };
         if grant.mode == wire::CharOwnerMode::ServerOwned {
-            if self.model.is_some() {
-                if let Some(p) = s.client_sim.physics_mut() {
-                    p.remove_humanoid(self.model);
-                }
-            }
-            self.active = false;
-            self.pending_snap = None;
-            self.pending_impulses.clear();
-            self.touch_pairs.clear();
-            self.sent_wire_touch_pairs.clear();
-            self.pending_wire_touches.clear();
-            self.pending_state_changes.clear();
-            self.pending_sub_positions.clear();
-            self.last_sent_pose = None;
-            self.last_sent_pos = None;
-            self.last_root = None;
+            self.teardown_character(&mut s.client_sim);
             return;
         }
 
@@ -334,11 +366,7 @@ impl ClientCharSim {
         let client_root = s.map.s2c.get(&grant.root).copied().unwrap_or_else(Ref::none);
         let switched_model = client_model != self.model;
         if switched_model {
-            if self.model.is_some() {
-                if let Some(p) = s.client_sim.physics_mut() {
-                    p.remove_humanoid(self.model);
-                }
-            }
+            self.teardown_character(&mut s.client_sim);
             self.model = client_model;
             self.root = client_root;
             self.humanoid = s
@@ -347,24 +375,6 @@ impl ClientCharSim {
                 .filter(|cd| client_model.is_some() && cd.exists(client_model))
                 .and_then(|cd| cd.find_child(client_model, "Humanoid"))
                 .unwrap_or_else(Ref::none);
-            self.rig = None;
-            self.rig_key = 0;
-            self.parts_seen = 0;
-            self.carried.clear();
-            self.dynamic = hum_glue::HumDyn::default();
-            self.ladder = None;
-            self.ladder_wait = 0;
-            self.last_speed = -1.0;
-            self.floor_material = mech::MATERIAL_AIR;
-            self.active = false;
-            self.touch_pairs.clear();
-            self.sent_wire_touch_pairs.clear();
-            self.pending_wire_touches.clear();
-            self.pending_state_changes.clear();
-            self.pending_sub_positions.clear();
-            self.pending_died = false;
-            self.seat = None;
-            self.unseat_grace = 0;
         } else if client_root.is_some() {
             self.root = client_root;
         }
@@ -1113,7 +1123,10 @@ impl ClientCharSim {
                         if v.is_finite() {
                             last_char_v = Some(v);
                         }
-                    } else if s.client_sim.delegated(r) || !s.map.c2s.contains_key(&r) {
+                    } else if s.client_sim.delegated(r)
+                        || s.client_sim.is_local_unanchored_part(r)
+                        || !s.map.c2s.contains_key(&r)
+                    {
                         other_vel.push((r, v));
                     } else if let Some(writes) = &mut w.guest_writes {
                         let (base, additive) = w.velocity_write_bases.get(&r).copied().flatten().unwrap_or((Vec3::ZERO, false));
@@ -1520,5 +1533,140 @@ impl ClientCharSim {
             link.send_with_host_wake(ToHost::ClientTouch(edges), false, false)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirty_char_sim(sim: &mut ClientCharSim, carried_part: Ref, model: Ref, root: Ref) {
+        sim.mode = wire::CharOwnerMode::ClientOwned;
+        sim.epoch = 1;
+        sim.model = model;
+        sim.root = root;
+        sim.active = true;
+        sim.carried.insert(carried_part);
+        sim.pending_died = true;
+        sim.pending_running_speed = Some(16.0);
+        sim.pending_move_event = Some((State::Climbing, 5.0));
+        sim.pending_hum_events.push(HumPhaseEvents {
+            client_idx: 0,
+            state_changes: vec![(State::Running, State::Jumping)],
+            seat_change: None,
+            move_event: None,
+            running_speed: None,
+            floor_notifications: Vec::new(),
+            humanoid_server: None,
+            seat_server: None,
+        });
+        sim.pending_client_touches.push((root, carried_part, true));
+        sim.pending_state_changes.push((State::Running, State::Jumping));
+        sim.pending_sub_positions.push([1.0, 2.0, 3.0]);
+        sim.queued_jump = true;
+        sim.queued_forced_state = Some("Seated".into());
+        sim.queued_move_target = Some(Vec3::new(10.0, 0.0, 10.0));
+        sim.seat = Some(carried_part);
+        sim.unseat_grace = 3;
+    }
+
+    fn assert_sim_clean(sim: &ClientCharSim) {
+        assert!(!sim.pending_died);
+        assert!(sim.pending_running_speed.is_none());
+        assert!(sim.pending_move_event.is_none());
+        assert!(sim.pending_hum_events.is_empty());
+        assert!(sim.pending_client_touches.is_empty());
+        assert!(sim.pending_wire_touches.is_empty());
+        assert!(sim.pending_state_changes.is_empty());
+        assert!(sim.pending_sub_positions.is_empty());
+        assert!(sim.pending_impulses.is_empty());
+        assert!(!sim.queued_jump);
+        assert!(sim.queued_forced_state.is_none());
+        assert!(sim.queued_move_target.is_none());
+        assert!(sim.carried.is_empty());
+        assert!(sim.seat.is_none());
+        assert_eq!(sim.unseat_grace, 0);
+    }
+
+    #[test]
+    fn apply_grant_tears_down_pending_state_and_carried_skip_on_server_owned_and_model_swap() {
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play_joined();
+
+        let carried_a = Ref::new();
+        let carried_b = Ref::new();
+        let model_a = Ref::new();
+        let root_a = Ref::new();
+        let wire_model_b = Ref::new();
+        let wire_root_b = Ref::new();
+        let client_model_b = Ref::new();
+        let client_root_b = Ref::new();
+
+        {
+            let s = game.play.as_mut().unwrap();
+            if let Some(cd) = s.other_doc.as_mut() {
+                s.client_sim.ensure_world_for_character(
+                    cd,
+                    &s.map.c2s,
+                    rustudio_core::collision_groups::shared(),
+                    None,
+                );
+            }
+            s.map.s2c.insert(wire_model_b, client_model_b);
+            s.map.s2c.insert(wire_root_b, client_root_b);
+            let p = s.client_sim.physics_mut().expect("client physics");
+            p.skip.insert(carried_a);
+            p.skip.insert(carried_b);
+        }
+
+        // 1. ServerOwned handoff must clear pending_died, queued events, and p.skip for carried parts.
+        let mut sim = ClientCharSim::default();
+        dirty_char_sim(&mut sim, carried_a, model_a, root_a);
+        sim.apply_grant(
+            &mut game,
+            wire::CharacterGrant {
+                character: Ref::none(),
+                root: Ref::none(),
+                epoch: 2,
+                mode: wire::CharOwnerMode::ServerOwned,
+                pose: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                state: State::Running,
+                snap_pose: true,
+            },
+        );
+        assert_sim_clean(&sim);
+        assert!(
+            !game.play.as_ref().unwrap().client_sim.physics().unwrap().skip.contains(&carried_a),
+            "ServerOwned handoff must remove carried parts from client physics skip set"
+        );
+
+        // 2. Character model swap (ClientOwned -> new ClientOwned model) must clear the same state.
+        dirty_char_sim(&mut sim, carried_b, model_a, root_a);
+        sim.apply_grant(
+            &mut game,
+            wire::CharacterGrant {
+                character: wire_model_b,
+                root: wire_root_b,
+                epoch: 3,
+                mode: wire::CharOwnerMode::ClientOwned,
+                pose: Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY },
+                linear_velocity: [0.0; 3],
+                angular_velocity: [0.0; 3],
+                state: State::Running,
+                snap_pose: true,
+            },
+        );
+        assert_sim_clean(&sim);
+        assert_eq!(sim.model, client_model_b);
+        assert_eq!(sim.root, client_root_b);
+        assert!(
+            !game.play.as_ref().unwrap().client_sim.physics().unwrap().skip.contains(&carried_b),
+            "model swap must remove previous carried parts from client physics skip set"
+        );
+
+        game.stop_play(&mut ());
     }
 }

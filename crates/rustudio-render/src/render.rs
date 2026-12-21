@@ -69,7 +69,11 @@ struct LBlurRaw {
 /// kernel, `0.0..0.2` smoothly interpolates from identity to the default kernel,
 /// and `>= 0.2` uses the full level-3 (`>= 256 px`) or level-2 (`< 256 px`) filter.
 fn lshadow_blur_kernel(face_px: u32, softness: f32) -> ([f32; 4], [f32; 4], [f32; 4]) {
-    let s = softness.clamp(0.0, rustudio_core::mech::SHADOW_SOFTNESS_MAX);
+    let s = if softness.is_finite() {
+        softness.clamp(0.0, rustudio_core::mech::SHADOW_SOFTNESS_MAX)
+    } else {
+        0.0
+    };
     if s <= 0.0 {
         return ([1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0; 4]);
     }
@@ -555,7 +559,7 @@ impl LightShadows {
 
     /// Releases the large local-light shadow atlas back to 1x1 dummies when
     /// clearing/unloading a place. Returns `true` if `globals_bg` must be rebound.
-    fn release(&mut self, device: &wgpu::Device) -> bool {
+    fn release(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         if !self.allocated {
             return false;
         }
@@ -563,14 +567,28 @@ impl LightShadows {
         let moments_tex = Self::make_tex(device, "light shadow moments", 1, LSHADOW_FORMAT, U::RENDER_ATTACHMENT | U::TEXTURE_BINDING);
         let statics_tex = Self::make_tex(device, "light shadow statics", 1, LSHADOW_LIN_FORMAT, U::COPY_SRC | U::COPY_DST);
         self.moments_view = moments_tex.create_view(&Default::default());
-        self._moments_tex = moments_tex;
-        self.statics_tex = statics_tex;
-        self.work = None;
+        let old_moments = std::mem::replace(&mut self._moments_tex, moments_tex);
+        let old_statics = std::mem::replace(&mut self.statics_tex, statics_tex);
+        let old_work = self.work.take();
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        {
+            old_moments.destroy();
+            old_statics.destroy();
+            if let Some(w) = old_work {
+                w.lin_tex.destroy();
+                w.depth_view.texture().destroy();
+                w._blur_tex.destroy();
+                w.buf.destroy();
+            }
+        }
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        drop((old_moments, old_statics, old_work));
         self.atlas_side = 1;
         self.atlas = crate::lshadow::Atlas::new(0, 0);
         self.planner = Default::default();
         self.sizes.clear();
         self.slot_data.fill(0.0);
+        queue.write_buffer(&self.slots_buf, 0, bytemuck::cast_slice(&self.slot_data));
         self.allocated = false;
         true
     }
@@ -2952,6 +2970,23 @@ mod caster_tests {
         let (hw_sharp, _, _) = lshadow_blur_kernel(256, 0.02);
         let (hw_default, _, _) = lshadow_blur_kernel(256, 0.2);
         assert!(hw_sharp[0] > hw_default[0]);
+        // NaN softness degrades cleanly to unblurred identity kernel.
+        let (hw_nan, vw_nan, _) = lshadow_blur_kernel(256, f32::NAN);
+        assert_eq!(hw_nan, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(vw_nan, [1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mesh_part_detail_level_covers_all_levels_monotonically() {
+        let base = 2.0;
+        assert_eq!(mesh_part_detail_lod_px(0, base), base);
+        let mut prev = -1.0_f32;
+        for level in 1..=10 {
+            let px = mesh_part_detail_lod_px(level, base);
+            assert!(px > prev, "level {level} ({px}) must exceed level {} ({prev})", level - 1);
+            prev = px;
+        }
+        assert!(mesh_part_detail_lod_px(10, base) > mesh_part_detail_lod_px(5, base));
     }
 
     #[test]
@@ -4760,13 +4795,16 @@ struct Target {
     /// Lazily allocated secondary MSAA depth buffer for water, layered glass,
     /// and inline effects (avoids ~30 MiB at 4x MSAA on scenes without them).
     water_depth: std::sync::OnceLock<wgpu::TextureView>,
+    water_depth_failed: std::sync::atomic::AtomicBool,
     // OpenGL cannot sample a depth texture attached to the current pass.
     gl_layer_depth: std::sync::OnceLock<wgpu::TextureView>,
+    gl_layer_depth_failed: std::sync::atomic::AtomicBool,
     glass_bg: wgpu::BindGroup,
     glass_depth: wgpu::TextureView,
     /// Lazily allocated half-resolution SSAO targets and bind groups (avoids
     /// allocating SSAO buffers when SSAO is off and no refractive glass runs).
     ssao: std::sync::OnceLock<TargetSsao>,
+    ssao_failed: std::sync::atomic::AtomicBool,
     /// The tone-mapped image egui shows.
     display: wgpu::Texture,
     display_view: wgpu::TextureView,
@@ -4777,76 +4815,155 @@ struct Target {
 }
 
 impl Target {
-    fn water_depth(&self, device: &wgpu::Device) -> &wgpu::TextureView {
-        self.water_depth.get_or_init(|| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some("water surface depth"),
-                    size: wgpu::Extent3d {
-                        width: self.size[0],
-                        height: self.size[1],
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: self.samples,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: DEPTH_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
-        })
+    fn water_depth(&self, device: &wgpu::Device) -> Option<&wgpu::TextureView> {
+        if let Some(v) = self.water_depth.get() {
+            return Some(v);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.water_depth_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("water surface depth"),
+                size: wgpu::Extent3d {
+                    width: self.size[0],
+                    height: self.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: self.samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("water surface depth", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "water surface depth allocation failed ({}x{}): {err}", self.size[0], self.size[1]);
+            self.water_depth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.water_depth.set(view);
+        self.water_depth.get()
     }
 
-    fn ssao(&self, device: &wgpu::Device, viewport: &ViewportPipelines) -> &TargetSsao {
-        self.ssao.get_or_init(|| {
-            let (depth_format, ao_format) = post_float_formats(device);
-            let half = [self.size[0].div_ceil(2).max(1), self.size[1].div_ceil(2).max(1)];
-            let mut owned_textures = Vec::with_capacity(4);
-            let mut half_float = |label: &str, format: wgpu::TextureFormat| {
-                let t = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                let v = t.create_view(&Default::default());
-                owned_textures.push(t);
-                v
-            };
-            let depth_view = half_float("ssao depth", depth_format);
-            let scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
-            let views = [
-                half_float("ssao a", ao_format),
-                half_float("ssao b", ao_format),
-            ];
-            let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &viewport.ssao_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
-                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
-                    ],
-                })
-            };
-            let bgs = [
-                ssao_bg("ssao down", &views[1], &self.hdr_view),
-                ssao_bg("ssao", &depth_view, &scene_half_view),
-                ssao_bg("ssao blur across", &views[0], &scene_half_view),
-                ssao_bg("ssao blur down", &views[1], &scene_half_view),
-                ssao_bg("ssao apply", &views[0], &scene_half_view),
-            ];
-            TargetSsao { depth_view, scene_half_view, views, bgs, owned_textures }
-        })
+    fn gl_layer_depth(&self, device: &wgpu::Device) -> Option<&wgpu::TextureView> {
+        if let Some(v) = self.gl_layer_depth.get() {
+            return Some(v);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.gl_layer_depth_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("GL layered depth attachment"),
+                size: self.depth.texture().size(),
+                mip_level_count: 1,
+                sample_count: self.samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("GL layered depth attachment", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "GL layered depth allocation failed ({}x{}): {err}", self.size[0], self.size[1]);
+            self.gl_layer_depth_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.gl_layer_depth.set(view);
+        self.gl_layer_depth.get()
+    }
+
+    fn ssao(&self, device: &wgpu::Device, viewport: &ViewportPipelines) -> Option<&TargetSsao> {
+        if let Some(s) = self.ssao.get() {
+            return Some(s);
+        }
+        if crate::gpu_health::oom_seen()
+            || self.ssao_failed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (depth_format, ao_format) = post_float_formats(device);
+        let half = [self.size[0].div_ceil(2).max(1), self.size[1].div_ceil(2).max(1)];
+        let mut owned_textures = Vec::with_capacity(4);
+        let mut half_float = |label: &str, format: wgpu::TextureFormat| {
+            let t = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            owned_textures.push(t);
+            v
+        };
+        let depth_view = half_float("ssao depth", depth_format);
+        let scene_half_view = half_float("ssao scene half", wgpu::TextureFormat::Rgba8Unorm);
+        let views = [
+            half_float("ssao a", ao_format),
+            half_float("ssao b", ao_format),
+        ];
+        let ssao_bg = |label: &str, input: &wgpu::TextureView, scene: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &viewport.ssao_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.depth) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(input) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
+                ],
+            })
+        };
+        let bgs = [
+            ssao_bg("ssao down", &views[1], &self.hdr_view),
+            ssao_bg("ssao", &depth_view, &scene_half_view),
+            ssao_bg("ssao blur across", &views[0], &scene_half_view),
+            ssao_bg("ssao blur down", &views[1], &scene_half_view),
+            ssao_bg("ssao apply", &views[0], &scene_half_view),
+        ];
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            crate::gpu_health::mark_oom("ssao targets", &err.to_string());
+            return None;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "ssao target allocation failed ({}x{}): {err}", half[0], half[1]);
+            self.ssao_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        let _ = self.ssao.set(TargetSsao { depth_view, scene_half_view, views, bgs, owned_textures });
+        self.ssao.get()
     }
 }
 
@@ -10731,10 +10848,13 @@ impl Renderer {
             scene_copy,
             water_bg,
             water_depth: std::sync::OnceLock::new(),
+            water_depth_failed: std::sync::atomic::AtomicBool::new(false),
             gl_layer_depth: std::sync::OnceLock::new(),
+            gl_layer_depth_failed: std::sync::atomic::AtomicBool::new(false),
             glass_bg,
             glass_depth,
             ssao: std::sync::OnceLock::new(),
+            ssao_failed: std::sync::atomic::AtomicBool::new(false),
             display,
             display_view,
             owned_textures,
@@ -11593,15 +11713,10 @@ impl Renderer {
         // A part whose bounding radius covers less than LOD_MIN_PX pixels is skipped.
         let focal = size[1] as f32 * 0.5 / tan_half_fov.max(1e-3);
         let base_lod_px = frame.quality.map_or(rustudio_core::mech::LOD_MIN_PX, |p| p.lod_radius_pixels(size[1]));
-        let lod_px = match rustudio_core::rustudio_settings::studio_enum("RenderSettings", "MeshPartDetailLevel", 0) {
-
-            1 => 0.0,
-            2 => base_lod_px * 0.5,
-            3 => base_lod_px.max(1.5),
-            4 => base_lod_px.max(3.5),
-            5 => base_lod_px.max(6.0),
-            _ => base_lod_px,
-        };
+        let lod_px = mesh_part_detail_lod_px(
+            rustudio_core::rustudio_settings::studio_enum("RenderSettings", "MeshPartDetailLevel", 0),
+            base_lod_px,
+        );
         let lod_k = if off.lod { 0.0 } else { lod_px / focal };
         // Manual detail still has the highest Studio quality level's draw limit.
         // The diagnostic override bypasses it for the cloud depth probe.
@@ -13390,7 +13505,7 @@ impl Renderer {
             effects.prepare_scene(
                 rs, &mut encoder,
                 if fx_depth_copy { &target.glass_depth } else { &target.depth },
-                (has_water || refract_glass).then(|| target.water_depth(device)),
+                (has_water || refract_glass).then(|| target.water_depth(device)).flatten(),
                 f, if frame.wireframe { &[] } else { &depths }, glass_end,
                 self.gui_fog.0, self.gui_fog.1, self.gui_exposure,
             )
@@ -13398,18 +13513,9 @@ impl Renderer {
         let effects = prepared.as_ref().map(|up| (self.world_gui[sample_slot(samples)].as_ref().unwrap(), up));
         // Only GL with both overlapping layers and active effects needs a
         // second copy. Keep the sampled surface separate from the framebuffer.
-        let gl_layer_depth = (layered && fx_depth_copy && effects.is_some()).then(|| {
-            target.gl_layer_depth.get_or_init(|| device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("GL layered depth attachment"),
-                size: target.depth.texture().size(),
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            }).create_view(&Default::default()))
-        });
+        let gl_layer_depth = (layered && fx_depth_copy && effects.is_some())
+            .then(|| target.gl_layer_depth(device))
+            .flatten();
         let mut calls = 0usize;
         // The mesh (slot 0 vertices and indices) and texture (group 1) the
         // current pass has bound, so runs of one mesh across cells bind it
@@ -13681,11 +13787,13 @@ impl Renderer {
         // glass prepass write a separate attachment. Exclude any other
         // depth writer that can vary without a static geometry change.
         let resolve_glass = refract_glass || ((snapshot || effects.is_some()) && fx_depth_copy);
-        let run_ao = !frame.wireframe
+        let want_ao = !frame.wireframe
             && frame.quality.map_or_else(
                 || rustudio_core::rustudio_settings::performance_value("ssao") != "off",
                 |profile| profile.ssao(),
             );
+        let ssao_target = want_ao.then(|| target.ssao(device, normal_viewport)).flatten();
+        let run_ao = ssao_target.is_some();
         let depth_key = ((run_ao || resolve_glass || effects.is_some())
             && !frame.wireframe && !probe_active && !diagnostic_back
             && opaque_runs.is_empty() && !has_cutout
@@ -13716,7 +13824,18 @@ impl Renderer {
             || !blend_runs.is_empty()
             || effects.is_some()
             || !frame.lines.is_empty();
-        let inline_fx = same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene && !run_ao;
+        let want_water_depth = has_water
+            || refract_glass
+            || layered
+            || (same_depth && effects.is_some() && !snapshot && !fx_depth_copy && !inspect_scene && !run_ao);
+        let water_depth = want_water_depth.then(|| target.water_depth(device)).flatten();
+        let inline_fx = same_depth
+            && effects.is_some()
+            && !snapshot
+            && !fx_depth_copy
+            && !inspect_scene
+            && !run_ao
+            && water_depth.is_some();
         let split = snapshot || (effects.is_some() && !inline_fx) || (run_ao && has_post_ao_draws);
         let scene_pass = |encoder: &mut wgpu::CommandEncoder, label: &str, first: bool, last: bool| {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -13734,9 +13853,9 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: if layered && !first {
-                        gl_layer_depth.unwrap_or_else(|| target.water_depth(device))
+                        gl_layer_depth.or(water_depth).unwrap_or(&target.depth)
                     } else if inline_fx {
-                        target.water_depth(device)
+                        water_depth.unwrap_or(&target.depth)
                     } else {
                         &target.depth
                     },
@@ -14124,8 +14243,7 @@ impl Renderer {
         // waterfalls, beams, and particles) so behind-surface opaque depth never
         // bleeds dark AO onto foreground transparents.
         let r_ssao_scope = rustudio_core::bench::scope("r_ssao_encode");
-        if run_ao {
-            let ssao = target.ssao(device, normal_viewport);
+        if let Some(ssao) = ssao_target {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ssao depth"),
@@ -14208,17 +14326,19 @@ impl Renderer {
             let r_split_scope = rustudio_core::bench::scope("r_water_glass_encode");
             // A separate immutable snapshot prevents sampling an active depth attachment.
             if resolve_glass && !(same_depth && target.depth_history.glass) {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("glass depth snapshot"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target.glass_depth,
-                        depth_slice: None, resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
-                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
-                });
-                pass.set_pipeline(normal_viewport.glass_resolve(device));
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &target.ssao(device, normal_viewport).bgs[0], &[]);
-                pass.draw(0..3, 0..1);
+                if let Some(ssao) = target.ssao(device, normal_viewport) {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("glass depth snapshot"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &target.glass_depth,
+                            depth_slice: None, resolve_target: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                    });
+                    pass.set_pipeline(normal_viewport.glass_resolve(device));
+                    pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(1, &ssao.bgs[0], &[]);
+                    pass.draw(0..3, 0..1);
+                }
             }
             if snapshot {
                 encoder.copy_texture_to_texture(
@@ -14235,16 +14355,18 @@ impl Renderer {
             // The closest water or glass surface clips both later layers
             // and effects. A single pane needs no depth prepass without FX.
             if layered {
-                // Opaque depth stays immutable for reflection rays, SSAO,
-                // world GUI, and the next frame's static-depth reuse.
-                encoder.copy_texture_to_texture(
-                    target.depth.texture().as_image_copy(),
-                    target.water_depth(device).texture().as_image_copy(),
-                    target.depth.texture().size(),
-                );
+                if let Some(wd) = water_depth {
+                    // Opaque depth stays immutable for reflection rays, SSAO,
+                    // world GUI, and the next frame's static-depth reuse.
+                    encoder.copy_texture_to_texture(
+                        target.depth.texture().as_image_copy(),
+                        wd.texture().as_image_copy(),
+                        target.depth.texture().size(),
+                    );
+                }
             }
             let glass_depth = (layered || effects.is_some()) && refract_glass;
-            if has_water || glass_depth {
+            if let Some(wd) = (has_water || glass_depth).then_some(water_depth).flatten() {
                 if has_water {
                     let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel);
                     queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
@@ -14261,7 +14383,7 @@ impl Renderer {
                         },
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: target.water_depth(device),
+                        view: wd,
                         depth_ops: Some(wgpu::Operations {
                             load: if layered { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(0.0) },
                             store: wgpu::StoreOp::Store,
@@ -14320,9 +14442,9 @@ impl Renderer {
             if has_water {
                 crate::gpu_timing::mark(&mut encoder, "gpu: terrain water");
             }
-            if let Some(attachment) = gl_layer_depth {
+            if let (Some(attachment), Some(wd)) = (gl_layer_depth, water_depth) {
                 encoder.copy_texture_to_texture(
-                    target.water_depth(device).texture().as_image_copy(),
+                    wd.texture().as_image_copy(),
                     attachment.texture().as_image_copy(),
                     attachment.texture().size(),
                 );
@@ -14497,6 +14619,9 @@ impl SunCacheSlot {
         if self.work.is_some() {
             return true;
         }
+        if crate::gpu_health::oom_seen() {
+            return false;
+        }
         let side = self.side;
         let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -14526,6 +14651,25 @@ impl SunCacheSlot {
         }
         self.work = Some(SunCacheWork { tex, view, h_bg });
         true
+    }
+}
+
+/// Maps `RenderSettings.MeshPartDetailLevel` (`0 = DistanceBased`,
+/// `1..=10 = Level00..=Level09`) to the minimum projected pixel radius for
+/// mesh LOD culling.
+fn mesh_part_detail_lod_px(level: u32, base_lod_px: f32) -> f32 {
+    match level {
+        1 => 0.0,
+        2 => base_lod_px * 0.5,
+        3 => base_lod_px.max(1.5),
+        4 => base_lod_px.max(3.5),
+        5 => base_lod_px.max(6.0),
+        6 => base_lod_px.max(9.0),
+        7 => base_lod_px.max(12.0),
+        8 => base_lod_px.max(16.0),
+        9 => base_lod_px.max(22.0),
+        10 => base_lod_px.max(30.0),
+        _ => base_lod_px,
     }
 }
 
@@ -15640,7 +15784,7 @@ impl Renderer {
         self.dynamic_caster_dirty.clear();
         self.sun_cache.clear();
         self.sun.release_temp();
-        if self.lshadow.release(device) {
+        if self.lshadow.release(device, queue) {
             self.rebind_globals(device);
         }
         for wg in self.world_gui.iter_mut().flatten() {

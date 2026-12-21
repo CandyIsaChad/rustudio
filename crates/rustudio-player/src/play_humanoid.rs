@@ -1189,68 +1189,36 @@ impl Game {
         else {
             return out;
         };
+        let is_network_peer = self.play.as_ref().is_some_and(PlaySession::network_proxy);
         // The character can leave the DOM (a replicated delete: a round's
         // reset, a death) before the Player's next Character arrives and
         // replaces it here: nothing of it is stepped meanwhile
         // (descendants_of on the removed model panicked the gameplay thread).
         if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
+            if is_network_peer {
+                self.revoke_peer_char_ownership(model, root);
+            }
             return out;
         }
-        let is_network_peer = self.play.as_ref().is_some_and(PlaySession::network_proxy);
         let want_client_owned = is_network_peer
             && self.play.as_ref().is_some_and(|s| {
+                let seated = s
+                    .character
+                    .as_ref()
+                    .is_some_and(|c| c.state == State::Seated || c.seat.is_some());
                 !s.authority.server
                     && !s.character_server_owned(&self.doc)
                     && !s.character.as_ref().is_some_and(|c| c.dead)
                     && !s.map.gameplay_paused()
                     && s.map.s2c.contains_key(&model)
                     && s.map.s2c.contains_key(&root)
+                    && (seated || !Self::server_only_joined_anchor(&self.doc, s, root))
             });
         if want_client_owned {
             return self.hum_pre_remote_owned(dt, humanoid, model, root);
         }
         if is_network_peer {
-            if let Some(s) = self.play.as_mut() {
-                s.physics.set_humanoid_remote_owned(model, false);
-                let doc_root = rustudio_render::scene::xform_of(&self.doc, root);
-                let (last_root, vel, st) = s
-                    .character
-                    .as_ref()
-                    .map_or((None, Vec3::ZERO, State::Running), |c| (c.last_root, c.velocity, c.state));
-                if let Some(peer) = s
-                    .client
-                    .as_mut()
-                    .and_then(|c| c.world.as_mut())
-                    .and_then(|w| w.play_peer.as_deref_mut())
-                {
-                    let owner = &mut peer.char_owner;
-                    if owner.mode != rustudio_engine::runtime::PeerCharMode::ServerOwned
-                        || owner.character != Some(model)
-                    {
-                        owner.epoch = owner.epoch.wrapping_add(1).max(1);
-                        owner.mode = rustudio_engine::runtime::PeerCharMode::ServerOwned;
-                        owner.character = Some(model);
-                        owner.root = Some(root);
-                        owner.latest_pose = None;
-                        owner.pending_sub_positions.clear();
-                        owner.active_client_touch_pairs.clear();
-                        let pose = doc_root
-                            .or(last_root)
-                            .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                        owner.pending_grant = Some(rustudio_engine::runtime::PeerCharGrant {
-                            model,
-                            root,
-                            epoch: owner.epoch,
-                            mode: rustudio_engine::runtime::PeerCharMode::ServerOwned,
-                            pose,
-                            lin_vel: vel,
-                            ang_vel: Vec3::ZERO,
-                            state: st,
-                            snap_pose: true,
-                        });
-                    }
-                }
-            }
+            self.revoke_peer_char_ownership(model, root);
         }
         // Its owner moved its own copy out of its Workspace: the body holds
         // where it was and nothing of it is stepped (`owner_has_character`).
@@ -1765,6 +1733,52 @@ impl Game {
         out
     }
 
+    /// Revokes `ClientOwned` authority back to `ServerOwned` for a networked
+    /// peer and queues the revocation `PeerCharGrant` even if `model` or `root`
+    /// already left `self.doc` or `s.map.s2c`.
+    fn revoke_peer_char_ownership(&mut self, model: Ref, root: Ref) {
+        let Some(s) = self.play.as_mut() else { return };
+        s.physics.set_humanoid_remote_owned(model, false);
+        let doc_root = rustudio_render::scene::xform_of(&self.doc, root);
+        let (last_root, vel, st) = s
+            .character
+            .as_ref()
+            .map_or((None, Vec3::ZERO, State::Running), |c| (c.last_root, c.velocity, c.state));
+        if let Some(peer) = s
+            .client
+            .as_mut()
+            .and_then(|c| c.world.as_mut())
+            .and_then(|w| w.play_peer.as_deref_mut())
+        {
+            let owner = &mut peer.char_owner;
+            if owner.mode != rustudio_engine::runtime::PeerCharMode::ServerOwned
+                || owner.character != Some(model)
+            {
+                owner.epoch = owner.epoch.wrapping_add(1).max(1);
+                owner.mode = rustudio_engine::runtime::PeerCharMode::ServerOwned;
+                owner.character = Some(model);
+                owner.root = Some(root);
+                owner.latest_pose = None;
+                owner.pending_sub_positions.clear();
+                owner.active_client_touch_pairs.clear();
+                let pose = doc_root
+                    .or(last_root)
+                    .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                owner.pending_grant = Some(rustudio_engine::runtime::PeerCharGrant {
+                    model,
+                    root,
+                    epoch: owner.epoch,
+                    mode: rustudio_engine::runtime::PeerCharMode::ServerOwned,
+                    pose,
+                    lin_vel: vel,
+                    ang_vel: Vec3::ZERO,
+                    state: st,
+                    snap_pose: true,
+                });
+            }
+        }
+    }
+
     /// Host-side `hum_pre` for a Classic ClientOwned networked character:
     /// switches the server `HumBody` to kinematic remote-owned mode, fences
     /// explicit server teleports/spawns/anchors/seats with monotonic epochs,
@@ -1813,7 +1827,12 @@ impl Game {
         out.seat_change = self.update_seat(humanoid, seat_jump, dt);
         let seat_root = self.seat_root_xform();
         let doc_root = rustudio_render::scene::xform_of(&self.doc, root);
-        let server_anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)));
+        let unseated = !seated_state && seat_root.is_none();
+        let server_anchored = matches!(self.doc.prop(root, "Anchored"), Some(Variant::Bool(true)))
+            || (unseated
+                && rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| {
+                    g.grounded(&self.doc, root)
+                }));
 
         let mut died_now = false;
         let mut applied_pose: Option<rustudio_engine::runtime::PeerCharPose> = None;
@@ -1886,7 +1905,13 @@ impl Game {
                         snap_pose: true,
                     });
                 }
-                if owner.latest_pose.as_ref().is_some_and(|p| p.epoch == owner.epoch && p.model == model) {
+                if server_anchored {
+                    // While the server holds the root anchored or welded to a
+                    // grounded assembly, discard incoming client poses so the
+                    // character cannot drift off its server anchor.
+                    owner.latest_pose = None;
+                    owner.pending_sub_positions.clear();
+                } else if owner.latest_pose.as_ref().is_some_and(|p| p.epoch == owner.epoch && p.model == model) {
                     applied_pose = owner.latest_pose.take();
                     sub_positions = std::mem::take(&mut owner.pending_sub_positions);
                     if let Some(p) = &applied_pose {
@@ -5442,5 +5467,124 @@ mod floor_material_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn hum_pre_remote_owned_ignores_client_pose_while_welded_grounded_or_server_anchored() {
+        use super::*;
+        use rustudio_engine::runtime::{PeerCharMode, PeerCharPose, RunMode};
+
+        let mut game = Game::new(None);
+        game.default_player_scripts = false;
+        game.start_play_solo_hosted(RunMode::Play, &mut (), false, None);
+        let slot = game.add_play_slot(&mut (), true).expect("add proxy slot");
+        game.swap_client(slot);
+
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 20);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local p = game.Players:GetPlayers()[1]
+                assert(p, "no player")
+                if not p.Character then p:LoadCharacter() end
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 5);
+        game.swap_client(slot);
+
+        let (humanoid, model, root) = {
+            let s = game.play.as_ref().unwrap();
+            let ch = s.character.as_ref().expect("character");
+            (ch.humanoid, ch.model, ch.rig.root)
+        };
+        let anchor_xf = Xform { pos: Vec3::new(0.0, 50.0, 0.0), rot: Mat3::IDENTITY };
+        assert_eq!(
+            game.run_luau(
+                Side::Server,
+                r#"
+                    local p = game.Players:GetPlayers()[1]
+                    local hrp = p.Character.HumanoidRootPart
+                    local anchor = Instance.new("Part")
+                    anchor.Name = "ReplicatedAnchor"
+                    anchor.Anchored = true
+                    anchor.Size = Vector3.new(2, 2, 2)
+                    anchor.CFrame = CFrame.new(0, 50, 0)
+                    anchor.Parent = workspace
+                    hrp.CFrame = anchor.CFrame
+                    local weld = Instance.new("Weld")
+                    weld.Name = "AnchorWeld"
+                    weld.Part0 = anchor
+                    weld.Part1 = hrp
+                    weld.Parent = anchor
+                "#,
+            ),
+            None
+        );
+        game.server_front();
+        let ws = game.doc.workspace().unwrap();
+        let anchor_part = game.doc.find_named(ws, "ReplicatedAnchor").expect("ReplicatedAnchor");
+        let weld = game.doc.find_named(anchor_part, "AnchorWeld").expect("AnchorWeld");
+
+        // Mark anchor + weld as replicated so `server_only_joined_anchor` is false
+        // and the character stays in `hum_pre_remote_owned`.
+        let epoch = {
+            let s = game.play.as_mut().unwrap();
+            s.map.s2c.entry(model).or_insert_with(Ref::new);
+            s.map.s2c.entry(root).or_insert_with(Ref::new);
+            s.map.s2c.insert(anchor_part, Ref::new());
+            s.map.s2c.insert(weld, Ref::new());
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            peer.char_owner.mode = PeerCharMode::ClientOwned;
+            peer.char_owner.character = Some(model);
+            peer.char_owner.root = Some(root);
+            peer.char_owner.epoch = 5;
+            peer.char_owner.last_applied_root = Some(anchor_xf);
+            peer.char_owner.epoch
+        };
+
+        assert!(
+            rustudio_engine::runtime::domains::world::part::with_graph(&game.doc, |g| g.grounded(&game.doc, root)),
+            "welded root must be grounded in part graph"
+        );
+        // First hum_pre_remote_owned latches welded server_anchored and bumps epoch with a snap grant.
+        let _ = game.hum_pre_remote_owned(1.0 / 60.0, humanoid, model, root);
+        let cur_epoch = {
+            let s = game.play.as_mut().unwrap();
+            assert!(s.character.as_ref().unwrap().server_anchored, "welded grounding must set server_anchored");
+            let peer = s.client.as_mut().unwrap().world.as_mut().unwrap().play_peer.as_deref_mut().unwrap();
+            assert!(peer.char_owner.epoch >= epoch);
+            let cur_epoch = peer.char_owner.epoch;
+            // Inject an incoming client pose at the current epoch trying to move far away.
+            peer.char_owner.latest_pose = Some(PeerCharPose {
+                model,
+                epoch: cur_epoch,
+                root_pose: Xform { pos: Vec3::new(999.0, 5.0, 0.0), rot: Mat3::IDENTITY },
+                lin_vel: Vec3::new(50.0, 0.0, 0.0),
+                ang_vel: Vec3::ZERO,
+                state: State::Running,
+                state_changes: Vec::new(),
+                running_speed: None,
+                move_event: None,
+                limb_poses: Vec::new(),
+                died: false,
+                sub_positions: Vec::new(),
+            });
+            cur_epoch
+        };
+        let _ = game.hum_pre_remote_owned(1.0 / 60.0, humanoid, model, root);
+        {
+            let s = game.play.as_ref().unwrap();
+            let ch = s.character.as_ref().unwrap();
+            assert!(
+                ch.last_root.is_some_and(|xf| (xf.pos - anchor_xf.pos).length() < 1e-2),
+                "incoming client pose must be ignored while welded server_anchored holds: {:?}",
+                ch.last_root
+            );
+            let peer = s.client.as_ref().unwrap().world.as_ref().unwrap().play_peer.as_deref().unwrap();
+            assert_eq!(peer.char_owner.epoch, cur_epoch);
+            assert!(peer.char_owner.latest_pose.is_none(), "stale client pose must be discarded while anchored");
+        }
+        game.stop_play(&mut ());
     }
 }
