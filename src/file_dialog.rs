@@ -21,6 +21,8 @@ pub enum Purpose {
     OpenPlace,
     OpenFolder,
     SaveAs,
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveScript { document: u64, script: Ref },
     InsertModel,
     /// The selection when the dialog opened.
     SaveSelection { selection: Vec<Ref>, document: u64 },

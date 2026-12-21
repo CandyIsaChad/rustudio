@@ -1685,7 +1685,7 @@ pub fn log_view(ui: &mut egui::Ui, st: &mut OutputState, log: &[LogLine]) -> usi
                     let row_h = prow.row.size.y.max(row_height) * scale;
                     let row_w = prow.row.size.x * scale;
                     let mut x_offsets = Vec::with_capacity(prow.row.glyphs.len() + 2);
-                    for glyph in &prow.row.glyphs {
+                    for glyph in prow.row.glyphs.iter().filter(|g| !g.extra) {
                         if has_sel && sel_start_utf16.is_none() && (*log_idx, line_col) >= lo {
                             sel_start_utf16 = Some(cur_utf16);
                             sel_start_char = Some(cur_char);

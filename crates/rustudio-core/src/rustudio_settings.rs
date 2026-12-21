@@ -115,6 +115,8 @@ pub struct Opt {
 
 pub const SOLVERS: &[(&str, &str)] = &[("studio", "Studio solver (default)"), ("rapier", "Legacy (rapier)")];
 
+const CURSOR_STYLES: &[(&str, &str)] = &[("beam", "Beam"), ("block", "Block"), ("underline", "Underline")];
+
 /// Screen orientation / rotation lock choices for mobile devices.
 pub const ROTATION_LOCK_MODES: &[(&str, &str)] = &[
     ("auto", "Off (Auto)"),
@@ -596,6 +598,30 @@ pub const OPTS: &[Opt] = &[
         desc: "Use rustudio's native 2D GUI gizmos or Roblox's built-in UIEditor plugin. Applies when opening a place or restarting.",
         env: "RUSTUDIO_BUILTIN_UI_EDITOR",
         kind: OptKind::Choice(TOOL_IMPLS),
+    },
+    Opt {
+        key: "script_cursor",
+        cat: "Script Editor",
+        label: "Cursor style",
+        desc: "Cursor for regular editing without Vim Mode.",
+        env: "RUSTUDIO_SCRIPT_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
+    },
+    Opt {
+        key: "vim_cursor",
+        cat: "Script Editor",
+        label: "Vim cursor style",
+        desc: "Cursor for Normal and Visual modes when the Vim Mode addon is enabled.",
+        env: "RUSTUDIO_VIM_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
+    },
+    Opt {
+        key: "vim_insert_cursor",
+        cat: "Script Editor",
+        label: "Vim Insert cursor style",
+        desc: "Cursor while typing in Vim Insert mode.",
+        env: "RUSTUDIO_VIM_INSERT_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
     },
     Opt {
         key: "addon_ui_theme",
@@ -1371,6 +1397,7 @@ pub fn weak_gpu() -> bool {
 /// A Performance/Interface Choice row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
     match key {
+        "vim_cursor" => return Some("block"),
         "rotation_lock" => return Some("auto"),
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
@@ -1398,8 +1425,8 @@ fn choice_default(key: &str) -> Option<&'static str> {
     }
     // Studio's frame-rate manager is on by default (RenderSettings.EnableFRM,
     // "Defaults to true"), so its editor viewport lowers quality to hold the
-    // frame rate; manual full quality held big places near 17 fps on an
-    // integrated GPU (Momentum Mile: 147k parts, 3,019 lights).
+    // frame rate; manual full quality held a large place near 17 fps on an
+    // integrated GPU.
     (key == "quality").then_some("automatic")
 }
 
@@ -1423,6 +1450,7 @@ pub fn performance_value(key: &str) -> &'static str {
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
+        "script_cursor" | "vim_cursor" | "vim_insert_cursor" => Shown::Choice(performance_choice(o.key)),
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
@@ -2416,6 +2444,28 @@ pub fn one_way_lag_s() -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn script_and_vim_cursors_can_be_changed_and_reset_independently() {
+        assert_eq!(performance_value("script_cursor"), "beam");
+        assert_eq!(performance_value("vim_cursor"), "block");
+        assert_eq!(performance_value("vim_insert_cursor"), "beam");
+
+        set_choice("script_cursor", "underline", "beam");
+        set_choice("vim_cursor", "beam", "beam");
+        assert_eq!(performance_value("script_cursor"), "underline");
+        assert_eq!(performance_value("vim_cursor"), "beam");
+        assert_eq!(saved("vim_cursor"), Some(Value::String("beam".into())));
+
+        set_choice("script_cursor", "beam", "beam");
+        assert_eq!(saved("script_cursor"), None);
+        assert_eq!(performance_value("script_cursor"), "beam");
+        assert_eq!(performance_value("vim_cursor"), "beam");
+
+        set_choice("vim_cursor", "block", "beam");
+        assert_eq!(saved("vim_cursor"), None);
+        assert_eq!(performance_value("vim_cursor"), "block");
+    }
 
     #[test]
     fn frame_limit_takes_presets_and_typed_numbers() {

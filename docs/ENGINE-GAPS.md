@@ -293,6 +293,11 @@ walking states), Seat:Sit / VehicleSeat:Sit, client-side HealthChanged /
 Died from a replicated Health, Lighting.ClockTime / TimeOfDay /
 SetMinutesAfterMidnight as one value.
 
+**NPC seating follow-up:** Server NPCs can sit via `Seat:Sit`,
+`VehicleSeat:Sit` or a `SeatWeld` to the root. The `npc_seat_*` Play tests
+cover `Seated` on both sides, seat reuse after removal, and replacing a weld
+without ejecting the new occupant. Touch-to-sit remains player-only.
+
 ### Place A as a game: why Round read nil and no one scored
 
 Diagnosed with probes on both sides (round 13):

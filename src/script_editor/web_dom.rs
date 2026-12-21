@@ -850,6 +850,14 @@ mod web_edit_tests {
     }
 
     #[test]
+    fn shift_arrows_are_not_intercepted_by_smart_edit() {
+        let mut text = "one two".to_string();
+        assert_eq!(smart_edit(&mut text, 0, 0, "ShiftArrowRight"), None);
+        assert_eq!(smart_edit(&mut text, 7, 7, "ShiftArrowLeft"), None);
+        assert_eq!(press("print(|)", "`"), "print(`|`)");
+    }
+
+    #[test]
     fn enter_closes_functions_and_preserves_outer_call() {
         assert_eq!(press("local function moveto(target)|", "Enter"),
             "local function moveto(target)\n\t|\nend");

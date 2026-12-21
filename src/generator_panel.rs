@@ -17,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use rustudio_core::time::Instant;
 
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText, Sense,
@@ -33,6 +32,7 @@ use rustudio_account::generation::{
 use rustudio_core::doc;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 use rustudio_core::ios_dialog as rfd;
+use rustudio_core::time::Instant;
 use rustudio_engine::{theme, ti};
 
 use crate::app::Editor;

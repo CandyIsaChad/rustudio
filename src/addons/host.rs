@@ -171,6 +171,14 @@ pub enum EditorCursorStyle {
 }
 
 impl EditorCursorStyle {
+    fn configured(key: &str) -> Self {
+        match rustudio_core::rustudio_settings::performance_value(key) {
+            "block" => Self::Block,
+            "underline" => Self::Underline,
+            _ => Self::Line,
+        }
+    }
+
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "line" | "bar" | "beam" => Some(Self::Line),
@@ -197,7 +205,7 @@ pub struct ScriptTextEdit {
 }
 
 /// Key or text event dispatched to `rustudio.editor.on_key` handlers.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ScriptKeyEvent<'a> {
     pub script_id: &'a str,
     pub is_text: bool,
@@ -212,6 +220,7 @@ pub struct ScriptKeyEvent<'a> {
     pub anchor_byte: usize,
     pub line: usize,
     pub col: usize,
+    pub read_clipboard: Option<fn(bool) -> Option<String>>,
 }
 
 /// Outcome returned by dispatching a key/text event to script editor addons.
@@ -223,6 +232,10 @@ pub struct ScriptKeyOutcome {
     pub cursor: Option<(usize, usize)>,
     pub scroll_to_cursor: bool,
     pub open_find: bool,
+    pub(crate) open_vim_command: bool,
+    pub copy_text: Option<String>,
+    /// Negative steps undo, positive steps redo in this script only.
+    pub history: i32,
 }
 
 /// Diagnostic contributed by `rustudio.editor.on_change`.
@@ -781,6 +794,7 @@ struct AddonBridge {
     on_script_format: Option<RegistryKey>,
     editor_cursor_style: Option<EditorCursorStyle>,
     editor_status: Option<EditorStatusBadge>,
+    editor_selecting: bool,
     on_selection_changed: Option<RegistryKey>,
     on_place_opened: Option<RegistryKey>,
     on_explorer_badges: Option<RegistryKey>,
@@ -810,6 +824,7 @@ impl AddonBridge {
 /// One live sandboxed Luau addon VM.
 struct AddonInstance {
     lua: Lua,
+    builtin_vim: bool,
     bridge: Rc<RefCell<AddonBridge>>,
     deactivate_fn: Option<RegistryKey>,
     source_fingerprint: u64,
@@ -1369,10 +1384,9 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_key.is_some())
     }
 
-    /// The browser textarea reports edits after insertion. Key handlers like Vim
-    /// need the egui editor so they can consume input before it changes the text.
+    /// The browser textarea can't consume modal keys before insertion or draw custom cursors.
     pub(crate) fn allows_dom_editor(&self) -> bool {
-        !self.has_script_key_handlers()
+        !self.has_script_key_handlers() && self.editor_cursor_style() == EditorCursorStyle::Line
     }
 
     /// Returns `true` if any active addon has registered an `on_change` analyzer/decorator.
@@ -1403,16 +1417,39 @@ impl AddonHost {
             .any(|i| i.bridge.borrow().on_script_format.is_some())
     }
 
-    /// Highest-precedence cursor shape requested by active script editor addons.
+    /// Honor explicit addon cursors; Vim uses block for navigation and line for typing.
     pub fn editor_cursor_style(&self) -> EditorCursorStyle {
         for id in self.ordered_instance_ids() {
             if let Some(inst) = self.instances.get(&id) {
                 if let Some(style) = inst.bridge.borrow().editor_cursor_style {
+                    if id == rustudio_addons::VIM_MODE_ADDON_ID {
+                        return EditorCursorStyle::configured(if style == EditorCursorStyle::Block {
+                            "vim_cursor"
+                        } else {
+                            "vim_insert_cursor"
+                        });
+                    }
                     return style;
                 }
             }
         }
-        EditorCursorStyle::Line
+        EditorCursorStyle::configured("script_cursor")
+    }
+
+    pub(crate) fn vim_active(&self) -> bool {
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.builtin_vim)
+    }
+
+    pub(crate) fn vim_inserting(&self) -> bool {
+        // Read the mode signal before user cursor preferences remap it.
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.builtin_vim && vim.bridge.borrow().editor_cursor_style == Some(EditorCursorStyle::Line))
+    }
+
+    pub(crate) fn vim_selecting(&self) -> bool {
+        self.instances.get(rustudio_addons::VIM_MODE_ADDON_ID)
+            .is_some_and(|vim| vim.bridge.borrow().editor_selecting)
     }
 
     /// Highest-precedence footer status badge requested by active script editor addons.
@@ -1468,7 +1505,11 @@ impl AddonHost {
     /// Dispatches a script editor key or text event across active addons in load order.
     /// Stops at the first addon returning `consumed = true`.
     pub fn dispatch_script_key(&mut self, ev: &ScriptKeyEvent<'_>) -> ScriptKeyOutcome {
-        let ids = self.ordered_instance_ids();
+        let ids = if matches!(ev.key, "MouseSelection" | "HistorySelection") {
+            vec![rustudio_addons::VIM_MODE_ADDON_ID.to_owned()]
+        } else {
+            self.ordered_instance_ids()
+        };
         for addon_id in ids {
             let (call_res, timed_out) = {
                 let Some(inst) = self.instances.get(&addon_id) else {
@@ -1499,6 +1540,16 @@ impl AddonHost {
                     tbl.set("anchor", ev.anchor_byte)?;
                     tbl.set("line", ev.line)?;
                     tbl.set("col", ev.col)?;
+                    if inst.builtin_vim && matches!(ev.text, "p" | "P" | "+") {
+                        if let Some(read) = ev.read_clipboard {
+                            tbl.set(
+                                "read_clipboard",
+                                inst.lua.create_function(move |_, explicit: Option<bool>| {
+                                    Ok(read(explicit.unwrap_or(false)))
+                                })?,
+                            )?;
+                        }
+                    }
                     let ret: Value = func.call(tbl)?;
                     match ret {
                         Value::Nil | Value::Boolean(false) => Ok(None),
@@ -1514,7 +1565,14 @@ impl AddonHost {
                                     let et = pair?;
                                     let start = et.get::<usize>("start")?;
                                     let end = et.get::<usize>("end")?;
-                                    let text = et.get::<String>("text")?;
+                                    let text = if et.get::<Option<bool>>("toggle_comment")?.unwrap_or(false) {
+                                        let block = ev.source.get(start..end).ok_or_else(|| {
+                                            mlua::Error::runtime("invalid comment range")
+                                        })?;
+                                        crate::script_editor::edit_ops::comment_replacement(block).0
+                                    } else {
+                                        et.get::<String>("text")?
+                                    };
                                     edits.push(ScriptTextEdit { start, end, text });
                                 }
                             }
@@ -1541,6 +1599,9 @@ impl AddonHost {
                                 if let Some(style) = EditorCursorStyle::parse(&style_str) {
                                     inst.bridge.borrow_mut().editor_cursor_style = Some(style);
                                 }
+                            }
+                            if let Some(selecting) = res_tbl.get::<Option<bool>>("selecting")? {
+                                inst.bridge.borrow_mut().editor_selecting = selecting;
                             }
                             match res_tbl.get::<Value>("status")? {
                                 Value::Boolean(false) => {
@@ -1585,6 +1646,9 @@ impl AddonHost {
                                 cursor,
                                 scroll_to_cursor,
                                 open_find,
+                                open_vim_command: inst.builtin_vim && res_tbl.get::<bool>("open_vim_command")?,
+                                copy_text: if inst.builtin_vim { res_tbl.get("copy_text")? } else { None },
+                                history: res_tbl.get::<Option<i32>>("history")?.unwrap_or(0).clamp(-500, 500),
                             }))
                         }
                         _ => Ok(None),
@@ -1600,6 +1664,7 @@ impl AddonHost {
                         || !outcome.edits.is_empty()
                         || outcome.cursor.is_some()
                         || outcome.open_find
+                        || outcome.history != 0
                     {
                         return outcome;
                     }
@@ -3056,6 +3121,7 @@ impl AddonHost {
             on_script_format: None,
             editor_cursor_style: None,
             editor_status: None,
+            editor_selecting: false,
             on_selection_changed: None,
             on_place_opened: None,
             on_explorer_badges: None,
@@ -3117,6 +3183,8 @@ impl AddonHost {
         };
 
         Ok(AddonInstance {
+            builtin_vim: matches!(addon.source, AddonSource::BuiltIn)
+                && addon.manifest.id == rustudio_addons::VIM_MODE_ADDON_ID,
             lua,
             bridge,
             deactivate_fn,
@@ -3896,6 +3964,7 @@ fn install_sandboxed_globals(
                 {
                     return require_cap(&b, Capability::ScriptEditorRead);
                 }
+                b.editor_selecting = false;
                 b.editor_status = text.filter(|t| !t.is_empty()).map(|t| EditorStatusBadge {
                     text: t,
                     color: color.as_deref().and_then(parse_hex_color32),
@@ -7122,6 +7191,9 @@ mod tests {
         let ext = make_addon(
             "test.ed_ext",
             r##"
+            rustudio.editor.on_key(function()
+                return { consumed = true, open_vim_command = true }
+            end)
             rustudio.editor.on_change(function(doc)
                 local diags = {}
                 local decor = {}
@@ -7154,6 +7226,7 @@ mod tests {
             cap_set(&[Capability::ScriptEditorRead, Capability::ScriptEditorEdit]),
         )
         .expect("script editor addon should activate");
+        assert!(!host.dispatch_script_key(&ScriptKeyEvent { is_text: true, text: ":", ..Default::default() }).open_vim_command);
 
         let (diags, decor) =
             host.collect_script_analysis("ref:1", "Main", "Script", "-- TODO: clean up\nlocal MagicConst = 7");
@@ -7204,7 +7277,6 @@ mod tests {
             .expect("built-in Vim Mode addon must activate cleanly");
 
         assert!(!host.allows_dom_editor());
-        // Starts in Normal mode with Block cursor & NORMAL badge.
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
         assert_eq!(
             host.editor_status_badge().map(|b| b.text),
@@ -7237,6 +7309,7 @@ mod tests {
                 anchor_byte: *anchor,
                 line: 1,
                 col: 1,
+                read_clipboard: None,
             };
             let out = host.dispatch_script_key(&ev);
             if !out.edits.is_empty() {
@@ -7275,7 +7348,13 @@ mod tests {
         apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "p");
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
 
-        // `i` switches to Insert mode (line cursor + INSERT badge), where typing passes through!
+        for key in ["a", "A", "I"] {
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", key);
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Line);
+            apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
+            assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
+        }
+
         let insert = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "i");
         assert!(insert.consumed);
         assert_eq!(src, "local a = 1\nlocal c = 3\nlocal b = 2");
@@ -7288,7 +7367,7 @@ mod tests {
         let passthrough = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "z");
         assert!(!passthrough.consumed, "Insert mode must pass normal typing through");
 
-        // `Escape` returns to Normal mode with Block cursor!
+        // Escape restores the navigation cursor.
         let esc = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, false, "Escape", "");
         assert!(esc.consumed);
         assert_eq!(host.editor_cursor_style(), EditorCursorStyle::Block);
@@ -7300,6 +7379,390 @@ mod tests {
         // `/` requests opening RusTudio's Find bar!
         let find = apply_key(&mut host, &mut src, &mut cursor, &mut anchor, true, "", "/");
         assert!(find.consumed && find.open_find);
+
+        for (before, keys, expected) in [
+            ("one two three", "dw", "two three"),
+            ("one two three", "ldiw", " two three"),
+            ("one two", "cw", " two"),
+            ("one two", "vld", "e two"),
+            ("abc", "vd", "bc"),
+            ("a\nb\nc", "Vjd", "c"),
+            ("a\nb\nc", "Gdd", "a\nb"),
+            ("a\nb\nc\nd\ne", "2d2d", "e"),
+            ("a\nb\nc", "jdG", "a"),
+            ("abc", "dl", "bc"),
+            ("é日x", "lx", "éx"),
+            ("é日x", "2rZ", "ZZx"),
+            ("aBc", "2~", "Abc"),
+            ("one two", "yiwP", "oneone two"),
+            ("a\nb\nc", "Gdgg", ""),
+            ("abc", "x2p", "baac"),
+            ("aé日 b", "de", "日 b"),
+            ("aé日 b", "dE", " b"),
+            ("  local a = 1", "gcc", "  -- local a = 1"),
+            ("\t-- print('é')", "gcc", "\tprint('é')"),
+            ("", "gcc", "-- "),
+            ("a\nb\nc", "2gcc", "-- a\n-- b\nc"),
+            ("a\nb\nc", "gcj", "-- a\n-- b\nc"),
+            ("a\nb\nc", "Ggck", "a\n-- b\n-- c"),
+            ("a\nb\nc", "gcG", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "Ggcgg", "-- a\n-- b\n-- c"),
+            ("a\nb\nc", "gcw", "-- a\nb\nc"),
+            ("a\nb\nc", "vjgc", "-- a\n-- b\nc"),
+            ("-- a\n-- b\nc", "jVkgc", "a\nb\nc"),
+            ("one two", "yiwgccP", "one-- one two"),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+            }
+            assert_eq!(text, expected, "{keys} on {before:?}");
+            apply_key(&mut host, &mut text, &mut pos, &mut mark, false, "Escape", "");
+        }
+
+        // Text and zero-based UTF-8 byte offsets from Vim 9.2, with shiftwidth=4.
+        for (before, keys, expected, cursor) in [
+            ("abcde\nx\nabcdef", "3ljj", "abcde\nx\nabcdef", 11),
+            ("abcde\nx\nabcdef", "$jj", "abcde\nx\nabcdef", 13),
+            ("abcde\nx\nabcdef", "2$", "abcde\nx\nabcdef", 6),
+            ("one\n  two\n    three", "99G", "one\n  two\n    three", 14),
+            ("one two\n  next", "wdw", "one \n  next", 3),
+            ("one two\n  next", "2dw", "\n  next", 0),
+            ("one\n\ntwo", "w", "one\n\ntwo", 4),
+            ("one\n\ntwo", "Gb", "one\n\ntwo", 4),
+            ("one\n\ntwo", "d}", "\ntwo", 0),
+            ("one two three", "wge", "one two three", 2),
+            ("one two three", "d2iw", "two three", 0),
+            ("foo.bar qw", "dW", "qw", 0),
+            ("alpha.beta gamma", "WdB", "gamma", 0),
+            ("a.b.c def", "diW", " def", 0),
+            ("ab", "w", "ab", 1),
+            ("foo foobar foo foo", "*n", "foo foobar foo foo", 15),
+            ("foo foobar foo foo", "*N", "foo foobar foo foo", 0),
+            ("foo foobar foo foo", "#", "foo foobar foo foo", 15),
+            ("a,b,c,d", "dt,", ",b,c,d", 0),
+            ("a,b,c,d", "2df,", "c,d", 0),
+            ("a,b,c,d", "t,;;,", "a,b,c,d", 2),
+            ("a,b,c,d", "$dF,", "a,b,cd", 5),
+            ("a,b,c,d", "$d2T,", "a,b,d", 4),
+            ("a,b,c,d", "f,d;", "ac,d", 1),
+            ("a,b,c,d", "v2t,d", ",c,d", 0),
+            ("a,b,c", "dfz", "a,b,c", 0),
+            ("xéyéz", "2fé", "xéyéz", 4),
+            ("call(one, f(two))", "%", "call(one, f(two))", 16),
+            ("a(b)c", "%d%", "ac", 1),
+            ("call(one, f(two))", "ftdi(", "call(one, f())", 12),
+            ("call(one, f(two))", "ftd2ib", "call()", 5),
+            ("f(a, b) zz", "va(d", "f zz", 1),
+            ("local x = {a, b}", "viBd", "local x = {}", 11),
+            ("x = \"a\\\"b\"", "di\"", "x = \"\"", 5),
+            ("a = \"b\" .. c", "da\"", "a = .. c", 4),
+            ("one.foo bar", "viWU", "ONE.FOO bar", 0),
+            ("one two three", "gUiw", "ONE two three", 0),
+            ("a\nb\nc", "GVd", "a\nb", 2),
+            ("a\nb\nc", "GVkd", "a", 0),
+            ("a\nb", "GVyp", "a\nb\nb", 4),
+            ("  foo\n  bar", "yyp", "  foo\n  foo\n  bar", 8),
+            ("abc\ndef", "Vvld", "c\ndef", 0),
+            ("a b c", "vllowd", "a  c", 2),
+            ("abc\nd", "v$d", "d", 0),
+            ("ab\ncd", "Vjrx", "xx\nxx", 0),
+            ("a(é)\nb", "vi(rX", "a(X)\nb", 2),
+            ("a\nb\nc", "Vj>", "\ta\n\tb\nc", 1),
+            ("  a\n   b", "Vj<", "a\nb", 0),
+            ("a\n  b\n  c", "3J", "a b c", 3),
+            ("a\n  b", "gJ", "a  b", 1),
+            ("a \nb", "J", "a b", 2),
+            ("xx abc", "2rZ.", "ZZZabc", 2),
+            ("abc def", "x2.", " def", 0),
+            ("foo bar baz", "dw.", "baz", 0),
+            ("foo bar", "vld.", "bar", 0),
+            ("a\nb\nc\nd", "dd.", "c\nd", 0),
+            ("one two three", "\"ayiww\"Ayiw$\"ap", "one two threeonetwo", 18),
+            ("a\nb\nc", "\"ayyj\"AyyG\"ap", "a\nb\nc\na\nb", 6),
+            ("abc def", "\"ayiwwe\"ap.", "abc defabcabc", 12),
+            ("éx test", "\"aylw\"ap", "éx téest", 5),
+            ("one two three", "yiwwdiw\"0P", "one one three", 6),
+            ("one two", "yiww\"_diw\"\"p", "one one", 6),
+            ("a\nb\nc", "dddd\"2P", "a\nc", 0),
+            ("a\nb\nc", "ddyy\"1P", "a\nb\nc", 0),
+            ("abc", "x\"-p", "bac", 1),
+            ("ab cd", "yiwwvep\"\"P", "ab acdb", 5),
+            ("ab cd", "yiwwveP\"\"P", "ab aabb", 5),
+            ("one two", "yiwwgp", "one tonewo", 8),
+            ("one two", "yiwwgP", "one onetwo", 7),
+            ("a\nb\nc", "yygp", "a\na\nb\nc", 4),
+            ("a\nbc", "Gyygp", "a\nbc\nbc", 5),
+            ("a\nb\nc", "yygP", "a\na\nb\nc", 2),
+            ("foo bar", "viwywgvU", "FOO bar", 0),
+            ("ab cd", "yiwwvepgvU", "ab AB", 3),
+            ("one\ntwo\nthree", "VjyGgvU", "ONE\nTWO\nthree", 0),
+            ("a\nb\nc", "Vj>gv>", "\t\ta\n\t\tb\nc", 2),
+            ("abc def", "viwvwvlgvU", "ABC def", 0),
+            ("foo foobar foo end foo", "*gnU", "foo foobar FOO end foo", 11),
+            ("foo foobar foo end foo", "*2gnU", "foo foobar foo end FOO", 19),
+            ("foo foobar foo end foo", "*wgNd", "foo foobar  end foo", 11),
+            ("foo foobar foo end foo", "*gngnU", "foo foobar FOO END FOO", 11),
+            ("foo foobar foo end foo", "*dgn.", "foo foobar  end ", 15),
+            ("foo foobar", "*dgn.", " foobar", 0),
+            ("ab cd abbb", "g*gnU", "ab cd ABbb", 6),
+            ("ab cd abbb", "g#gnU", "ab cd ABbb", 6),
+            ("one\n\nthree", "dip", "\nthree", 0),
+            ("one\n\nthree", "jdip", "one\nthree", 4),
+            ("one\n\nthree", "Gdap", "one", 0),
+            ("one\n   \nthree", "vapd", "three", 0),
+            ("one\n\nthree", "d4ip", "one\n\nthree", 0),
+            ("one\ntwo\n\n  three\n\nfour", "d2ap", "four", 0),
+            ("a\nb\nc\nd", "50%", "a\nb\nc\nd", 2),
+            ("a\nb\nc\nd", "d50%", "c\nd", 0),
+            ("a\nb\nc", "101%", "a\nb\nc", 0),
+        ] {
+            let mut text = before.to_owned();
+            let (mut pos, mut mark) = (0, 0);
+            for ch in keys.chars() {
+                let result = apply_key(&mut host, &mut text, &mut pos, &mut mark, true, "", &ch.to_string());
+                assert!(result.consumed, "{ch} in {keys} on {before:?}");
+            }
+            assert_eq!((text.as_str(), pos, mark), (expected, cursor, cursor), "{keys} on {before:?}");
+        }
+
+        let key = |text| ScriptKeyEvent {
+            is_text: true, text, source: "abc", cursor_byte: 1, anchor_byte: 1,
+            read_clipboard: Some(|_| Some("外".into())), ..Default::default()
+        };
+        host.dispatch_script_key(&key("y"));
+        assert_eq!(host.dispatch_script_key(&key("y")).copy_text.as_deref(), Some("abc\n"));
+        let paste = host.dispatch_script_key(&key("p"));
+        assert_eq!((paste.edits[0].start, paste.edits[0].text.as_str()), (2, "外"));
+        host.dispatch_script_key(&key("v"));
+        let replace = host.dispatch_script_key(&key("P"));
+        let edit = &replace.edits[0];
+        assert_eq!((edit.start, edit.end, edit.text.as_str()), (1, 2, "外"));
+
+        assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        assert_eq!(host.dispatch_script_key(&key("d")).copy_text.as_deref(), Some("abc\n"));
+        host.dispatch_script_key(&key("d"));
+        assert_eq!(host.dispatch_script_key(&key("l")).copy_text.as_deref(), Some("b"));
+        assert_eq!(host.dispatch_script_key(&key("D")).copy_text.as_deref(), Some("bc"));
+        assert!(host.dispatch_script_key(&key("x")).copy_text.is_none());
+        for name in ["_", "a"] {
+            for ch in ["\"", name, "d"] {
+                host.dispatch_script_key(&key(ch));
+            }
+            assert!(host.dispatch_script_key(&key("d")).copy_text.is_none());
+        }
+        for ch in ["\"", "a"] {
+            host.dispatch_script_key(&key(ch));
+        }
+        assert_eq!(host.dispatch_script_key(&key("p")).edits[0].text, "\nabc");
+        host.dispatch_script_key(&key("V"));
+        let deleted = host.dispatch_script_key(&key("d"));
+        assert_eq!(deleted.copy_text.as_deref(), Some("abc"));
+        assert_eq!((deleted.edits[0].start, deleted.edits[0].end), (0, 3));
+        assert_eq!(host.editor_status_badge().unwrap().text, "NORMAL");
+
+        for (start, end) in [(1, 6), (6, 1)] {
+            let mut text = "aé日b".to_owned();
+            let (mut head, mut anchor) = (start, start);
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "i");
+            anchor = end;
+            apply_key(&mut host, &mut text, &mut head, &mut anchor, false, "MouseSelection", "");
+            assert_eq!(host.editor_status_badge().unwrap().text, "VISUAL");
+            let deleted = apply_key(&mut host, &mut text, &mut head, &mut anchor, true, "", "d");
+            assert_eq!(deleted.copy_text.as_deref(), Some("é日"));
+            assert_eq!(text, "ab");
+        }
+    }
+
+    #[test]
+    fn vim_local_registers_ignore_stale_clipboard_and_insert_ctrl_r_guards() {
+        let reg = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim_addon = reg
+            .find_addon(rustudio_addons::VIM_MODE_ADDON_ID)
+            .expect("built-in rustudio.vim-mode must exist");
+        let (caps, _) = vim_addon.manifest.permissions.parse_capabilities();
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(vim_addon, caps).unwrap();
+
+        let apply = |host: &mut AddonHost,
+                     src: &mut String,
+                     cursor: &mut usize,
+                     anchor: &mut usize,
+                     is_text: bool,
+                     key: &str,
+                     text: &str,
+                     read_clipboard: Option<fn(bool) -> Option<String>>|
+         -> ScriptKeyOutcome {
+            let ev = ScriptKeyEvent {
+                script_id: "ref:clip",
+                is_text,
+                key,
+                text,
+                source: src.as_str(),
+                cursor_byte: *cursor,
+                anchor_byte: *anchor,
+                read_clipboard,
+                ..Default::default()
+            };
+            let out = host.dispatch_script_key(&ev);
+            if !out.edits.is_empty() {
+                let mut sorted = out.edits.clone();
+                sorted.sort_by(|a, b| b.start.cmp(&a.start));
+                for e in sorted {
+                    src.replace_range(e.start..e.end, &e.text);
+                }
+            }
+            if let Some((pri, sec)) = out.cursor {
+                *cursor = pri;
+                *anchor = sec;
+            }
+            out
+        };
+
+        let stale: Option<fn(bool) -> Option<String>> = Some(|_| Some("STALE".into()));
+
+        // `xp` must transpose deleted char, not paste stale OS clipboard.
+        let mut src = String::from("abc");
+        let (mut cur, mut anc) = (0, 0);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "x", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, "bac");
+
+        // Explicit `"+p` must still read the OS clipboard.
+        for ch in ["\"", "+", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, stale);
+        }
+        assert_eq!(src, "baSTALEc");
+
+        // `ciw<Esc>p` must paste the deleted word, not stale OS clipboard.
+        src = String::from("one two");
+        (cur, anc) = (0, 0);
+        for ch in ["c", "i", "w"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, stale);
+        }
+        apply(&mut host, &mut src, &mut cur, &mut anc, false, "Escape", "", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, " onetwo");
+
+        // `s<Esc>p` must paste the deleted character, not stale OS clipboard.
+        src = String::from("xy");
+        (cur, anc) = (0, 0);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "s", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, false, "Escape", "", stale);
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "p", stale);
+        assert_eq!(src, "yx");
+
+        // Simulated wasm32 clipboard: returns None unless explicit (`"+`).
+        let wasm_clip: Option<fn(bool) -> Option<String>> =
+            Some(|explicit| explicit.then(|| "OS".into()));
+        src = String::from("line1");
+        (cur, anc) = (0, 0);
+        for ch in ["y", "y", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, wasm_clip);
+        }
+        assert_eq!(src, "line1\nline1");
+        for ch in ["\"", "+", "p"] {
+            apply(&mut host, &mut src, &mut cur, &mut anc, true, "", ch, wasm_clip);
+        }
+        assert_eq!(src, "line1\nlOSine1");
+
+        // Normal-mode Ctrl+Shift+R and Ctrl+Alt+R must not trigger redo.
+        for (shift, alt) in [(true, false), (false, true)] {
+            let out = host.dispatch_script_key(&ScriptKeyEvent {
+                script_id: "ref:clip",
+                key: "R",
+                ctrl: true,
+                shift,
+                alt,
+                source: src.as_str(),
+                cursor_byte: cur,
+                anchor_byte: anc,
+                ..Default::default()
+            });
+            assert_eq!(out.history, 0);
+        }
+
+        // Insert-mode Ctrl+R followed by a non-text key clears the `"` prefix without consuming it.
+        apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "i", None);
+        let ctrl_r = host.dispatch_script_key(&ScriptKeyEvent {
+            script_id: "ref:clip",
+            key: "R",
+            ctrl: true,
+            source: src.as_str(),
+            cursor_byte: cur,
+            anchor_byte: anc,
+            ..Default::default()
+        });
+        assert!(ctrl_r.consumed);
+        assert_eq!(host.editor_status_badge().unwrap().text, "INSERT  \"");
+        let arrow = host.dispatch_script_key(&ScriptKeyEvent {
+            script_id: "ref:clip",
+            key: "ArrowLeft",
+            source: src.as_str(),
+            cursor_byte: cur,
+            anchor_byte: anc,
+            ..Default::default()
+        });
+        assert!(!arrow.consumed);
+        assert_eq!(host.editor_status_badge().unwrap().text, "INSERT");
+        // Subsequent plain text types normally instead of pasting a register.
+        let plain = apply(&mut host, &mut src, &mut cur, &mut anc, true, "", "a", None);
+        assert!(!plain.consumed);
+    }
+
+    #[test]
+    fn vim_end_insert_validates_utf8_boundaries_and_surrounding_text() {
+        let reg = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim_addon = reg
+            .find_addon(rustudio_addons::VIM_MODE_ADDON_ID)
+            .expect("built-in rustudio.vim-mode must exist");
+        let (caps, _) = vim_addon.manifest.permissions.parse_capabilities();
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(vim_addon, caps).unwrap();
+
+        let dispatch = |host: &mut AddonHost, src: &str, cur: usize, is_text: bool, key: &str, text: &str| {
+            host.dispatch_script_key(&ScriptKeyEvent {
+                script_id: "ref:utf8",
+                is_text,
+                key,
+                text,
+                source: src,
+                cursor_byte: cur,
+                anchor_byte: cur,
+                ..Default::default()
+            })
+        };
+
+        // Start counted insert (`3i`) at byte 2 of `"ab"`, then mutate buffer so byte 2
+        // falls inside multibyte char `'日'` in `"a日"` (bytes 1..4).
+        dispatch(&mut host, "ab", 2, true, "", "3");
+        dispatch(&mut host, "ab", 2, true, "", "i");
+        let esc = dispatch(&mut host, "a日", 4, false, "Escape", "");
+        assert!(esc.consumed);
+        assert!(esc.edits.is_empty(), "must not emit counted insert across mid-UTF-8 offset");
+        assert_eq!(esc.cursor, Some((1, 1)));
+        // `.` must not replay invalid bytes.
+        let dot = dispatch(&mut host, "a日", 1, true, "", ".");
+        assert!(dot.edits.is_empty());
+
+        // Start counted insert (`3i`) at byte 0 of `"日"` (tail = 3), then replace tail
+        // with `"abcd"` and place cursor at 1: tail bytes no longer match `"日"`.
+        dispatch(&mut host, "日", 0, true, "", "3");
+        dispatch(&mut host, "日", 0, true, "", "i");
+        let esc2 = dispatch(&mut host, "abcd", 1, false, "Escape", "");
+        assert!(esc2.edits.is_empty(), "must not capture unrelated text when tail changed");
+
+        // Valid multibyte counted insert (`2i` typing `"é日"`) still duplicates cleanly.
+        dispatch(&mut host, "hello", 0, true, "", "2");
+        dispatch(&mut host, "hello", 0, true, "", "i");
+        let esc3 = dispatch(&mut host, "é日hello", 5, false, "Escape", "");
+        assert_eq!(esc3.edits.len(), 1);
+        assert_eq!((esc3.edits[0].start, esc3.edits[0].end, esc3.edits[0].text.as_str()), (5, 5, "é日"));
     }
 
     #[test]
