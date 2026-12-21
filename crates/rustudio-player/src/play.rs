@@ -7851,7 +7851,11 @@ impl Game {
     /// A script can add the weld before the humanoid step sets Occupant.
     /// Never create a second weld in that window, even for an explicit Sit.
     fn seat_is_vacant(&self, seat: Ref) -> bool {
-        if matches!(self.doc.prop(seat, "Occupant"), Some(Variant::Ref(h)) if h.is_some() && self.doc.exists(h)) {
+        let ws = self.doc.workspace();
+        if matches!(
+            self.doc.prop(seat, "Occupant"),
+            Some(Variant::Ref(h)) if h.is_some() && ws.is_some_and(|w| self.doc.is_ancestor(w, h))
+        ) {
             return false;
         }
         self.doc.dom.get_by_ref(seat).is_some_and(|s| {
@@ -7861,6 +7865,7 @@ impl Game {
 
     fn is_seat_weld(&self, r: Ref) -> bool {
         self.doc.dom.get_by_ref(r).is_some_and(|i| i.name == "SeatWeld" && doc::is_a(&i.class, "Weld"))
+            && rustudio_core::body::joint_enabled(&self.doc, r)
     }
 
     /// Return (seat, weld) together so the pose uses the joint holding this
@@ -8871,6 +8876,7 @@ impl Game {
                     }
                 }
             }
+            self.resync_npc_seats();
         }
         if !hum_outs.is_empty() {
             for &(idx, _) in &hum_outs {

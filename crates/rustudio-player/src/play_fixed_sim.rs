@@ -1049,5 +1049,6 @@ impl Game {
                 }
             }
         }
+        self.resync_npc_seats();
     }
 }
