@@ -4444,6 +4444,13 @@ impl Game {
             .extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
     }
 
+    /// Collects the frame's viewport adornments and returns them, borrowing
+    /// `self.frame_adorn` so no per-call allocation occurs beyond the buffer's growth.
+    pub fn collect_viewport_adornments(&mut self) -> &[rustudio_render::adorn::AdornDraw] {
+        self.collect_viewport_adornments_into();
+        &self.frame_adorn
+    }
+
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
         let has_pending = self.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
         let step_dt = self.fixed_dt.unwrap_or(dt);
