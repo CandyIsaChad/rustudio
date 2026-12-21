@@ -898,6 +898,12 @@ pub struct Frame<'a> {
     /// Studio's View > Show Wireframe Rendering: draws parts and terrain as
     /// cross-platform `LineList` wireframes over the sky.
     pub wireframe: bool,
+    /// 3D viewport adornments for this frame. Depth-tested (`!always_on_top`)
+    /// opaque items draw with depth writes before refraction and translucent
+    /// passes; depth-tested translucent/outline items sort back-to-front with
+    /// transparent geometry and decals. `always_on_top` items are drawn later
+    /// over the display image by `finish_frame_with_overlays` / `draw_adorn`.
+    pub adorn: &'a [crate::adorn::AdornDraw],
 }
 
 /// Studs per side of the cells static parts are grouped into.
@@ -1181,6 +1187,7 @@ pub mod gpu_check {
                 }),
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render_with_effects(&rs, [320, 180], &frame, Some(&test_fx));
             r.finish_frame(&rs);
@@ -1203,6 +1210,7 @@ pub mod gpu_check {
                 clouds: None,
                 probe: None,
                 wireframe: true,
+                adorn: &[],
             };
             r.render(&rs, [320, 180], &frame);
             r.finish_frame(&rs);
@@ -1229,6 +1237,7 @@ pub mod gpu_check {
             clouds: None,
             probe: Some(probe),
             wireframe: false,
+            adorn: &[],
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -1463,6 +1472,7 @@ mod gpu_tests {
                 clouds: None,
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);
@@ -2302,6 +2312,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         r.render(rs, [320, 180], &frame);
         r.finish_frame(rs);
@@ -2370,6 +2381,7 @@ mod cull_tests {
                 }),
                 probe: None,
                 wireframe: false,
+                adorn: &[],
             };
             // Keep this independent of the normal 100,000-stud visibility limit.
             let off = CullOff { distance: true, ..Default::default() };
@@ -2447,6 +2459,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         // Studio Play comparison: one strip spans both sides of the
         // interface at z=-10. Particles above it sit on opposite sides too.
@@ -2531,6 +2544,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
 
         let quad = [
@@ -2648,6 +2662,246 @@ mod cull_tests {
     }
 
     #[test]
+    fn depth_tested_adornments_respect_transparent_decals_and_glass() {
+        use crate::adorn::{AdornDraw, AdornShading, AdornShape};
+
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            pitch: 0.0,
+            fov_deg: 90.0,
+            ..Default::default()
+        };
+        let sz = 128usize;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sz as f32, sz as f32));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+
+        let quad = [
+            (-0.5f32, -0.5f32),
+            (0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+        ];
+        let front_quad = r.add_mesh(
+            &rs.device,
+            &quad.map(|(x, y)| Vec3::new(x, y, 0.5)),
+            &[Vec3::Z; 6],
+            &quad.map(|(x, y)| glam::Vec2::new(x + 0.5, 0.5 - y)),
+        );
+        let green_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[20, 240, 40, 255]);
+        let red_tex = r.add_texture(&rs.device, &rs.queue, 1, 1, &[240, 30, 30, 255]);
+
+        let make_decal = |host: PartDraw, tex: u32| PartDraw {
+            custom_mesh: Some(front_quad),
+            texture: Some(tex),
+            tex_mode: TexMode::Decal,
+            color: [1.0, 1.0, 1.0],
+            alpha: 1.0,
+            material: 0.0,
+            material_id: 256,
+            cast_shadow: false,
+            ..host
+        };
+
+        // Opaque neutral grey back wall at z = -14.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                color: [0.55, 0.55, 0.55],
+                alpha: 1.0,
+                ..part(block, MeshKind::Block, Vec3::new(0.0, 0.0, -14.0), Vec3::new(40.0, 40.0, 0.2))
+            }],
+        );
+        // Refractive Material::Glass pane (Transparency = 0.5) on the right half (x > 0) at z = -10.
+        r.set_item(
+            Ref::new(),
+            vec![PartDraw {
+                material: 3.0,
+                material_id: 1568,
+                alpha: 0.5,
+                color: [0.15, 0.25, 0.4],
+                ..part(block, MeshKind::Block, Vec3::new(7.0, 0.0, -10.0), Vec3::new(14.0, 24.0, 0.2))
+            }],
+        );
+        // Foreground Transparency == 1 bright green Decal at z = -8 (top-left: px ~12..52, py ~24..56).
+        let fg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, 3.0, -8.0), Vec3::new(5.0, 4.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![fg_host, make_decal(fg_host, green_tex)]);
+        // Background Transparency == 1 bright red Decal at z = -12 (bottom-left: px ~24..61, py ~69..101).
+        let bg_host = PartDraw {
+            alpha: 0.0,
+            ..part(block, MeshKind::Block, Vec3::new(-4.0, -4.0, -12.0), Vec3::new(7.0, 6.0, 0.2))
+        };
+        r.set_item(Ref::new(), vec![bg_host, make_decal(bg_host, red_tex)]);
+
+        let make_box = |pos: Vec3, scale: Vec3, color: [f32; 4]| AdornDraw {
+            xf: Xform { pos, rot: glam::Mat3::IDENTITY },
+            scale,
+            shape: AdornShape::Box,
+            color,
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+        let make_wire = |pos: Vec3, scale: Vec3, color: [f32; 4]| AdornDraw {
+            xf: Xform { pos, rot: glam::Mat3::IDENTITY },
+            scale,
+            shape: AdornShape::WireBox,
+            color,
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+
+        // Case A: Back-wall opaque yellow SelectionBox bar + black WireBox behind foreground green decal.
+        // Bar spans px ~10..66, py ~37..49: hidden behind green decal at (32, 43), visible outside at (60, 43).
+        let back_yellow = make_box(Vec3::new(-5.5, 4.5, -13.7), Vec3::new(12.0, 2.5, 0.2), [1.0, 1.0, 0.0, 1.0]);
+        let back_wire = make_wire(Vec3::new(-5.5, 4.5, -13.6), Vec3::new(6.0, 3.0, 0.2), [0.0, 0.0, 0.0, 1.0]);
+        // Case B: Back-wall opaque bright magenta SelectionBox bar behind Glass (px ~76..104, py ~29..48).
+        let back_magenta = make_box(Vec3::new(5.5, 5.5, -13.7), Vec3::new(6.0, 4.0, 0.2), [1.0, 0.0, 1.0, 1.0]);
+        // Case C1: Foreground opaque cyan SelectionBox bar IN FRONT OF Glass (px ~81..106, py ~83..104).
+        let fg_cyan_glass = make_box(Vec3::new(3.5, -3.5, -7.5), Vec3::new(3.0, 2.5, 0.2), [0.0, 1.0, 1.0, 1.0]);
+        // Case C2: Foreground opaque cyan SelectionBox bar IN FRONT OF background red decal (px ~33..52, py ~77..94).
+        let fg_cyan_decal = make_box(Vec3::new(-2.5, -2.5, -7.5), Vec3::new(2.2, 2.0, 0.2), [0.0, 1.0, 1.0, 1.0]);
+        // Case D1: Back-wall semi-transparent bright orange SelectionBox behind Glass (px ~79..101, py ~52..65).
+        let back_semi_glass = make_box(Vec3::new(5.5, 1.0, -13.7), Vec3::new(5.0, 2.5, 0.2), [1.0, 0.35, 0.0, 0.5]);
+        // Case D2: Back-wall semi-transparent bright orange SelectionBox behind foreground green decal (px ~25..47, py ~48..57).
+        let back_semi_decal = make_box(Vec3::new(-5.5, 2.5, -13.7), Vec3::new(4.5, 2.0, 0.2), [1.0, 0.35, 0.0, 0.5]);
+        // Case D3: Foreground semi-transparent bright orange SelectionBox IN FRONT OF Glass (px ~69..85, py ~60..76).
+        let fg_semi_glass = make_box(Vec3::new(1.5, -0.5, -7.5), Vec3::new(1.8, 1.6, 0.2), [1.0, 0.35, 0.0, 0.5]);
+
+        let all_adorn = [
+            back_yellow,
+            back_wire,
+            back_magenta,
+            fg_cyan_glass,
+            fg_cyan_decal,
+            back_semi_glass,
+            back_semi_decal,
+            fg_semi_glass,
+        ];
+        // Control set omitting back_magenta, back_semi_glass, and fg_semi_glass for exact Glass delta checks.
+        let control_adorn = [back_yellow, back_wire, fg_cyan_glass, fg_cyan_decal, back_semi_decal];
+
+        let render_adorn = |r: &mut Renderer, quality: Option<crate::quality::Profile>, adorn: &[AdornDraw]| -> Vec<u8> {
+            let frame = Frame {
+                globals: fl.globals,
+                postfx: Default::default(),
+                quality,
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows: false,
+                immediate_shadows: true,
+                sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, 0.2),
+                lines: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+                adorn,
+            };
+            r.render_with_effects(&rs, [sz as u32, sz as u32], &frame, None);
+            r.finish_frame(&rs);
+            r.read_frame(&rs).unwrap().2
+        };
+
+        let sample = |img: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * sz + x) * 4;
+            [img[i], img[i + 1], img[i + 2]]
+        };
+
+        for quality in [Some(crate::quality::Profile::at(1)), None] {
+            let img = render_adorn(&mut r, quality, &all_adorn);
+            let ctrl = render_adorn(&mut r, quality, &control_adorn);
+
+            if quality.is_none() {
+                if let Ok(path) = std::env::var("RUSTUDIO_SAVE_ADORN_TEST_PNG") {
+                    if let Some(parent) = std::path::Path::new(&path).parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = image::save_buffer(&path, &img, sz as u32, sz as u32, image::ColorType::Rgba8);
+                }
+            }
+
+            // Case A: Back-wall opaque yellow SelectionBox + black WireBox behind foreground green decal.
+            let a_inside = sample(&img, 32, 43);
+            assert!(
+                a_inside[1] > a_inside[0].saturating_add(60) && a_inside[1] > a_inside[2].saturating_add(60),
+                "quality={quality:?}: Case A failed — back-wall opaque SelectionBox drew over foreground green decal: rgb={a_inside:?}",
+            );
+            let a_outside = sample(&img, 60, 43);
+            assert!(
+                a_outside[0] > 150 && a_outside[1] > 150 && a_outside[2] < 80,
+                "quality={quality:?}: Case A sanity check failed — back-wall yellow SelectionBox outside decal not visible: rgb={a_outside:?}",
+            );
+
+            // Case B: Back-wall opaque magenta SelectionBox behind Glass must be refracted & tinted
+            // through Glass (not raw sharp un-tinted magenta on top of Glass, and visibly present vs control).
+            let b_with = sample(&img, 90, 38);
+            let b_ctrl = sample(&ctrl, 90, 38);
+            assert!(
+                b_with[0] > b_ctrl[0].saturating_add(25) && b_with[2] > b_ctrl[2].saturating_add(20),
+                "quality={quality:?}: Case B failed — back-wall opaque SelectionBox not refracted through Glass (with={b_with:?}, ctrl={b_ctrl:?})",
+            );
+            // Raw unlit [1, 0, 1] drawn on top of Glass would have R == B >= 210 and G == 0.
+            // Behind blue-tinted Glass ([0.15, 0.25, 0.4], alpha=0.5), R is attenuated below B and G > 0.
+            assert!(
+                b_with[0] < 200 && b_with[2] > b_with[0].saturating_add(15) && b_with[1] > 0,
+                "quality={quality:?}: Case B failed — back-wall SelectionBox drew sharp on top of Glass instead of behind it: rgb={b_with:?}",
+            );
+
+            // Case C1: Foreground opaque cyan SelectionBox IN FRONT OF Glass.
+            let c1 = sample(&img, 94, 94);
+            assert!(
+                c1[1] > 180 && c1[2] > 180 && c1[0] < 40,
+                "quality={quality:?}: Case C1 failed — foreground opaque SelectionBox should draw crisp in front of Glass: rgb={c1:?}",
+            );
+
+            // Case C2: Foreground opaque cyan SelectionBox IN FRONT OF background red decal.
+            let c2 = sample(&img, 42, 85);
+            assert!(
+                c2[1] > 180 && c2[2] > 180 && c2[0] < 40,
+                "quality={quality:?}: Case C2 failed — foreground opaque SelectionBox should draw crisp in front of background decal: rgb={c2:?}",
+            );
+
+            // Case D1: Back-wall semi-transparent orange SelectionBox behind Glass must be occluded
+            // by Glass depth via water_depth (zero leak onto Glass).
+            let d1_with = sample(&img, 90, 58);
+            let d1_ctrl = sample(&ctrl, 90, 58);
+            for ch in 0..3 {
+                let diff = (d1_with[ch] as i32 - d1_ctrl[ch] as i32).abs();
+                assert!(
+                    diff <= 2,
+                    "quality={quality:?}: Case D1 failed — back-wall semi-transparent SelectionBox leaked over Glass (ch={ch}, with={d1_with:?}, ctrl={d1_ctrl:?})",
+                );
+            }
+
+            // Case D2: Back-wall semi-transparent orange SelectionBox behind foreground green decal.
+            let d2 = sample(&img, 36, 51);
+            assert!(
+                d2[1] > d2[0].saturating_add(60) && d2[1] > d2[2].saturating_add(60),
+                "quality={quality:?}: Case D2 failed — back-wall semi-transparent SelectionBox drew over foreground green decal: rgb={d2:?}",
+            );
+
+            // Case D3: Foreground semi-transparent orange SelectionBox IN FRONT OF Glass must blend over Glass.
+            let d3_with = sample(&img, 76, 68);
+            let d3_ctrl = sample(&ctrl, 76, 68);
+            assert!(
+                d3_with[0] > d3_ctrl[0].saturating_add(35),
+                "quality={quality:?}: Case D3 failed — foreground semi-transparent SelectionBox should blend over Glass (with={d3_with:?}, ctrl={d3_ctrl:?})",
+            );
+        }
+    }
+
+    #[test]
     fn pixel_probe_captures_passes_and_shader_fragments() {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, rs, block)) = setup() else {
@@ -2727,6 +2981,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         r.render(&rs, [320, 180], &frame);
         r.finish_frame(&rs);
@@ -2886,6 +3141,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         let scope = rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
         r.render(&rs, [320, 180], &frame);
@@ -2952,6 +3208,7 @@ mod cull_tests {
             clouds: None,
             probe: None,
             wireframe: false,
+            adorn: &[],
         };
         r.render(&rs, [256, 144], &frame);
         r.finish_frame(&rs);
@@ -11598,36 +11855,6 @@ impl Renderer {
         }
     }
 
-    /// Depth-tested 3D adornments drawn into the MSAA scene HDR target with
-    /// hardware depth test/write before world GUIs, ForceField, and post-processing.
-    pub fn draw_adorn_scene(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
-        if !self.post_due || !list.iter().any(|d| !d.always_on_top) {
-            return;
-        }
-        let lighting = self.adorn_lighting();
-        let Some(t) = self.target.as_ref() else { return };
-        let pass = self.adorn[sample_slot(t.samples)].get_or_insert_with(|| {
-            crate::with_shader_stack(|| {
-                crate::adorn::AdornPass::new(&rs.device, &rs.queue, SCENE_FORMAT, DISPLAY_FORMAT, t.samples)
-            })
-        });
-        let encoder = self.post_encoder.get_or_insert_with(|| begin_post_encoder(rs));
-        pass.draw_scene(
-            &rs.device,
-            &rs.queue,
-            encoder,
-            &t.msaa,
-            (t.samples > 1).then_some(&t.hdr_view),
-            &t.depth,
-            &self.sky_view,
-            &self.sky_sampler,
-            self.last_view_proj,
-            self.last_cam_pos,
-            lighting,
-            list,
-        );
-    }
-
     /// Always-on-top 3D viewport adornments (editor gizmos, adorn.rs) drawn
     /// over the tone-mapped display image after `finish_frame`.
     pub fn draw_adorn(&mut self, rs: &egui_wgpu::RenderState, list: &[crate::adorn::AdornDraw]) {
@@ -12676,6 +12903,7 @@ impl Renderer {
             self.wire_seq = None;
         }
 
+        let adorn_lighting = self.adorn_lighting();
         let target = self.target.as_ref()?;
         let normal_viewport = self.pipelines[sample_slot(samples)].as_deref()?;
         let viewport = if probe_active {
@@ -13678,19 +13906,51 @@ impl Renderer {
         // GLES cannot sample a read-only depth attachment. Its existing
         // single-sample glass snapshot holds the same reversed Z as a float.
         let fx_depth_copy = fx.is_some() && crate::gpu_caps::depth_loads_as_float(device);
+        let blended_depths: Vec<f32> = if frame.wireframe {
+            Vec::new()
+        } else {
+            blended[glass_count..].iter().map(|d| d.0).collect()
+        };
+        let prepared_adorn = if frame.adorn.iter().any(|d| !d.always_on_top) {
+            let pass = self.adorn[sample_slot(samples)].get_or_insert_with(|| {
+                crate::with_shader_stack(|| {
+                    crate::adorn::AdornPass::new(device, queue, SCENE_FORMAT, DISPLAY_FORMAT, samples)
+                })
+            });
+            pass.prepare_scene(
+                device,
+                queue,
+                &self.sky_view,
+                &self.sky_sampler,
+                self.last_view_proj,
+                cam,
+                blend_axis,
+                adorn_lighting,
+                frame.adorn,
+                &blended_depths,
+                glass_end,
+            )
+        } else {
+            None
+        };
+        let adorn_scene = prepared_adorn
+            .as_ref()
+            .map(|prep| (self.adorn[sample_slot(samples)].as_ref().unwrap(), prep));
+        let has_adorn_opaque = adorn_scene.is_some_and(|(_, p)| p.has_opaque());
+        let has_adorn_blend = adorn_scene.is_some_and(|(_, p)| p.has_blend());
         // Only seed the secondary depth buffer when another translucent
-        // surface can overlap a refractor and `water_depth` is available.
-        // The single surface + FX fast path needs only the surface depth.
-        let want_layered = (has_water && !blended.is_empty()) || (refract_glass && blended.len() > 1);
+        // surface (or translucent adornment) can overlap a refractor and
+        // `water_depth` is available.
+        let want_layered = (has_water && (!blended.is_empty() || has_adorn_blend))
+            || (refract_glass && (blended.len() > 1 || has_adorn_blend));
         let layered = want_layered && target.water_depth(device).is_some();
         let prepared = fx.and_then(|f| {
-            let depths: Vec<_> = blended[glass_count..].iter().map(|d| d.0).collect();
             let effects = self.world_gui[sample_slot(samples)].as_mut()?;
             effects.prepare_scene(
                 rs, &mut encoder,
                 if fx_depth_copy { &target.glass_depth } else { &target.depth },
                 (has_water || refract_glass).then(|| target.water_depth(device)).flatten(),
-                f, if frame.wireframe { &[] } else { &depths }, glass_end,
+                f, &blended_depths, glass_end,
                 self.gui_fog.0, self.gui_fog.1, self.gui_exposure,
             )
         });
@@ -13900,7 +14160,12 @@ impl Renderer {
         };
         let has_static_decals = static_ranges.iter().any(|r| r.0 == Pass::Decal);
         let see_through = |pass: &mut wgpu::RenderPass, calls: &mut usize| {
-            if !has_static_decals && decal_runs.is_empty() && blend_runs.is_empty() && effects.is_none() {
+            if !has_static_decals
+                && decal_runs.is_empty()
+                && blend_runs.is_empty()
+                && effects.is_none()
+                && !has_adorn_blend
+            {
                 return;
             }
             unbind();
@@ -13940,6 +14205,32 @@ impl Renderer {
                 }
                 slots.peek().copied().unwrap_or(u32::MAX)
             };
+            let mut adorn_slots = adorn_scene
+                .into_iter()
+                .flat_map(|(_, prep)| prep.blend_slots())
+                .peekable();
+            let mut adorn_first = 0;
+            let mut draw_adorn_blend = |pass: &mut wgpu::RenderPass, at: u32| {
+                let mut end = adorn_first;
+                while adorn_slots.next_if(|&slot| slot <= at).is_some() {
+                    end += 1;
+                }
+                if end != adorn_first {
+                    let (adorn, prep) = adorn_scene.unwrap();
+                    adorn.record_blend(pass, prep, adorn_first..end);
+                    adorn_first = end;
+                    unbind();
+                    pass.set_bind_group(0, &self.globals_bg, &[]);
+                    pass.set_bind_group(2, &target.glass_bg, &[]);
+                    if let Some(bg) = probe_bg.as_ref() {
+                        pass.set_bind_group(3, bg, &[]);
+                    }
+                    if !blend_runs.is_empty() {
+                        pass.set_vertex_buffer(1, self.instance_buf.slice(..));
+                    }
+                }
+                adorn_slots.peek().copied().unwrap_or(u32::MAX)
+            };
             if !blend_runs.is_empty() {
                 pass.set_vertex_buffer(1, self.instance_buf.slice(..));
             }
@@ -13947,10 +14238,12 @@ impl Renderer {
                 if layered && r.1 < glass_end {
                     continue; // Already composited with depth writes in the refractor pass.
                 }
-                // A same-mesh instanced run may straddle one or more effects.
+                // A same-mesh instanced run may straddle effects and/or translucent adornments.
                 let mut start = r.1;
                 while start < r.2 {
-                    let end = draw_fx(pass, start).min(r.2);
+                    let next_fx = draw_fx(pass, start);
+                    let next_adorn = draw_adorn_blend(pass, start);
+                    let end = next_fx.min(next_adorn).min(r.2);
                     pass.set_pipeline(if r.1 < glass_end {
                         if self.culls_back(r.0 .0) { viewport.glass_culled(device) } else { viewport.glass(device) }
                     } else if raw[start as usize].extra[3] == DECAL_TEX_MODE {
@@ -13965,6 +14258,7 @@ impl Renderer {
                 }
             }
             draw_fx(pass, u32::MAX);
+            draw_adorn_blend(pass, u32::MAX);
         };
         let inspect_scene = self.pixel_probe.is_recording();
         // Transparent draws test depth without updating it. Water and the
@@ -13980,6 +14274,7 @@ impl Renderer {
         let run_ao = ssao_target.is_some();
         let depth_key = ((run_ao || resolve_glass || effects.is_some())
             && !frame.wireframe && !probe_active && !diagnostic_back
+            && !has_adorn_opaque
             && opaque_runs.is_empty() && !has_cutout
             && surface_decal_runs.is_empty() && decal_runs.is_empty()
             && !has_static_decals && frame.lines.is_empty()
@@ -14007,7 +14302,9 @@ impl Renderer {
             || !decal_runs.is_empty()
             || !blend_runs.is_empty()
             || effects.is_some()
-            || !frame.lines.is_empty();
+            || !frame.lines.is_empty()
+            || has_adorn_opaque
+            || has_adorn_blend;
         let want_water_depth = has_water
             || refract_glass
             || layered
@@ -14028,7 +14325,7 @@ impl Renderer {
                     view: &target.msaa,
                     depth_slice: None,
                     // Resolve on the final pass, or after Pass 1 when SSAO / snapshot / pixel probe reads hdr_view.
-                    resolve_target: (samples > 1 && (last || snapshot || inspect_scene || run_ao))
+                    resolve_target: (samples > 1 && (last || (snapshot && !has_adorn_opaque) || inspect_scene || run_ao))
                         .then_some(&target.hdr_view),
                     ops: wgpu::Operations {
                         load: if first { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load },
@@ -14204,6 +14501,17 @@ impl Renderer {
                 }
                 unbind();
                 lines(&mut pass);
+                if !split {
+                    if let Some((adorn, prep)) = adorn_scene {
+                        if prep.has_opaque() {
+                            adorn.record_opaque(&mut pass, prep);
+                        }
+                        if prep.has_blend() {
+                            adorn.record_blend(&mut pass, prep, 0..prep.blend_slots().count());
+                        }
+                        unbind();
+                    }
+                }
             } else {
             // Loaded meshes are two-sided unless mesh_cull_slot culls them
             // (file meshes, unless a MeshPart is DoubleSided: as Studio).
@@ -14403,6 +14711,18 @@ impl Renderer {
             }
             surface_decals(&mut pass, &mut calls);
             if !split {
+                if let Some((adorn, prep)) = adorn_scene {
+                    if prep.has_opaque() {
+                        adorn.record_opaque(&mut pass, prep);
+                        unbind();
+                        pass.set_bind_group(0, &self.globals_bg, &[]);
+                        pass.set_bind_group(1, &self.textures[0], &[]);
+                        pass.set_bind_group(2, &target.glass_bg, &[]);
+                        if let Some(bg) = probe_bg.as_ref() {
+                            pass.set_bind_group(3, bg, &[]);
+                        }
+                    }
+                }
                 see_through(&mut pass, &mut calls);
                 lines(&mut pass);
             }
@@ -14461,7 +14781,7 @@ impl Renderer {
                 normal_viewport.ssao_apply(device)
             };
             let apply_view = if samples > 1 { &target.msaa } else { &target.hdr_view };
-            let apply_resolve = (samples > 1 && (!split || snapshot || inspect_scene))
+            let apply_resolve = (samples > 1 && (!split || (snapshot && !has_adorn_opaque) || inspect_scene))
                 .then_some(&target.hdr_view);
 
             let steps: [(&str, &wgpu::RenderPipeline, usize, &wgpu::TextureView, Option<&wgpu::TextureView>, bool); 4] = [
@@ -14507,6 +14827,40 @@ impl Renderer {
         crate::gpu_timing::mark(&mut encoder, "gpu: ssao");
         drop(r_ssao_scope);
         if split {
+            // Opaque depth-tested 3D adornments draw after SSAO and before
+            // refraction snapshot / glass / water / translucent passes, writing
+            // scene depth so back-wall SelectionBoxes refract through Glass and
+            // sit behind foreground decals while foreground SelectionBoxes
+            // occlude Glass and background decals.
+            if let Some((adorn, prep)) = adorn_scene {
+                if prep.has_opaque() {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("adorn3d scene opaque"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.msaa,
+                            depth_slice: None,
+                            resolve_target: (samples > 1 && (snapshot || inspect_scene))
+                                .then_some(&target.hdr_view),
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &target.depth,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    adorn.record_opaque(&mut pass, prep);
+                }
+            }
             let r_split_scope = rustudio_core::bench::scope("r_water_glass_encode");
             // A separate immutable snapshot prevents sampling an active depth attachment.
             if resolve_glass && !(same_depth && target.depth_history.glass) {
@@ -14644,6 +14998,11 @@ impl Renderer {
                 if frame.wireframe {
                     if let Some((fx, up)) = effects {
                         fx.record_scene(&mut pass, up, 0..fx.scene_slots().count());
+                    }
+                    if let Some((adorn, prep)) = adorn_scene {
+                        if prep.has_blend() {
+                            adorn.record_blend(&mut pass, prep, 0..prep.blend_slots().count());
+                        }
                     }
                 } else {
                     see_through(&mut pass, &mut calls);

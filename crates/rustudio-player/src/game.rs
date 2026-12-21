@@ -235,6 +235,9 @@ pub struct Game {
     pub(crate) viewport_resize_pending: Option<([u32; 2], rustudio_core::time::Instant)>,
     /// Extra 3D adornments for this frame (Team Create collaborator camera gizmos).
     pub extra_adorn: Vec<rustudio_render::adorn::AdornDraw>,
+    /// Collected 3D adornments for the active frame (`extra_adorn` + depth-tested
+    /// Workspace/CoreGui/PlayerGui adornments), reused across frames.
+    pub(crate) frame_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
     pub extra_highlights: Vec<rustudio_render::highlight::HighlightDraw>,
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
@@ -584,6 +587,7 @@ impl Game {
             view_render_size: None,
             viewport_resize_pending: None,
             extra_adorn: Vec::new(),
+            frame_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
             show_wireframe: false,

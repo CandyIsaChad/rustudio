@@ -583,6 +583,7 @@ impl PlaceViewer {
                     clouds: clouds::look(&self.doc),
                     probe: None,
                     wireframe: false,
+                    adorn: &[],
                 },
             ),
             _ => None,

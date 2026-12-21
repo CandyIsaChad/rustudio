@@ -1615,8 +1615,42 @@ fn fs_outline_overlay(in: OutlineOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Returns `true` when a depth-tested (`!always_on_top`) 3D adornment is opaque
+/// and draws with depth writes before refraction and translucent compositing.
+#[inline]
+pub fn is_opaque_scene_adorn(d: &AdornDraw) -> bool {
+    !d.always_on_top && d.color[3] >= 0.999 && d.shape != AdornShape::OutlineSphere
+}
+
+/// Prepared depth-tested 3D adornments for one frame, split into pre-refraction
+/// opaque draws (depth write) and back-to-front translucent draws interleaved
+/// with transparent geometry.
+pub struct PreparedSceneAdorn {
+    bg: wgpu::BindGroup,
+    opaque: Vec<(AdornShape, u32)>,
+    blend: Vec<(u32, AdornShape, u32)>,
+}
+
+impl PreparedSceneAdorn {
+    #[inline]
+    pub fn has_opaque(&self) -> bool {
+        !self.opaque.is_empty()
+    }
+
+    #[inline]
+    pub fn has_blend(&self) -> bool {
+        !self.blend.is_empty()
+    }
+
+    #[inline]
+    pub fn blend_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.blend.iter().map(|b| b.0)
+    }
+}
+
 pub struct AdornPass {
     scene_opaque_pipe: wgpu::RenderPipeline,
+    scene_line_opaque_pipe: wgpu::RenderPipeline,
     scene_blend_pipe: wgpu::RenderPipeline,
     scene_line_pipe: wgpu::RenderPipeline,
     scene_outline_pipe: wgpu::RenderPipeline,
@@ -1772,6 +1806,16 @@ impl AdornPass {
             depth_state(true),
             scene_ms,
         );
+        let scene_line_opaque_pipe = build_pipe(
+            "adorn3d scene line opaque",
+            "vs_main",
+            "fs_scene",
+            scene_format,
+            wgpu::PrimitiveTopology::LineList,
+            None,
+            depth_state(true),
+            scene_ms,
+        );
         let scene_blend_pipe = build_pipe(
             "adorn3d scene blend",
             "vs_main",
@@ -1857,6 +1901,7 @@ impl AdornPass {
         let (pv, pi) = build_pyramid_mesh();
         Self {
             scene_opaque_pipe,
+            scene_line_opaque_pipe,
             scene_blend_pipe,
             scene_line_pipe,
             scene_outline_pipe,
@@ -1948,52 +1993,61 @@ impl AdornPass {
         }
     }
 
-    /// Draws depth-tested (`!always_on_top`) 3D adornments into the MSAA scene HDR
-    /// target with hardware depth testing (and depth write for opaque items), before
-    /// post-processing and tone mapping.
+    /// Uploads depth-tested (`!always_on_top`) 3D adornments for one frame,
+    /// partitioning opaque items (drawn pre-refraction with depth writes) from
+    /// translucent/outline items (sorted back-to-front along `blend_axis` and
+    /// interleaved with `blended_depths` starting at `blended_base`).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_scene(
+    pub fn prepare_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        encoder: &mut wgpu::CommandEncoder,
-        msaa_view: &wgpu::TextureView,
-        resolve_target: Option<&wgpu::TextureView>,
-        depth_view: &wgpu::TextureView,
         sky_view: &wgpu::TextureView,
         sky_sampler: &wgpu::Sampler,
         view_proj: Mat4,
         cam_pos: Vec3,
+        blend_axis: Vec3,
         lighting: AdornLighting,
         list: &[AdornDraw],
-    ) {
-        // Partition into opaque (depth-write) then translucent/outline (depth-read only).
+        blended_depths: &[f32],
+        blended_base: u32,
+    ) -> Option<PreparedSceneAdorn> {
         let mut opaque_idx = Vec::new();
-        let mut blend_idx = Vec::new();
+        let mut blend_items: Vec<(f32, usize)> = Vec::new();
         for (i, d) in list.iter().enumerate() {
             if d.always_on_top {
                 continue;
             }
-            if !matches!(d.shape, AdornShape::OutlineSphere | AdornShape::WireBox) && d.color[3] >= 0.999 {
+            if is_opaque_scene_adorn(d) {
                 opaque_idx.push(i);
             } else {
-                blend_idx.push(i);
+                let depth = (d.xf.pos - cam_pos).dot(blend_axis);
+                blend_items.push((depth, i));
             }
         }
-        let total = opaque_idx.len() + blend_idx.len();
+        let total = opaque_idx.len() + blend_items.len();
         if total == 0 {
-            return;
+            return None;
         }
+        // Back-to-front along the scene's transparent sort axis; ties keep source order.
+        blend_items.sort_by(|a, b| b.0.total_cmp(&a.0));
+
         Self::ensure_inst_buf(device, "adorn3d scene insts", &mut self.scene_insts, &mut self.scene_inst_cap, total);
         let params = Self::build_params(view_proj, cam_pos, lighting);
         queue.write_buffer(&self.scene_params, 0, bytemuck::bytes_of(&params));
 
         let mut inst_data = Vec::with_capacity(total);
-        for &i in &opaque_idx {
+        let mut opaque = Vec::with_capacity(opaque_idx.len());
+        for (slot, &i) in opaque_idx.iter().enumerate() {
             inst_data.push(Self::encode_inst(&list[i]));
+            opaque.push((list[i].shape, slot as u32));
         }
-        for &i in &blend_idx {
+        let mut blend = Vec::with_capacity(blend_items.len());
+        let blend_slot_base = opaque_idx.len() as u32;
+        for (offset, &(depth, i)) in blend_items.iter().enumerate() {
             inst_data.push(Self::encode_inst(&list[i]));
+            let at = blended_base + blended_depths.partition_point(|&d| d >= depth) as u32;
+            blend.push((at, list[i].shape, blend_slot_base + offset as u32));
         }
         queue.write_buffer(&self.scene_insts, 0, bytemuck::cast_slice(&inst_data));
 
@@ -2007,59 +2061,62 @@ impl AdornPass {
             ],
         });
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("adorn3d scene"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: msaa_view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_bind_group(0, &bg, &[]);
-        pass.set_vertex_buffer(1, self.scene_insts.slice(..));
+        Some(PreparedSceneAdorn { bg, opaque, blend })
+    }
 
-        let mut slot = 0u32;
-        if !opaque_idx.is_empty() {
-            pass.set_pipeline(&self.scene_opaque_pipe);
-            for &i in &opaque_idx {
-                let mesh = self.mesh_for(list[i].shape);
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
-                slot += 1;
-            }
+    /// Records opaque depth-tested adornments (depth write enabled, no blend)
+    /// into an active scene render pass.
+    pub fn record_opaque(&self, pass: &mut wgpu::RenderPass<'_>, prep: &PreparedSceneAdorn) {
+        if prep.opaque.is_empty() {
+            return;
         }
-        if !blend_idx.is_empty() {
-            let mut cur_kind: Option<u8> = None;
-            for &i in &blend_idx {
-                let kind = match list[i].shape {
-                    AdornShape::OutlineSphere => 2u8,
-                    AdornShape::WireBox => 1u8,
-                    _ => 0u8,
-                };
-                if cur_kind != Some(kind) {
-                    pass.set_pipeline(match kind {
-                        2 => &self.scene_outline_pipe,
-                        1 => &self.scene_line_pipe,
-                        _ => &self.scene_blend_pipe,
-                    });
-                    cur_kind = Some(kind);
-                }
-                let mesh = self.mesh_for(list[i].shape);
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
-                slot += 1;
+        pass.set_bind_group(0, &prep.bg, &[]);
+        pass.set_vertex_buffer(1, self.scene_insts.slice(..));
+        let mut cur_line: Option<bool> = None;
+        for &(shape, slot) in &prep.opaque {
+            let is_line = shape == AdornShape::WireBox;
+            if cur_line != Some(is_line) {
+                pass.set_pipeline(if is_line {
+                    &self.scene_line_opaque_pipe
+                } else {
+                    &self.scene_opaque_pipe
+                });
+                cur_line = Some(is_line);
             }
+            let mesh = self.mesh_for(shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
+        }
+    }
+
+    /// Records a back-to-front slice of translucent/outline depth-tested
+    /// adornments (depth read-only, alpha blended) into an active scene pass.
+    pub fn record_blend(&self, pass: &mut wgpu::RenderPass<'_>, prep: &PreparedSceneAdorn, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        pass.set_bind_group(0, &prep.bg, &[]);
+        pass.set_vertex_buffer(1, self.scene_insts.slice(..));
+        let mut cur_kind: Option<u8> = None;
+        for &(_, shape, slot) in &prep.blend[range] {
+            let kind = match shape {
+                AdornShape::OutlineSphere => 2u8,
+                AdornShape::WireBox => 1u8,
+                _ => 0u8,
+            };
+            if cur_kind != Some(kind) {
+                pass.set_pipeline(match kind {
+                    2 => &self.scene_outline_pipe,
+                    1 => &self.scene_line_pipe,
+                    _ => &self.scene_blend_pipe,
+                });
+                cur_kind = Some(kind);
+            }
+            let mesh = self.mesh_for(shape);
+            pass.set_vertex_buffer(0, mesh.vb.slice(..));
+            pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.indices, 0, slot..(slot + 1));
         }
     }
 
@@ -2548,6 +2605,25 @@ mod tests {
         let params = AdornPass::build_params(Mat4::IDENTITY, Vec3::ZERO, AdornLighting::default());
         assert!(params.fog[2] <= 0.5, "default AdornLighting must disable fog (got fog.z={})", params.fog[2]);
         assert!(params.fog_color[3] <= 0.5, "default AdornLighting must disable sky env fog");
+    }
+
+    #[test]
+    fn opaque_scene_adorn_classification_includes_wirebox_and_excludes_outline_and_translucent() {
+        let base = AdornDraw {
+            xf: Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+            scale: Vec3::ONE,
+            shape: AdornShape::Box,
+            color: [0.0, 0.0, 0.0, 1.0],
+            always_on_top: false,
+            shading: AdornShading::Unlit,
+        };
+        assert!(is_opaque_scene_adorn(&base));
+        assert!(is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::WireBox, ..base }));
+        assert!(is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::Sphere, ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::OutlineSphere, ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { color: [0.0, 0.0, 0.0, 0.5], ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { shape: AdornShape::WireBox, color: [0.0, 0.0, 0.0, 0.5], ..base }));
+        assert!(!is_opaque_scene_adorn(&AdornDraw { always_on_top: true, ..base }));
     }
 }
 

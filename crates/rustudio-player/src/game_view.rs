@@ -3983,6 +3983,7 @@ impl Game {
             }
         }
         let hl_glass = self.highlighted_glass_refs();
+        self.collect_viewport_adornments_into();
         let vp_render = rustudio_core::bench::scope("vp_render");
         let tex = match (self.renderer.as_mut(), self.render_state.as_ref()) {
             (Some(r), Some(rs)) => {
@@ -4013,6 +4014,7 @@ impl Game {
                             .then(|| rustudio_render::clouds::look(&self.doc)).flatten(),
                         probe,
                         wireframe: self.show_wireframe,
+                        adorn: &self.frame_adorn,
                     },
                     self.effects.drawn(),
                 )
@@ -4429,15 +4431,17 @@ impl Game {
         }
     }
 
-    /// Collects all 3D viewport adornments for the current frame: editor/collaborator
-    /// gizmos in `extra_adorn` plus depth-tested Workspace, CoreGui, and PlayerGui
-    /// adornments (`SelectionBox`, `SelectionSphere`, `SurfaceSelection`,
+    /// Collects all 3D viewport adornments for the current frame into
+    /// `self.frame_adorn`: editor/collaborator gizmos in `extra_adorn` plus
+    /// depth-tested Workspace, CoreGui, and PlayerGui adornments
+    /// (`SelectionBox`, `SelectionSphere`, `SurfaceSelection`,
     /// `HandleAdornment`) synced from `self.doc`.
-    pub fn collect_viewport_adornments(&mut self) -> Vec<rustudio_render::adorn::AdornDraw> {
+    fn collect_viewport_adornments_into(&mut self) {
         self.gui.sync_roots(&mut self.doc);
-        let mut adorn_list = self.extra_adorn.clone();
-        adorn_list.extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
-        adorn_list
+        self.frame_adorn.clear();
+        self.frame_adorn.extend_from_slice(&self.extra_adorn);
+        self.frame_adorn
+            .extend(self.gui.collect_depth_tested_adornments(&self.doc, self.cam.pos));
     }
 
     pub fn finish_view_gui(&mut self, ctx: &egui::Context, _rect: Rect, dt: f32) {
@@ -4457,11 +4461,7 @@ impl Game {
             }
             if self.renderer.is_some() && self.render_state.is_some() {
                 let _g = rustudio_core::bench::scope("gui_world_pass");
-                let adorn_list = self.collect_viewport_adornments();
                 if let (Some(r), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref()) {
-                    // Depth-tested adornments render in MSAA HDR scene space before world GUIs,
-                    // ForceField, and post-processing.
-                    r.draw_adorn_scene(rs, &adorn_list);
                     // The same tone curve rule as the 3D view (lighting::tone_curve_on).
                     let curve = rustudio_render::lighting::tone_curve_on(&self.doc).then_some(mech::TONE_CURVE_DEFAULT);
                     r.draw_world_gui(rs, ctx.font_texture_update(), &self.gui.world_batches, curve);
@@ -4477,7 +4477,7 @@ impl Game {
                     );
                     // Post chain, always-on-top adornments, and highlights combined
                     // into a single post encoder and render-thread submission.
-                    r.finish_frame_with_overlays(rs, &adorn_list, &hl);
+                    r.finish_frame_with_overlays(rs, &self.frame_adorn, &hl);
                 }
             }
         }
@@ -5626,7 +5626,7 @@ impl Game {
             globals, postfx, quality, cull_view_proj: camera.view_proj(rect),
             fov_y: camera.fov_deg.to_radians(), lights: &lights, shadows: false,
             immediate_shadows: false, sun_cascades, lines: &[], sky: true,
-            water: self.water_waves, clouds: None, probe: None, wireframe: false,
+            water: self.water_waves, clouds: None, probe: None, wireframe: false, adorn: &[],
         })
     }
 
@@ -7021,6 +7021,7 @@ impl Game {
                             clouds,
                             probe: None,
                             wireframe: self.show_wireframe,
+                            adorn: &[],
                         },
                         fx,
                     )

@@ -2821,10 +2821,13 @@ impl Editor {
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
-            // Performance resolution, bypassing any device/test size override).
+            // Performance resolution, bypassing any device/test size override),
+            // hiding editor gizmos from both scene and overlay adornment passes.
+            let adorn = std::mem::take(&mut self.game.extra_adorn);
             let previous = self.game.view_render_size.take();
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
+            self.game.extra_adorn = adorn;
         } else {
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
