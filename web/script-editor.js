@@ -1463,7 +1463,7 @@
       if (prev !== next) onUserInput();
       else emitCursor();
     };
-    const smartChar = key => key && key.length === 1 && "(){}[]\"'".includes(key);
+    const smartChar = key => key && key.length === 1 && "(){}[]\"'`".includes(key);
     const formatCloser = key => /^[A-Za-z_]$/.test(key) &&
       /(?:^|\s)(?:end|else|elseif|until)[A-Za-z_]?$/.test(
         ta.value.slice(Math.max(0, ta.selectionStart - 12), ta.selectionStart) + key
@@ -1602,6 +1602,14 @@
 
       // Autocomplete keyboard navigation
       if (acOpen && acItems.length > 0) {
+        if (e.key === "PageUp" || e.key === "PageDown") {
+          e.preventDefault();
+          explicitSelection = true;
+          acSelected = Math.max(0, Math.min(acItems.length - 1, acSelected + (e.key.endsWith("Down") ? 8 : -8)));
+          renderAutocomplete();
+          pushEvent({ kind: "select_ac", scriptId, index: acSelected });
+          return;
+        }
         if (e.key === "ArrowDown") {
           e.preventDefault();
           explicitSelection = true;

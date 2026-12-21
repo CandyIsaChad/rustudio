@@ -5345,6 +5345,24 @@ pub fn paint_inline_ghost(
     );
 }
 
+pub(super) fn popup_rect(anchor: Rect, screen: Rect, width: f32, row_h: f32, count: usize) -> Rect {
+    let bounds = screen.shrink(4.0);
+    let below = bounds.bottom() - anchor.bottom();
+    let above = anchor.top() - bounds.top();
+    let border = 2.0 * POPUP_BORDER_PX;
+    let rows = ((below.max(above) - border) / row_h).floor().max(1.0) as usize;
+    let height = count.min(POPUP_MAX_VISIBLE_ROWS).min(rows) as f32 * row_h + border;
+    let width = width.min(bounds.width().max(8.0));
+    let y = if below >= height { anchor.bottom() } else { anchor.top() - height };
+    let y = y.min(bounds.bottom() - height).max(bounds.top());
+    let x = if y < anchor.bottom() && y + height > anchor.top() && anchor.right() + width + 12.0 <= bounds.right() {
+        anchor.right() + 12.0
+    } else {
+        anchor.left().min(bounds.right() - width).max(bounds.left())
+    };
+    Rect::from_min_size(Pos2::new(x.round(), y.round()), Vec2::new(width, height))
+}
+
 fn apply_studio_scrollbar_style(ui: &mut egui::Ui, font_size: f32, colors: &ThemeColors) {
     let ex_px = (font_size * 0.55).clamp(6.0, 12.0);
     let sb_pad = (ex_px * 0.125).max(1.0).round();
@@ -5377,6 +5395,7 @@ pub fn show_popup(
     ctx: &egui::Context,
     editor_id: egui::Id,
     caret_rect: Option<Rect>,
+    screen: Rect,
     ac: &mut State,
     font: &FontId,
     colors: &ThemeColors,
@@ -5391,56 +5410,24 @@ pub fn show_popup(
         ac.anchor_rect = Some(r);
     }
     let anchor = ac.anchor_rect?;
-    let screen = ctx.content_rect();
-    let ime_h = crate::android_bridge::ime_height_for(ctx);
-    let visible_bottom = (screen.bottom() - ime_h - 4.0).max(screen.top() + 56.0);
-
     let row_h = popup_row_height(font.size);
     let pad_2pt = popup_pad_2pt(font.size);
     let icon_size = font.size.round().min(row_h - 2.0).max(10.0);
     let border_total = 2.0 * POPUP_BORDER_PX;
-    let avail_h = (visible_bottom - screen.top() - 8.0).max(row_h + border_total);
-    let max_rows_for_screen = ((avail_h - border_total) / row_h).floor().max(1.0) as usize;
-    let visible_rows = ac
-        .items
-        .len()
-        .min(POPUP_MAX_VISIBLE_ROWS)
-        .min(max_rows_for_screen);
-    let list_h = visible_rows as f32 * row_h;
-    let content_h = list_h + border_total;
-    let popup_w = popup_outer_width(font.size, screen.width());
-    let inner_w = (popup_w - border_total).max(60.0);
-    let needs_scroll = ac.items.len() > visible_rows;
-
-    // Studio positions the menu flush under the caret rect, flipping flush above if it overflows.
-    let mut placed_below = true;
-    let mut pos = Pos2::new(anchor.left(), anchor.bottom());
-    if pos.y + content_h > visible_bottom {
-        if anchor.top() - content_h >= screen.top() + 4.0 {
-            pos.y = anchor.top() - content_h;
-            placed_below = false;
-        } else {
-            // Tiny landscape viewport above mobile keyboard: keep entirely visible
-            // above the keyboard and nudge horizontally clear of the caret if possible.
-            pos.y = (visible_bottom - content_h).max(screen.top() + 4.0);
-            if anchor.right() + 12.0 + popup_w <= screen.right() - 4.0 {
-                pos.x = anchor.right() + 12.0;
-            }
-        }
-    }
-    pos.x = pos
-        .x
-        .clamp(screen.left() + 4.0, (screen.right() - popup_w - 4.0).max(screen.left() + 4.0))
-        .round();
-    pos.y = pos.y.round();
-
+    let width = popup_outer_width(font.size, screen.width());
+    let popup = popup_rect(anchor, screen, width, row_h, ac.items.len());
+    let inner_w = popup.width() - border_total;
+    let list_h = popup.height() - border_total;
+    let needs_scroll = ac.items.len() as f32 * row_h > list_h;
     let mut clicked: Option<usize> = None;
     let popup_id = editor_id.with("autocomplete_popup");
     let light_menu_bg = is_light_color(colors.menu_bg);
 
     let area_resp = egui::Area::new(popup_id)
         .order(egui::Order::Tooltip)
-        .fixed_pos(pos)
+        .fixed_pos(popup.min)
+        .constrain(false)
+        .default_size(popup.size())
         .interactable(true)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -5457,6 +5444,8 @@ pub fn show_popup(
                 ui.set_max_height(list_h);
                 egui::ScrollArea::vertical()
                     .id_salt(popup_id.with("scroll"))
+                    // Area remembers the previous list's height when more rows now fit.
+                    .min_scrolled_height(list_h)
                     .max_height(list_h)
                     .auto_shrink([false, true])
                     .scroll_bar_visibility(if needs_scroll {
@@ -5479,7 +5468,10 @@ pub fn show_popup(
                             if is_sel && scroll_sel {
                                 ui.scroll_to_rect(row_rect, None);
                             }
-                            let p = ui.painter();
+                            if !ui.is_rect_visible(row_rect) {
+                                continue;
+                            }
+                            let p = ui.painter_at(row_rect);
                             let row_bg = if is_sel {
                                 colors.selected_bg
                             } else {
@@ -5502,7 +5494,7 @@ pub fn show_popup(
                                 Vec2::splat(icon_size),
                             );
                             crate::addons::paint_autocomplete_icon(
-                                p,
+                                &p,
                                 icon_rect,
                                 item.kind.studio_icon_stem(),
                                 item.kind.tabler_icon(),
@@ -5554,8 +5546,8 @@ pub fn show_popup(
             editor_id,
             menu_rect,
             screen,
-            visible_bottom,
-            placed_below,
+            screen.bottom() - 4.0,
+            popup.top() >= anchor.bottom().round(),
             ac.selected_item(),
             font,
             colors,
@@ -6954,6 +6946,45 @@ mod tests {
     }
 
     #[test]
+    fn large_completion_names_and_signatures_stay_in_separate_columns() {
+        let ctx = egui::Context::default();
+        rustudio_engine::ti::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 480.0));
+        let caret = Rect::from_min_size(Pos2::new(700.0, 60.0), Vec2::new(2.0, 32.0));
+        let signature = "(childName: string, timeOut: number) → Instance · Instance";
+        let mut ac = State {
+            open: true,
+            items: vec![Item::new("NumberSequenceKeypoint", ItemKind::Class, "Datatype")],
+            ..Default::default()
+        };
+        let paint = |ac: &mut State| {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                show_popup(ui.ctx(), ui.id(), Some(caret), screen, ac, &FontId::monospace(32.0), &ThemeColors::default(), true);
+            });
+            output.textures_delta.clear();
+            output.shapes
+        };
+        paint(&mut ac);
+        paint(&mut ac);
+        ac.items.push(Item::new("WaitForChild", ItemKind::Method, signature));
+        ac.selected = 1;
+        let shapes = paint(&mut ac);
+        let text = |name: &str| shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == name => Some(t),
+            _ => None,
+        }).unwrap();
+        let name = text("NumberSequenceKeypoint").visual_bounding_rect();
+        let method = text("WaitForChild").visual_bounding_rect();
+        let doc = ac.doc_rect.unwrap();
+        assert!(name.center().y < method.center().y);
+        assert!(!text("NumberSequenceKeypoint").galley.elided);
+        assert!(screen.contains_rect(doc) && doc.right() <= method.left());
+        assert!(text(signature).visual_bounding_rect().right() < method.left());
+        let popup = ac.popup_rect.unwrap();
+        assert!(screen.contains_rect(popup) && popup.contains_rect(method));
+    }
+
+    #[test]
     fn plugin_items_and_chained_calls_and_popup_render_and_undo() {
         let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
         let root = dom.root_ref();
@@ -7034,7 +7065,7 @@ mod tests {
                 if let Some(rect) = caret {
                     paint_inline_ghost(ui.painter(), text, rect, ac, &font, &colors);
                 }
-                let _ = show_popup(ui.ctx(), id, caret, ac, &font, &colors, CFG.show_doc_view);
+                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), ac, &font, &colors, CFG.show_doc_view);
             });
             out.textures_delta.clear();
         };
@@ -7096,7 +7127,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                let _ = show_popup(ui.ctx(), id, caret, &mut ac, &font, &colors, true);
+                let _ = show_popup(ui.ctx(), id, caret, ui.ctx().content_rect(), &mut ac, &font, &colors, true);
             },
         );
         out.textures_delta.clear();

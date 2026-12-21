@@ -471,6 +471,10 @@ fn char_of(text: &str, byte: usize) -> usize {
 /// Whether an event could edit the text or move the cursor.
 fn edits(ev: &Event) -> bool {
     match ev {
+        // Printable key presses precede Event::Text; only the latter edits the buffer.
+        Event::Key { key, modifiers: m, .. }
+            if !m.ctrl && !m.command && !m.alt && !m.mac_cmd
+                && (key.symbol_or_name().len() == 1 || *key == Key::Quote) => false,
         Event::Key { pressed: true, .. }
         | Event::Text(_)
         | Event::Paste(_)

@@ -65,6 +65,9 @@ notify = "8"
 ureq = "3"
 dirs = "6"
 
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 # HttpService:CreateWebStreamClient (WebSocket type)
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }

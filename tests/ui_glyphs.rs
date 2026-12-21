@@ -34,6 +34,10 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                     if ch == '🦀' && path.ends_with("bee_animate/tests.rs") {
                         continue;
                     }
+                    // Vim tests use multibyte script and clipboard text, not UI labels.
+                    if matches!(ch, '日' | '外') && path.ends_with("addons/host.rs") {
+                        continue;
+                    }
                     if matches!(
                         (file, ch),
                         // Unicode transport/segmentation test data.

@@ -9,6 +9,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, Stroke};
 use rbx_dom_weak::types::{Ref, Variant};
 
+use crate::addons::host::EditorCursorStyle;
 use crate::app::Editor;
 
 pub mod analysis;
@@ -20,9 +21,11 @@ pub mod edit_ops;
 mod indent;
 mod pairs;
 pub mod snippets;
+mod vim_command;
 pub mod web_dom;
 use rustudio_engine::runtime;
 use rustudio_engine::theme;
+use vim_command::{Command as VimCommand, Prompt as VimPrompt};
 
 /// Frame-keyed temp flag in `egui::Context::data` set whenever Rustudio renders
 /// its own script-editor bottom toolbar above the soft keyboard (so iOS/iPadOS
@@ -1756,6 +1759,8 @@ pub struct ScriptBuf {
     active_snippet: Option<snippets::SnippetSession>,
     pub find: edit_ops::FindState,
     pub goto_line: edit_ops::GotoLineState,
+    vim_prompt: Option<VimPrompt>,
+    vim_applied: Option<(Instant, &'static str)>,
     fn_spans: Vec<decor::FnSpan>,
     fn_spans_for: Option<String>,
     color_swatches: Vec<color_swatches::ColorSwatch>,
@@ -1809,6 +1814,33 @@ pub struct ScriptTabs {
     pub last_focused: Option<Ref>,
     /// Most recently rendered `(script_ref, cumulative_frame_nr)`.
     pub last_drawn: Option<(Ref, u64)>,
+}
+
+fn vim_clipboard_text(explicit: bool) -> Option<String> {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        let _ = explicit;
+        let selection = crate::wayland_dnd::read_selection_text();
+        if selection.is_some() || crate::wayland_dnd::owns_primary_selection() {
+            return selection;
+        }
+        let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
+        return Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Never open a blocking `window.prompt()` for unnamed `p`/`P`; only
+        // prompt when the user explicitly requests the `"+` register.
+        if !explicit {
+            return None;
+        }
+        read_text_clipboard()
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = explicit;
+        read_text_clipboard()
+    }
 }
 
 /// Reads plain-text clipboard contents across Wayland, Android, iOS, Web, and
@@ -2057,6 +2089,8 @@ impl Editor {
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
+            vim_prompt: None,
+            vim_applied: None,
             fn_spans: Vec::new(),
             fn_spans_for: None,
             color_swatches: Vec::new(),
@@ -2136,6 +2170,19 @@ impl Editor {
                         st.cursor.set_char_range(Some(next_range));
                         st.set_undoer(undoer);
                         st.store(ctx, editor_id);
+                        if self.ui.addon_host.has_script_key_handlers()
+                            && (!next_range.is_empty() || self.ui.addon_host.vim_selecting())
+                        {
+                            self.ui.addon_host.dispatch_script_key(&crate::addons::host::ScriptKeyEvent {
+                                script_id: &dom_script_id,
+                                key: "HistorySelection",
+                                source: &buf.text,
+                                cursor_byte: byte_of_char(&buf.text, next_range.primary.index.0),
+                                anchor_byte: byte_of_char(&buf.text, next_range.secondary.index.0),
+                                ..Default::default()
+                            });
+                            buf.active_snippet = None;
+                        }
                         ctx.memory_mut(|m| m.request_focus(editor_id));
                         if let Some(c) = crate::plugin_host::script_docs::diff(&before, &next_text) {
                             crate::plugin_host::script_docs::changed(r, vec![c]);
@@ -2570,6 +2617,8 @@ impl Editor {
             active_snippet: None,
             find: edit_ops::FindState::default(),
             goto_line: edit_ops::GotoLineState::default(),
+            vim_prompt: None,
+            vim_applied: None,
             fn_spans: Vec::new(),
             fn_spans_for: None,
             color_swatches: Vec::new(),
@@ -2619,7 +2668,13 @@ impl Editor {
         // The indent/pairs handler consumes Home, End and arrows and stores
         // the new selection before TextEdit runs. Snapshot it before dispatch.
         let before_cursor = egui::TextEdit::load_state(ui.ctx(), editor_id)
-            .and_then(|state| state.cursor.char_range()).map(|c| c.primary.index);
+            .and_then(|state| {
+                // A mouse selection or disabling Vim can end Insert without a key event.
+                if !self.ui.addon_host.vim_inserting() {
+                    state.set_undo_grouped(false);
+                }
+                state.cursor.char_range()
+            }).map(|c| c.primary.index);
         let keyboard_navigation = focused && ui.input(|i| i.events.iter().any(|ev| {
             matches!(ev, egui::Event::Key { pressed: true, .. })
         }));
@@ -2811,15 +2866,11 @@ impl Editor {
         }
 
         let script_bindings = self.ui.shortcuts.script_editor_bindings().to_vec();
-        let addon_cursor_style = self.ui.addon_host.editor_cursor_style();
-        let addon_status_badge = self.ui.addon_host.editor_status_badge();
         let has_addon_key_handlers = self.ui.addon_host.has_script_key_handlers();
         let has_addon_hover_handlers = self.ui.addon_host.has_script_hover_handlers();
         let has_addon_completion_handlers = self.ui.addon_host.has_script_completion_handlers();
 
-        // Phase 2B: `rustudio.editor.on_key` modal keymap / editing hook (runs ahead of
-        // edit_ops, auto-indent, and TextEdit when the script editor has focus and
-        // autocomplete is not open).
+        // Escape and Select All must reach modal addons even when a popup owns typing.
         let mut addon_key_changed = false;
         let mut addon_key_moved_cursor = false;
         let mut addon_open_find = false;
@@ -2830,14 +2881,25 @@ impl Editor {
                 .bufs
                 .get(&r)
                 .is_some_and(|b| b.active_snippet.is_some());
-            if !ac_open && !snippet_active {
+            let popup_active = ac_open || snippet_active;
+            let vim_inserting = self.ui.addon_host.vim_inserting();
+            let modal_shortcut = |ev: &egui::Event| match ev {
+                egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => true,
+                egui::Event::Key { key: egui::Key::OpenBracket, pressed: true, modifiers: m, .. } => m.ctrl,
+                egui::Event::Key { key: egui::Key::R, pressed: true, modifiers: m, .. } =>
+                    m.ctrl && !m.shift && !m.alt && vim_inserting,
+                egui::Event::Key { key: egui::Key::A, pressed: true, modifiers: m, .. } =>
+                    (m.ctrl || m.command) && !m.shift && !m.alt,
+                _ => false,
+            };
+            if !popup_active || ui.input(|i| i.events.iter().any(modal_shortcut)) {
                 let raw_events: Vec<(usize, egui::Event)> = ui.ctx().input(|inp| {
-                    let mods = inp.modifiers;
-                    let _ = mods;
                     inp.events
                         .iter()
                         .enumerate()
                         .filter_map(|(idx, ev)| match ev {
+                            _ if modal_shortcut(ev) => Some((idx, ev.clone())),
+                            _ if popup_active => None,
                             egui::Event::Text(_) => Some((idx, ev.clone())),
                             egui::Event::Key { pressed: true, .. } => Some((idx, ev.clone())),
                             _ => None,
@@ -2852,6 +2914,7 @@ impl Editor {
                 let mut consumed_indices: Vec<usize> = Vec::new();
                 let mut suppress_printable_keys = false;
                 let mut suppress_text_events = false;
+                let mut prompt_start = None;
 
                 for (ev_idx, ev) in &raw_events {
                     let (is_text, key_name, text_str, ctrl, shift, alt, cmd) = match ev {
@@ -2933,26 +2996,56 @@ impl Editor {
                         anchor_byte,
                         line: line_i.max(1) as usize,
                         col: col_i.max(1) as usize,
+                        read_clipboard: Some(vim_clipboard_text),
                     };
                     let outcome = self.ui.addon_host.dispatch_script_key(&key_ev);
                     if outcome.consumed {
+                        if let Some(text) = outcome.copy_text {
+                            ui.ctx().copy_text(text);
+                        }
                         consumed_indices.push(*ev_idx);
                         if is_text {
                             suppress_printable_keys = true;
+                        } else if modal_shortcut(ev) {
+                            if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                                buf.autocomplete.dismiss();
+                                buf.active_snippet = None;
+                            }
                         } else {
                             suppress_text_events = true;
                         }
                     }
+                    if outcome.open_vim_command {
+                        if let Some(buf) = self.scripts.bufs.get_mut(&r) {
+                            buf.vim_prompt = Some(VimPrompt::open(ui.ctx(), editor_id));
+                        }
+                        prompt_start = Some(*ev_idx);
+                        break;
+                    }
                     if outcome.open_find {
                         addon_open_find = true;
+                    }
+                    if outcome.history != 0 {
+                        for _ in 0..outcome.history.unsigned_abs() {
+                            let action = if outcome.history < 0 {
+                                ScriptMobileAction::Undo
+                            } else {
+                                ScriptMobileAction::Redo
+                            };
+                            self.script_mobile_action(ui.ctx(), r, action);
+                        }
+                        addon_key_moved_cursor = true;
                     }
                     if !outcome.edits.is_empty() || outcome.cursor.is_some() {
                         if let Some(b) = self.scripts.bufs.get_mut(&r) {
                             let mut st =
                                 egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+                            let inserting = self.ui.addon_host.vim_inserting();
+                            if !outcome.edits.is_empty() || inserting {
+                                edit_ops::push_undo(&mut st, &b.text, anchor_byte, cursor_byte);
+                            }
+                            st.set_undo_grouped(inserting);
                             if !outcome.edits.is_empty() {
-                                let snap = b.text.clone();
-                                edit_ops::push_undo(&mut st, &snap, anchor_byte, cursor_byte);
                                 apply_addon_text_edits(&mut b.text, &outcome.edits);
                                 addon_key_changed = true;
                                 b.edited = Instant::now();
@@ -2985,6 +3078,10 @@ impl Editor {
                         inp.events.retain(|ev| {
                             let cur = idx;
                             idx += 1;
+                            // A fast `:w` + Enter can arrive together. Leave the tail for the prompt.
+                            if prompt_start.is_some_and(|start| cur > start) {
+                                return true;
+                            }
                             if consumed_indices.contains(&cur) {
                                 return false;
                             }
@@ -3011,17 +3108,27 @@ impl Editor {
                 }
             }
         }
-        // Refresh cursor style & status badge after any on_key state change.
-        let addon_cursor_style = if has_addon_key_handlers {
-            self.ui.addon_host.editor_cursor_style()
-        } else {
-            addon_cursor_style
-        };
-        let addon_status_badge = if has_addon_key_handlers {
-            self.ui.addon_host.editor_status_badge()
-        } else {
-            addon_status_badge
-        };
+        let focused = focused && ui.memory(|m| m.has_focus(editor_id));
+        let cursor_style = self.ui.addon_host.editor_cursor_style();
+        let mut addon_status_badge = self.ui.addon_host.editor_status_badge();
+        if focused && self.ui.addon_host.vim_active() {
+            // Keep Shift for Vim's Visual modes only. Explicit Ctrl+Shift is untouched.
+            ui.input_mut(|i| {
+                for ev in &mut i.events {
+                    if let egui::Event::Key { key, modifiers, .. } = ev {
+                        if *modifiers != egui::Modifiers::SHIFT { continue; }
+                        match key {
+                            // egui accepts Alt for word movement everywhere; macOS reserves Ctrl.
+                            egui::Key::ArrowLeft | egui::Key::ArrowRight => modifiers.alt = true,
+                            egui::Key::ArrowUp => *key = egui::Key::PageUp,
+                            egui::Key::ArrowDown => *key = egui::Key::PageDown,
+                            _ => continue,
+                        }
+                        modifiers.shift = self.ui.addon_host.vim_selecting();
+                    }
+                }
+            });
+        }
 
         let Some(buf) = self.scripts.bufs.get_mut(&r) else { return };
         if addon_open_find {
@@ -3300,7 +3407,7 @@ impl Editor {
             None
         };
         let compact_mobile = (mobile || show_desktop_touch_bar) && full_avail.height() < 180.0;
-        let footer_h = if compact_mobile { 0.0 } else { 22.0 };
+        let footer_h = buf.vim_prompt.as_ref().map_or(if compact_mobile { 0.0 } else { 22.0 }, VimPrompt::height);
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
             140.0_f32.min((full_avail.height() - footer_h - 60.0).max(0.0))
         } else {
@@ -3464,6 +3571,27 @@ impl Editor {
             buf.touch_select_scroll.reset();
             (egui::Vec2::ZERO, None)
         };
+        if keyboard_navigation {
+            // TextEdit handles wrapped rows and preferred columns, but has no page motion.
+            code_ui.input_mut(|input| {
+                for idx in (0..input.events.len()).rev() {
+                    let event = &mut input.events[idx];
+                    let egui::Event::Key { key, pressed: true, modifiers, .. } = event else { continue };
+                    if modifiers.ctrl || modifiers.command || modifiers.alt { continue; }
+                    let direction = match key {
+                        egui::Key::PageUp => -1.0,
+                        egui::Key::PageDown => 1.0,
+                        _ => continue,
+                    };
+                    let rows = ((code_rect.height() / row_h).floor() - 1.0).max(1.0) as usize;
+                    *key = if direction < 0.0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+                    let arrow = event.clone();
+                    input.events.splice(idx..idx, std::iter::repeat_n(arrow, rows - 1));
+                    let offset = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
+                    buf.pending_scroll_y = Some((offset + direction * rows as f32 * row_h).max(0.0));
+                }
+            });
+        }
         let mut active_scroll_y = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
         if let Some(sy) = buf.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(sy);
@@ -3724,6 +3852,11 @@ impl Editor {
                         cached_galley = Some((key, Arc::clone(&g)));
                         g
                     };
+                    if cursor_style != EditorCursorStyle::Line {
+                        let cursor = &mut ui.visuals_mut().text_cursor;
+                        cursor.stroke = Stroke::NONE;
+                        cursor.blink = false;
+                    }
                     let out = egui::TextEdit::multiline(&mut buf.text)
                         .id(editor_id)
                         .code_editor()
@@ -3743,7 +3876,8 @@ impl Editor {
                     buf.cached_galley = cached_galley;
                     buf.multiline_index = multiline_index;
                     let resp = out.response.response;
-                    let mut effective_cursor_range = out.cursor_range;
+                    // TextEdit snapshots cursor_range before applying pointer clicks to state.
+                    let mut effective_cursor_range = out.state.cursor.char_range().or(out.cursor_range);
                     if resp.has_focus() || resp.clicked() || resp.secondary_clicked() {
                         script_had_focus = true;
                     }
@@ -3917,6 +4051,26 @@ impl Editor {
                     if let Some(cr) = effective_cursor_range {
                         let lo = cr.primary.index.0.min(cr.secondary.index.0);
                         let hi = cr.primary.index.0.max(cr.secondary.index.0);
+                        if has_addon_key_handlers && resp.has_focus()
+                            && (resp.clicked_by(egui::PointerButton::Primary)
+                                || resp.drag_stopped_by(egui::PointerButton::Primary))
+                            && (lo != hi || self.ui.addon_host.vim_selecting())
+                        {
+                            let outcome = self.ui.addon_host.dispatch_script_key(&crate::addons::host::ScriptKeyEvent {
+                                script_id: &script_id,
+                                key: "MouseSelection",
+                                source: &buf.text,
+                                cursor_byte: byte_of_char(&buf.text, cr.primary.index.0),
+                                anchor_byte: byte_of_char(&buf.text, cr.secondary.index.0),
+                                ..Default::default()
+                            });
+                            if outcome.consumed {
+                                buf.autocomplete.dismiss();
+                                buf.active_snippet = None;
+                                addon_status_badge = self.ui.addon_host.editor_status_badge();
+                                ui.ctx().request_repaint();
+                            }
+                        }
                         if lo < hi {
                             has_selection = true;
                             let p_lo = out
@@ -4150,45 +4304,6 @@ impl Editor {
                         }
                     }
 
-                    // Paint Block or Underline cursor overlay when requested by a modal addon (e.g. Vim).
-                    if (focused || resp.has_focus())
-                        && addon_cursor_style != crate::addons::host::EditorCursorStyle::Line
-                    {
-                        if let Some(c) = out.cursor_range {
-                            let at = out
-                                .galley
-                                .pos_from_cursor(c.primary)
-                                .translate(out.galley_pos.to_vec2());
-                            let h = at.height().max(galley_row_h);
-                            let w = char_w.max(7.0);
-                            let col = theme::select();
-                            match addon_cursor_style {
-                                crate::addons::host::EditorCursorStyle::Block => {
-                                    let block = egui::Rect::from_min_size(at.min, egui::vec2(w, h));
-                                    ui.painter().rect_filled(
-                                        block,
-                                        1.5,
-                                        col.gamma_multiply(0.38),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        block,
-                                        1.5,
-                                        Stroke::new(1.2, col),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                crate::addons::host::EditorCursorStyle::Underline => {
-                                    let bar = egui::Rect::from_min_size(
-                                        egui::pos2(at.min.x, at.min.y + h - 2.5),
-                                        egui::vec2(w, 2.5),
-                                    );
-                                    ui.painter().rect_filled(bar, 1.0, col);
-                                }
-                                crate::addons::host::EditorCursorStyle::Line => {}
-                            }
-                        }
-                    }
-
                     // Hover card (type + docs + diagnostics) and Ctrl+Click Go-to-Definition!
                     if resp.hovered() && !swatch_hit.hovered_any && buf.color_picker.is_none() {
                         if let Some(pos) = ui.ctx().pointer_hover_pos() {
@@ -4244,7 +4359,28 @@ impl Editor {
                         && buf.last_code_height > 0.0
                         && (code_rect.height() - buf.last_code_height).abs() > 20.0;
                     if let Some(c) = out.cursor_range {
-                        let at = out.galley.pos_from_cursor(c.primary).translate(out.galley_pos.to_vec2());
+                        let layout = out.galley.layout_from_cursor(c.primary);
+                        let at = out.galley.pos_from_layout_cursor(&layout).translate(out.galley_pos.to_vec2());
+                        if cursor_style != EditorCursorStyle::Line && resp.has_focus() {
+                            let glyph = out.galley.rows.get(layout.row)
+                                .and_then(|row| row.glyphs.get(layout.column.0))
+                                .filter(|g| !g.chr.is_whitespace());
+                            let width = glyph.filter(|g| g.advance_width > 0.0).map_or(char_w, |g| g.advance_width);
+                            let height = at.height().max(galley_row_h);
+                            let mut cell = egui::Rect::from_min_size(at.min, egui::vec2(width, height));
+                            if cursor_style == EditorCursorStyle::Underline {
+                                cell.min.y = cell.max.y - 2.0;
+                            }
+                            ui.painter().rect_filled(cell, 0.0, script_theme.plain.color);
+                            if cursor_style == EditorCursorStyle::Block {
+                                if let Some(g) = glyph {
+                                    ui.painter_at(cell).text(
+                                        cell.left_center(), egui::Align2::LEFT_CENTER,
+                                        g.chr, font.clone(), bg,
+                                    );
+                                }
+                            }
+                        }
                         caret_rect = Some(at);
                         galley_pos = Some(out.galley_pos);
                         let keep_caret_visible = resp.changed()
@@ -4752,6 +4888,7 @@ impl Editor {
                 });
         }
 
+        let mut vim_command = None;
         // Sleek bottom status footer (`Ln X, Col Y` · `Outline` · `Tabs: 4` · `N lines` · `Luau`)
         if footer_rect.height() >= 16.0 {
             ui.painter().rect_filled(footer_rect, 0.0, theme::panel_dark());
@@ -4762,7 +4899,37 @@ impl Editor {
             let mut footer_ui = ui.new_child(
                 egui::UiBuilder::new().max_rect(footer_rect.shrink2(egui::vec2(10.0, 0.0))),
             );
+            let showing_prompt = buf.vim_prompt.is_some();
+            if showing_prompt {
+                vim_command = VimPrompt::show(&mut footer_ui, editor_id, &mut buf.vim_prompt);
+                match vim_command {
+                    Some(VimCommand::Line(n)) => {
+                        let line = n.clamp(1, total_lines);
+                        goto = Some(line);
+                        buf.pending_scroll_y = Some(center_y_for(line));
+                    }
+                    Some(VimCommand::Find | VimCommand::Replace) => {
+                        buf.find.open = true;
+                        buf.find.focus_query = true;
+                        buf.find.show_replace = vim_command == Some(VimCommand::Replace);
+                    }
+                    Some(VimCommand::NoHighlight) => buf.find.open = false,
+                    Some(VimCommand::Format) => req_format_document = true,
+                    Some(VimCommand::Write { all, close }) => {
+                        // Other tabs already apply edits as they type. Never replay a stale inactive buffer.
+                        changed |= buf.text != source;
+                        if !close {
+                            let message = if all { "All scripts applied to open place" } else { "Script applied to open place" };
+                            buf.vim_applied = Some((Instant::now(), message));
+                        }
+                    }
+                    _ => {}
+                }
+            }
             footer_ui.horizontal_centered(|ui| {
+                if showing_prompt {
+                    return;
+                }
                 // Phase 2B addon mode/status badge (e.g. Vim `-- NORMAL --` / `-- INSERT --`).
                 if let Some(badge) = &addon_status_badge {
                     let tint = badge.color.unwrap_or_else(theme::select);
@@ -4786,6 +4953,15 @@ impl Editor {
                     ui.painter()
                         .text(br.center(), egui::Align2::CENTER_CENTER, &badge.text, badge_font, tint);
                     ui.add_space(4.0);
+                }
+                if let Some((at, message)) = buf.vim_applied {
+                    let left = Duration::from_secs(2).saturating_sub(at.elapsed());
+                    if !left.is_zero() && !changed {
+                        ui.label(RichText::new(message).size(11.0).color(theme::select()));
+                        ui.ctx().request_repaint_after(left);
+                        return;
+                    }
+                    buf.vim_applied = None;
                 }
                 let ln_btn = ui
                     .add(
@@ -5238,6 +5414,8 @@ impl Editor {
                             changed = true;
                         }
                     }
+                } else if vim_command == Some(VimCommand::Format) {
+                    self.warn("Could not format this script. Check that a script formatter addon is enabled.");
                 }
             }
         }
@@ -5287,6 +5465,30 @@ impl Editor {
         // Apply deferred cross-tab / global actions safely outside `buf` borrow
         if let Some((al, ac, pl, pc)) = live_cursor_span {
             self.live_script_cursor_moved(r, al, ac, pl, pc);
+        }
+        match vim_command {
+            Some(VimCommand::SaveAs) => self.export_script_as(r),
+            Some(VimCommand::Write { all, close: true } | VimCommand::Close { all }) => {
+                if all {
+                    self.close_script.extend(crate::plugin_host::script_docs::docs().into_iter().map(|d| d.script));
+                } else {
+                    self.close_script.push(r);
+                }
+            }
+            Some(VimCommand::Next | VimCommand::Previous) => {
+                let tabs = crate::plugin_host::script_docs::docs();
+                if let Some(index) = tabs.iter().position(|d| d.script == r) {
+                    let offset = if vim_command == Some(VimCommand::Next) { 1 } else { tabs.len() - 1 };
+                    let target = tabs[(index + offset) % tabs.len()].script;
+                    self.open_script.push(target);
+                    ui.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", target))));
+                }
+            }
+            Some(VimCommand::Undo | VimCommand::Redo) => {
+                let action = if vim_command == Some(VimCommand::Undo) { ScriptMobileAction::Undo } else { ScriptMobileAction::Redo };
+                self.script_mobile_action(ui.ctx(), r, action);
+            }
+            _ => {}
         }
         if open_global_find {
             self.scripts.global_find.open = true;
@@ -5354,6 +5556,7 @@ impl Editor {
                 }
             } else if changed {
                 if color_picker_changed
+                    || addon_key_changed
                     || ac_action == autocomplete::KeyAction::Accepted
                     || !ac_cfg.enabled
                     || (!ac_cfg.on_type && !b.autocomplete.open)
@@ -5391,24 +5594,16 @@ impl Editor {
                 }
             }
 
-            // Render floating completion popup anchored at the caret (clamped above mobile IME
-            // and any bottom-docked script toolbar).
-            let popup_caret = caret_rect.map(|cr| {
-                clamp_autocomplete_anchor(
-                    cr,
-                    screen_rect,
-                    full_avail.max.y,
-                    ime_h_raw,
-                    zoom,
-                    font.size,
-                    b.autocomplete.items.len(),
-                )
-            });
             let clicked = if !web_dom_mode && ac_cfg.enabled {
+                let mut bounds = screen_rect;
+                if ime_h > 0.0 {
+                    bounds.max.y = full_avail.bottom();
+                }
                 autocomplete::show_popup(
                     ui.ctx(),
                     editor_id,
-                    popup_caret,
+                    caret_rect,
+                    bounds,
                     &mut b.autocomplete,
                     &font,
                     &ac_colors,
@@ -6027,52 +6222,6 @@ fn word_at_byte(text: &str, byte: usize) -> String {
     text.get(s..e).unwrap_or("").to_string()
 }
 
-fn clamp_autocomplete_anchor(
-    caret: egui::Rect,
-    screen: egui::Rect,
-    editor_bottom: f32,
-    ime_h_raw: f32,
-    zoom: f32,
-    font_size: f32,
-    item_count: usize,
-) -> egui::Rect {
-    if ime_h_raw <= 0.0 || item_count == 0 {
-        return caret;
-    }
-    let row_h = autocomplete::popup_row_height(font_size);
-    let max_rows = autocomplete::POPUP_MAX_VISIBLE_ROWS;
-    let ime_h = ime_h_raw / zoom.max(0.5);
-    let visible_bottom = (screen.bottom() - ime_h - 4.0)
-        .min(editor_bottom)
-        .max(screen.top() + 56.0);
-    let raw_bottom = (screen.bottom() - ime_h_raw - 4.0).max(screen.top() + 56.0);
-    let raw_avail_h = (raw_bottom - screen.top() - 8.0).max(row_h + 2.0);
-    let raw_max_rows = ((raw_avail_h - 2.0) / row_h).floor().max(1.0) as usize;
-    let visible_rows = item_count.min(max_rows).min(raw_max_rows);
-    let popup_h = visible_rows as f32 * row_h + 2.0;
-    let popup_w = autocomplete::popup_outer_width(font_size, screen.width());
-
-    if caret.bottom() + popup_h <= visible_bottom {
-        return caret;
-    }
-    let desired_top = if caret.top() - popup_h >= screen.top() + 4.0 {
-        (caret.top() - popup_h).min((visible_bottom - popup_h).max(screen.top() + 4.0))
-    } else {
-        (visible_bottom - popup_h).max(screen.top() + 4.0)
-    };
-    let mut x = caret.left();
-    if desired_top + popup_h > caret.top() && desired_top < caret.bottom() {
-        if caret.right() + 12.0 + popup_w <= screen.right() - 4.0 {
-            x = caret.right() + 12.0;
-        }
-    }
-    let anchor_bottom = desired_top;
-    egui::Rect::from_min_max(
-        egui::pos2(x, anchor_bottom - caret.height()),
-        egui::pos2(x + caret.width(), anchor_bottom),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6641,7 +6790,12 @@ mod tests {
             rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""),
         );
         let frame = |app: &mut crate::app::RustudioApp, events| {
-            let input = egui::RawInput { events, ..Default::default() };
+            let input = egui::RawInput {
+                time: Some(ctx.cumulative_frame_nr() as f64),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 420.0))),
+                ..Default::default()
+            };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
             });
@@ -6662,6 +6816,332 @@ mod tests {
         assert_eq!(app.ed.scripts.bufs[&script].text, "1");
         frame(&mut app, vec![press(egui::Key::Escape)]);
         assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "NORMAL");
+        let text = |s: &str| egui::Event::Text(s.into());
+        frame(&mut app, vec![text("x")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "1");
+        let mut redo = press(egui::Key::R);
+        if let egui::Event::Key { modifiers, .. } = &mut redo {
+            *modifiers = egui::Modifiers::CTRL;
+        }
+        frame(&mut app, vec![redo.clone()]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        frame(&mut app, vec![text("U")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "1");
+
+        frame(&mut app, vec![text("x")]);
+        frame(&mut app, vec![text("i")]);
+        frame(&mut app, vec![text("pri")]);
+        assert!(app.ed.scripts.bufs[&script].autocomplete.open);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert!(!app.ed.scripts.bufs[&script].autocomplete.open);
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "NORMAL");
+        frame(&mut app, vec![text("x")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "pr");
+        assert!(!app.ed.scripts.bufs[&script].autocomplete.open);
+
+        frame(&mut app, vec![text("A")]);
+        for (key, open, pair) in [
+            (egui::Key::Num9, "(", "()"),
+            (egui::Key::Quote, "\"", "(\"\")"),
+        ] {
+            frame(&mut app, vec![press(key), text(open)]);
+            assert_eq!(app.ed.scripts.bufs[&script].text, format!("pr{pair}"));
+        }
+        frame(&mut app, vec![press(egui::Key::Backspace)]);
+        frame(&mut app, vec![press(egui::Key::Backtick), text("`")]);
+        frame(&mut app, vec![press(egui::Key::OpenCurlyBracket), text("{")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "pr(`{}`)");
+
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        for key in ["g", "c", "c"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        assert_eq!(app.ed.scripts.bufs[&script].text, "-- pr(`{}`)");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "pr(`{}`)");
+
+        let shift = |key| egui::Event::Key {
+            key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT,
+        };
+        let selection = |app: &crate::app::RustudioApp| {
+            load_cursor_bytes(&ctx, egui::Id::new(("script_text", script)), &app.ed.scripts.bufs[&script].text)
+        };
+        frame(&mut app, vec![text("0")]);
+        for os in [egui::os::OperatingSystem::Mac, ctx.os()] {
+            ctx.set_os(os);
+            frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
+            assert_eq!(selection(&app), (2, 2));
+            frame(&mut app, vec![shift(egui::Key::ArrowLeft)]);
+            assert_eq!(selection(&app), (0, 0));
+        }
+        frame(&mut app, vec![text("i")]);
+        frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
+        assert_eq!(selection(&app), (2, 2));
+        frame(&mut app, vec![shift(egui::Key::ArrowLeft)]);
+        assert_eq!(selection(&app), (0, 0));
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("0")]);
+        frame(&mut app, vec![text("v")]);
+        frame(&mut app, vec![shift(egui::Key::ArrowRight)]);
+        assert_eq!(selection(&app), (2, 0));
+        frame(&mut app, vec![text("d")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "(`{}`)");
+
+        frame(&mut app, vec![text("i")]);
+        frame(&mut app, vec![egui::Event::Paste("abc\n".repeat(100))]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("g"), text("g")]);
+        frame(&mut app, vec![shift(egui::Key::ArrowDown)]);
+        let (page, anchor) = selection(&app);
+        assert!(page > 4 && page < 400 && page == anchor);
+        frame(&mut app, vec![shift(egui::Key::ArrowUp)]);
+        assert_eq!(selection(&app), (0, 0));
+        frame(&mut app, vec![press(egui::Key::PageDown)]);
+        assert_eq!(selection(&app), (page, page));
+        frame(&mut app, vec![text("i")]);
+        frame(&mut app, vec![shift(egui::Key::ArrowUp)]);
+        assert_eq!(selection(&app), (0, 0));
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("v")]);
+        frame(&mut app, vec![shift(egui::Key::ArrowDown)]);
+        assert_eq!(selection(&app), (page + 1, 0));
+        frame(&mut app, vec![shift(egui::Key::ArrowUp)]);
+        assert_eq!(selection(&app), (1, 0));
+
+        let select_all = egui::Event::Key {
+            key: egui::Key::A, physical_key: Some(egui::Key::A), pressed: true, repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        let original = app.ed.scripts.bufs[&script].text.clone();
+        frame(&mut app, vec![select_all.clone()]);
+        assert_eq!(selection(&app), (original.len(), 0));
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "V-LINE");
+        frame(&mut app, vec![text("d")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "INSERT");
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, original);
+        assert_eq!(selection(&app), (original.len(), 0));
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "V-LINE");
+        frame(&mut app, vec![text("d")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        frame(&mut app, vec![text("pri")]);
+        assert!(app.ed.scripts.bufs[&script].autocomplete.open);
+        frame(&mut app, vec![select_all]);
+        assert!(!app.ed.scripts.bufs[&script].autocomplete.open);
+        frame(&mut app, vec![text("d")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "INSERT");
+        frame(&mut app, vec![text("new")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "new");
+
+        frame(&mut app, vec![egui::Event::Paste(" longer last".into())]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        for key in ["0", "c", "i", "w", "n", "a", "m", "e"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("w")]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name name last");
+        assert_eq!(selection(&app), (8, 8));
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "new longer last");
+        frame(&mut app, vec![redo.clone()]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+
+        for key in ["0", "3", "i", "X"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname longer last");
+        assert_eq!(selection(&app), (2, 2));
+        frame(&mut app, vec![text("w")]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname XXXlonger last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "XXXname longer last");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+
+        for key in ["0", "\"", "a", "y", "i", "w", "A", "pri"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![redo.clone()]);
+        frame(&mut app, vec![text("a")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer lastpriname");
+        frame(&mut app, vec![text("u")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer last");
+        frame(&mut app, vec![redo.clone()]);
+        for key in ["0", "g", "i", "!"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "name longer lastpriname!");
+        for key in ["0", "g", "I", "name "] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        for key in ["0", "*", "N", "c", "g", "n", "fox"] {
+            frame(&mut app, vec![text(key)]);
+        }
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!");
+        frame(&mut app, vec![text(".")]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!");
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![redo]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        frame(&mut app, vec![text("z")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "fox fox longer lastpriname!z");
+
+        // A command is a separate text field, even when all its keys land in one frame.
+        let command = |app: &mut crate::app::RustudioApp, cmd: &str| {
+            frame(app, vec![text(":"), text(cmd), press(egui::Key::Enter)]);
+        };
+        let original = app.ed.scripts.bufs[&script].text.clone();
+        frame(&mut app, vec![text(":")]);
+        frame(&mut app, vec![text("q")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert!(app.ed.close_script.is_empty());
+        assert_eq!(app.ed.scripts.bufs[&script].text, original);
+        command(&mut app, "q invalid");
+        assert!(app.ed.close_script.is_empty());
+        assert!(app.ed.scripts.bufs[&script].vim_prompt.is_some());
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "help");
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new(("script_text", script)))));
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text(":method")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, format!("{original}:method"));
+        command(&mut app, "undo");
+        assert_eq!(app.ed.scripts.bufs[&script].text, original);
+        command(&mut app, "redo");
+        assert_eq!(app.ed.scripts.bufs[&script].text, format!("{original}:method"));
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![egui::Event::Paste("\nsecond\nthird".into())]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "2");
+        let second = original.len() + ":method\n".len();
+        assert_eq!(selection(&app), (second, second));
+        command(&mut app, "$");
+        let third = second + "second\n".len();
+        assert_eq!(selection(&app), (third, third));
+        let place = std::env::temp_dir().join(format!("rustudio-vim-write-{}.rbxl", std::process::id()));
+        std::fs::write(&place, b"unchanged place").unwrap();
+        app.ed.game.doc.path = Some(place.clone());
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text("!")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "w");
+        assert!(app.ed.close_script.is_empty());
+        assert!(!app.ed.dialogs.busy());
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!"))));
+        assert_eq!(std::fs::read(&place).unwrap(), b"unchanged place");
+        assert!(app.ed.game.doc.dirty());
+        let undo_len = app.ed.game.doc.undo_len();
+        command(&mut app, "write");
+        command(&mut app, "wa");
+        assert_eq!(app.ed.game.doc.undo_len(), undo_len);
+        assert!(!app.ed.dialogs.busy());
+        frame(&mut app, vec![text("A")]);
+        frame(&mut app, vec![text("!")]);
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        command(&mut app, "wq");
+        assert!(!app.ed.dialogs.busy());
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!!"))));
+        assert_eq!(std::fs::read(&place).unwrap(), b"unchanged place");
+        std::fs::remove_file(place).unwrap();
+        assert_eq!(std::mem::take(&mut app.ed.close_script), [script]);
+        frame(&mut app, vec![text("x")]);
+        command(&mut app, "q!");
+        assert_eq!(app.ed.close_script, [script]);
+        assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!"))));
+        assert!(app.ed.game.doc.dirty());
+    }
+
+    #[test]
+    fn shift_arrow_selects_text_when_vim_mode_is_disabled() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        assert!(!app.ed.ui.addon_host.vim_active());
+        let doc = &mut app.ed.game.doc;
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let script = doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_property("Source", "one two\nthree four"),
+        );
+        let editor_id = egui::Id::new(("script_text", script));
+        let mut time = 0.0;
+        let mut frame = |app: &mut crate::app::RustudioApp, events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 420.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+        };
+        let selection = |app: &crate::app::RustudioApp| {
+            load_cursor_bytes(&ctx, editor_id, &app.ed.scripts.bufs[&script].text)
+        };
+        let key_ev = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        frame(
+            &mut app,
+            vec![
+                key_ev(egui::Key::ArrowUp, egui::Modifiers::NONE),
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(selection(&app), (0, 0));
+
+        // Shift+ArrowRight must extend character selection, not jump a word without selecting.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (1, 0));
+        frame(&mut app, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (2, 0));
+
+        // Shift+ArrowDown must extend selection one line down, preserving anchor 0.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowDown, egui::Modifiers::SHIFT)]);
+        let (head, anchor) = selection(&app);
+        assert_eq!(anchor, 0);
+        assert!(head > "one two\n".len(), "expected selection on line 2, got ({head}, {anchor})");
+
+        // Shift+ArrowUp returns to line 1 while keeping anchor 0.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowUp, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (2, 0));
+
+        // Shift+ArrowLeft shrinks selection back by one character.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (1, 0));
     }
 
     #[test]
@@ -6857,17 +7337,13 @@ mod tests {
 
     #[test]
     fn autocomplete_anchor_clamps_above_portrait_bottom_toolbar() {
-        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 840.0));
-        let ime_h = 300.0;
-        // Portrait script editor ends 34dp above the IME (at y = 500) to leave room
-        // for the bottom-docked script toolbar.
-        let editor_bottom = 500.0;
-        let caret = egui::Rect::from_min_max(egui::pos2(40.0, 440.0), egui::pos2(42.0, 456.0));
-        // A 3-row popup (~50dp tall at 13px font) below y=456 would reach 506 > editor_bottom (500),
-        // even though 506 <= screen.bottom() - ime_h - 4 (536). It must flip above the caret.
-        let anchored = clamp_autocomplete_anchor(caret, screen, editor_bottom, ime_h, 1.0, 13.0, 3);
+        // Portrait screen above the keyboard and bottom-docked toolbar.
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 500.0));
+        let caret = egui::Rect::from_min_max(egui::pos2(340.0, 440.0), egui::pos2(342.0, 456.0));
+        let anchored = autocomplete::popup_rect(caret, bounds, 820.0, 42.0, 3);
+        assert!(bounds.contains_rect(anchored));
         assert!(
-            anchored.bottom() < caret.top(),
+            anchored.bottom() <= caret.top(),
             "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"
         );
     }
