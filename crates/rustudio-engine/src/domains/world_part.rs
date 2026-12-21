@@ -3210,11 +3210,32 @@ fn step_physics(lua: &Lua, root: Ref, args: &MultiValue) -> mlua::Result<MultiVa
     let res = (|| {
         phys.sync(w.dm());
         let reqs = std::mem::take(&mut w.velocity_requests);
-        let (mine, other): (Vec<_>, Vec<_>) = {
+        let imp_bases = std::mem::take(&mut w.velocity_impulse_bases);
+        let mut mine = Vec::new();
+        let mut other = Vec::new();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; reqs.len()];
+        {
             let d = w.d();
-            reqs.into_iter().partition(|(r, _)| d.is_ancestor(root, *r))
-        };
+            for (old_idx, (r, v)) in reqs.into_iter().enumerate() {
+                if d.is_ancestor(root, r) {
+                    mine.push((r, v));
+                } else {
+                    old_to_new[old_idx] = Some(other.len());
+                    other.push((r, v));
+                }
+            }
+        }
         w.velocity_requests = other;
+        w.velocity_impulse_bases = imp_bases
+            .into_iter()
+            .filter_map(|(old_idx, r, base)| {
+                old_to_new
+                    .get(old_idx)
+                    .copied()
+                    .flatten()
+                    .map(|ni| (ni, r, base))
+            })
+            .collect();
         for (r, v) in mine {
             phys.set_velocity(r, v);
         }

@@ -1122,7 +1122,6 @@ impl Game {
                 return;
             }
             let egui_wants_kb = ctx.egui_wants_keyboard_input();
-            let egui_using_pointer = ctx.egui_is_using_pointer();
             let Some(s) = self.play.as_mut() else { return };
             let Some(idx) = s.focused_client else { return };
             let menu_here = s.focused_client.or_else(|| (!s.multi_client).then_some(0)) == Some(idx);
@@ -1179,8 +1178,9 @@ impl Game {
             let grabbed = win.game_grab.is_some();
             let grab_ready = win.game_grab.as_ref().is_some_and(|g| g.frames >= 1);
             let vp_layer = win.viewport_layer;
+            let egui_using_other_pointer = ctx.egui_is_using_pointer_other_than(win.viewport_widget_id);
             let point_uncovered = |p: egui::Pos2| -> bool {
-                if egui_using_pointer {
+                if egui_using_other_pointer {
                     return false;
                 }
                 match ctx.layer_id_at(p) {
@@ -6576,15 +6576,17 @@ impl Game {
             let Some(win) = s.client_windows.get_mut(idx) else { return };
             win.viewport_rect = rect;
             win.viewport_layer = Some(ui.layer_id());
+            win.viewport_widget_id = Some(resp.id);
             win.on_root_window = on_main_window;
 
             if focused {
+                let allow_kb = !modal_open && !core_menu && !menu_shown;
                 if win.pre_captured_frame == frame_no {
                     // Keyboard was already ingested before `play_tick` this
                     // frame; reuse recorded taps for Escape/menu/hotbar without
                     // double-ingesting into `win.phys` or `win.pending_key_taps`.
                     taps = std::mem::take(&mut win.pre_captured_taps);
-                } else {
+                } else if allow_kb {
                     // Read egui_wants_keyboard_input() BEFORE ctx.input() —
                     // ctx.input() holds the Context write lock and calling another
                     // Context reader inside its closure deadlocks on parking_lot::RwLock!
@@ -6621,6 +6623,35 @@ impl Game {
                         ctx.input_mut(|i| {
                             i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
                         });
+                    }
+                } else {
+                    win.phys.clear();
+                    win.pending_keyboard = None;
+                    win.pre_captured_taps.clear();
+                    // When the native in-game menu is open (without an editor modal),
+                    // still collect local taps so Escape/R/L/Enter drive the menu
+                    // without leaking keyboard input into the game.
+                    if menu_shown && !modal_open && !core_menu {
+                        let egui_wants_kb = ctx.egui_wants_keyboard_input();
+                        if !egui_wants_kb {
+                            ctx.input(|i| {
+                                for e in &i.raw.events {
+                                    if let egui::Event::Key {
+                                        key,
+                                        physical_key,
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers,
+                                        ..
+                                    } = e
+                                    {
+                                        if !modifiers.ctrl && !modifiers.command && !modifiers.alt {
+                                            taps.push(physical_key.unwrap_or(*key));
+                                        }
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             } else {
@@ -7906,6 +7937,9 @@ impl Game {
                                     win.pending_uis_mouse.push((b, *pressed, over_gui || !in_view));
                                 }
                                 if win.world_mouse.event(b, *pressed, in_view && !over_gui && i.focused) {
+                                    if *pressed {
+                                        win.world_mouse.set_press_pos(b, *pos);
+                                    }
                                     win.pending_input.buttons.push((b, *pressed));
                                 }
                             }
@@ -9156,6 +9190,72 @@ mod decal_tests {
         let win = &game.play.as_ref().unwrap().client_windows[0];
         assert!(win.pending_wheel.is_empty(), "overlapping egui Area must block unlocked scroll wheel");
         assert!(win.pending_input.ray_clicks.is_empty(), "overlapping egui Area must block unlocked clicks");
+
+        // 4. Pressing MB1 on the viewport's own click_and_drag widget must still pre-capture
+        //    even though egui sets potential_click_id / potential_drag_id to that viewport widget.
+        let vp_ctx = egui::Context::default();
+        let mut vp_id = None;
+        let mut vp_layer = None;
+        for _ in 0..2 {
+            let mut out = vp_ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(vp_rect),
+                    events: vec![egui::Event::PointerMoved(egui::pos2(300.0, 200.0))],
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui.allocate_rect(vp_rect, egui::Sense::click_and_drag());
+                    vp_id = Some(resp.id);
+                    vp_layer = Some(ui.layer_id());
+                },
+            );
+            out.textures_delta.clear();
+        }
+        {
+            let win = &mut game.play.as_mut().unwrap().client_windows[0];
+            win.viewport_rect = vp_rect;
+            win.viewport_layer = vp_layer;
+            win.viewport_widget_id = vp_id;
+            win.pending_input.buttons.clear();
+            win.pending_input.ray_clicks.clear();
+            win.pre_captured_buttons_frame = 0;
+        }
+        game.frame_no = 14;
+        let mut out = vp_ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                screen_rect: Some(vp_rect),
+                events: vec![
+                    egui::Event::PointerMoved(egui::pos2(300.0, 200.0)),
+                    egui::Event::PointerButton {
+                        pos: egui::pos2(300.0, 200.0),
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                assert!(
+                    vp_ctx.egui_is_using_pointer(),
+                    "egui must report pointer in use by the viewport widget"
+                );
+                game.pre_capture_focused_client_input(&vp_ctx);
+                let _ = ui.allocate_rect(vp_rect, egui::Sense::click_and_drag());
+            },
+        );
+        out.textures_delta.clear();
+        {
+            let win = &game.play.as_ref().unwrap().client_windows[0];
+            assert_eq!(
+                win.pre_captured_buttons_frame, 14,
+                "viewport's own click_and_drag widget must not block pre-capture"
+            );
+            assert_eq!(win.pending_input.buttons, vec![(1, true)]);
+        }
+
         game.stop_play(&mut ());
     }
 

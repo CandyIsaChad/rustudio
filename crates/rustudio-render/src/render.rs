@@ -14334,7 +14334,15 @@ impl Renderer {
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: if layered && !first {
-                        gl_layer_depth.or(water_depth).unwrap_or(&target.depth)
+                        if fx_depth_copy && effects.is_some() {
+                            // Never fall back to `water_depth` here: `effects`
+                            // binds `water_depth` as a sampled texture when
+                            // `fx_depth_copy` is active, so binding it as a
+                            // writable depth attachment would violate wgpu/GLES.
+                            gl_layer_depth.unwrap_or(&target.depth)
+                        } else {
+                            water_depth.unwrap_or(&target.depth)
+                        }
                     } else if inline_fx {
                         water_depth.unwrap_or(&target.depth)
                     } else {

@@ -3213,6 +3213,18 @@ impl Context {
         self.memory(|m| m.interaction().is_using_pointer())
     }
 
+    /// Like [`Self::egui_is_using_pointer`], but ignores an active click/drag on `ignore`
+    /// (e.g. a 3D viewport canvas widget whose pointer interaction belongs to the game).
+    pub fn egui_is_using_pointer_other_than(&self, ignore: Option<Id>) -> bool {
+        self.memory(|m| {
+            let inter = m.interaction();
+            [inter.potential_click_id, inter.potential_drag_id]
+                .into_iter()
+                .flatten()
+                .any(|id| Some(id) != ignore)
+        })
+    }
+
     /// If `true`, egui is currently listening on text input (e.g. typing text in a [`crate::TextEdit`]).
     pub fn egui_wants_keyboard_input(&self) -> bool {
         self.memory(|m| m.focused().is_some())

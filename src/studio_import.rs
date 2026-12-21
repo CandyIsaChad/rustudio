@@ -931,13 +931,14 @@ fn apply_extra_pref_num(prefs: &mut ExtraPrefs, key: &str, val: f64) {
 pub fn parse_wine_user_reg_reader<R: std::io::BufRead>(mut reader: R) -> ExtraPrefs {
     let mut prefs = ExtraPrefs::default();
     let mut in_studio_section = false;
-    let mut line = String::new();
+    let mut buf = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
+        let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if let Some((section, _trailing)) =
             trimmed.strip_prefix('[').and_then(|s| s.split_once(']'))
@@ -1943,5 +1944,15 @@ mod tests {
             map_studio_control(&color_ctrl),
             MappedControl::Action { action: "color", .. }
         ));
+    }
+
+    #[test]
+    fn wine_user_reg_skips_non_utf8_lines_before_studio_section() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"[Software\\\\OtherApp] 1700000000\n\"Bad\"=\"\xff\xfe\"\n");
+        raw.extend_from_slice(b"[Software\\\\Roblox\\\\RobloxStudio] 1731000000\n\"Theme\"=\"Dark\"\n\"MoveGridSize\"=\"0.5\"\n");
+        let prefs = parse_wine_user_reg_reader(std::io::Cursor::new(raw));
+        assert_eq!(prefs.theme.as_deref(), Some("Dark"));
+        assert_eq!(prefs.move_snap, Some(0.5));
     }
 }
