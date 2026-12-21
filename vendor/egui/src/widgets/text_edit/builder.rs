@@ -164,7 +164,7 @@ pub fn build_rustudio_text_snapshot_from_galley(
             Vec::new()
         };
 
-        for glyph in &prow.row.glyphs {
+        for glyph in prow.row.glyphs.iter().filter(|g| !g.extra) {
             if sel_start_utf16.is_none() && cur_char >= sel_lo_char {
                 sel_start_utf16 = Some(cur_utf16);
             }
