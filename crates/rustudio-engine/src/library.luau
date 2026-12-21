@@ -2831,21 +2831,30 @@ function __rs_seated(humanoid, seat)
     __rs_set_raw(seat, "Occupant", humanoid)
     __rs_set_raw(humanoid, "SeatPart", seat)
 end
-function __rs_unseat(humanoid, seat)
+function __rs_unseat(humanoid, seat, root)
+    -- A script can detach the Humanoid or replace the weld before this step.
+    -- Check each link separately, using the root that was actually seated.
     if seat then
         for _, w in seat:GetChildren() do
-            if w.Name == "SeatWeld" and w:IsA("Weld") then w:Destroy() end
+            if w.Name == "SeatWeld" and w:IsA("Weld") then
+                local part = w.Part1
+                if part == root or part == nil then w:Destroy() end
+            end
         end
-        if seat.Occupant == humanoid then __rs_set_raw(seat, "Occupant", nil) end
-        if seat:IsA("VehicleSeat") then
-            seat.Throttle = 0
-            seat.ThrottleFloat = 0
-            seat.Steer = 0
-            seat.SteerFloat = 0
+        if seat.Occupant == humanoid then
+            __rs_set_raw(seat, "Occupant", nil)
+            if seat:IsA("VehicleSeat") then
+                seat.Throttle = 0
+                seat.ThrottleFloat = 0
+                seat.Steer = 0
+                seat.SteerFloat = 0
+            end
         end
     end
-    __rs_set_raw(humanoid, "SeatPart", nil)
-    humanoid.Sit = false
+    if humanoid and (humanoid.SeatPart == seat or humanoid.SeatPart == nil) then
+        __rs_set_raw(humanoid, "SeatPart", nil)
+        humanoid.Sit = false
+    end
 end
 
 -------------------------------------- RaycastParams / OverlapParams / CatalogSearchParams

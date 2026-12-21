@@ -186,7 +186,7 @@ pub struct PlayHumanoidEvent {
 /// the normal property replication path.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum PlayNpcEvent {
-    State(Ref, rustudio_core::body::State, rustudio_core::body::State),
+    State(Ref, rustudio_core::body::State, rustudio_core::body::State, Option<Ref>),
     Move(Ref, rustudio_core::body::State, f32),
 }
 

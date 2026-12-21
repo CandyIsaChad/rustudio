@@ -615,7 +615,7 @@ impl ServerPhase {
             Some(m) => m.get(&r).copied(),
             None => Some(r),
         };
-        let fire_state_ev = |h: Ref, s: State, enter: bool| {
+        let fire_state_ev = |h: Ref, s: State, enter: bool, seat: Option<Ref>| {
             match s {
                 State::Running => rt.fire(h, "Running", vec![Value::Number(0.0)]),
                 State::Jumping => rt.fire(h, "Jumping", vec![Value::Boolean(enter)]),
@@ -623,7 +623,14 @@ impl ServerPhase {
                 State::FallingDown => rt.fire(h, "FallingDown", vec![Value::Boolean(enter)]),
                 State::GettingUp => rt.fire(h, "GettingUp", vec![Value::Boolean(enter)]),
                 State::Ragdoll | State::Physics => rt.fire(h, "Ragdoll", vec![Value::Boolean(enter)]),
-                State::Seated => rt.fire(h, "Seated", vec![Value::Boolean(enter), Value::Nil]),
+                State::Seated => {
+                    let part = if enter {
+                        seat.and_then(|r| m(r)).map(|r| rt.inst(r)).unwrap_or(Value::Nil)
+                    } else {
+                        Value::Nil
+                    };
+                    rt.fire(h, "Seated", vec![Value::Boolean(enter), part]);
+                }
                 State::PlatformStanding => rt.fire(h, "PlatformStanding", vec![Value::Boolean(enter)]),
                 State::Swimming => rt.fire(h, "Swimming", vec![Value::Number(0.0)]),
                 State::Climbing => rt.fire(h, "Climbing", vec![Value::Number(0.0)]),
@@ -643,7 +650,7 @@ impl ServerPhase {
                         }
                     }
                 }
-                npc::NpcEvent::State(h, old, new) => {
+                npc::NpcEvent::State(h, old, new, seat) => {
                     let Some(h) = m(*h) else { continue };
                     if let Some(mut w) = rt.world_mut() {
                         w.humanoid_states.insert(h, new.enum_name());
@@ -653,8 +660,8 @@ impl ServerPhase {
                             .and_then(|e| rustudio_engine::ltypes::enum_value(&rt.lua, e).ok())
                             .unwrap_or(Value::Nil)
                     };
-                    fire_state_ev(h, *old, false);
-                    fire_state_ev(h, *new, true);
+                    fire_state_ev(h, *old, false, None);
+                    fire_state_ev(h, *new, true, *seat);
                     // (Running to Running: a new rig's birth step, from
                     // RunningNoPhysics: play_npc.rs `born`)
                     let from = if old == new && *old == State::Running {
@@ -690,7 +697,9 @@ impl ServerPhase {
                 if let Some(peer) = w.play_peer.as_mut() {
                     peer.npc_events.extend(events.iter().filter_map(|ev| {
                         Some(match *ev {
-                            npc::NpcEvent::State(h, old, new) => PlayNpcEvent::State(*ids.get(&h)?, old, new),
+                            npc::NpcEvent::State(h, old, new, seat) => {
+                                PlayNpcEvent::State(*ids.get(&h)?, old, new, seat.and_then(|r| ids.get(&r).copied()))
+                            }
                             npc::NpcEvent::Running(h, speed) => PlayNpcEvent::Move(*ids.get(&h)?, State::Running, speed),
                             npc::NpcEvent::Move(h, name, speed) => PlayNpcEvent::Move(*ids.get(&h)?, State::from_name(name)?, speed),
                             npc::NpcEvent::Prop(..) => return None,
@@ -5575,9 +5584,10 @@ impl Game {
         for a in arrivals {
             self.swap_client(a.idx);
             let Some(s2c) = self.play.as_ref().map(|s| {
-                let refs = a.hums.iter().flat_map(|e| [e.humanoid_server, e.seat_server]).flatten().chain(a.npcs.iter().map(|e| match *e {
-                    npc::NpcEvent::Prop(h, _) | npc::NpcEvent::State(h, _, _) | npc::NpcEvent::Running(h, _) | npc::NpcEvent::Move(h, _, _) => h,
-                })).chain(a.walks.iter().map(|w| w.0)).chain(a.unequips.iter().copied());
+                let refs = a.hums.iter().flat_map(|e| [e.humanoid_server, e.seat_server]).flatten().chain(a.npcs.iter().flat_map(|e| match *e {
+                    npc::NpcEvent::State(h, _, _, seat) => [Some(h), seat],
+                    npc::NpcEvent::Prop(h, _) | npc::NpcEvent::Running(h, _) | npc::NpcEvent::Move(h, _, _) => [Some(h), None],
+                }).flatten()).chain(a.walks.iter().map(|w| w.0)).chain(a.unequips.iter().copied());
                 refs.filter_map(|r| Some((r, *s.map.s2c.get(&r)?))).collect::<rustudio_core::RefMap>()
             }) else {
                 continue;
@@ -7067,7 +7077,7 @@ impl Game {
                     .state_of(model)
                     .unwrap_or(State::Running);
                 if prev != State::Dead {
-                    s.npcs.events.push(npc::NpcEvent::State(humanoid, prev, State::Dead));
+                    s.npcs.events.push(npc::NpcEvent::State(humanoid, prev, State::Dead, None));
                 }
                 false
             }
@@ -7671,14 +7681,6 @@ impl Game {
                 seen,
             )
         };
-        let seat_part = |doc: &Document, r: Ref| {
-            doc.class_of(r)
-                .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
-                && doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
-        };
-        let usable = |doc: &Document, r: Ref| {
-            seat_part(doc, r) && !matches!(doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
-        };
         // The client's Sit going from true to false (its LocalScript stood up).
         let client_sit = matches!(self.owned_humanoid_prop(humanoid, "Sit"), Some(Variant::Bool(true)));
         let client_stood = {
@@ -7689,18 +7691,15 @@ impl Game {
             // (a seat filled by someone else's SeatWeld may stay Disabled:
             // Roblox ejects when Disabled is set, not while it is true)
             let by_weld = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.dynamic.seat_by_weld);
-            let held = if by_weld { seat_part(&self.doc, seat) } else { usable(&self.doc, seat) };
+            let held = if by_weld { self.seat_is_valid(seat) } else { self.seat_is_usable(seat) };
             let gone = !held
-                || self.doc.find_named(seat, "SeatWeld").is_none()
+                || self.seat_weld_holding(root).map(|(s, _)| s) != Some(seat)
                 || client_stood
                 || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
             if !(jump || gone || dead) {
                 return None;
             }
-            self.with_side(Side::Server, |rt, _, _| {
-                rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat)]);
-                rt.dispatch();
-            });
+            self.unseat_humanoid(humanoid, seat, root);
             // Out of the seat: the capsule rises clear of the seat's top (it
             // sat sunk into it).
             let top = rustudio_render::scene::xform_of(&self.doc, seat).map(|xf| {
@@ -7737,7 +7736,7 @@ impl Game {
         // Disabled nor Occupant [verified: matches Roblox]. Seats disabled for
         // touch and filled by the server's Sit had the character standing
         // in its car, and a VehicleSeat never got its Throttle and Steer.
-        if let Some(seat) = self.seat_weld_holding(root) {
+        if let Some((seat, _)) = self.seat_weld_holding(root) {
             self.with_side(Side::Server, |rt, _, _| {
                 rt.spawn_global("__rs_seated", vec![rt.inst(humanoid), rt.inst(seat)]);
                 rt.dispatch();
@@ -7751,10 +7750,6 @@ impl Game {
                 seat: Some(seat),
             });
         }
-        let empty = |doc: &Document, r: Ref| match doc.prop(r, "Occupant") {
-            Some(Variant::Ref(o)) => o.is_none() || o == humanoid,
-            _ => true,
-        };
         // Only a touch that began (Studio: standing on a seat after jumping
         // off it doesn't sit again; round 22 movement_probe seat).
         // The seat just left doesn't seat again for a while; another one
@@ -7766,33 +7761,35 @@ impl Game {
             .copied()
             .filter(|r| !seen.contains(r))
             .filter(|r| cooldown <= 0.0 || Some(*r) != left)
-            .find(|r| usable(&self.doc, *r) && empty(&self.doc, *r));
+            .find(|r| self.seat_is_usable(*r) && self.seat_is_vacant(*r));
         // With the dynamic Humanoid a touch seats `SEAT_TOUCH_FRAMES` later
         // (the server's SeatWeld on its way back: play_humanoid.rs).
         let touched = {
-            let ch = self.play.as_mut().and_then(|s| s.character.as_mut())?;
-            match (ch.dynamic.seat_wait, touched) {
-                (None, Some(r)) => {
-                    ch.dynamic.seat_wait = Some((r, hum_glue::SEAT_TOUCH_FRAMES - 1));
-                    None
+            let seat_wait = self.play.as_mut().and_then(|s| s.character.as_mut()).map(|ch| {
+                match (ch.dynamic.seat_wait, touched) {
+                    (None, Some(r)) => {
+                        ch.dynamic.seat_wait = Some((r, hum_glue::SEAT_TOUCH_FRAMES - 1));
+                        None
+                    }
+                    (Some((r, 0)), _) => {
+                        ch.dynamic.seat_wait = None;
+                        Some(r)
+                    }
+                    (Some((r, n)), _) => {
+                        ch.dynamic.seat_wait = Some((r, n - 1));
+                        None
+                    }
+                    (None, None) => None,
                 }
-                (Some((r, 0)), _) => {
-                    ch.dynamic.seat_wait = None;
-                    Some(r).filter(|r| usable(&self.doc, *r) && empty(&self.doc, *r))
-                }
-                (Some((r, n)), _) => {
-                    ch.dynamic.seat_wait = Some((r, n - 1));
-                    None
-                }
-                (None, None) => None,
-            }
+            });
+            seat_wait.flatten().filter(|&r| self.seat_is_usable(r) && self.seat_is_vacant(r))
         };
         // Seat:Sit takes a Disabled seat too: it checks the humanoid (alive,
         // with a torso, in Workspace), the seat's Occupant and SeatWeld,
         // never Disabled [verified: matches Roblox]; a game that disables its car
         // seats for touch seats its driver with Sit from a prompt.
-        let asked = asked.filter(|r| seat_part(&self.doc, *r));
-        let by_sit = asked.is_some_and(|r| !usable(&self.doc, r));
+        let asked = asked.filter(|r| self.seat_is_valid(*r) && self.seat_is_vacant(*r));
+        let by_sit = asked.is_some_and(|r| !self.seat_is_usable(r));
         let pick = asked.or(touched)?;
         self.with_side(Side::Server, |rt, _, _| {
             rt.spawn_global(
@@ -7831,21 +7828,59 @@ impl Game {
         })
     }
 
-    /// The Seat / VehicleSeat holding `root` by a Weld named SeatWeld under
-    /// it whose Part1 is `root` (as Roblox matches it: the name, then IsA
-    /// Weld).
-    fn seat_weld_holding(&self, root: Ref) -> Option<Ref> {
+    fn unseat_humanoid(&mut self, humanoid: Ref, seat: Ref, root: Ref) {
+        self.with_side(Side::Server, |rt, _, _| {
+            rt.spawn_global("__rs_unseat", vec![rt.inst(humanoid), rt.inst(seat), rt.inst(root)]);
+            rt.dispatch();
+        });
+    }
+
+    /// Whether `r` is a Seat / VehicleSeat still parented in the DataModel.
+    pub(super) fn seat_is_valid(&self, r: Ref) -> bool {
+        self.doc
+            .class_of(r)
+            .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+            && self.doc.dom.get_by_ref(r).is_some_and(|i| i.parent().is_some())
+    }
+
+    /// Whether `r` is a valid, non-Disabled Seat / VehicleSeat.
+    pub(super) fn seat_is_usable(&self, r: Ref) -> bool {
+        self.seat_is_valid(r) && !matches!(self.doc.prop(r, "Disabled"), Some(Variant::Bool(true)))
+    }
+
+    /// A script can add the weld before the humanoid step sets Occupant.
+    /// Never create a second weld in that window, even for an explicit Sit.
+    fn seat_is_vacant(&self, seat: Ref) -> bool {
+        let ws = self.doc.workspace();
+        if matches!(
+            self.doc.prop(seat, "Occupant"),
+            Some(Variant::Ref(h)) if h.is_some() && ws.is_some_and(|w| self.doc.is_ancestor(w, h))
+        ) {
+            return false;
+        }
+        self.doc.dom.get_by_ref(seat).is_some_and(|s| {
+            !s.children().iter().any(|&child| self.is_seat_weld(child))
+        })
+    }
+
+    fn is_seat_weld(&self, r: Ref) -> bool {
+        self.doc.dom.get_by_ref(r).is_some_and(|i| i.name == "SeatWeld" && doc::is_a(&i.class, "Weld"))
+            && rustudio_core::body::joint_enabled(&self.doc, r)
+    }
+
+    /// Return (seat, weld) together so the pose uses the joint holding this
+    /// root, not an unrelated child with the same name.
+    fn seat_weld_holding(&self, root: Ref) -> Option<(Ref, Ref)> {
         let joints = rustudio_engine::runtime::domains::world::part::with_graph(&self.doc, |g| g.joints_of(root));
         joints.into_iter().find_map(|j| {
-            let inst = self.doc.dom.get_by_ref(j)?;
-            if inst.name != "SeatWeld" || !doc::is_a(&inst.class, "Weld") {
+            if !self.is_seat_weld(j) {
                 return None;
             }
             if !matches!(self.doc.prop(j, "Part1"), Some(Variant::Ref(p)) if p == root) {
                 return None;
             }
-            let seat = inst.parent();
-            self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some(seat)
+            let seat = self.doc.dom.get_by_ref(j)?.parent();
+            self.doc.class_of(seat).is_some_and(|c| c == "Seat" || c == "VehicleSeat").then_some((seat, j))
         })
     }
 
@@ -8778,7 +8813,7 @@ impl Game {
                     let st: Vec<(Ref, &'static str)> = s.npcs.states().collect();
                     s.npcs.client_events.extend(evs.iter().filter_map(|e| match e {
                         npc::NpcEvent::Prop(..) => None,
-                        npc::NpcEvent::State(h, o, n) => Some(npc::NpcEvent::State(*h, *o, *n)),
+                        npc::NpcEvent::State(h, o, n, seat) => Some(npc::NpcEvent::State(*h, *o, *n, *seat)),
                         npc::NpcEvent::Running(h, sp) => Some(npc::NpcEvent::Running(*h, *sp)),
                         npc::NpcEvent::Move(h, ev, sp) => Some(npc::NpcEvent::Move(*h, *ev, *sp)),
                     }));
@@ -8841,6 +8876,7 @@ impl Game {
                     }
                 }
             }
+            self.resync_npc_seats();
         }
         if !hum_outs.is_empty() {
             for &(idx, _) in &hum_outs {

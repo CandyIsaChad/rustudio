@@ -2019,16 +2019,22 @@ impl Game {
     }
 
     /// Where the SeatWeld holds the root: seat · C0 · C1⁻¹.
-    pub(super) fn seat_root_xform(&self) -> Option<Xform> {
-        let seat = self.play.as_ref()?.character.as_ref()?.seat?;
+    pub(super) fn seat_root_xform_for(&self, (seat, weld): (Ref, Ref)) -> Option<Xform> {
         let xf = rustudio_render::scene::xform_of(&self.doc, seat)?;
-        let weld = self.doc.find_named(seat, "SeatWeld")?;
         let cf = |k: &str| match self.doc.prop(weld, k) {
             Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
             _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
         };
         use rustudio_engine::ltypes::{cf_inv, cf_mul};
         Some(cf_mul(&cf_mul(&xf, &cf("C0")), &cf_inv(&cf("C1"))))
+    }
+
+    /// Where the SeatWeld holds the player character's root.
+    pub(super) fn seat_root_xform(&self) -> Option<Xform> {
+        let ch = self.play.as_ref()?.character.as_ref()?;
+        let seat = ch.seat?;
+        let hold = self.seat_weld_holding(ch.rig.root).filter(|&(s, _)| s == seat)?;
+        self.seat_root_xform_for(hold)
     }
 
     /// What holds the character in another assembly this frame: its seat
