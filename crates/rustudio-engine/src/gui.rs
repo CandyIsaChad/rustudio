@@ -1198,6 +1198,8 @@ struct Hit {
     page_layout: Option<(Ref, bool, bool, bool)>,
     drag: bool,
     painted: bool,
+    /// True when this hit came from a `CoreGui` root (e.g. SettingsHub, Topbar).
+    core: bool,
 }
 
 enum Img {

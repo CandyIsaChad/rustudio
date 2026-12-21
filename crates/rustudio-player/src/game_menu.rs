@@ -254,6 +254,7 @@ hub:ToggleVisibility()"#,
     /// (the bottom bar's hotkeys, bound only while it shows). True when the
     /// menu has the keyboard: the game hears none of these keys.
     pub fn game_menu_keys(&mut self, taps: &[egui::Key]) -> bool {
+        let now = self.menu_clock();
         let Some(g) = self.play.as_mut().map(|s| &mut s.game).filter(|g| g.menu_open) else {
             return false;
         };
@@ -267,6 +268,20 @@ hub:ToggleVisibility()"#,
                 egui::Key::L if on_tab => {
                     g.menu.back = Some(g.menu.page);
                     g.menu.page = MenuPage::ConfirmLeave;
+                }
+                egui::Key::Enter if g.menu.page == MenuPage::ConfirmReset => {
+                    g.menu_open = false;
+                    g.menu_events.push(false);
+                    g.menu.changed_at = Some(now);
+                    g.menu.back = None;
+                    g.reset_request = true;
+                }
+                egui::Key::Enter if g.menu.page == MenuPage::ConfirmLeave => {
+                    g.menu_open = false;
+                    g.menu_events.push(false);
+                    g.menu.changed_at = Some(now);
+                    g.menu.back = None;
+                    g.leave_request = true;
                 }
                 _ => {}
             }

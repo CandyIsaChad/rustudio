@@ -3642,6 +3642,7 @@ impl Gui {
                         page_layout: h.page_layout,
                         drag: h.drag,
                         painted: h.painted,
+                        core: root.core,
                     });
                 }
             }
@@ -4064,12 +4065,14 @@ impl Gui {
         let bounds = self.device.map_or(rect, |f| f.screen);
         let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
+        let plugin = self.input_inset.is_some();
+        let core_menu_open = !plugin && super::share().core_menu_open;
         let mut results = Vec::with_capacity(touches.len());
         let mut any_sink = false;
         for &(id, phase, raw_pos) in touches {
             let p = map.map_or(raw_pos, |m| m * raw_pos);
             let in_bounds = bounds.contains(p);
-            let under: Vec<Hit> = if in_bounds {
+            let mut under: Vec<Hit> = if in_bounds {
                 self.hit_iter_at(p)
                     .filter(|h| point_in_hit(h, p))
                     .cloned()
@@ -4077,6 +4080,14 @@ impl Gui {
             } else {
                 Vec::new()
             };
+            if !plugin
+                && (core_menu_open
+                    || under
+                        .iter()
+                        .any(|h| h.core && (h.sink || h.button || h.textbox || h.scrolling)))
+            {
+                under.retain(|h| h.core);
+            }
             let top_sink = under.iter().rev().find(|h| h.sink).cloned();
             let top_scroll = under
                 .iter()
@@ -4853,7 +4864,9 @@ impl Gui {
             .or_else(|| self.touch_id.and_then(|_| ctx.input(|i| i.pointer.latest_pos())))
             .map(|p| map.map_or(p, |m| m * p))
             .filter(|p| bounds.contains(*p) && touching);
-        let under: Vec<Hit> = match pointer {
+        let plugin = self.input_inset.is_some();
+        let core_menu_open = !plugin && super::share().core_menu_open;
+        let mut under: Vec<Hit> = match pointer {
             Some(p) => self
                 .hit_iter_at(p)
                 .filter(|h| point_in_hit(h, p))
@@ -4861,6 +4874,46 @@ impl Gui {
                 .collect(),
             None => Vec::new(),
         };
+        // CoreGui overlays (and especially the CoreGui pause menu / SettingsShield)
+        // sit above PlayerGui and must block hover, clicks, drags, and scroll wheel
+        // from leaking into game UI behind them.
+        if !plugin
+            && (core_menu_open
+                || under
+                    .iter()
+                    .any(|h| h.core && (h.sink || h.button || h.textbox || h.scrolling)))
+        {
+            under.retain(|h| h.core);
+        }
+        if core_menu_open {
+            let drop_drag = self
+                .dragging
+                .is_some_and(|(d, _, _)| !self.hit_iter().any(|h| h.r == d && h.core));
+            let drop_scroll = self
+                .mouse_scroll_drag
+                .is_some_and(|(sf, _, _, _)| !self.hit_iter().any(|h| h.r == sf && h.core));
+            let drop_pressed = self
+                .pressed
+                .is_some_and(|(pr, _)| !self.hit_iter().any(|h| h.r == pr && h.core));
+            if drop_drag {
+                if let Some((d, _, _)) = self.dragging.take() {
+                    let inset = self.input_inset.unwrap_or(mech::GUI_TOP_INSET);
+                    let (dx, dy) = pointer
+                        .map(|p| (p.x - rect.left(), p.y - rect.top() - inset))
+                        .unwrap_or((0.0, 0.0));
+                    super::share().drags.push((d, 2, dx, dy));
+                }
+            }
+            if drop_scroll {
+                self.mouse_scroll_drag = None;
+            }
+            if drop_pressed {
+                if let Some((pr, _)) = self.pressed.take() {
+                    super::share().pressed = None;
+                    self.events.push(GuiEvent::GuiStateChanged(pr));
+                }
+            }
+        }
         let top_sink = under.iter().rev().find(|h| h.sink).cloned();
         let has_scroll = under.iter().any(|h| h.scrolling);
         // `GuiObject.Active` on a non-interactive object (e.g. a hover Frame
@@ -4887,7 +4940,6 @@ impl Gui {
         // in is an InputBegan (MouseMovement), MouseButton1Down comes before
         // InputBegan, MouseButton1Click before MouseButton1Up, Activated's
         // click count is 0.
-        let plugin = self.input_inset.is_some();
         let gui_xy = |p: Pos2| (p.x - rect.left(), p.y - rect.top() - inset);
         let now: HashSet<Ref> = under.iter().map(|h| h.r).collect();
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
@@ -6415,7 +6467,7 @@ impl Gui {
             }
             return;
         }
-        if activate && (!is_core || super::share().selection_visible) {
+        if activate && (!is_core || core_menu || super::share().selection_visible) {
             if doc.class_of(sel).is_some_and(|c| doc::is_a(&c, "GuiButton")) {
                 self.events
                     .push(GuiEvent::Fire(sel, "MouseButton1Click", vec![]));
@@ -9924,6 +9976,7 @@ mod image_waiter_tests {
 
     #[test]
     fn touch_drags_draggable_slot_inside_scrolling_frame() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut gui = Gui::default();
         gui.input_inset = Some(0.0);
         let sf = Ref::new();
@@ -9948,6 +10001,7 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: false,
                 painted: true,
+                core: false,
             },
             Hit {
                 r: slot,
@@ -9965,6 +10019,7 @@ mod image_waiter_tests {
                 page_layout: None,
                 drag: true,
                 painted: true,
+                core: false,
             },
         ];
 
@@ -10042,6 +10097,7 @@ mod image_waiter_tests {
 
     #[test]
     fn global_zindex_preserves_dom_order_for_equal_zindex_descendants() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use rbx_dom_weak::{InstanceBuilder, types::{Enum, UDim, UDim2, Variant}};
         use rustudio_render::camera::Camera;
         let mut d = Document::new_place();
@@ -10287,6 +10343,7 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            core: false,
         });
         gui.hits.push(Hit {
             r: thumb_frame,
@@ -10304,6 +10361,7 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            core: false,
         });
         let ctx = egui::Context::default();
         let res = gui.input_touches(&ctx, rect, &[(1, 0, Pos2::new(150.0, 150.0))]);
@@ -10366,6 +10424,7 @@ mod image_waiter_tests {
             page_layout: None,
             drag: false,
             painted: true,
+            core: false,
         }
     }
 
@@ -10924,6 +10983,7 @@ mod image_waiter_tests {
             drag: false,
             page_layout: None,
             painted: true,
+            core: false,
         });
 
         let ctx = egui::Context::default();
@@ -10984,6 +11044,7 @@ mod image_waiter_tests {
 
     #[test]
     fn scrolling_frame_touch_drag_over_child_button_scrolls_cancels_click_and_coasts() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = Document::new_place();
         let sg = d.insert(
             d.dom.root_ref(),
@@ -11032,6 +11093,7 @@ mod image_waiter_tests {
             drag: false,
             page_layout: None,
             painted: true,
+            core: false,
         });
         gui.hits.push(Hit {
             r: child_btn,
@@ -11049,6 +11111,7 @@ mod image_waiter_tests {
             drag: false,
             page_layout: None,
             painted: true,
+            core: false,
         });
 
         let ctx = egui::Context::default();
@@ -11137,6 +11200,7 @@ mod image_waiter_tests {
 
     #[test]
     fn active_false_overlay_button_does_not_steal_scrolling_frame_touch() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut d = Document::new_place();
         let user_sg = d.insert(d.dom.root_ref(), InstanceBuilder::new("ScreenGui").with_name("UserGui"));
         let sf = d.insert(user_sg, InstanceBuilder::new("ScrollingFrame").with_name("List"));
@@ -11180,6 +11244,7 @@ mod image_waiter_tests {
             drag: false,
             page_layout: None,
             painted: true,
+            core: false,
         });
         // Non-sinking `Active = false` button sitting above ScrollingFrame (like IAS DynamicThumbstickUIModifier).
         gui.hits.push(Hit {
@@ -11198,6 +11263,7 @@ mod image_waiter_tests {
             drag: false,
             page_layout: None,
             painted: true,
+            core: false,
         });
 
         let ctx = egui::Context::default();
@@ -11230,6 +11296,97 @@ mod image_waiter_tests {
         assert!(
             gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "InputBegan", _) if *r == dt_mod)),
             "DynamicThumbstickUIModifier must still receive InputBegan over empty world: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn core_menu_and_core_overlay_block_playergui_hover_clicks_and_scroll() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0));
+        let game_slider = Ref::new();
+        let core_shield = Ref::new();
+        let mut gui = Gui::default();
+        let mut slider_hit = make_button_hit(game_slider, Pos2::new(50.0, 50.0), Pos2::new(300.0, 120.0));
+        slider_hit.scrolling = true;
+        let mut shield_hit = make_button_hit(core_shield, Pos2::new(0.0, 0.0), Pos2::new(640.0, 480.0));
+        shield_hit.core = true;
+        gui.hits.push(slider_hit);
+        gui.hits.push(shield_hit);
+
+        let ctx = egui::Context::default();
+        let p = Pos2::new(150.0, 80.0);
+        let raw = egui::RawInput {
+            screen_rect: Some(rect),
+            focused: true,
+            events: vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -1.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+            ..Default::default()
+        };
+        super::share().core_menu_open = true;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            gui.input(ui.ctx(), &resp, rect);
+        });
+        out.textures_delta.clear();
+        super::share().core_menu_open = false;
+
+        assert!(
+            !gui.events.iter().any(|e| matches!(
+                e,
+                GuiEvent::Fire(r, _, _) | GuiEvent::Scroll(r, _) | GuiEvent::GuiStateChanged(r) if *r == game_slider
+            )),
+            "PlayerGui behind CoreGui pause menu must not receive hover/click/scroll events: {:?}",
+            gui.events
+        );
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == core_shield)),
+            "CoreGui pause menu button/shield must still receive clicks: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn core_menu_enter_activates_selected_core_object_without_selection_visible() {
+        let _guard = HOVER_SHARE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut doc = Document::empty();
+        let root = doc.dom.root_ref();
+        let gs = doc.insert(root, InstanceBuilder::new("GuiService"));
+        let cg = doc.insert(root, InstanceBuilder::new("CoreGui"));
+        let respawn_btn = doc.insert(cg, InstanceBuilder::new("TextButton").with_name("ResetCharacterButton"));
+        doc.set_prop_live(gs, rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let mut gui = Gui::default();
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+        }
+        gui.navigate_step(&doc, None, true, false, false);
+        super::share().core_menu_open = false;
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Enter must activate SelectedCoreObject while core_menu_open is true: {:?}",
             gui.events
         );
     }

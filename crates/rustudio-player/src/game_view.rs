@@ -1132,7 +1132,10 @@ impl Game {
             }
             win.pre_captured_taps.clear();
             let pointer_delta = ctx.input(|i| i.pointer.delta());
-            let allow_kb = !modal_open && !core_menu && !menu_shown;
+            // Keep keyboard ingestion active while CoreGui's SettingsHub (`core_menu`)
+            // is open: SettingsHub runs inside the Client Luau VM and needs L/R/Esc/Enter
+            // (while its own RbxSettingsHubStopCharacter sinks game movement).
+            let allow_kb = !modal_open && !menu_shown;
             if allow_kb {
                 ctx.input(|i| {
                     win.phys.ingest_events(&i.raw.events);
@@ -6580,7 +6583,7 @@ impl Game {
             win.on_root_window = on_main_window;
 
             if focused {
-                let allow_kb = !modal_open && !core_menu && !menu_shown;
+                let allow_kb = !modal_open && !menu_shown;
                 if win.pre_captured_frame == frame_no {
                     // Keyboard was already ingested before `play_tick` this
                     // frame; reuse recorded taps for Escape/menu/hotbar without
@@ -6631,7 +6634,7 @@ impl Game {
                     // When the native in-game menu is open (without an editor modal),
                     // still collect local taps so Escape/R/L/Enter drive the menu
                     // without leaking keyboard input into the game.
-                    if menu_shown && !modal_open && !core_menu {
+                    if menu_shown && !modal_open {
                         let egui_wants_kb = ctx.egui_wants_keyboard_input();
                         if !egui_wants_kb {
                             ctx.input(|i| {
@@ -9254,6 +9257,41 @@ mod decal_tests {
                 "viewport's own click_and_drag widget must not block pre-capture"
             );
             assert_eq!(win.pending_input.buttons, vec![(1, true)]);
+        }
+
+        // 5. CoreGui pause menu (`core_menu_open = true`, native `menu_open = false`) must still
+        //    deliver keyboard taps (L/R/Esc/Enter) to the Client Luau VM so SettingsHub hotkeys work.
+        {
+            let win = &mut game.play.as_mut().unwrap().client_windows[0];
+            win.pending_key_taps.clear();
+            win.pre_captured_taps.clear();
+            win.pre_captured_frame = 0;
+            win.viewport_widget_id = None;
+        }
+        rustudio_engine::gui::share().core_menu_open = true;
+        game.frame_no = 15;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                focused: true,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::R,
+                    physical_key: Some(egui::Key::R),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |_ui| {
+                game.pre_capture_focused_client_input(&ctx);
+            },
+        );
+        out.textures_delta.clear();
+        rustudio_engine::gui::share().core_menu_open = false;
+        {
+            let win = &game.play.as_ref().unwrap().client_windows[0];
+            assert_eq!(win.pre_captured_frame, 15, "core_menu_open must still allow CoreGui hotkeys");
+            assert_eq!(win.pending_key_taps, vec![(egui::Key::R, false)]);
         }
 
         game.stop_play(&mut ());

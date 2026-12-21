@@ -1347,6 +1347,12 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 if d.exists(gs_r) {
                     d.set_prop_live(gs_r, rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(target));
                 }
+                if target.is_some() {
+                    let mut sh = crate::gui::share();
+                    if sh.core_menu_open {
+                        sh.selection_visible = true;
+                    }
+                }
             }
             Ok(())
         })?,
