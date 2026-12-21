@@ -1396,6 +1396,7 @@ pub fn weak_gpu() -> bool {
 /// A Performance/Interface Choice row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
     match key {
+        "vim_cursor" => return Some("block"),
         "rotation_lock" => return Some("auto"),
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
@@ -2445,16 +2446,24 @@ mod tests {
 
     #[test]
     fn script_and_vim_cursors_can_be_changed_and_reset_independently() {
-        set_choice("script_cursor", "underline", "beam");
-        set_choice("vim_cursor", "block", "beam");
-        assert_eq!(performance_value("script_cursor"), "underline");
+        assert_eq!(performance_value("script_cursor"), "beam");
         assert_eq!(performance_value("vim_cursor"), "block");
+        assert_eq!(performance_value("vim_insert_cursor"), "beam");
+
+        set_choice("script_cursor", "underline", "beam");
+        set_choice("vim_cursor", "beam", "beam");
+        assert_eq!(performance_value("script_cursor"), "underline");
+        assert_eq!(performance_value("vim_cursor"), "beam");
+        assert_eq!(saved("vim_cursor"), Some(Value::String("beam".into())));
+
         set_choice("script_cursor", "beam", "beam");
         assert_eq!(saved("script_cursor"), None);
         assert_eq!(performance_value("script_cursor"), "beam");
-        assert_eq!(performance_value("vim_cursor"), "block");
-        set_choice("vim_cursor", "beam", "beam");
         assert_eq!(performance_value("vim_cursor"), "beam");
+
+        set_choice("vim_cursor", "block", "beam");
+        assert_eq!(saved("vim_cursor"), None);
+        assert_eq!(performance_value("vim_cursor"), "block");
     }
 
     #[test]

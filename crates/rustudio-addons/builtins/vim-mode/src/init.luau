@@ -18,6 +18,7 @@ local native_selection = false
 local selected_all = false
 local registers = {}
 local register_name
+local unnamed_local = false
 local last_visual, last_insert = {}, {}
 
 local MODE_COLORS = {
@@ -78,6 +79,12 @@ local function clamp(n: number, lo: number, hi: number): number
 end
 
 -- 0-based byte helpers --------------------------------------------------
+
+local function is_char_boundary(src: string, p: number): boolean
+	if p < 0 or p > #src then return false end
+	local b = string.byte(src, p + 1)
+	return not b or b < 128 or b >= 192
+end
 
 -- Editor positions are byte offsets; motions and counts are characters.
 local function step(src: string, p: number, n: number): number
@@ -533,16 +540,19 @@ local function store_register(cmd, text, lines)
 		end
 	end
 	registers['"'] = value
-	if name == "+" or (not name and not cmd.no_copy and (cmd.op == "y" or cmd.op == "d")) then
+	local copy = name == "+" or (not name and not cmd.no_copy and (cmd.op == "y" or cmd.op == "d"))
+	unnamed_local = not copy
+	if copy then
 		return if lines then text .. "\n" else text
 	end
 	return nil
 end
 
 local function read_register(ev, name)
+	local explicit_clipboard = name == "+"
 	local value = registers[string.lower(name or '"')]
-	if (not name or name == "+") and ev.read_clipboard then
-		local text = ev.read_clipboard()
+	if (explicit_clipboard or (not name and not unnamed_local)) and ev.read_clipboard then
+		local text = ev.read_clipboard(explicit_clipboard)
 		if text then
 			if value and value.lines and (text == value.text or text == value.text .. "\n") then
 				return value.text, true
@@ -634,7 +644,18 @@ local function begin_insert(src, cmd, lo, hi, before, after)
 		return edit(lo, hi, text, cursor)
 	end
 	mode = "insert"
-	inserting = { cmd = cmd, start = pos, tail = #src - hi + #after, before = before, after = after, changed = hi > lo or before ~= "" or after ~= "" }
+	local prefix_text = string.sub(src, 1, lo) .. before
+	local tail_text = after .. string.sub(src, hi + 1)
+	inserting = {
+		cmd = cmd,
+		start = pos,
+		tail = #tail_text,
+		prefix = prefix_text,
+		tail_text = tail_text,
+		before = before,
+		after = after,
+		changed = hi > lo or before ~= "" or after ~= "",
+	}
 	if lo == hi and before == "" and after == "" then return finish({ cursor = pos }) end
 	return edit(lo, hi, before .. after, pos)
 end
@@ -646,17 +667,27 @@ local function end_insert(src, cur)
 	local ins = inserting
 	inserting = nil
 	local cursor = if cur > line_start(src, cur) then step(src, cur, -1) else cur
-	if ins and cur >= ins.start and cur <= #src - ins.tail then
-		local text = string.sub(src, ins.start + 1, #src - ins.tail)
-		if ins.changed or text ~= "" then
-			registers["."] = { text = text, lines = false }
-			ins.cmd.inserted = text
-			last_change = ins.cmd
-			if (ins.cmd.copies or 1) > 1 then
-				local extra = string.rep(ins.before .. text .. ins.after, ins.cmd.copies - 1)
-				local at = #src - ins.tail + #ins.after
-				last_insert[active_script] = at + #extra - #ins.after
-				return edit(at, at, extra, at + step(extra, #extra - #ins.after, -1))
+	if ins then
+		local stop = #src - ins.tail
+		if cur >= ins.start and cur <= stop
+			and is_char_boundary(src, ins.start)
+			and is_char_boundary(src, stop)
+			and string.sub(src, 1, ins.start) == ins.prefix
+			and string.sub(src, stop + 1) == ins.tail_text
+		then
+			local text = string.sub(src, ins.start + 1, stop)
+			if utf8.len(text) ~= nil and (ins.changed or text ~= "") then
+				registers["."] = { text = text, lines = false }
+				ins.cmd.inserted = text
+				last_change = ins.cmd
+				if (ins.cmd.copies or 1) > 1 then
+					local extra = string.rep(ins.before .. text .. ins.after, ins.cmd.copies - 1)
+					local at = stop + #ins.after
+					if extra ~= "" and is_char_boundary(src, at) then
+						last_insert[active_script] = at + #extra - #ins.after
+						return edit(at, at, extra, at + step(extra, #extra - #ins.after, -1))
+					end
+				end
 			end
 		end
 	end
@@ -1024,17 +1055,20 @@ local function handle_key(ev)
 			prefix = '"'
 			return finish()
 		end
-		if prefix == '"' and ev.kind == "text" then
+		if prefix == '"' then
 			clear_pending()
-			local text, lines = read_register(ev, ev.text)
-			if lines then text ..= "\n" end
-			if text == "" then return finish() end
-			return edit(cur, cur, text, cur + #text)
+			if ev.kind == "text" then
+				local text, lines = read_register(ev, ev.text)
+				if lines then text ..= "\n" end
+				if text == "" then return finish() end
+				return edit(cur, cur, text, cur + #text)
+			end
+			return finish({ consumed = false })
 		end
 		return nil
 	end
 
-	if mode == "normal" and ev.kind == "key" and ev.ctrl and ev.key == "R" then
+	if mode == "normal" and ev.kind == "key" and ev.ctrl and ev.key == "R" and not ev.alt and not ev.shift then
 		local n = count() or 1
 		clear_pending()
 		return finish({ history = n })
@@ -1093,6 +1127,7 @@ end
 
 function M.activate()
 	mode = "normal"
+	unnamed_local = false
 	clear_pending()
 	rustudio.editor.set_cursor_style("block")
 	rustudio.editor.set_status("NORMAL", MODE_COLORS.normal)

@@ -1816,9 +1816,10 @@ pub struct ScriptTabs {
     pub last_drawn: Option<(Ref, u64)>,
 }
 
-fn vim_clipboard_text() -> Option<String> {
+fn vim_clipboard_text(explicit: bool) -> Option<String> {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
+        let _ = explicit;
         let selection = crate::wayland_dnd::read_selection_text();
         if selection.is_some() || crate::wayland_dnd::owns_primary_selection() {
             return selection;
@@ -1826,8 +1827,20 @@ fn vim_clipboard_text() -> Option<String> {
         let text = arboard::Clipboard::new().ok()?.get_text().ok()?;
         return Some(if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text });
     }
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    read_text_clipboard()
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Never open a blocking `window.prompt()` for unnamed `p`/`P`; only
+        // prompt when the user explicitly requests the `"+` register.
+        if !explicit {
+            return None;
+        }
+        read_text_clipboard()
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = explicit;
+        read_text_clipboard()
+    }
 }
 
 /// Reads plain-text clipboard contents across Wayland, Android, iOS, Web, and
@@ -3098,7 +3111,7 @@ impl Editor {
         let focused = focused && ui.memory(|m| m.has_focus(editor_id));
         let cursor_style = self.ui.addon_host.editor_cursor_style();
         let mut addon_status_badge = self.ui.addon_host.editor_status_badge();
-        if focused {
+        if focused && self.ui.addon_host.vim_active() {
             // Keep Shift for Vim's Visual modes only. Explicit Ctrl+Shift is untouched.
             ui.input_mut(|i| {
                 for ev in &mut i.events {
@@ -7056,6 +7069,79 @@ mod tests {
         assert_eq!(app.ed.close_script, [script]);
         assert_eq!(app.ed.game.doc.prop(script, "Source"), Some(Variant::String(format!("{original}:method\nsecond\nthird!"))));
         assert!(app.ed.game.doc.dirty());
+    }
+
+    #[test]
+    fn shift_arrow_selects_text_when_vim_mode_is_disabled() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        assert!(!app.ed.ui.addon_host.vim_active());
+        let doc = &mut app.ed.game.doc;
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let script = doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_property("Source", "one two\nthree four"),
+        );
+        let editor_id = egui::Id::new(("script_text", script));
+        let mut time = 0.0;
+        let mut frame = |app: &mut crate::app::RustudioApp, events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 420.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+        };
+        let selection = |app: &crate::app::RustudioApp| {
+            load_cursor_bytes(&ctx, editor_id, &app.ed.scripts.bufs[&script].text)
+        };
+        let key_ev = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        frame(
+            &mut app,
+            vec![
+                key_ev(egui::Key::ArrowUp, egui::Modifiers::NONE),
+                key_ev(egui::Key::Home, egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(selection(&app), (0, 0));
+
+        // Shift+ArrowRight must extend character selection, not jump a word without selecting.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (1, 0));
+        frame(&mut app, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (2, 0));
+
+        // Shift+ArrowDown must extend selection one line down, preserving anchor 0.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowDown, egui::Modifiers::SHIFT)]);
+        let (head, anchor) = selection(&app);
+        assert_eq!(anchor, 0);
+        assert!(head > "one two\n".len(), "expected selection on line 2, got ({head}, {anchor})");
+
+        // Shift+ArrowUp returns to line 1 while keeping anchor 0.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowUp, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (2, 0));
+
+        // Shift+ArrowLeft shrinks selection back by one character.
+        frame(&mut app, vec![key_ev(egui::Key::ArrowLeft, egui::Modifiers::SHIFT)]);
+        assert_eq!(selection(&app), (1, 0));
     }
 
     #[test]

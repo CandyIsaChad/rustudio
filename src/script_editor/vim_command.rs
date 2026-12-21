@@ -145,8 +145,20 @@ impl crate::app::Editor {
         let name = crate::mesh_export::sanitized_base_name(&self.script_title(script));
         let filename = format!("{name}.luau");
         #[cfg(target_arch = "wasm32")]
-        if let Some(Variant::String(text)) = self.game.doc.prop(script, "Source") {
-            crate::file_dialog::download_bytes(&filename, text.as_bytes());
+        {
+            let Some(instance) = self.game.doc.dom.get_by_ref(script) else {
+                self.warn("Script no longer exists; export canceled.");
+                return;
+            };
+            let source = match instance.properties.get(&rbx_dom_weak::ustr("Source")) {
+                Some(Variant::String(text)) => text.as_str(),
+                None => "",
+                _ => {
+                    self.warn("Cannot export a non-text script.");
+                    return;
+                }
+            };
+            crate::file_dialog::download_bytes(&filename, source.as_bytes());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
