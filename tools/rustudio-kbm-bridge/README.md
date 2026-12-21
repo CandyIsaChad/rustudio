@@ -37,7 +37,7 @@ rustudio-kbm-bridge --host 192.168.1.42
 
 - **Auto-Focus (on by default)** — `Alt + Tab` back to this window automatically re-captures cursor & keyboard without clicking (pass `--no-auto-capture` to disable)
 - **Bidirectional Clipboard** — `Ctrl + C` / `Ctrl + V` sync text seamlessly between Linux (`wl-copy`/`wl-paste` or `xclip`/`xsel`) and iPad over companion TCP port `27412`
-- **`PrintScreen`** — Captures a PNG screenshot from Rustudio on the iPad, saves it to `~/Pictures/rustudio-ipad-<timestamp>.png`, and copies it to the Linux clipboard
+- **`PrintScreen`** (or **`Ctrl + PrintScreen`**) — Captures a PNG screenshot from Rustudio on the iPad, saves it to `~/Pictures/rustudio-ipad-<timestamp>.png`, and copies it to the Linux clipboard (on GNOME, bare `Print` is temporarily suspended while captured and restored on unfocus/exit; `Shift+Print` / `Alt+Print` still take Linux screenshots)
 - **Click inside window** — Manually capture cursor & keyboard when paused
 - **`Alt + Tab`** (or **`Right Ctrl + Right Shift`**) — Release all keys/buttons on the iPad and exit focus
 - **`Alt + ArrowUp` / `Alt + ArrowDown`** — Increase / decrease mouse sensitivity live

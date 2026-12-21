@@ -1,4 +1,5 @@
 mod discovery;
+mod gnome_print;
 mod protocol;
 mod scancode;
 mod sender;
@@ -19,6 +20,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowAttributes, WindowId};
 
 use discovery::discover_ipads;
+use gnome_print::GnomePrintGuard;
 use protocol::DEFAULT_PORT;
 use scancode::{is_repeatable_edit_key, to_hid_scancode};
 use sender::InputSender;
@@ -93,6 +95,7 @@ fn new_session_id() -> u32 {
 struct BridgeApp {
     sender: InputSender,
     sidecar: SidecarClient,
+    print_guard: GnomePrintGuard,
     device_label: String,
     sens: f32,
     rate_hz: u32,
@@ -124,6 +127,7 @@ impl BridgeApp {
         Self {
             sender,
             sidecar,
+            print_guard: GnomePrintGuard::new(),
             device_label,
             sens,
             rate_hz,
@@ -159,6 +163,7 @@ impl BridgeApp {
         window.set_cursor_visible(false);
         self.captured = true;
         self.pending_auto_capture = false;
+        self.print_guard.set_suppressed(true);
         self.sender.set_captured(true);
         self.redraw_hud();
         true
@@ -172,6 +177,7 @@ impl BridgeApp {
         self.suppress_v_up = false;
         self.pixel_scroll_accum_x = 0.0;
         self.pixel_scroll_accum_y = 0.0;
+        self.print_guard.set_suppressed(false);
         self.sender.release_all();
         if let Some(w) = window {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
@@ -242,6 +248,7 @@ impl ApplicationHandler for BridgeApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.print_guard.set_suppressed(false);
                 self.sidecar.set_focused(false);
                 self.sidecar.detach_clipboard();
                 self.sender.release_all();
@@ -277,6 +284,7 @@ impl ApplicationHandler for BridgeApp {
                                 eprintln!("[bridge] Warning: cursor grab denied by compositor; continuing anyway.");
                                 win.set_cursor_visible(false);
                                 self.captured = true;
+                                self.print_guard.set_suppressed(true);
                                 self.sender.set_captured(true);
                                 self.redraw_hud();
                             }
