@@ -1014,6 +1014,7 @@ impl Game {
             matches!(d.prop(r, "Anchored"), Some(Variant::Bool(true)))
                 || (joints && rustudio_engine::runtime::domains::world::part::with_graph(d, |g| g.grounded(d, r)))
         };
+        let server_anchor_fresh = s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh);
         if !s.character_server_owned(doc) {
             if let Some(peer_anc) = s
                 .client
@@ -1022,15 +1023,116 @@ impl Game {
                 .and_then(|w| w.play_peer.as_deref())
                 .and_then(|p| p.root_anchored)
             {
-                return peer_anc || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root));
+                return peer_anc
+                    || (server_anchor_fresh && anchored(doc, root))
+                    || (joints && Self::server_only_joined_anchor(doc, s, root));
             }
         }
         match s.map.s2c.get(&root).copied().zip(s.other_doc.as_ref()).filter(|(c, cd)| cd.exists(*c) && !s.character_server_owned(doc)) {
             Some((c, cd)) => {
-                anchored(cd, c) || (s.character.as_ref().is_some_and(|ch| ch.server_anchor_fresh) && anchored(doc, root))
+                anchored(cd, c)
+                    || (server_anchor_fresh && anchored(doc, root))
+                    || (joints && Self::server_only_joined_anchor(doc, s, root))
             }
             None => anchored(doc, root),
         }
+    }
+
+    /// Whether `root` is grounded on the server (`doc`) through an anchored
+    /// part `p != root` or an active non-`SeatWeld` rigid joint that is not
+    /// replicated to the client (`!s.map.s2c.contains_key(...)`).
+    fn server_only_joined_anchor(doc: &Document, s: &PlaySession, root: Ref) -> bool {
+        let is_anchored = |r: Ref| matches!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        let is_rep = |r: Ref| s.map.s2c.contains_key(&r);
+        let active_rigid_other = |j: Ref, from: Ref| -> Option<Ref> {
+            let ji = doc.dom.get_by_ref(j)?;
+            if !rustudio_core::body::is_rigid_joint_inst(doc, j)
+                || !rustudio_core::body::joint_enabled(doc, j)
+            {
+                return None;
+            }
+            // Match `weld_hold`: a seat's SeatWeld belongs to `update_seat`.
+            if ji.name == "SeatWeld"
+                && doc
+                    .class_of(ji.parent())
+                    .is_some_and(|c| c == "Seat" || c == "VehicleSeat")
+            {
+                return None;
+            }
+            let (a, b) = rustudio_core::body::joint_parts(doc, j)?;
+            let other = if a == from {
+                b
+            } else if b == from {
+                a
+            } else {
+                return None;
+            };
+            (other != from).then_some(other)
+        };
+        rustudio_engine::runtime::domains::world::part::with_graph(doc, |g| {
+            // Fast path: if `root` is neither anchored nor in a grounded server
+            // assembly, no active rigid joint path can reach an anchored part.
+            if !g.grounded(doc, root) {
+                return false;
+            }
+            // Walk active non-SeatWeld rigid joints from `root` (expanding
+            // `root` even when server-anchored so a client-local unanchor of
+            // `root` still sees a server-only welded anchor; stopping at
+            // anchored parts `p != root`).
+            let mut seen: rustc_hash::FxHashSet<Ref> = Default::default();
+            let mut queue: std::collections::VecDeque<Ref> = std::collections::VecDeque::new();
+            let mut rep_anchors: Vec<Ref> = Vec::new();
+            seen.insert(root);
+            queue.push_back(root);
+            while let Some(u) = queue.pop_front() {
+                let u_rep = u == root || is_rep(u);
+                for j in g.joints_of(u) {
+                    let Some(v) = active_rigid_other(j, u) else { continue };
+                    if v == root {
+                        continue;
+                    }
+                    if is_anchored(v) {
+                        if !is_rep(v) || !is_rep(j) || !u_rep {
+                            return true;
+                        }
+                        rep_anchors.push(v);
+                        continue;
+                    }
+                    if seen.insert(v) {
+                        queue.push_back(v);
+                    }
+                }
+            }
+            if rep_anchors.is_empty() {
+                return false;
+            }
+            // Check whether every replicated anchored part reached above is
+            // also reachable using only replicated joints and parts; if not,
+            // it is only grounded via a server-only joint or intermediate part.
+            let mut rep_seen: rustc_hash::FxHashSet<Ref> = Default::default();
+            let mut rep_queue: std::collections::VecDeque<Ref> = std::collections::VecDeque::new();
+            rep_seen.insert(root);
+            rep_queue.push_back(root);
+            while let Some(u) = rep_queue.pop_front() {
+                for j in g.joints_of(u) {
+                    if !is_rep(j) {
+                        continue;
+                    }
+                    let Some(v) = active_rigid_other(j, u) else { continue };
+                    if v == root || !is_rep(v) {
+                        continue;
+                    }
+                    if is_anchored(v) {
+                        rep_seen.insert(v);
+                        continue;
+                    }
+                    if rep_seen.insert(v) {
+                        rep_queue.push_back(v);
+                    }
+                }
+            }
+            rep_anchors.iter().any(|a| !rep_seen.contains(a))
+        })
     }
 
     /// Parts of the player's character that its client has joined into an
@@ -4415,6 +4517,230 @@ mod script_moves_player_character_tests {
             "#),
             None
         );
+    }
+
+    #[test]
+    fn server_only_anchored_camera_locker_keeps_client_character_alive() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(game.run_luau(Side::Server, r#"
+            workspace.FallenPartsDestroyHeight = 50
+            local p = game.Players:GetPlayers()[1]
+            local ch = p.Character
+            local hrp = ch.HumanoidRootPart
+            ch:PivotTo(CFrame.new(0, 105, 0))
+            hrp:SetNetworkOwner(nil)
+
+            local cam = Instance.new("Camera")
+            cam.Parent = hrp
+            local anchor = Instance.new("Part")
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.Size = Vector3.zero
+            anchor.CFrame = hrp.CFrame
+            anchor.Parent = cam
+            local weld = Instance.new("Weld")
+            weld.Part0 = anchor
+            weld.Part1 = hrp
+            weld.Parent = cam
+            _G.srv_lock = { cam = cam, hrp = hrp, hum = ch:FindFirstChildOfClass("Humanoid") }
+        "#), None);
+
+        tick(&mut game, &ctx, 90);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local l = _G.srv_lock
+            assert(math.abs(l.hrp.Position.Y - 105) < 1e-2,
+                string.format("server character drifted while joined to server-only anchored camera part: Y=%.4f", l.hrp.Position.Y))
+            assert(l.hum.Health == 100, "server character died while joined to server-only anchored camera part")
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local ch = game.Players.LocalPlayer.Character
+            local hrp = ch.HumanoidRootPart
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            assert(math.abs(hrp.Position.Y - 105) < 1e-2,
+                string.format("client character drifted while joined to server-only anchored camera part: Y=%.4f", hrp.Position.Y))
+            assert(hum.Health == 100, "character died while joined to server-only anchored camera part")
+        "#), None);
+
+        // Destroying the server-only locker lets the character fall again.
+        assert_eq!(game.run_luau(Side::Server, "_G.srv_lock.cam:Destroy()"), None);
+        tick(&mut game, &ctx, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local y = _G.srv_lock.hrp.Position.Y
+            assert(y < 90, string.format("server character did not fall after destroying camera locker: Y=%.2f", y))
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+            assert(y < 90, string.format("client character did not fall after destroying camera locker: Y=%.2f", y))
+        "#), None);
+    }
+
+    #[test]
+    fn client_owned_server_only_anchored_camera_locker_holds_and_releases() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(game.run_luau(Side::Server, r#"
+            workspace.FallenPartsDestroyHeight = 50
+            local p = game.Players:GetPlayers()[1]
+            local ch = p.Character
+            local hrp = ch.HumanoidRootPart
+            ch:PivotTo(CFrame.new(0, 105, 0))
+
+            local cam = Instance.new("Camera")
+            cam.Parent = hrp
+            local anchor = Instance.new("Part")
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.Size = Vector3.zero
+            anchor.CFrame = hrp.CFrame
+            anchor.Parent = cam
+            local weld = Instance.new("Weld")
+            weld.Part0 = anchor
+            weld.Part1 = hrp
+            weld.Parent = cam
+            _G.cli_lock = { anchor = anchor, hrp = hrp, hum = ch:FindFirstChildOfClass("Humanoid") }
+        "#), None);
+
+        tick(&mut game, &ctx, 90);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local l = _G.cli_lock
+            assert(math.abs(l.hrp.Position.Y - 105) < 1e-2,
+                string.format("server client-owned character drifted: Y=%.4f", l.hrp.Position.Y))
+            assert(l.hum.Health == 100, "server character died while anchored to server-only camera part")
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local ch = game.Players.LocalPlayer.Character
+            local hrp = ch.HumanoidRootPart
+            local hum = ch:FindFirstChildOfClass("Humanoid")
+            assert(math.abs(hrp.Position.Y - 105) < 1e-2,
+                string.format("client-owned character drifted: Y=%.4f", hrp.Position.Y))
+            assert(hum.Health == 100, "client character died while anchored to server-only camera part")
+        "#), None);
+
+        // Unanchoring the server-only anchor part releases the character.
+        assert_eq!(game.run_luau(Side::Server, "_G.cli_lock.anchor.Anchored = false"), None);
+        tick(&mut game, &ctx, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local y = _G.cli_lock.hrp.Position.Y
+            assert(y < 90, string.format("server character did not fall after unanchoring camera part: Y=%.2f", y))
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+            assert(y < 90, string.format("client character did not fall after unanchoring camera part: Y=%.2f", y))
+        "#), None);
+    }
+
+    #[test]
+    fn client_local_unanchor_of_replicated_welded_part_still_moves() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local p = game.Players:GetPlayers()[1]
+            local ch = p.Character
+            local hrp = ch.HumanoidRootPart
+            ch:PivotTo(CFrame.new(0, 105, 0))
+
+            local anchor = Instance.new("Part")
+            anchor.Name = "ReplicatedAnchor"
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.Size = Vector3.new(1, 1, 1)
+            anchor.CFrame = hrp.CFrame
+            anchor.Parent = workspace
+            local weld = Instance.new("Weld")
+            weld.Part0 = anchor
+            weld.Part1 = hrp
+            weld.Parent = anchor
+        "#), None);
+
+        tick(&mut game, &ctx, 20);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local ch = game.Players.LocalPlayer.Character
+            local hrp = ch.HumanoidRootPart
+            local anchor = workspace:FindFirstChild("ReplicatedAnchor")
+            assert(anchor and anchor.Anchored, "replicated anchor did not arrive anchored on client")
+            assert(math.abs(hrp.Position.Y - 105) < 1e-2,
+                string.format("character did not stay anchored before client override: Y=%.4f", hrp.Position.Y))
+            anchor.Anchored = false
+        "#), None);
+
+        tick(&mut game, &ctx, 30);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+            assert(y < 90,
+                string.format("character stayed held after client locally unanchored replicated welded part: Y=%.2f", y))
+        "#), None);
+    }
+
+    #[test]
+    fn server_anchored_root_with_server_only_welded_anchor_holds_after_client_unanchor() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local p = game.Players:GetPlayers()[1]
+            local ch = p.Character
+            local hrp = ch.HumanoidRootPart
+            ch:PivotTo(CFrame.new(0, 105, 0))
+            hrp.Anchored = true
+
+            local cam = Instance.new("Camera")
+            cam.Parent = hrp
+            local anchor = Instance.new("Part")
+            anchor.Anchored = true
+            anchor.CanCollide = false
+            anchor.Size = Vector3.zero
+            anchor.CFrame = hrp.CFrame
+            anchor.Parent = cam
+            local weld = Instance.new("Weld")
+            weld.Part0 = anchor
+            weld.Part1 = hrp
+            weld.Parent = cam
+            _G.both_lock = { cam = cam, hrp = hrp }
+        "#), None);
+
+        tick(&mut game, &ctx, 15);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local hrp = game.Players.LocalPlayer.Character.HumanoidRootPart
+            assert(hrp.Anchored, "server root.Anchored did not replicate")
+            hrp.Anchored = false
+        "#), None);
+
+        tick(&mut game, &ctx, 40);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local y = _G.both_lock.hrp.Position.Y
+            assert(math.abs(y - 105) < 1e-2,
+                string.format("server character drifted after client unanchored root despite server-only welded anchor: Y=%.4f", y))
+        "#), None);
+
+        // Once the server-only anchor is removed, the client's local unanchor lets it fall.
+        assert_eq!(game.run_luau(Side::Server, "_G.both_lock.cam:Destroy()"), None);
+        tick(&mut game, &ctx, 30);
+        assert_eq!(game.run_luau(Side::Server, r#"
+            local y = _G.both_lock.hrp.Position.Y
+            assert(y < 90,
+                string.format("server character did not fall after destroying server-only welded anchor: Y=%.2f", y))
+        "#), None);
+        assert_eq!(game.run_luau(Side::Client, r#"
+            local y = game.Players.LocalPlayer.Character.HumanoidRootPart.Position.Y
+            assert(y < 90,
+                string.format("client character did not fall after destroying server-only welded anchor: Y=%.2f", y))
+        "#), None);
     }
 }
 
