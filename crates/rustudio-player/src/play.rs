@@ -8731,7 +8731,7 @@ impl Game {
                         // a few ms from done (a test place on a low-end laptop: 215 of 1,893
                         // displays carried no new state). The direct path
                         // still skips while idle so it never stalls a frame.
-                        let must_publish = moving || render_in_parallel;
+                        let must_publish = moving || render_in_parallel || self.fixed_dt.is_some();
                         must_publish.then(|| {
                             let _wait = rustudio_core::bench::scope("physics_pose_wait");
                             pending.job.take().expect("pending physics job").join()

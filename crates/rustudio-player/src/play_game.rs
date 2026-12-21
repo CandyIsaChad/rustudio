@@ -6416,8 +6416,8 @@ mod world_mouse_tests {
                 .with_name("ExplosionParityTest")
                 .with_property("Source", Variant::String(script.into())),
         );
-        game.start_play_joined();
         game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         for _ in 0..40 {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
