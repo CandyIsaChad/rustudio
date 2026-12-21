@@ -609,10 +609,20 @@ fn emit_continuation_glyphs(
         return;
     };
     let char_count = cluster_text.chars().count();
+    let cluster_glyph_count = cluster_glyph_count.min(paragraph.glyphs.len());
+    if char_count == 1 && cluster_glyph_count == 1 {
+        return;
+    }
+    let cluster_start = paragraph.glyphs.len() - cluster_glyph_count;
+    for (g, chr) in paragraph.glyphs[cluster_start..]
+        .iter_mut()
+        .zip(cluster_text.chars())
+    {
+        g.chr = chr;
+    }
     if char_count < cluster_glyph_count {
         // More glyphs than chars (Thai SARA AM): the surplus glyphs are not chars.
-        let n = paragraph.glyphs.len();
-        for g in &mut paragraph.glyphs[n - (cluster_glyph_count - char_count)..] {
+        for g in &mut paragraph.glyphs[cluster_start + char_count..] {
             g.extra = true;
         }
         return;
@@ -882,6 +892,11 @@ fn calculate_intrinsic_size(
     intrinsic_size
 }
 
+#[inline]
+fn count_extra_glyphs(glyphs: &[Glyph]) -> usize {
+    glyphs.iter().filter(|g| g.extra).count()
+}
+
 // Ignores the Y coordinate.
 fn rows_from_paragraphs(
     paragraphs: Vec<Paragraph>,
@@ -907,6 +922,7 @@ fn rows_from_paragraphs(
                 row: Arc::new(Row {
                     section_index_at_start: paragraph.section_index_at_start,
                     glyphs: vec![],
+                    extra_glyph_count: 0,
                     visuals: Default::default(),
                     size: vec2(0.0, paragraph.empty_paragraph_height),
                 }),
@@ -919,11 +935,13 @@ fn rows_from_paragraphs(
             let paragraph_width = paragraph.cursor_x_px / pixels_per_point;
             if paragraph_width <= job.effective_wrap_width() {
                 // Early-out optimization: the whole paragraph fits on one row.
+                let extra_glyph_count = count_extra_glyphs(&paragraph.glyphs);
                 rows.push(PlacedRow {
                     pos: pos2(0.0, f32::NAN),
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: paragraph.glyphs,
+                        extra_glyph_count,
                         visuals: Default::default(),
                         size: vec2(paragraph_width, 0.0),
                     }),
@@ -984,6 +1002,7 @@ fn line_break(
                     row: Arc::new(Row {
                         section_index_at_start: paragraph.section_index_at_start,
                         glyphs: vec![],
+                        extra_glyph_count: 0,
                         visuals: Default::default(),
                         size: Vec2::ZERO,
                     }),
@@ -1003,6 +1022,7 @@ fn line_break(
                     .collect();
 
                 let section_index_at_start = glyphs[0].section_index;
+                let extra_glyph_count = count_extra_glyphs(&glyphs);
                 let paragraph_max_x = if trim_soft_wrap_ws {
                     glyphs
                         .iter()
@@ -1018,6 +1038,7 @@ fn line_break(
                     row: Arc::new(Row {
                         section_index_at_start,
                         glyphs,
+                        extra_glyph_count,
                         visuals: Default::default(),
                         size: vec2(paragraph_max_x, 0.0),
                     }),
@@ -1055,12 +1076,14 @@ fn line_break(
                 .collect();
 
             let section_index_at_start = glyphs[0].section_index;
+            let extra_glyph_count = count_extra_glyphs(&glyphs);
 
             out_rows.push(PlacedRow {
                 pos: pos2(paragraph_min_x, 0.0),
                 row: Arc::new(Row {
                     section_index_at_start,
                     glyphs,
+                    extra_glyph_count,
                     visuals: Default::default(),
                     size: vec2(paragraph_max_x - paragraph_min_x, 0.0),
                 }),
@@ -1081,11 +1104,12 @@ fn line_break_studio(
 ) {
     let glyphs = &paragraph.glyphs;
     // Group glyphs into indivisible clusters (joining zero-width continuation
-    // glyphs of a ligature to the preceding glyph so ligatures never split).
+    // glyphs of a ligature and `extra` glyphs of multi-glyph clusters to the
+    // preceding glyph so clusters never split).
     let mut c_starts: Vec<usize> = Vec::with_capacity(glyphs.len());
     let mut c_spaces: Vec<bool> = Vec::with_capacity(glyphs.len());
     for (idx, g) in glyphs.iter().enumerate() {
-        if idx > 0 && g.advance_width == 0.0 && g.uv_rect.size == Vec2::ZERO {
+        if idx > 0 && (g.extra || (g.advance_width == 0.0 && g.uv_rect.size == Vec2::ZERO)) {
             continue;
         }
         c_starts.push(idx);
@@ -1119,6 +1143,7 @@ fn line_break_studio(
             row: Arc::new(Row {
                 section_index_at_start: paragraph.section_index_at_start,
                 glyphs: vec![],
+                extra_glyph_count: 0,
                 visuals: Default::default(),
                 size: Vec2::ZERO,
             }),
@@ -1141,11 +1166,13 @@ fn line_break_studio(
         let section_index_at_start = row_glyphs
             .first()
             .map_or(paragraph.section_index_at_start, |g| g.section_index);
+        let extra_glyph_count = count_extra_glyphs(&row_glyphs);
         out_rows.push(PlacedRow {
             pos: pos2(0.0, f32::NAN),
             row: Arc::new(Row {
                 section_index_at_start,
                 glyphs: row_glyphs,
+                extra_glyph_count,
                 visuals: Default::default(),
                 size: vec2(row_w.max(0.0), 0.0),
             }),
@@ -1308,6 +1335,9 @@ fn replace_last_glyph_with_overflow_character(
 
         // We didn't fit - pop the last glyph and try again.
         if let Some(last_glyph) = row.glyphs.pop() {
+            if last_glyph.extra {
+                row.extra_glyph_count = row.extra_glyph_count.saturating_sub(1);
+            }
             section_index = last_glyph.section_index;
         } else {
             section_index = row.section_index_at_start;
@@ -1777,6 +1807,11 @@ struct RowBreakCandidates {
 
 impl RowBreakCandidates {
     fn add(&mut self, index: usize, glyphs: &[Glyph]) {
+        // Never break immediately before an extra glyph of a multi-glyph cluster
+        // (e.g. Thai SARA AM), so the cluster stays intact on one row.
+        if glyphs.get(1).is_some_and(|g| g.extra) {
+            return;
+        }
         let chr = glyphs[0].chr;
         const NON_BREAKING_SPACE: char = '\u{A0}';
         if chr.is_whitespace() && chr != NON_BREAKING_SPACE {
@@ -2477,5 +2512,256 @@ mod tests {
         let glyphs = &galley.rows[0].row.glyphs;
         let details: Vec<_> = glyphs.iter().map(|g| (g.chr, g.advance_width)).collect();
         (galley.size().x, glyphs.len(), details)
+    }
+
+    fn synthetic_glyph(chr: char, x: f32, advance_width: f32, extra: bool) -> Glyph {
+        Glyph {
+            chr,
+            pos: pos2(x, 11.0),
+            advance_width,
+            line_height: 14.0,
+            font_ascent: 11.0,
+            font_height: 14.0,
+            font_face_ascent: 11.0,
+            font_face_height: 14.0,
+            uv_rect: UvRect {
+                min: [0, 0],
+                max: [4, 4],
+                size: vec2(4.0, 4.0),
+                offset: Vec2::ZERO,
+                is_color: false,
+            },
+            section_index: 0,
+            first_vertex: 0,
+            extra,
+            bidi_level: 0,
+            bidi_run: 0,
+        }
+    }
+
+    #[test]
+    fn test_emit_continuation_glyphs_extra_glyph_clusters() {
+        let metrics = StyledMetrics::default();
+        let ctx = ShapingContext {
+            pixels_per_point: 1.0,
+            font_size: 14.0,
+            studio_text_size: None,
+            line_height: 14.0,
+            extra_letter_spacing: 0.0,
+            section_index: 0,
+            font_metrics: metrics.clone(),
+            is_first_glyph_in_section: false,
+            prev_cluster: None,
+            bidi_level: 0,
+            bidi_run: 0,
+            outline: None,
+            studio_advance: None,
+            studio_pen: 0,
+        };
+
+        // 1. Standalone Thai SARA AM ("ำ": 1 char -> 2 glyphs: nikhahit + sara_aa)
+        {
+            let run_text = "\u{0E33}";
+            let mut paragraph = Paragraph::from_section_index(0);
+            paragraph.glyphs.push(synthetic_glyph('\u{0E33}', 0.0, 0.0, false));
+            paragraph.glyphs.push(synthetic_glyph('\u{0E33}', 0.0, 8.0, false));
+            emit_continuation_glyphs(&ctx, &mut paragraph, run_text, 0..run_text.len(), 2, &metrics);
+
+            assert_eq!(paragraph.glyphs.len(), 2);
+            assert_eq!(paragraph.glyphs[0].chr, '\u{0E33}');
+            assert!(!paragraph.glyphs[0].extra);
+            assert!(paragraph.glyphs[1].extra);
+            let row = Row {
+                section_index_at_start: 0,
+                extra_glyph_count: count_extra_glyphs(&paragraph.glyphs),
+                glyphs: paragraph.glyphs,
+                size: vec2(8.0, 14.0),
+                visuals: Default::default(),
+            };
+            assert_eq!(row.text(), run_text);
+            assert_eq!(row.char_count_excluding_newline(), CharIndex(1));
+        }
+
+        // 2. Two-char cluster "กำ" (2 chars -> 3 glyphs, all initially carrying 'ก')
+        {
+            let run_text = "ก\u{0E33}";
+            let mut paragraph = Paragraph::from_section_index(0);
+            paragraph.glyphs.push(synthetic_glyph('ก', 0.0, 10.0, false));
+            paragraph.glyphs.push(synthetic_glyph('ก', 10.0, 0.0, false));
+            paragraph.glyphs.push(synthetic_glyph('ก', 10.0, 8.0, false));
+            emit_continuation_glyphs(&ctx, &mut paragraph, run_text, 0..run_text.len(), 3, &metrics);
+
+            assert_eq!(paragraph.glyphs[0].chr, 'ก');
+            assert!(!paragraph.glyphs[0].extra);
+            assert_eq!(paragraph.glyphs[1].chr, '\u{0E33}');
+            assert!(!paragraph.glyphs[1].extra);
+            assert!(paragraph.glyphs[2].extra);
+            let row = Row {
+                section_index_at_start: 0,
+                extra_glyph_count: count_extra_glyphs(&paragraph.glyphs),
+                glyphs: paragraph.glyphs,
+                size: vec2(18.0, 14.0),
+                visuals: Default::default(),
+            };
+            assert_eq!(row.text(), "ก\u{0E33}");
+            assert_eq!(row.char_count_excluding_newline(), CharIndex(2));
+        }
+
+        // 3. Three-char cluster "ก่ำ" (3 chars -> 4 glyphs, all initially carrying 'ก')
+        {
+            let run_text = "ก\u{0E48}\u{0E33}";
+            let mut paragraph = Paragraph::from_section_index(0);
+            paragraph.glyphs.push(synthetic_glyph('ก', 0.0, 10.0, false));
+            paragraph.glyphs.push(synthetic_glyph('ก', 10.0, 0.0, false));
+            paragraph.glyphs.push(synthetic_glyph('ก', 10.0, 0.0, false));
+            paragraph.glyphs.push(synthetic_glyph('ก', 10.0, 8.0, false));
+            emit_continuation_glyphs(&ctx, &mut paragraph, run_text, 0..run_text.len(), 4, &metrics);
+
+            assert_eq!(paragraph.glyphs[0].chr, 'ก');
+            assert!(!paragraph.glyphs[0].extra);
+            assert_eq!(paragraph.glyphs[1].chr, '\u{0E48}');
+            assert!(!paragraph.glyphs[1].extra);
+            assert_eq!(paragraph.glyphs[2].chr, '\u{0E33}');
+            assert!(!paragraph.glyphs[2].extra);
+            assert!(paragraph.glyphs[3].extra);
+            let row = Row {
+                section_index_at_start: 0,
+                extra_glyph_count: count_extra_glyphs(&paragraph.glyphs),
+                glyphs: paragraph.glyphs,
+                size: vec2(18.0, 14.0),
+                visuals: Default::default(),
+            };
+            assert_eq!(row.text(), "ก\u{0E48}\u{0E33}");
+            assert_eq!(row.char_count_excluding_newline(), CharIndex(3));
+        }
+    }
+
+    #[test]
+    fn test_row_with_extra_glyphs() {
+        // "กำข" where 'ำ' is shaped as nikhahit (0-width) + extra sara_aa (width 8).
+        let glyphs = vec![
+            synthetic_glyph('ก', 0.0, 10.0, false),
+            synthetic_glyph('\u{0E33}', 10.0, 0.0, false),
+            synthetic_glyph('\u{0E33}', 10.0, 8.0, true),
+            synthetic_glyph('ข', 18.0, 10.0, false),
+        ];
+        let row = Row {
+            section_index_at_start: 0,
+            extra_glyph_count: count_extra_glyphs(&glyphs),
+            glyphs,
+            size: vec2(28.0, 14.0),
+            visuals: Default::default(),
+        };
+
+        assert_eq!(row.extra_glyph_count, 1);
+        assert_eq!(row.text(), "ก\u{0E33}ข");
+        assert_eq!(row.char_count_excluding_newline(), CharIndex(3));
+
+        assert_eq!(row.glyph_index(0), 0);
+        assert_eq!(row.glyph_index(1), 1);
+        assert_eq!(row.glyph_index(2), 3);
+        assert_eq!(row.glyph_index(3), 4);
+        assert_eq!(row.glyph_index(99), 4);
+
+        assert_eq!(row.x_offset(CharIndex(0)), 0.0);
+        assert_eq!(row.x_offset(CharIndex(1)), 10.0);
+        assert_eq!(row.x_offset(CharIndex(2)), 18.0);
+        assert_eq!(row.x_offset(CharIndex(3)), 28.0);
+
+        // 'ก' covers [0, 10) -> midpoint 5.0
+        assert_eq!(row.char_at(4.9), CharIndex(0));
+        assert_eq!(row.char_at(5.1), CharIndex(1));
+        // 'ำ' covers [10, 18) via trailing extra glyph -> midpoint 14.0
+        assert_eq!(row.char_at(12.0), CharIndex(1));
+        assert_eq!(row.char_at(13.9), CharIndex(1));
+        assert_eq!(row.char_at(14.1), CharIndex(2));
+        // 'ข' covers [18, 28) -> midpoint 23.0
+        assert_eq!(row.char_at(22.9), CharIndex(2));
+        assert_eq!(row.char_at(23.1), CharIndex(3));
+
+        // Plain row fast-path (extra_glyph_count == 0)
+        let plain_glyphs = vec![
+            synthetic_glyph('a', 0.0, 10.0, false),
+            synthetic_glyph('b', 10.0, 10.0, false),
+        ];
+        let plain_row = Row {
+            section_index_at_start: 0,
+            extra_glyph_count: 0,
+            glyphs: plain_glyphs,
+            size: vec2(20.0, 14.0),
+            visuals: Default::default(),
+        };
+        assert_eq!(plain_row.char_count_excluding_newline(), CharIndex(2));
+        assert_eq!(plain_row.glyph_index(0), 0);
+        assert_eq!(plain_row.glyph_index(1), 1);
+        assert_eq!(plain_row.glyph_index(2), 2);
+        assert_eq!(plain_row.glyph_index(10), 2);
+        assert_eq!(plain_row.x_offset(CharIndex(1)), 10.0);
+        assert_eq!(plain_row.x_offset(CharIndex(2)), 20.0);
+    }
+
+    #[test]
+    fn test_line_break_keeps_extra_glyph_with_cluster() {
+        let make_paragraph = || {
+            let mut paragraph = Paragraph::from_section_index(0);
+            paragraph.glyphs = vec![
+                synthetic_glyph('a', 0.0, 10.0, false),
+                synthetic_glyph('b', 10.0, 10.0, false),
+                synthetic_glyph('\u{0E33}', 20.0, 0.0, false), // nikhahit (fits within 25.0)
+                synthetic_glyph('\u{0E33}', 20.0, 10.0, true), // sara_aa (pushes max_x to 30.0 > 25.0)
+                synthetic_glyph('c', 30.0, 10.0, false),
+            ];
+            paragraph.cursor_x_px = 40.0;
+            paragraph
+        };
+
+        // Standard line_break with both break_anywhere = false and break_anywhere = true.
+        for break_anywhere in [false, true] {
+            let mut job = LayoutJob::single_section("ab\u{0E33}c".into(), TextFormat::default());
+            job.wrap.max_width = 25.0;
+            job.wrap.break_anywhere = break_anywhere;
+
+            let paragraph = make_paragraph();
+            let mut rows = Vec::new();
+            let mut elided = false;
+            line_break(&paragraph, &job, &mut rows, &mut elided);
+
+            assert!(!elided);
+            assert_eq!(rows.len(), 2, "break_anywhere={break_anywhere}");
+            assert_eq!(rows[0].text(), "ab");
+            assert_eq!(rows[0].extra_glyph_count, 0);
+            assert_eq!(rows[1].text(), "\u{0E33}c");
+            assert_eq!(rows[1].extra_glyph_count, 1);
+            assert!(
+                !rows[1].glyphs[0].extra && rows[1].glyphs[1].extra,
+                "extra glyph must stay immediately after its base glyph on row 1"
+            );
+            assert_eq!(rows[1].char_count_excluding_newline(), CharIndex(2));
+        }
+
+        // Studio line_break_studio path.
+        {
+            let mut format = TextFormat::default();
+            format.studio_text_size = Some(14.0);
+            let mut job = LayoutJob::single_section("ab\u{0E33}c".into(), format);
+            job.wrap.max_width = 25.0;
+
+            let paragraph = make_paragraph();
+            let mut rows = Vec::new();
+            let mut elided = false;
+            line_break(&paragraph, &job, &mut rows, &mut elided);
+
+            assert!(!elided);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].text(), "ab");
+            assert_eq!(rows[0].extra_glyph_count, 0);
+            assert_eq!(rows[1].text(), "\u{0E33}c");
+            assert_eq!(rows[1].extra_glyph_count, 1);
+            assert!(
+                !rows[1].glyphs[0].extra && rows[1].glyphs[1].extra,
+                "studio line_break must keep extra glyph attached to its cluster"
+            );
+            assert_eq!(rows[1].char_count_excluding_newline(), CharIndex(2));
+        }
     }
 }

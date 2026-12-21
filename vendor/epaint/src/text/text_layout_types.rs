@@ -942,6 +942,12 @@ pub struct Row {
     /// One for each `char`.
     pub glyphs: Vec<Glyph>,
 
+    /// rustudio: cached count of glyphs in `glyphs` with `extra == true`,
+    /// so `char_count_excluding_newline` is O(1) and `glyph_index` fast-paths
+    /// to O(1) when there are no extra glyphs.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extra_glyph_count: usize,
+
     /// Logical size based on font heights etc.
     /// Includes leading and trailing whitespace.
     pub size: Vec2,
@@ -1080,11 +1086,20 @@ impl Row {
     /// Excludes the implicit `\n` after the [`Row`], if any.
     #[inline]
     pub fn char_count_excluding_newline(&self) -> CharIndex {
-        CharIndex(self.glyphs.iter().filter(|g| !g.extra).count())
+        debug_assert_eq!(
+            self.extra_glyph_count,
+            self.glyphs.iter().filter(|g| g.extra).count(),
+            "Row::extra_glyph_count out of sync with Row::glyphs"
+        );
+        CharIndex(self.glyphs.len().saturating_sub(self.extra_glyph_count))
     }
 
     /// rustudio: index in `glyphs` of the `column`-th char (`glyphs.len()` if past the end).
+    #[inline]
     pub fn glyph_index(&self, column: usize) -> usize {
+        if self.extra_glyph_count == 0 {
+            return column.min(self.glyphs.len());
+        }
         self.glyphs
             .iter()
             .enumerate()
@@ -1096,10 +1111,23 @@ impl Row {
     /// Closest char at the desired x coordinate in row-relative coordinates.
     /// Returns something in the range `[0, char_count_excluding_newline()]`.
     pub fn char_at(&self, desired_x: f32) -> CharIndex {
-        for (i, glyph) in self.glyphs.iter().filter(|g| !g.extra).enumerate() {
-            if desired_x < glyph.logical_rect().center().x {
-                return CharIndex(i);
+        let mut char_idx = 0;
+        let mut gi = 0;
+        while gi < self.glyphs.len() {
+            let glyph = &self.glyphs[gi];
+            gi += 1;
+            if glyph.extra {
+                continue;
             }
+            let mut advance_width = glyph.advance_width;
+            while gi < self.glyphs.len() && self.glyphs[gi].extra {
+                advance_width += self.glyphs[gi].advance_width;
+                gi += 1;
+            }
+            if desired_x < glyph.pos.x + 0.5 * advance_width {
+                return CharIndex(char_idx);
+            }
+            char_idx += 1;
         }
         self.char_count_excluding_newline()
     }
