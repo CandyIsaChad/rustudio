@@ -11025,7 +11025,9 @@ fn pivot_to(lua: &Lua, r: Ref, target: Xform) -> mlua::Result<()> {
             Some(Variant::CFrame(o)) => Some(Xform::from_cframe(&o)),
             _ => None,
         };
-        let frame = offset.map_or(target, |o| compose(&target, &o.inverse()));
+        let frame = rustudio_core::math::cf32::stored_part(
+            offset.map_or(target, |o| cf_mul(&target, &cf_inv(&o))),
+        );
         let before = part_xform(lua, r).ok();
         store_prop(lua, r, "CFrame", Variant::CFrame(frame.to_cframe()))?;
         return carry_assembly(lua, r, before);
@@ -11167,9 +11169,12 @@ pub(crate) fn model_parts_map<T>(
 }
 
 fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, is_model: bool) -> mlua::Result<()> {
+    let target = rustudio_core::math::cf32::stored_part(target);
     let (pivot, direct_root) = {
         let w = world(lua)?;
-        let pv = primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame);
+        let pv = rustudio_core::math::cf32::stored_part(
+            primary.map_or_else(|| model_pivot(&w, r), |(_, frame)| frame),
+        );
         let root = if let Some((pr, _)) = primary {
             Some((pr, None))
         } else if is_model {
@@ -11233,7 +11238,8 @@ fn move_model(lua: &Lua, r: Ref, target: Xform, primary: Option<(Ref, Xform)>, i
     // 14.000,20.000,0.000").
     let nested = nested_pivots(world(lua)?.d(), r);
     for (m, cf) in nested {
-        store_prop(lua, m, "WorldPivotData", Variant::OptionalCFrame(Some(cf_mul(&delta, &cf).to_cframe())))?;
+        let moved = rustudio_core::math::cf32::stored_part(cf_mul(&delta, &cf));
+        store_prop(lua, m, "WorldPivotData", Variant::OptionalCFrame(Some(moved.to_cframe())))?;
     }
     Ok(())
 }
@@ -22842,6 +22848,107 @@ mod tests {
         "#);
         assert!(
             out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("model part lists ok")),
+            "{out:?}"
+        );
+    }
+
+    /// Repeated Model:PivotTo on a primary-less model (as Archimedes does when
+    /// chaining cloned segments) must orthonormalize WorldPivotData so float32
+    /// CFrame:Inverse() (transpose) error does not amplify exponentially.
+    #[test]
+    fn model_pivot_to_and_world_pivot_orthonormalize() {
+        let out = run(r#"
+            local function ortho_err(cf)
+                local r, u, l = cf.RightVector, cf.UpVector, -cf.LookVector
+                return math.max(
+                    math.abs(r.Magnitude - 1),
+                    math.abs(u.Magnitude - 1),
+                    math.abs(l.Magnitude - 1),
+                    math.abs(r:Dot(u)),
+                    math.abs(r:Dot(l)),
+                    math.abs(u:Dot(l))
+                )
+            end
+
+            -- Direct WorldPivot / PivotTo with non-orthonormal CFrame
+            local m0 = Instance.new("Model", workspace)
+            local p0 = Instance.new("Part", m0)
+            p0.Anchored = true
+            p0.Size = Vector3.new(2, 1, 2)
+            p0.CFrame = CFrame.new(0, 0, 0)
+            local p1 = Instance.new("Part", m0)
+            p1.Anchored = true
+            p1.Size = Vector3.new(2, 1, 2)
+            p1.CFrame = CFrame.new(4, 0, 0)
+            local scaled = CFrame.fromMatrix(Vector3.new(10, 20, 30), Vector3.new(2, 0, 0), Vector3.new(0, 2, 0), Vector3.new(0, 0, 2))
+            m0.WorldPivot = scaled
+            assert(ortho_err(m0.WorldPivot) < 1e-5, "WorldPivot setter not orthonormal: " .. ortho_err(m0.WorldPivot))
+            m0:PivotTo(scaled)
+            assert(ortho_err(m0:GetPivot()) < 1e-5, "PivotTo not orthonormal: " .. ortho_err(m0:GetPivot()))
+            assert(math.abs((p1.Position - p0.Position).Magnitude - 4) < 1e-3, "part spacing distorted: " .. tostring((p1.Position - p0.Position).Magnitude))
+
+            -- BasePart:PivotTo with non-orthonormal CFrame
+            local bp = Instance.new("Part", workspace)
+            bp.Anchored = true
+            bp:PivotTo(scaled)
+            assert(ortho_err(bp.CFrame) < 1e-5, "BasePart:PivotTo not orthonormal: " .. ortho_err(bp.CFrame))
+
+            -- Chained Archimedes-style 1-degree arc for a full 360-degree ring
+            local function run_arc(with_listener)
+                local seg = Instance.new("Model", workspace)
+                local a = Instance.new("Part", seg)
+                a.Anchored = true
+                a.Size = Vector3.new(5.2749305, 0.16891772, 1.0006554)
+                a.CFrame = CFrame.new(
+                    -863.67444, 71.16503, 1245.3314,
+                    0.72354835, -0.2974507, 0.62289727,
+                    0, 0.9023917, 0.43091702,
+                    -0.6902737, -0.3117893, 0.652924
+                )
+                local b = Instance.new("Part", seg)
+                b.Anchored = true
+                b.Size = Vector3.new(5.2749305, 0.16891772, 1.2046719)
+                b.CFrame = CFrame.new(
+                    -863.738, 71.12107, 1245.2648,
+                    0.72354835, -0.29745066, 0.62289715,
+                    0, 0.90239155, 0.43091697,
+                    -0.6902737, -0.31178927, 0.65292394
+                )
+                local rot = CFrame.fromMatrix(Vector3.new(), Vector3.FromNormalId(Enum.NormalId.Top), Vector3.FromNormalId(Enum.NormalId.Front))
+                local startBB, startSize = seg:GetBoundingBox()
+                local cur = seg
+                for i = 1, 360 do
+                    local cframe, size = cur:GetBoundingBox()
+                    local localSize = rot:VectorToObjectSpace(size)
+                    localSize = Vector3.new(math.abs(localSize.X), math.abs(localSize.Y), math.abs(localSize.Z))
+                    local halfOffset = CFrame.new(0, 0.5 * localSize.Y, 0)
+                    local faceCF = cframe * rot
+                    local localTr = halfOffset * CFrame.new(-0.5 * localSize.X, 0, 0) * CFrame.Angles(0, 0, -math.rad(1)) * CFrame.new(0.5 * localSize.X, 0, 0) * halfOffset
+                    local toCF = faceCF * localTr * faceCF:Inverse()
+                    local dupe = cur:Clone()
+                    dupe.Parent = workspace
+                    if with_listener then
+                        dupe.Changed:Connect(function() end)
+                    end
+                    local objCF = dupe:GetBoundingBox()
+                    dupe:PivotTo((toCF * cframe):ToWorldSpace(objCF:ToObjectSpace(dupe:GetPivot())))
+                    local newBB, newSize = dupe:GetBoundingBox()
+                    assert(ortho_err(dupe:GetPivot()) < 2e-5, "step " .. i .. " ortho=" .. ortho_err(dupe:GetPivot()))
+                    assert((newSize - startSize).Magnitude < 1e-2, "step " .. i .. " size=" .. tostring(newSize))
+                    cur:Destroy()
+                    cur = dupe
+                end
+                local endBB = cur:GetBoundingBox()
+                assert((endBB.Position - startBB.Position).Magnitude < 0.05, "360 pos drift=" .. tostring((endBB.Position - startBB.Position).Magnitude))
+                assert((endBB.LookVector - startBB.LookVector).Magnitude < 1e-3, "360 look drift=" .. tostring((endBB.LookVector - startBB.LookVector).Magnitude))
+                cur:Destroy()
+            end
+            run_arc(false) -- fast PivotTo route
+            run_arc(true)  -- general move_model route
+            print("pivot orthonormalize ok")
+        "#);
+        assert!(
+            out.iter().any(|(level, line)| *level == Level::Info && line.starts_with("pivot orthonormalize ok")),
             "{out:?}"
         );
     }

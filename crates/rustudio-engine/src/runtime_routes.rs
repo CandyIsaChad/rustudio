@@ -2726,7 +2726,8 @@ unsafe fn fast_namecall(
                                                 return false;
                                             }
                                         }
-                                        let pivot = model_pivot(w, r);
+                                        let pivot = rustudio_core::math::cf32::stored_part(model_pivot(w, r));
+                                        let target = rustudio_core::math::cf32::stored_part(target);
                                         let delta = cf_mul(&target, &cf_inv(&pivot));
                                         let k_cf = rustudio_core::ukey!("CFrame");
                                         let k_pp = rustudio_core::ukey!("PrimaryPart");
@@ -2776,7 +2777,7 @@ unsafe fn fast_namecall(
                                         }
                                         for (m, cf) in crate::runtime::nested_pivots(doc, r) {
                                             if let Some(inst) = doc.dom.get_by_ref_mut(m) {
-                                                let moved = cf_mul(&delta, &cf).to_cframe();
+                                                let moved = rustudio_core::math::cf32::stored_part(cf_mul(&delta, &cf)).to_cframe();
                                                 inst.properties.insert(k_wp, Variant::OptionalCFrame(Some(moved)));
                                             }
                                             doc.mark_prop(m, k_wp);

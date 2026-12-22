@@ -3358,6 +3358,38 @@ mod tests {
         assert!(!widget_alive(&doc, w));
     }
 
+    /// Closing a DockWidgetPluginGui via × must run its BindToClose callback at
+    /// the registrant plugin's security identity (5 for user/cloud plugins) so
+    /// cleanup that touches CoreGui (e.g. Archimedes unmounting Roact and
+    /// destroying a SurfaceSelection in CoreGui) succeeds instead of failing
+    /// with "lacking capability Plugin".
+    #[test]
+    fn bind_to_close_runs_at_registrant_plugin_identity() {
+        let (mut h, mut doc) = host_with(
+            r#"
+            local CoreGui = game:GetService("CoreGui")
+            local ss = Instance.new("SurfaceSelection")
+            ss.Name = "CloseTestSS"
+            ss.Parent = CoreGui
+            local w = plugin:CreateDockWidgetPluginGui("C", DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Float, true, false, 200, 200))
+            w:BindToClose(function()
+                printidentity("[T] id")
+                ss:Destroy()
+                w.Enabled = false
+                print("[T] done", ss.Parent)
+            end)
+            "#,
+        );
+        run(&mut h, &mut doc, 4);
+        let items = h.ui_items();
+        let w = items.iter().find(|u| matches!(&u.kind, UiKind::DockWidget { id, .. } if id == "C")).map(|u| u.r).unwrap();
+        h.with_edit(&mut doc, |rt| W::close(rt, w));
+        let log = h.take_log();
+        assert!(!log.iter().any(|(l, _)| *l == rustudio_core::log::Level::Error), "{log:#?}");
+        assert!(log.iter().any(|(_, t)| t.starts_with("[T] id 5")), "{log:#?}");
+        assert!(log.iter().any(|(_, t)| t.starts_with("[T] done nil")), "{log:#?}");
+    }
+
     #[test]
     fn create_dock_widget_yields_a_frame() {
         let (mut h, mut doc) = host_with(
