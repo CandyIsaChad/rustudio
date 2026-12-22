@@ -3134,300 +3134,369 @@ impl Editor {
 
                                 let popup_id = egui::Id::new("assistant_model_picker_popup");
                                 let filter_id = egui::Id::new("assistant_model_filter");
-                                let popup_w = 292.0_f32.min((screen.width() - 16.0).max(200.0));
-                                let content_w = (popup_w - 16.0).max(180.0);
-                                let scroll_max_h = (screen.max.y
-                                    - ime_h
-                                    - (screen.min.y + insets[1])
-                                    - 120.0)
-                                    .clamp(96.0, 300.0);
+                                let pill_global = ui
+                                    .ctx()
+                                    .layer_transform_to_global(ui.layer_id())
+                                    .unwrap_or_default()
+                                    * pr;
+                                let placement =
+                                    model_picker_placement(screen, pill_global, ime_h, insets);
+                                let content_w = placement.content_w;
+                                let scroll_max_h = placement.scroll_max_h;
                                 let mut picker_open = self.assistant.model_picker_open;
                                 let mut close_menu = false;
                                 let mut filter_has_focus = false;
                                 let mut filter_gained_or_clicked = false;
 
-                                let popup_out = egui::Popup::from_response(&presp)
-                                    .id(popup_id)
-                                    .open_bool(&mut picker_open)
-                                    .align(egui::RectAlign::TOP_START)
-                                    .width(popup_w)
-                                    .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
-                                    .show(|ui| {
-                                        ui.set_width(content_w);
+                                let popup_out = if picker_open {
+                                    Some(
+                                        egui::Area::new(popup_id)
+                                            .order(egui::Order::Foreground)
+                                            .interactable(true)
+                                            .pivot(placement.pivot)
+                                            .fixed_pos(placement.pos)
+                                            .constrain_to(placement.visible_rect)
+                                            .show(ui.ctx(), |ui| {
+                                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                                    ui.set_width(content_w);
 
-                                        // Search filter + refresh button
-                                        ui.horizontal(|ui| {
-                                            let filter_resp = ui.add_sized(
-                                                Vec2::new((content_w - 30.0).max(120.0), 24.0),
-                                                egui::TextEdit::singleline(
-                                                    &mut self.assistant.model_filter,
-                                                )
-                                                .id(filter_id)
-                                                .hint_text("Filter models…"),
-                                            );
-                                            if (ime_changed || screen_changed)
-                                                && self.assistant.model_picker_filter_was_focused
-                                                && !filter_resp.has_focus()
-                                            {
-                                                filter_resp.request_focus();
-                                            }
-                                            if filter_resp.clicked() || filter_resp.gained_focus() {
-                                                filter_gained_or_clicked = true;
-                                                crate::android_bridge::show_keyboard_now();
-                                            }
-                                            filter_has_focus = filter_resp.has_focus()
-                                                || filter_gained_or_clicked;
-                                            if filter_has_focus {
-                                                let r = filter_resp.rect;
-                                                ui.ctx().output_mut(|o| {
-                                                    if o.ime.is_none() {
-                                                        o.ime = Some(egui::output::IMEOutput {
-                                                            rect: r,
-                                                            cursor_rect: r,
-                                                            should_interrupt_composition: false,
-                                                            purpose: egui::IMEPurpose::Normal,
+                                                    // Search filter + refresh button
+                                                    ui.horizontal(|ui| {
+                                                        let filter_resp = ui.add_sized(
+                                                            Vec2::new(
+                                                                (content_w - 30.0).max(120.0),
+                                                                24.0,
+                                                            ),
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.assistant.model_filter,
+                                                            )
+                                                            .id(filter_id)
+                                                            .hint_text("Filter models…"),
+                                                        );
+                                                        if (ime_changed || screen_changed)
+                                                            && self
+                                                                .assistant
+                                                                .model_picker_filter_was_focused
+                                                            && !filter_resp.has_focus()
+                                                        {
+                                                            filter_resp.request_focus();
+                                                        }
+                                                        if filter_resp.clicked()
+                                                            || filter_resp.gained_focus()
+                                                        {
+                                                            filter_gained_or_clicked = true;
+                                                            crate::android_bridge::show_keyboard_now();
+                                                        }
+                                                        filter_has_focus = filter_resp.has_focus()
+                                                            || filter_gained_or_clicked;
+                                                        if filter_has_focus {
+                                                            let r = filter_resp.rect;
+                                                            ui.ctx().output_mut(|o| {
+                                                                if o.ime.is_none() {
+                                                                    o.ime = Some(
+                                                                        egui::output::IMEOutput {
+                                                                            rect: r,
+                                                                            cursor_rect: r,
+                                                                            should_interrupt_composition: false,
+                                                                            purpose: egui::IMEPurpose::Normal,
+                                                                        },
+                                                                    );
+                                                                }
+                                                            });
+                                                        }
+                                                        if icon_btn(
+                                                            ui,
+                                                            "refresh",
+                                                            13.5,
+                                                            24.0,
+                                                            text_muted(),
+                                                            "Refresh available models",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            refresh_models = true;
+                                                        }
+                                                    });
+                                                    ui.add_space(4.0);
+
+                                                    let filter_lc = self
+                                                        .assistant
+                                                        .model_filter
+                                                        .trim()
+                                                        .to_ascii_lowercase();
+
+                                                    egui::ScrollArea::vertical()
+                                                        .max_height(scroll_max_h)
+                                                        .auto_shrink([false, true])
+                                                        .show(ui, |ui| {
+                                                            let row_w =
+                                                                (content_w - 12.0).max(160.0);
+                                                            ui.set_width(row_w);
+
+                                                            // Official Roblox Assistant option
+                                                            if signed_in_rbx
+                                                                && (filter_lc.is_empty()
+                                                                    || "roblox assistant auto"
+                                                                        .contains(&filter_lc))
+                                                            {
+                                                                let sel = cur_key.is_none();
+                                                                if model_picker_row(
+                                                                    ui,
+                                                                    row_w,
+                                                                    "Roblox Assistant",
+                                                                    Some("auto"),
+                                                                    sel,
+                                                                ) {
+                                                                    pick_selection =
+                                                                        Some((None, "auto".into()));
+                                                                    close_menu = true;
+                                                                }
+                                                            }
+
+                                                            let mut any_byok = false;
+                                                            for key in &all_keys {
+                                                                if !self
+                                                                    .assistant
+                                                                    .byok
+                                                                    .has_credentials_for_key(key)
+                                                                {
+                                                                    continue;
+                                                                }
+                                                                any_byok = true;
+                                                                let prov_name = self
+                                                                    .assistant
+                                                                    .byok
+                                                                    .provider_label(key);
+                                                                let is_responses = match key {
+                                                                    ProviderKey::OpenAI => {
+                                                                        self.assistant
+                                                                            .byok
+                                                                            .openai_api_mode
+                                                                            == OpenAiApiMode::Responses
+                                                                    }
+                                                                    ProviderKey::Custom(id) => self
+                                                                        .assistant
+                                                                        .byok
+                                                                        .custom_provider(id)
+                                                                        .is_some_and(|p| {
+                                                                            p.api_mode
+                                                                                == OpenAiApiMode::Responses
+                                                                        }),
+                                                                    _ => false,
+                                                                };
+                                                                let section_hdr = if is_responses {
+                                                                    format!(
+                                                                        "{} · RESPONSES",
+                                                                        prov_name
+                                                                            .to_ascii_uppercase()
+                                                                    )
+                                                                } else {
+                                                                    prov_name.to_ascii_uppercase()
+                                                                };
+                                                                ui.add_space(6.0);
+                                                                ui.label(
+                                                                    RichText::new(section_hdr)
+                                                                        .size(10.0)
+                                                                        .strong()
+                                                                        .color(text_faint()),
+                                                                );
+                                                                ui.add_space(2.0);
+
+                                                                let manual_model = self
+                                                                    .assistant
+                                                                    .byok
+                                                                    .model_for_key(key);
+                                                                let discovered =
+                                                                    self.assistant.models.get(key);
+                                                                let manual_in_list =
+                                                                    discovered.is_some_and(|l| {
+                                                                        l.iter().any(|m| {
+                                                                            m.id == manual_model
+                                                                        })
+                                                                    });
+
+                                                                if !manual_model.is_empty()
+                                                                    && !manual_in_list
+                                                                    && (filter_lc.is_empty()
+                                                                        || manual_model
+                                                                            .to_ascii_lowercase()
+                                                                            .contains(&filter_lc))
+                                                                {
+                                                                    let sel = cur_key.as_ref()
+                                                                        == Some(key)
+                                                                        && cur_model
+                                                                            == manual_model;
+                                                                    if model_picker_row(
+                                                                        ui,
+                                                                        row_w,
+                                                                        manual_model,
+                                                                        Some("configured"),
+                                                                        sel,
+                                                                    ) {
+                                                                        pick_selection = Some((
+                                                                            Some(key.clone()),
+                                                                            manual_model
+                                                                                .to_string(),
+                                                                        ));
+                                                                        close_menu = true;
+                                                                    }
+                                                                }
+
+                                                                if self
+                                                                    .assistant
+                                                                    .models_loading
+                                                                    .contains(key)
+                                                                {
+                                                                    ui.horizontal(|ui| {
+                                                                        ui.spinner();
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                "Loading models…",
+                                                                            )
+                                                                            .size(11.5)
+                                                                            .color(text_muted()),
+                                                                        );
+                                                                    });
+                                                                } else if let Some(err) =
+                                                                    self.assistant
+                                                                        .models_error
+                                                                        .get(key)
+                                                                {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            truncate_label(err, 90),
+                                                                        )
+                                                                        .size(11.0)
+                                                                        .color(theme::error()),
+                                                                    );
+                                                                } else if let Some(list) =
+                                                                    discovered
+                                                                {
+                                                                    let mut shown = 0usize;
+                                                                    for m in list {
+                                                                        if !filter_lc.is_empty()
+                                                                            && !m
+                                                                                .id
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(
+                                                                                    &filter_lc,
+                                                                                )
+                                                                            && !m
+                                                                                .display_name
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(
+                                                                                    &filter_lc,
+                                                                                )
+                                                                            && !prov_name
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(
+                                                                                    &filter_lc,
+                                                                                )
+                                                                        {
+                                                                            continue;
+                                                                        }
+                                                                        let sel = cur_key.as_ref()
+                                                                            == Some(key)
+                                                                            && cur_model == m.id;
+                                                                        let primary = if m
+                                                                            .display_name
+                                                                            != m.id
+                                                                        {
+                                                                            m.display_name.as_str()
+                                                                        } else {
+                                                                            m.id.as_str()
+                                                                        };
+                                                                        let sub = if m.display_name
+                                                                            != m.id
+                                                                        {
+                                                                            Some(m.id.as_str())
+                                                                        } else {
+                                                                            None
+                                                                        };
+                                                                        if model_picker_row(
+                                                                            ui, row_w, primary,
+                                                                            sub, sel,
+                                                                        ) {
+                                                                            pick_selection =
+                                                                                Some((
+                                                                                    Some(
+                                                                                        key.clone(),
+                                                                                    ),
+                                                                                    m.id.clone(),
+                                                                                ));
+                                                                            close_menu = true;
+                                                                        }
+                                                                        shown += 1;
+                                                                    }
+                                                                    if shown == 0
+                                                                        && manual_model.is_empty()
+                                                                    {
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                if list.is_empty() {
+                                                                                    "No models returned by API key."
+                                                                                } else {
+                                                                                    "No matching models."
+                                                                                },
+                                                                            )
+                                                                            .size(11.0)
+                                                                            .color(text_faint()),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+
+                                                            if !any_byok {
+                                                                ui.add_space(6.0);
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        "Add an Anthropic, OpenAI, Gemini, or custom OpenAI-compatible provider to list all models with full MCP access.",
+                                                                    )
+                                                                    .size(11.0)
+                                                                    .color(text_faint()),
+                                                                );
+                                                            }
                                                         });
-                                                    }
-                                                });
-                                            }
-                                            if icon_btn(
-                                                ui,
-                                                "refresh",
-                                                13.5,
-                                                24.0,
-                                                text_muted(),
-                                                "Refresh available models",
-                                            )
-                                            .clicked()
-                                            {
-                                                refresh_models = true;
-                                            }
-                                        });
-                                        ui.add_space(4.0);
 
-                                        let filter_lc =
-                                            self.assistant.model_filter.trim().to_ascii_lowercase();
-
-                                        egui::ScrollArea::vertical()
-                                            .max_height(scroll_max_h)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
-                                                let row_w = (content_w - 12.0).max(160.0);
-                                                ui.set_width(row_w);
-
-                                                // Official Roblox Assistant option
-                                                if signed_in_rbx
-                                                    && (filter_lc.is_empty()
-                                                        || "roblox assistant auto"
-                                                            .contains(&filter_lc))
-                                                {
-                                                    let sel = cur_key.is_none();
-                                                    if model_picker_row(
+                                                    ui.separator();
+                                                    if menu_row_btn(
                                                         ui,
-                                                        row_w,
-                                                        "Roblox Assistant",
-                                                        Some("auto"),
-                                                        sel,
+                                                        content_w,
+                                                        "adjustments-horizontal",
+                                                        "Providers & API keys…",
+                                                        false,
                                                     ) {
-                                                        pick_selection =
-                                                            Some((None, "auto".into()));
+                                                        open_cfg = true;
                                                         close_menu = true;
                                                     }
-                                                }
-
-                                                let mut any_byok = false;
-                                                for key in &all_keys {
-                                                    if !self.assistant.byok.has_credentials_for_key(key)
-                                                    {
-                                                        continue;
-                                                    }
-                                                    any_byok = true;
-                                                    let prov_name =
-                                                        self.assistant.byok.provider_label(key);
-                                                    let is_responses = match key {
-                                                        ProviderKey::OpenAI => {
-                                                            self.assistant.byok.openai_api_mode
-                                                                == OpenAiApiMode::Responses
-                                                        }
-                                                        ProviderKey::Custom(id) => self
-                                                            .assistant
-                                                            .byok
-                                                            .custom_provider(id)
-                                                            .is_some_and(|p| {
-                                                                p.api_mode
-                                                                    == OpenAiApiMode::Responses
-                                                            }),
-                                                        _ => false,
-                                                    };
-                                                    let section_hdr = if is_responses {
-                                                        format!(
-                                                            "{} · RESPONSES",
-                                                            prov_name.to_ascii_uppercase()
-                                                        )
-                                                    } else {
-                                                        prov_name.to_ascii_uppercase()
-                                                    };
-                                                    ui.add_space(6.0);
-                                                    ui.label(
-                                                        RichText::new(section_hdr)
-                                                            .size(10.0)
-                                                            .strong()
-                                                            .color(text_faint()),
-                                                    );
-                                                    ui.add_space(2.0);
-
-                                                    let manual_model =
-                                                        self.assistant.byok.model_for_key(key);
-                                                    let discovered = self.assistant.models.get(key);
-                                                    let manual_in_list = discovered.is_some_and(|l| {
-                                                        l.iter().any(|m| m.id == manual_model)
-                                                    });
-
-                                                    if !manual_model.is_empty()
-                                                        && !manual_in_list
-                                                        && (filter_lc.is_empty()
-                                                            || manual_model
-                                                                .to_ascii_lowercase()
-                                                                .contains(&filter_lc))
-                                                    {
-                                                        let sel = cur_key.as_ref() == Some(key)
-                                                            && cur_model == manual_model;
-                                                        if model_picker_row(
-                                                            ui,
-                                                            row_w,
-                                                            manual_model,
-                                                            Some("configured"),
-                                                            sel,
-                                                        ) {
-                                                            pick_selection = Some((
-                                                                Some(key.clone()),
-                                                                manual_model.to_string(),
-                                                            ));
-                                                            close_menu = true;
-                                                        }
-                                                    }
-
-                                                    if self.assistant.models_loading.contains(key) {
-                                                        ui.horizontal(|ui| {
-                                                            ui.spinner();
-                                                            ui.label(
-                                                                RichText::new("Loading models…")
-                                                                    .size(11.5)
-                                                                    .color(text_muted()),
-                                                            );
-                                                        });
-                                                    } else if let Some(err) =
-                                                        self.assistant.models_error.get(key)
-                                                    {
-                                                        ui.label(
-                                                            RichText::new(truncate_label(err, 90))
-                                                                .size(11.0)
-                                                                .color(theme::error()),
-                                                        );
-                                                    } else if let Some(list) = discovered {
-                                                        let mut shown = 0usize;
-                                                        for m in list {
-                                                            if !filter_lc.is_empty()
-                                                                && !m
-                                                                    .id
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&filter_lc)
-                                                                && !m
-                                                                    .display_name
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&filter_lc)
-                                                                && !prov_name
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&filter_lc)
-                                                            {
-                                                                continue;
-                                                            }
-                                                            let sel = cur_key.as_ref() == Some(key)
-                                                                && cur_model == m.id;
-                                                            let primary = if m.display_name != m.id
-                                                            {
-                                                                m.display_name.as_str()
-                                                            } else {
-                                                                m.id.as_str()
-                                                            };
-                                                            let sub = if m.display_name != m.id {
-                                                                Some(m.id.as_str())
-                                                            } else {
-                                                                None
-                                                            };
-                                                            if model_picker_row(
-                                                                ui, row_w, primary, sub, sel,
-                                                            ) {
-                                                                pick_selection = Some((
-                                                                    Some(key.clone()),
-                                                                    m.id.clone(),
-                                                                ));
-                                                                close_menu = true;
-                                                            }
-                                                            shown += 1;
-                                                        }
-                                                        if shown == 0 && manual_model.is_empty() {
-                                                            ui.label(
-                                                                RichText::new(if list.is_empty() {
-                                                                    "No models returned by API key."
-                                                                } else {
-                                                                    "No matching models."
-                                                                })
-                                                                .size(11.0)
-                                                                .color(text_faint()),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-
-                                                if !any_byok {
-                                                    ui.add_space(6.0);
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "Add an Anthropic, OpenAI, Gemini, or custom OpenAI-compatible provider to list all models with full MCP access.",
-                                                        )
-                                                        .size(11.0)
-                                                        .color(text_faint()),
-                                                    );
-                                                }
-                                            });
-
-                                        ui.separator();
-                                        if menu_row_btn(
-                                            ui,
-                                            content_w,
-                                            "adjustments-horizontal",
-                                            "Providers & API keys…",
-                                            false,
-                                        ) {
-                                            open_cfg = true;
-                                            close_menu = true;
-                                        }
-                                    });
+                                                });
+                                            }),
+                                    )
+                                } else {
+                                    None
+                                };
 
                                 if picker_open && !close_menu {
-                                    let (any_press, press_pos) = ui.ctx().input(|i| {
+                                    let (any_press, press_pos, esc_pressed) = ui.ctx().input(|i| {
                                         (
                                             i.pointer.primary_pressed(),
                                             i.pointer
                                                 .interact_pos()
                                                 .or_else(|| i.pointer.press_origin()),
+                                            i.key_pressed(egui::Key::Escape),
                                         )
                                     });
                                     let just_opened =
                                         frame_nr <= self.assistant.model_picker_open_frame + 1;
-                                    if any_press
+                                    if esc_pressed && !just_opened {
+                                        close_menu = true;
+                                    } else if any_press
                                         && !just_opened
                                         && !ime_changed
                                         && !screen_changed
                                         && !filter_gained_or_clicked
                                     {
                                         if let Some(pos) = press_pos {
-                                            let pill_global = ui
-                                                .ctx()
-                                                .layer_transform_to_global(ui.layer_id())
-                                                .unwrap_or_default()
-                                                * pr;
                                             let in_popup = popup_out.as_ref().is_some_and(|r| {
                                                 let ptg = ui
                                                     .ctx()
@@ -7165,9 +7234,115 @@ fn roblox_footer_caption(state: &ConnState) -> Option<String> {
     }
 }
 
+struct ModelPickerPlacement {
+    content_w: f32,
+    scroll_max_h: f32,
+    pivot: egui::Align2,
+    pos: Pos2,
+    visible_rect: Rect,
+}
+
+fn model_picker_placement(
+    screen: Rect,
+    pill_global: Rect,
+    ime_h: f32,
+    insets: [f32; 4],
+) -> ModelPickerPlacement {
+    let left_pad = insets[0].max(6.0);
+    let top_pad = insets[1].max(6.0);
+    let right_pad = insets[2].max(6.0);
+    let bottom_pad = insets[3].max(6.0);
+    let visible_left = screen.min.x + left_pad;
+    let visible_right = (screen.max.x - right_pad).max(visible_left + 200.0);
+    let visible_top = screen.min.y + top_pad;
+    let visible_bottom = (screen.max.y - ime_h - bottom_pad).max(visible_top + 100.0);
+    let visible_rect = Rect::from_min_max(
+        Pos2::new(visible_left, visible_top),
+        Pos2::new(visible_right, visible_bottom),
+    );
+    let visible_h = visible_rect.height();
+
+    let popup_w = 292.0_f32.min(visible_rect.width().max(200.0));
+    let content_w = (popup_w - 16.0).max(180.0);
+    let popup_x = pill_global
+        .min
+        .x
+        .clamp(visible_left, (visible_right - popup_w).max(visible_left));
+
+    // Filter row (24) + gap (4) + separator (6) + footer row (26) + popup frame margins (~16) + slack.
+    const CHROME_H: f32 = 82.0;
+    let space_above = (pill_global.min.y - 4.0 - visible_top).max(0.0);
+    let space_below = (visible_bottom - (pill_global.max.y + 4.0)).max(0.0);
+
+    // Prefer opening above the model pill: the composer sits at the bottom of the panel,
+    // and on mobile the soft keyboard overlays everything below `visible_bottom`.
+    // Only open below when the keyboard is closed and there is clearly more space below.
+    let open_below = ime_h <= 1.0 && space_above < 140.0 && space_below > space_above;
+
+    let (pivot, anchor_y, avail_h) = if open_below {
+        let top_y = (pill_global.max.y + 4.0)
+            .clamp(visible_top, (visible_bottom - 100.0).max(visible_top));
+        (egui::Align2::LEFT_TOP, top_y, (visible_bottom - top_y).max(100.0))
+    } else {
+        let bottom_y = if space_above >= 120.0 {
+            (pill_global.min.y - 4.0).min(visible_bottom)
+        } else {
+            visible_bottom
+        };
+        (
+            egui::Align2::LEFT_BOTTOM,
+            bottom_y,
+            (bottom_y - visible_top).max(100.0),
+        )
+    };
+
+    let scroll_max_h = (avail_h.min(visible_h) - CHROME_H).clamp(48.0, 300.0);
+
+    ModelPickerPlacement {
+        content_w,
+        scroll_max_h,
+        pivot,
+        pos: Pos2::new(popup_x, anchor_y),
+        visible_rect,
+    }
+}
+
 #[cfg(test)]
 mod model_picker_tests {
-    use super::AssistantProvider;
+    use super::{model_picker_placement, AssistantProvider};
+
+    #[test]
+    fn model_picker_stays_above_android_overlay_keyboard_in_landscape() {
+        // Android landscape viewport (854x412dp) with soft keyboard overlaying the bottom 220dp.
+        // Floating AI Assistant window sits right above the keyboard so its model pill is near y=162..182.
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(854.0, 412.0));
+        let pill = egui::Rect::from_min_size(egui::pos2(650.0, 162.0), egui::vec2(64.0, 20.0));
+        let ime_h = 220.0;
+        let p = model_picker_placement(screen, pill, ime_h, [0.0; 4]);
+        let keyboard_top = screen.max.y - ime_h;
+
+        assert_eq!(
+            p.pivot,
+            egui::Align2::LEFT_BOTTOM,
+            "model picker must open upward above the pill instead of flipping behind the keyboard"
+        );
+        assert!(
+            p.pos.y <= pill.min.y && p.pos.y <= keyboard_top,
+            "popup bottom ({}) must stay above both pill ({}) and keyboard ({keyboard_top})",
+            p.pos.y,
+            pill.min.y
+        );
+        assert!(
+            p.visible_rect.max.y <= keyboard_top,
+            "constrain rect bottom ({}) must never extend under the keyboard ({keyboard_top})",
+            p.visible_rect.max.y
+        );
+        let max_total_h = p.scroll_max_h + 82.0;
+        assert!(
+            p.pos.y - max_total_h >= p.visible_rect.min.y - 0.5,
+            "popup height ({max_total_h}) must fit inside the visible strip above the keyboard"
+        );
+    }
 
     #[test]
     fn model_picker_stays_open_when_filter_focused_and_viewport_resizes_for_ime() {
