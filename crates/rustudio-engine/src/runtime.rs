@@ -1551,6 +1551,19 @@ fn is_remote_event_signal(name: &str) -> bool {
 }
 
 fn check_remote_listener(lua: &Lua, r: Ref, name: &str) -> mlua::Result<()> {
+    if name == "PromptBulkPurchaseFinished" {
+        let is_server_ms = world(lua).is_ok_and(|w| {
+            w.side == Side::Server
+                && w.mode != RunMode::Edit
+                && w.d().class_of(r).is_some_and(|c| c == "MarketplaceService")
+        });
+        if is_server_ms {
+            return Err(rt_err(
+                "MarketplaceService.PromptBulkPurchaseFinished can only be subscribed to from a local script",
+            ));
+        }
+        return Ok(());
+    }
     if !is_remote_event_signal(name) {
         return Ok(());
     }
@@ -2007,6 +2020,19 @@ fn prune_listener(lua: &Lua, r: Ref) {
     let Ok(mut w) = world(lua) else { return };
     let Ok(s) = signals(lua) else { return };
     if s.has_listener(r) {
+        return;
+    }
+    if w.has_actors && actor_scheduler::heard_any_elsewhere(&w, r) {
+        if !w.has_once.is_empty() {
+            if let Some(names) = s.conn_names.get(&r) {
+                for &name in names {
+                    let text = w.dyn_sigs.text(&name).to_owned();
+                    if !actor_scheduler::heard_elsewhere(&w, r, &text) && w.has_once.remove(&(r, name)) {
+                        w.once_fired.remove(&(r, name));
+                    }
+                }
+            }
+        }
         return;
     }
     if !w.has_once.is_empty() {
@@ -19305,7 +19331,9 @@ pub(crate) unsafe fn connect_signal_fast(
             | "AncestryChanged"
             | "DescendantAdded"
             | "DescendantRemoving"
-    ) && (security::is_restricted_event(name) || is_remote_event_signal(name))
+    ) && (security::is_restricted_event(name)
+        || is_remote_event_signal(name)
+        || name == "PromptBulkPurchaseFinished")
     {
         return false;
     }
