@@ -293,7 +293,10 @@ fn reject_signal(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr), seq: u64) {
         if once { s.remove_connections(key, retired, |c| c.once && c.id <= seq); }
     }
     drop(s);
-    if waits != 0 || !errors.is_empty() { prune_listener(lua, key.0); }
+    if waits != 0 || !errors.is_empty() {
+        actor_scheduler::forget(lua, key);
+        prune_listener(lua, key.0);
+    }
     let name = super::sig_text(lua, key.1.as_str());
     let event = match name.strip_prefix("Changed:") {
         Some(prop) => format!("Object.{prop}Changed"),

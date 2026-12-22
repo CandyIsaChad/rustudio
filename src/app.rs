@@ -543,6 +543,8 @@ pub struct RustudioApp {
     applied_theme_rev: u64,
     /// Last `crate::addons::font_config_rev()` applied to `egui_ctx`.
     applied_font_rev: u64,
+    /// Last `(studio_content::generation(), studio_vfs::generation())` applied to `egui_ctx`.
+    applied_studio_content_gen: (u64, u64),
     pub dock: DockState<Tab>,
     pub ed: Box<Editor>,
     /// Keeps the dock, window and view settings (src/layout_store.rs).
@@ -1190,6 +1192,10 @@ impl RustudioApp {
             touch_text_menu: Default::default(),
             applied_theme_rev: theme::rev(),
             applied_font_rev: crate::addons::font_config_rev(),
+            applied_studio_content_gen: (
+                rustudio_core::studio_content::generation(),
+                rustudio_core::studio_vfs::generation(),
+            ),
             dock,
             ed,
             layout,
@@ -6474,9 +6480,18 @@ impl RustudioApp {
             self.applied_theme_rev = cur_theme_rev;
         }
         let cur_font_rev = crate::addons::font_config_rev();
-        if rustudio_engine::fallback::poll(&ctx) || cur_font_rev != self.applied_font_rev {
+        let cur_studio_gen = (
+            rustudio_core::studio_content::generation(),
+            rustudio_core::studio_vfs::generation(),
+        );
+        if rustudio_engine::fallback::poll(&ctx)
+            || cur_font_rev != self.applied_font_rev
+            || cur_studio_gen != self.applied_studio_content_gen
+        {
             crate::addons::apply_fonts(&ctx);
             self.applied_font_rev = cur_font_rev;
+            self.applied_studio_content_gen = cur_studio_gen;
+            ctx.request_repaint();
         }
         self.watchdog.begin(ctx.input(|i| !i.viewport().minimized.unwrap_or(false)) && (self.ed.game.play.is_some() || self.ed.harness.run.screenshot.is_some()));
         let ed = &mut self.ed;

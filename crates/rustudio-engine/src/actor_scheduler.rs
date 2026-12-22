@@ -194,10 +194,12 @@ impl Scheduler {
                 w.output.extend(result.output);
                 w.actor_messages.extend(result.messages);
                 w.actor_disconnects.extend(result.disconnects);
-                for ((r, name), listeners) in result.listeners {
+                for ((r, name), listeners) in result.listeners.into_events() {
                     w.note_touch_interest(r, &name);
                     w.listening.insert(r);
-                    w.actor_listeners.entry((r, name)).or_default().extend(listeners);
+                    for (owner, seq) in listeners {
+                        w.actor_listeners.insert(r, &name, owner, seq);
+                    }
                 }
                 if result.serial {
                     self.serial.insert(i);
@@ -233,10 +235,16 @@ impl Scheduler {
                         pending.insert(i);
                     }
                 }
-                w.actor_listeners.retain(|_, targets| {
-                    targets.remove(&Some(actor));
-                    !targets.is_empty()
-                });
+                let orphaned = w.actor_listeners.remove_vm(actor);
+                if !orphaned.is_empty() {
+                    let s = lua.app_data_ref::<Signals>();
+                    for r in orphaned {
+                        if !s.as_ref().is_some_and(|s| s.has_listener(r)) {
+                            w.listening.remove(&r);
+                            w.forget_layout_listener(r);
+                        }
+                    }
+                }
             }
         }
     }
@@ -290,20 +298,114 @@ pub(super) struct Event {
     seq: u64,
 }
 
-/// (instance, event name) → the VMs listening (None: the side's own) and
-/// the newest connection each had.
-pub(super) type Listeners = HashMap<(Ref, String), HashMap<Option<Ref>, u64>>;
+/// Tracks which VMs listen to which `(instance, event)` pairs, plus a
+/// per-instance count of listened event names per VM so `prune_listener` can
+/// check in O(1) whether another VM still listens to an instance.
+#[derive(Default)]
+pub(super) struct Listeners {
+    /// (instance, event name) → the VMs listening (None: the side's own) and
+    /// the newest connection each had.
+    by_event: HashMap<(Ref, String), HashMap<Option<Ref>, u64>>,
+    /// instance → (VM owner, count of distinct listened event names on this instance).
+    by_inst: rustc_hash::FxHashMap<Ref, Vec<(Option<Ref>, u32)>>,
+}
+
+impl Listeners {
+    pub(super) fn insert(&mut self, r: Ref, name: &str, owner: Option<Ref>, seq: u64) {
+        let targets = self.by_event.entry((r, name.to_owned())).or_default();
+        if targets.insert(owner, seq).is_none() {
+            let vms = self.by_inst.entry(r).or_default();
+            if let Some(entry) = vms.iter_mut().find(|(o, _)| *o == owner) {
+                entry.1 += 1;
+            } else {
+                vms.push((owner, 1));
+            }
+        }
+    }
+
+    pub(super) fn remove_vm_event(&mut self, r: Ref, name: &str, owner: Option<Ref>) {
+        let key = (r, name.to_owned());
+        let removed = if let Some(targets) = self.by_event.get_mut(&key) {
+            let had = targets.remove(&owner).is_some();
+            if targets.is_empty() {
+                self.by_event.remove(&key);
+            }
+            had
+        } else {
+            false
+        };
+        if removed {
+            if let Some(vms) = self.by_inst.get_mut(&r) {
+                if let Some(pos) = vms.iter().position(|(o, _)| *o == owner) {
+                    if vms[pos].1 > 1 {
+                        vms[pos].1 -= 1;
+                    } else {
+                        vms.swap_remove(pos);
+                    }
+                }
+                if vms.is_empty() {
+                    self.by_inst.remove(&r);
+                }
+            }
+        }
+    }
+
+    pub(super) fn remove_vm(&mut self, actor: Ref) -> Vec<Ref> {
+        let target = Some(actor);
+        self.by_event.retain(|_, targets| {
+            targets.remove(&target);
+            !targets.is_empty()
+        });
+        let mut orphaned = Vec::new();
+        self.by_inst.retain(|&r, vms| {
+            let had = if let Some(pos) = vms.iter().position(|(o, _)| *o == target) {
+                vms.swap_remove(pos);
+                true
+            } else {
+                false
+            };
+            if vms.is_empty() {
+                if had {
+                    orphaned.push(r);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        orphaned
+    }
+
+    pub(super) fn remove_inst(&mut self, r: Ref) {
+        if self.by_inst.remove(&r).is_some() {
+            self.by_event.retain(|(inst, _), _| *inst != r);
+        }
+    }
+
+    pub(super) fn into_events(self) -> impl Iterator<Item = ((Ref, String), HashMap<Option<Ref>, u64>)> {
+        self.by_event.into_iter()
+    }
+}
 
 pub(super) fn listen(w: &mut World, r: Ref, name: &str, seq: u64) {
     let owner = w.actor_owner;
-    w.actor_listeners.entry((r, name.to_owned())).or_default().insert(owner, seq);
+    w.actor_listeners.insert(r, name, owner, seq);
 }
 
 /// Whether a VM other than this one listens to `(r, event)`.
 pub(super) fn heard_elsewhere(w: &World, r: Ref, event: &str) -> bool {
     w.actor_listeners
+        .by_event
         .get(&(r, event.to_owned()))
         .is_some_and(|targets| targets.keys().any(|a| *a != w.actor_owner))
+}
+
+/// Whether a VM other than this one listens to any event on `r`.
+pub(super) fn heard_any_elsewhere(w: &World, r: Ref) -> bool {
+    w.actor_listeners
+        .by_inst
+        .get(&r)
+        .is_some_and(|vms| vms.iter().any(|&(a, _)| a != w.actor_owner))
 }
 
 /// This VM stopped listening to `key` (its last connection or waiter there
@@ -320,12 +422,7 @@ pub(super) fn forget(lua: &Lua, key: &(Ref, rbx_dom_weak::Ustr)) {
     }
     let actor = w.actor_owner;
     let name = w.dyn_sigs.text(&key.1).to_owned();
-    if let Some(targets) = w.actor_listeners.get_mut(&(key.0, name.clone())) {
-        targets.remove(&actor);
-        if targets.is_empty() {
-            w.actor_listeners.remove(&(key.0, name));
-        }
-    }
+    w.actor_listeners.remove_vm_event(key.0, &name, actor);
 }
 
 /// A fire in this VM, queued for every other VM listening to it.
@@ -333,7 +430,7 @@ pub(super) fn multicast(w: &mut World, r: Ref, name: &str, args: &[Value]) {
     if !w.has_actors {
         return;
     }
-    let Some(list) = w.actor_listeners.get(&(r, name.to_owned())) else { return };
+    let Some(list) = w.actor_listeners.by_event.get(&(r, name.to_owned())) else { return };
     if !list.keys().any(|&target| target != w.actor_owner) {
         return;
     }

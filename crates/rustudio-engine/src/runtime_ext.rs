@@ -10159,8 +10159,28 @@ pub fn prop_get(lua: &Lua, r: Ref, class: &str, key: &str) -> mlua::Result<Optio
                 };
                 Some(Value::String(lua.create_string(job)?))
             }
-            "PrivateServerId" | "VIPServerId" => Some(Value::String(lua.create_string("")?)),
-            "PrivateServerOwnerId" | "VIPServerOwnerId" => Some(Value::Number(0.0)),
+            "PrivateServerId" | "VIPServerId" => {
+                if let Ok(mut w) = world(lua) {
+                    if w.side == Side::Client && w.mode != RunMode::Edit {
+                        w.output.push((
+                            Level::Warn,
+                            "PrivateServerId cannot be checked on the client, please check on the server.".into(),
+                        ));
+                    }
+                }
+                Some(Value::String(lua.create_string("")?))
+            }
+            "PrivateServerOwnerId" | "VIPServerOwnerId" => {
+                if let Ok(mut w) = world(lua) {
+                    if w.side == Side::Client && w.mode != RunMode::Edit {
+                        w.output.push((
+                            Level::Warn,
+                            "PrivateServerOwnerId cannot be checked on the client, please check on the server.".into(),
+                        ));
+                    }
+                }
+                Some(Value::Number(0.0))
+            }
             "CreatorType" => {
                 return stored_or(lua, r, key, |l| enum_item(l, "CreatorType", "User"))
             }
@@ -13817,6 +13837,30 @@ mod tests {
                 .load("return game.JobId, game.PrivateServerId, game.VIPServerId")
                 .eval().unwrap();
             assert_eq!(ids, (job.into(), String::new(), String::new()), "{mode:?} {side:?}");
+            let owners: (f64, f64) = rt.lua
+                .load("return game.PrivateServerOwnerId, game.VIPServerOwnerId")
+                .eval().unwrap();
+            assert_eq!(owners, (0.0, 0.0), "{mode:?} {side:?}");
+            let out = rt.leave().output;
+            let warns: Vec<&str> = out
+                .iter()
+                .filter(|(lvl, _)| *lvl == Level::Warn)
+                .map(|(_, s)| s.as_str())
+                .collect();
+            if mode == RunMode::Play && side == Side::Client {
+                assert_eq!(
+                    warns,
+                    vec![
+                        "PrivateServerId cannot be checked on the client, please check on the server.",
+                        "PrivateServerId cannot be checked on the client, please check on the server.",
+                        "PrivateServerOwnerId cannot be checked on the client, please check on the server.",
+                        "PrivateServerOwnerId cannot be checked on the client, please check on the server.",
+                    ],
+                    "{mode:?} {side:?}"
+                );
+            } else {
+                assert!(warns.is_empty(), "unexpected client warnings in {mode:?} {side:?}: {warns:?}");
+            }
         }
     }
 

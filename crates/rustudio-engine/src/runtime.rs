@@ -27492,18 +27492,9 @@ mod error_and_keycode_tests {
         let mut w = World::new(doc, RunMode::Play);
         w.has_actors = true;
         // Register cross-actor listeners (NOT in `w.listening` on the main VM!).
-        w.actor_listeners
-            .entry((frame, "Changed:BackgroundTransparency".to_string()))
-            .or_default()
-            .insert(Some(actor), 1);
-        w.actor_listeners
-            .entry((scale, "Changed:Scale".to_string()))
-            .or_default()
-            .insert(Some(actor), 2);
-        w.actor_listeners
-            .entry((frame, "Changed:Size".to_string()))
-            .or_default()
-            .insert(Some(actor), 3);
+        w.actor_listeners.insert(frame, "Changed:BackgroundTransparency", Some(actor), 1);
+        w.actor_listeners.insert(scale, "Changed:Scale", Some(actor), 2);
+        w.actor_listeners.insert(frame, "Changed:Size", Some(actor), 3);
         rt.enter(w);
         rt.bind_globals().unwrap();
 

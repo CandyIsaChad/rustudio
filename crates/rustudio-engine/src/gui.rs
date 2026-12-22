@@ -1456,8 +1456,11 @@ pub struct Gui {
     vram_frame: u64,
     /// Last `gpu_health::oom_epoch()` reacted to by reclaiming optional VRAM.
     last_oom_epoch: u64,
-    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed`.
+    /// Last `AssetStore::retry_epoch()` observed; advancing clears stale `Img::Failed` / `FxImg::Failed` and `fonts_failed`.
     last_retry_epoch: u64,
+    /// Last `(studio_vfs::generation(), studio_content::generation(), studio_dir().is_some())`
+    /// observed; advancing clears stale missing/failed font entries so Studio fonts load immediately.
+    last_studio_content_sig: Option<(u64, u64, bool)>,
     /// EditableImage GPU textures (runtime/editable.rs) keyed by id without
     /// generation: slot `0` is bilinear (`ResampleMode::Default`), slot `1` is
     /// nearest-neighbor (`ResampleMode::Pixelated`). Each mode is uploaded
@@ -1618,7 +1621,7 @@ pub struct Gui {
     adorn_pg_order: Option<Vec<Ref>>,
     roots_doc: u64,
     /// face_file per (family, weight, italic), with when it was looked up.
-    faces: HashMap<(String, u32, bool), (Option<String>, rustudio_core::time::Instant)>,
+    faces: HashMap<(String, u32, bool), (FaceLookup, rustudio_core::time::Instant)>,
     /// Each GUI root's layout from its last walk (for frames it is skipped).
     root_boxes: rustc_hash::FxHashMap<Ref, Arc<[(Ref, GuiBox)]>>,
     /// ScreenGuis drawn as they were last frame (gui_input.rs `RootCache`).
@@ -3936,50 +3939,101 @@ fn font_of(d: &Document, r: Ref) -> (String, u32, bool) {
         .unwrap_or_else(|| legacy_font("SourceSans"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FaceLookup {
+    Ready(String),
+    Pending,
+    Missing,
+}
+
+impl FaceLookup {
+    fn as_path(&self) -> Option<&str> {
+        match self {
+            Self::Ready(p) => Some(p.as_str()),
+            Self::Pending | Self::Missing => None,
+        }
+    }
+}
+
+fn is_rbxasset_uri(uri: &str) -> bool {
+    uri.trim()
+        .as_bytes()
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"rbxasset://"))
+}
+
+fn studio_fonts_loading() -> bool {
+    rustudio_core::studio_vfs::is_bg_loading() || rustudio_core::studio_content::is_installing()
+}
+
 /// The face file for a family/weight/style: the nearest weight (same style
 /// first) whose file is here or is a cloud asset still to download (Laser
 /// Tag's Builder Mono, rbxassetid://16658246179, has only cloud faces: they
 /// were never fetched, so its timer drew in the default font). `failed`
 /// faces (download refused) are skipped for the nearest one here.
+///
+/// Only successfully parsed, non-empty family manifests are cached in
+/// `FAMILIES`: transient `Fetch::Pending` / `Fetch::Unavailable` responses
+/// (e.g. cloud fonts still downloading, web Studio bundles streaming in, or
+/// desktop Studio content installing in the background) are never cached so
+/// retries resolve the real face as soon as it arrives.
 fn face_file(
     store: &mut AssetStore,
     family: &str,
     weight: u32,
     italic: bool,
     failed: &HashSet<String>,
-) -> Option<String> {
+) -> FaceLookup {
     static FAMILIES: std::sync::Mutex<Option<HashMap<String, Vec<(u32, bool, String)>>>> =
         std::sync::Mutex::new(None);
-    let mut g = FAMILIES.lock().ok()?;
+    let family = family.trim();
+    if family.is_empty() {
+        return FaceLookup::Missing;
+    }
+    let Ok(mut g) = FAMILIES.lock() else {
+        return FaceLookup::Missing;
+    };
     let map = g.get_or_insert_with(HashMap::new);
     if !map.contains_key(family) {
-        let faces = match store.content(family, None) {
-            Fetch::Ready(b) => serde_json::from_slice::<serde_json::Value>(&b)
-                .ok()
-                .and_then(|j| {
-                    Some(
-                        j.get("faces")?
-                            .as_array()?
-                            .iter()
-                            .filter_map(|f| {
-                                Some((
-                                    f.get("weight")?.as_u64()? as u32,
-                                    f.get("style")?.as_str()? == "italic",
-                                    f.get("assetId")?.as_str()?.to_string(),
-                                ))
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                }),
-            _ => None,
+        match store.content(family, None) {
+            Fetch::Ready(b) => {
+                let faces = serde_json::from_slice::<serde_json::Value>(&b)
+                    .ok()
+                    .and_then(|j| {
+                        Some(
+                            j.get("faces")?
+                                .as_array()?
+                                .iter()
+                                .filter_map(|f| {
+                                    Some((
+                                        f.get("weight")?.as_u64()? as u32,
+                                        f.get("style")?.as_str()?.eq_ignore_ascii_case("italic"),
+                                        f.get("assetId")?.as_str()?.trim().to_string(),
+                                    ))
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if faces.is_empty() {
+                    return FaceLookup::Missing;
+                }
+                map.insert(family.to_string(), faces);
+            }
+            Fetch::Pending => return FaceLookup::Pending,
+            Fetch::Unavailable(_) => {
+                return if is_rbxasset_uri(family) && studio_fonts_loading() {
+                    FaceLookup::Pending
+                } else {
+                    FaceLookup::Missing
+                };
+            }
         }
-        .unwrap_or_default();
-        map.insert(family.to_string(), faces);
     }
     let available = |id: &str| -> bool {
         if failed.contains(id) {
             false
-        } else if id.starts_with("rbxasset://") {
+        } else if is_rbxasset_uri(id) {
             rustudio_core::studio_vfs::read_uri(id).is_some()
                 || rustudio_core::assets::resolve(id, None).is_some_and(|p| p.is_file())
         } else {
@@ -3987,9 +4041,16 @@ fn face_file(
             rustudio_core::assets::asset_ref(id).is_some()
         }
     };
+    let Some(faces) = map.get(family) else {
+        return FaceLookup::Missing;
+    };
     let mut best: Option<(u32, bool, &String)> = None;
-    for (w, it, id) in map.get(family)? {
+    let mut has_unloaded_rbxasset = false;
+    for (w, it, id) in faces {
         if !available(id) {
+            if is_rbxasset_uri(id) && !failed.contains(id) {
+                has_unloaded_rbxasset = true;
+            }
             continue;
         }
         let cost = w.abs_diff(weight) + if *it != italic { 1000 } else { 0 };
@@ -3997,10 +4058,14 @@ fn face_file(
             best = Some((cost, *it, id));
         }
     }
-    best.map(|(_, is_it, id)| {
-        note_face_italic(&format!("rbx:{id}"), is_it);
-        id.clone()
-    })
+    match best {
+        Some((_, is_it, id)) => {
+            note_face_italic(&format!("rbx:{id}"), is_it);
+            FaceLookup::Ready(id.clone())
+        }
+        None if has_unloaded_rbxasset && studio_fonts_loading() => FaceLookup::Pending,
+        None => FaceLookup::Missing,
+    }
 }
 
 /// Fonts for glyphs a game font lacks, matching Roblox Studio's fallback order:
@@ -4011,18 +4076,19 @@ fn face_file(
 /// Khmer, Myanmar, Sinhala, Thai), Studio's PlatformContent NotoSansCJK
 /// (Chinese/Japanese/Korean) or OS CJK fallback, then system symbol fonts.
 pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
-    static CACHE: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
     let vfs_gen = rustudio_core::studio_vfs::generation();
+    let content_gen = rustudio_core::studio_content::generation();
     let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
     if let Ok(mut guard) = CACHE.lock() {
-        if let Some((g, sr, fonts)) = *guard {
-            if g == vfs_gen && sr == studio_ready {
+        if let Some((g, cg, sr, fonts)) = *guard {
+            if g == vfs_gen && cg == content_gen && sr == studio_ready {
                 if let Some(cjk) = crate::fallback::loaded_cjk() {
                     if !fonts.iter().any(|f| std::ptr::eq(*f, cjk)) {
                         let mut updated = fonts.to_vec();
                         updated.push(cjk);
                         let updated = Box::leak(updated.into_boxed_slice());
-                        *guard = Some((g, sr, updated));
+                        *guard = Some((g, cg, sr, updated));
                         return updated;
                     }
                 }
@@ -4164,7 +4230,7 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
     }
     let leaked: &'static [&'static [u8]] = Box::leak(out.into_boxed_slice());
     if let Ok(mut guard) = CACHE.lock() {
-        *guard = Some((vfs_gen, studio_ready, leaked));
+        *guard = Some((vfs_gen, content_gen, studio_ready, leaked));
     }
     leaked
 }
@@ -4175,9 +4241,10 @@ pub(crate) fn fallback_fonts() -> &'static [&'static [u8]] {
 /// so `Gui::family` renders with the default face until ready instead of
 /// stalling the main thread on disk I/O. Deterministic / test / wasm builds
 /// load synchronously.
-fn fallback_fonts_ready() -> Option<&'static [&'static [u8]]> {
+fn fallback_fonts_ready(ctx: &egui::Context) -> Option<&'static [&'static [u8]]> {
     #[cfg(any(target_arch = "wasm32", test))]
     {
+        let _ = ctx;
         return Some(fallback_fonts());
     }
     #[cfg(not(any(target_arch = "wasm32", test)))]
@@ -4186,12 +4253,13 @@ fn fallback_fonts_ready() -> Option<&'static [&'static [u8]]> {
             return Some(fallback_fonts());
         }
         static LOADING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static READY: std::sync::Mutex<Option<(u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
+        static READY: std::sync::Mutex<Option<(u64, u64, bool, &'static [&'static [u8]])>> = std::sync::Mutex::new(None);
         let vfs_gen = rustudio_core::studio_vfs::generation();
+        let content_gen = rustudio_core::studio_content::generation();
         let studio_ready = rustudio_core::default_scripts::studio_dir().is_some();
         if let Ok(guard) = READY.lock() {
-            if let Some((g, sr, fonts)) = *guard {
-                if g == vfs_gen && sr == studio_ready {
+            if let Some((g, cg, sr, fonts)) = *guard {
+                if g == vfs_gen && cg == content_gen && sr == studio_ready {
                     // Refresh fast if background CJK just landed (no disk I/O).
                     if crate::fallback::loaded_cjk()
                         .is_some_and(|cjk| !fonts.iter().any(|f| std::ptr::eq(*f, cjk)))
@@ -4199,7 +4267,7 @@ fn fallback_fonts_ready() -> Option<&'static [&'static [u8]]> {
                         drop(guard);
                         let updated = fallback_fonts();
                         if let Ok(mut g2) = READY.lock() {
-                            *g2 = Some((vfs_gen, studio_ready, updated));
+                            *g2 = Some((vfs_gen, content_gen, studio_ready, updated));
                         }
                         return Some(updated);
                     }
@@ -4208,17 +4276,23 @@ fn fallback_fonts_ready() -> Option<&'static [&'static [u8]]> {
             }
         }
         if !LOADING.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            let _ = std::thread::Builder::new()
+            let repaint = ctx.clone();
+            let spawned = std::thread::Builder::new()
                 .name("rustudio-fonts".into())
                 .spawn(move || {
                     let g = rustudio_core::studio_vfs::generation();
+                    let cg = rustudio_core::studio_content::generation();
                     let sr = rustudio_core::default_scripts::studio_dir().is_some();
                     let fonts = fallback_fonts();
                     if let Ok(mut guard) = READY.lock() {
-                        *guard = Some((g, sr, fonts));
+                        *guard = Some((g, cg, sr, fonts));
                     }
                     LOADING.store(false, std::sync::atomic::Ordering::Release);
+                    repaint.request_repaint();
                 });
+            if spawned.is_err() {
+                LOADING.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
         None
     }
@@ -4241,16 +4315,28 @@ impl Gui {
         let due: Vec<(String, u32, bool)> = self
             .faces
             .iter()
-            .filter(|(k, (p, at))| p.is_none() && at.elapsed().as_secs_f32() >= 1.0 && store.allows(&k.0))
+            .filter(|(k, (lookup, at))| {
+                let delay = match lookup {
+                    FaceLookup::Ready(_) => return false,
+                    FaceLookup::Pending => 0.15,
+                    FaceLookup::Missing => 1.0,
+                };
+                at.elapsed().as_secs_f32() >= delay && store.allows(&k.0)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         let mut found = false;
         for key in due {
-            let p = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
-            found |= p.is_some();
-            self.faces.insert(key, (p, rustudio_core::time::Instant::now()));
+            let lookup = face_file(store, &key.0, key.1, key.2, &self.fonts_failed);
+            found |= matches!(lookup, FaceLookup::Ready(_));
+            self.faces.insert(key, (lookup, rustudio_core::time::Instant::now()));
         }
         found
+    }
+
+    pub(crate) fn has_pending_faces(&self) -> bool {
+        self.faces.values().any(|(lookup, _)| matches!(lookup, FaceLookup::Pending))
+            || !self.fonts_preparing.is_empty()
     }
 
     /// Adds every face the document's text objects name, once per
@@ -4308,18 +4394,29 @@ impl Gui {
             return FontFamily::Proportional;
         }
         let key = font.clone();
-        let path = match self.faces.get(&key) {
-            Some((p, at)) if p.is_some() || at.elapsed().as_secs_f32() < 1.0 => p.clone(),
+        let lookup = match self.faces.get(&key) {
+            Some((l @ FaceLookup::Ready(_), _)) => l.clone(),
+            Some((FaceLookup::Pending, at)) if at.elapsed().as_secs_f32() < 0.15 => FaceLookup::Pending,
+            Some((FaceLookup::Missing, at)) if at.elapsed().as_secs_f32() < 1.0 => FaceLookup::Missing,
             _ => {
-                let p = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
-                self.faces.insert(key, (p.clone(), rustudio_core::time::Instant::now()));
-                p
+                let l = face_file(store, &font.0, font.1, font.2, &self.fonts_failed);
+                self.faces.insert(key, (l.clone(), rustudio_core::time::Instant::now()));
+                l
             }
         };
-        let Some(path) = path else {
-            // (looked for again in a second, by `retry_missing_faces`: GUIs
-            // drawn without it are kept until it turns up)
-            return FontFamily::Proportional;
+        let path = match lookup {
+            FaceLookup::Ready(path) => path,
+            FaceLookup::Pending => {
+                self.no_cache = Some("font family loading");
+                self.face_pending = true;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return FontFamily::Proportional;
+            }
+            FaceLookup::Missing => {
+                // (looked for again in a second, by `retry_missing_faces`: GUIs
+                // drawn without it are kept until it turns up)
+                return FontFamily::Proportional;
+            }
         };
         if !store.allows(&path) {
             return FontFamily::Proportional;
@@ -4340,6 +4437,7 @@ impl Gui {
             }
             self.no_cache = Some("font not ready");
             self.face_pending = true;
+            ctx.request_repaint();
             return FontFamily::Proportional;
         }
         if self.fonts_failed.contains(&path) {
@@ -4354,7 +4452,7 @@ impl Gui {
             self.fonts.insert(path, (existing_fam.clone(), true));
             return existing_fam;
         }
-        let Some(fallbacks) = fallback_fonts_ready() else {
+        let Some(fallbacks) = fallback_fonts_ready(ctx) else {
             self.no_cache = Some("fallback fonts loading");
             self.face_pending = true;
             return FontFamily::Proportional;
@@ -4371,6 +4469,7 @@ impl Gui {
                         Err(std::sync::mpsc::TryRecvError::Empty) => {
                             self.no_cache = Some("font parsing");
                             self.face_pending = true;
+                            ctx.request_repaint_after(std::time::Duration::from_millis(16));
                             return FontFamily::Proportional;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -4384,22 +4483,25 @@ impl Gui {
                         Fetch::Pending => {
                             self.no_cache = Some("font loading");
                             self.face_pending = true;
+                            ctx.request_repaint_after(std::time::Duration::from_millis(100));
                             return FontFamily::Proportional;
                         }
                         Fetch::Unavailable(_) => {
                             // (the next lookup takes the nearest face that is here)
-                            self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+                            self.faces.retain(|_, (l, _)| l.as_path() != Some(path.as_str()));
                             self.fonts_failed.insert(path);
                             return FontFamily::Proportional;
                         }
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
                     let spawn_bytes = bytes.clone();
+                    let repaint = ctx.clone();
                     let spawned = std::thread::Builder::new()
                         .name("rustudio-font-prep".into())
                         .spawn(move || {
                             let ligs = parse_ttf_ligatures(&spawn_bytes);
                             let _ = tx.send((spawn_bytes, ligs));
+                            repaint.request_repaint();
                         });
                     if spawned.is_ok() {
                         self.fonts_preparing.insert(path, rx);
@@ -4416,11 +4518,12 @@ impl Gui {
                     Fetch::Pending => {
                         self.no_cache = Some("font loading");
                         self.face_pending = true;
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
                         return FontFamily::Proportional;
                     }
                     Fetch::Unavailable(_) => {
                         // (the next lookup takes the nearest face that is here)
-                        self.faces.retain(|_, (p, _)| p.as_deref() != Some(path.as_str()));
+                        self.faces.retain(|_, (l, _)| l.as_path() != Some(path.as_str()));
                         self.fonts_failed.insert(path);
                         return FontFamily::Proportional;
                     }
@@ -7071,7 +7174,7 @@ fn local_face_bytes(family_json: &str, weight: u32, italic: bool) -> Option<(Str
             continue;
         };
         let w = f.get("weight")?.as_u64()? as u32;
-        let it = f.get("style")?.as_str()? == "italic";
+        let it = f.get("style")?.as_str()?.eq_ignore_ascii_case("italic");
         let cost = w.abs_diff(weight) + if it != italic { 1000 } else { 0 };
         if best.as_ref().is_none_or(|(c, _, _)| cost < *c) {
             best = Some((cost, id.to_string(), bytes.as_ref().clone()));
@@ -7767,5 +7870,74 @@ mod ui_fix_tests {
             new_verts > orig_verts,
             "sharp UIGradient cuts must subdivide glyph triangles ({new_verts} <= {orig_verts})"
         );
+    }
+
+    #[test]
+    fn face_file_does_not_poison_cache_when_family_initially_unavailable() {
+        let mut store = AssetStore::default();
+        let failed = HashSet::new();
+        let uri = format!("rbxtemp://rustudio/test-font-family-{}.json", std::process::id());
+        rustudio_core::assets::unregister_generated(&uri);
+
+        // First lookup before the family manifest is available must not poison FAMILIES.
+        assert_eq!(
+            face_file(&mut store, &uri, 400, false, &failed),
+            FaceLookup::Missing
+        );
+
+        // Once the manifest arrives (with mixed-case style), the very next lookup resolves it.
+        let json = br#"{
+            "name": "TestFamily",
+            "faces": [
+                { "name": "Regular", "weight": 400, "style": "Normal", "assetId": "rbxassetid://12187365977" },
+                { "name": "Italic", "weight": 400, "style": "Italic", "assetId": "rbxassetid://12187365978" }
+            ]
+        }"#;
+        rustudio_core::assets::register_generated(&uri, json.to_vec());
+        assert_eq!(
+            face_file(&mut store, &uri, 400, false, &failed),
+            FaceLookup::Ready("rbxassetid://12187365977".to_string())
+        );
+        assert_eq!(
+            face_file(&mut store, &uri, 400, true, &failed),
+            FaceLookup::Ready("rbxassetid://12187365978".to_string())
+        );
+        rustudio_core::assets::unregister_generated(&uri);
+    }
+
+    #[test]
+    fn fredoka_one_resolves_and_registers_when_studio_fonts_present() {
+        let has_fredoka = rustudio_core::assets::resolve("rbxasset://fonts/families/FredokaOne.json", None)
+            .is_some_and(|p| p.is_file())
+            && rustudio_core::assets::resolve("rbxasset://fonts/FredokaOne-Regular.ttf", None)
+                .is_some_and(|p| p.is_file());
+        if !has_fredoka {
+            eprintln!("no Studio FredokaOne font installed: test skipped");
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let mut store = AssetStore::default();
+        let key = ("rbxasset://fonts/families/FredokaOne.json".to_string(), 400, false);
+
+        // Frame 1 registers the font with egui; frame 2 sees the registered custom family.
+        let mut fam1 = FontFamily::Proportional;
+        let mut out1 = ctx.run_ui(Default::default(), |ui| {
+            fam1 = gui.family(ui.ctx(), &mut store, &key);
+        });
+        out1.textures_delta.clear();
+        assert!(gui.face_pending, "first pass should mark font pending while egui queues add_font");
+
+        let mut fam2 = FontFamily::Proportional;
+        let mut out2 = ctx.run_ui(Default::default(), |ui| {
+            fam2 = gui.family(ui.ctx(), &mut store, &key);
+        });
+        out2.textures_delta.clear();
+        assert_eq!(
+            fam2,
+            FontFamily::Name("rbx:rbxasset://fonts/FredokaOne-Regular.ttf".into()),
+            "FredokaOne must resolve to its registered custom family, not Proportional fallback"
+        );
+        assert!(!gui.face_pending);
     }
 }
