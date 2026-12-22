@@ -333,6 +333,13 @@ pub struct SchemaProp {
     pub ty: u8,
 }
 
+/// Element metadata for a schema v4+ replicated vector property (type `0x48`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VectorPropSchema {
+    pub elem_ty: u8,
+    pub max_len: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SchemaEvent {
     pub name: String,
@@ -376,16 +383,18 @@ pub struct Schema {
     /// instead of v1. Set by bit 53 (`0x35`) of the header's
     /// engine configuration word.
     pub replication_pv_v2: bool,
+    /// Schema v4+ vector property metadata keyed by `(class_index, prop_index)`.
+    pub vector_props: HashMap<(u16, u16), VectorPropSchema>,
 }
 
 impl Schema {
     /// Parse the decompressed 0x97 body.
     pub fn parse(d: &[u8]) -> Result<Schema, DecodeError> {
         let mut c = Cur::new(d);
-        // Header: varint schema version (the client rejects anything but 3),
+        // Header: varint schema version (Studio 0.751 accepts 3 or 4),
         // then the u64 engine configuration word.
         let version = c.varint()?;
-        if version != 3 {
+        if !matches!(version, 3 | 4) {
             return bad(format!("schema version {version}"));
         }
         let config = c.u64()?;
@@ -403,8 +412,10 @@ impl Schema {
         c.varint()?;
         for ci in 0..n_classes {
             let name = c.varstr()?;
-            let mut props = Vec::with_capacity(8);
-            for pi in 0..c.varint()? {
+            let prop_slots = c.varint()? as usize;
+            let mut props = Vec::with_capacity(prop_slots.min(64));
+            let mut pi = 0usize;
+            while pi < prop_slots {
                 let pname = c.varstr()?;
                 let ty = c.u8()?;
                 match ty {
@@ -412,12 +423,53 @@ impl Schema {
                         c.take(2)?;
                     }
                     0x3c => {
-                        c.take(1)?;
+                        c.varint()?;
+                    }
+                    0x48 => {
+                        if version < 4 {
+                            return bad("vector schema property requires schema version 4 or newer");
+                        }
+                        let elem_ty = c.u8()?;
+                        if elem_ty == 0x07 {
+                            c.take(2)?;
+                        }
+                        let start_prop_id = c.u32()? as usize;
+                        let slot_count = c.u32()? as usize;
+                        if start_prop_id != s.global_props.len()
+                            || slot_count == 0
+                            || slot_count > prop_slots - pi
+                        {
+                            return bad(format!(
+                                "invalid vector schema range {start_prop_id}..+{slot_count}"
+                            ));
+                        }
+                        s.vector_props.insert(
+                            (ci as u16, pi as u16),
+                            VectorPropSchema {
+                                elem_ty,
+                                max_len: slot_count - 1,
+                            },
+                        );
+                        s.global_props.push((ci as u16, pi as u16));
+                        props.push(SchemaProp { name: pname, ty });
+                        // Studio reserves `slot_count - 1` trailing slots (marked 0xffff)
+                        // so subsequent class-local and global property indices align.
+                        for _ in 1..slot_count {
+                            let reserved_pi = props.len() as u16;
+                            s.global_props.push((ci as u16, reserved_pi));
+                            props.push(SchemaProp {
+                                name: String::new(),
+                                ty: 0xff,
+                            });
+                        }
+                        pi += slot_count;
+                        continue;
                     }
                     _ => {}
                 }
                 s.global_props.push((ci as u16, pi as u16));
                 props.push(SchemaProp { name: pname, ty });
+                pi += 1;
             }
             c.take(2)?;
             let mut events = Vec::new();
@@ -459,7 +511,43 @@ impl Schema {
 
     /// Decode one property value with explicit `compress_content` flag
     /// (`false` in `JoinData` and `NewObject` normal group; `true` in `ChangeProperty` / `EventInvocation`).
+    #[cfg(test)]
     fn value_with(&self, ty: u8, c: &mut Cur, compress_content: bool) -> R<PropValue> {
+        self.value_at_depth(ty, c, 0, compress_content)
+    }
+
+    /// Decode a class property value, supporting schema v4+ replicated vector
+    /// properties (type `0x48`: varint `count <= max_len`, then `count` values
+    /// of `elem_ty`).
+    fn prop_value(
+        &self,
+        ci: u16,
+        pi: u16,
+        ty: u8,
+        c: &mut Cur,
+        compress_content: bool,
+    ) -> R<PropValue> {
+        if ty == 0x48 {
+            let spec = self
+                .vector_props
+                .get(&(ci, pi))
+                .ok_or_else(|| DecodeError::Bad(format!("missing vector schema ({ci}, {pi})")))?;
+            if spec.elem_ty == 0x48 {
+                return bad("nested vector property");
+            }
+            let count = c.varint()? as usize;
+            if count > spec.max_len {
+                return bad(format!(
+                    "vector length {count} exceeds schema limit {}",
+                    spec.max_len
+                ));
+            }
+            let mut out = Vec::with_capacity(count.min(64));
+            for _ in 0..count {
+                out.push(self.value_at_depth(spec.elem_ty, c, 1, compress_content)?);
+            }
+            return Ok(PropValue::Array(out));
+        }
         self.value_at_depth(ty, c, 0, compress_content)
     }
 
@@ -520,8 +608,8 @@ impl Schema {
         self.value_at_depth(ety, c, depth + 1, compress_content)
     }
 
-    /// Studio 0.748 master value deserializer (valid range `0x02..=0x47` excluding `0x04, 0x05, 0x17,
-    /// 0x2d, 0x40`).
+    /// Studio 0.751 master value deserializer (valid range `0x02..=0x48` excluding `0x04, 0x05, 0x17,
+    /// 0x2d, 0x40`; `0x48` vector properties are decoded via [`Self::prop_value`]).
     fn value_at_depth(
         &self,
         ty: u8,
@@ -1746,7 +1834,7 @@ impl Decoder {
                     .ok_or_else(|| DecodeError::Bad(format!("global prop {gi}")))?;
                 let cls = &s.classes[usize::from(ci)];
                 let p = &cls.props[usize::from(pi)];
-                let value = s.value(p.ty, c)?;
+                let value = s.prop_value(ci, pi, p.ty, c, true)?;
                 let name = p.name.clone();
                 let collaborator = cls.name == "Collaborator";
                 if let PropValue::SharedHash(expected) = &value {
@@ -2278,7 +2366,7 @@ impl Decoder {
                 .props
                 .get(usize::from(pi))
                 .ok_or_else(|| DecodeError::Bad(format!("{}: prop {pi}", cls.name)))?;
-            let v = s.value_with(p.ty, c, prefixed)?;
+            let v = s.prop_value(ci, u16::from(pi), p.ty, c, prefixed)?;
             props.push((p.name.clone(), v));
         }
         Ok((cls.name.clone(), props))
@@ -3397,5 +3485,112 @@ mod tests {
         assert!(dec.decode_frame(0xa5, &[0x05, 0x00, 0x01, 0x02]).is_empty());
         assert!(dec.decode_frame(0xa5, &[0x06, 0x01, 0x94, 0x07]).is_empty());
         assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+    }
+
+    #[test]
+    fn schema_v4_vector_property_decodes_and_preserves_slot_indices() {
+        let mut body = Vec::new();
+        let put_str = |b: &mut Vec<u8>, s: &str| {
+            b.push(s.len() as u8);
+            b.extend_from_slice(s.as_bytes());
+        };
+        body.push(4); // schema version 4
+        body.extend_from_slice(&0u64.to_le_bytes()); // config
+        body.push(0); // 0 enums
+        body.push(1); // 1 class
+        body.push(5); // total global prop slots
+        body.push(0); // total events
+
+        put_str(&mut body, "Demo");
+        body.push(5); // 5 property slots: 0=Title, 1..=3=Scores(vec, slot_count=3, max_len=2), 4=Active
+        put_str(&mut body, "Title");
+        body.push(0x02); // string (slot 0)
+        put_str(&mut body, "Scores");
+        body.push(0x48); // vector (slots 1..=3)
+        body.push(0x0a); // elem_ty = int32
+        body.extend_from_slice(&1u32.to_le_bytes()); // start_prop_id = 1
+        body.extend_from_slice(&3u32.to_le_bytes()); // slot_count = 3 (max_len = 2)
+        put_str(&mut body, "Active");
+        body.push(0x09); // bool (slot 4)
+        body.extend_from_slice(&0xffffu16.to_le_bytes()); // class extra u16
+        body.push(0); // 0 events
+        body.push(0); // 0 content prefixes
+        body.push(0); // 0 names
+
+        let schema = Schema::parse(&body).expect("schema v4 should parse");
+        assert_eq!(schema.global_props.len(), 5);
+        assert_eq!(schema.global_props[4], (0, 4));
+        assert_eq!(schema.classes[0].props[4].name, "Active");
+        assert_eq!(
+            schema.vector_props.get(&(0, 1)),
+            Some(&VectorPropSchema {
+                elem_ty: 0x0a,
+                max_len: 2,
+            })
+        );
+
+        // Schema v3 must reject type 0x48.
+        let mut v3_body = body.clone();
+        v3_body[0] = 3;
+        assert!(Schema::parse(&v3_body).is_err());
+
+        // Decode a ChangePropertyItem (0x03) targeting Scores (global prop 1) with [10, -5],
+        // followed by a ChangePropertyItem targeting Active (global prop 4) = true,
+        // and a Reparent (global prop 5 == global_props.len()).
+        let mut dec = Decoder::new();
+        dec.schema = Some(schema);
+        let mut pkt = Vec::new();
+        // ChangeProperty for Scores: ref(scope=1, idx=7), gi=1, ver=0, len=2, zigzag(10)=20, zigzag(-5)=9
+        pkt.push(0x03);
+        pkt.push(1);
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.extend_from_slice(&1u16.to_le_bytes());
+        pkt.push(0);
+        pkt.push(2);
+        pkt.push(20);
+        pkt.push(9);
+        // ChangeProperty for Active: ref(1, 7), gi=4, ver=0, true
+        pkt.push(0x03);
+        pkt.push(1);
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.extend_from_slice(&4u16.to_le_bytes());
+        pkt.push(0);
+        pkt.push(1);
+        // Reparent: ref(1, 7), gi=5, ver=0, parent ref(1, 2)
+        pkt.push(0x03);
+        pkt.push(1);
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.extend_from_slice(&5u16.to_le_bytes());
+        pkt.push(0);
+        pkt.push(1);
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        pkt.push(0x00); // end of ID_DATA
+
+        let ops = dec.decode_frame(packet_id::DATA, &pkt);
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
+        assert_eq!(ops.len(), 3);
+        match &ops[0] {
+            RepOp::ChangeProperty { id, name, value } => {
+                assert_eq!(*id, 7);
+                assert_eq!(name, "Scores");
+                assert_eq!(*value, PropValue::Array(vec![PropValue::Int(10), PropValue::Int(-5)]));
+            }
+            other => panic!("unexpected op[0]: {other:?}"),
+        }
+        match &ops[1] {
+            RepOp::ChangeProperty { id, name, value } => {
+                assert_eq!(*id, 7);
+                assert_eq!(name, "Active");
+                assert_eq!(*value, PropValue::Bool(true));
+            }
+            other => panic!("unexpected op[1]: {other:?}"),
+        }
+        match &ops[2] {
+            RepOp::Reparent { id, parent } => {
+                assert_eq!(*id, 7);
+                assert_eq!(*parent, 2);
+            }
+            other => panic!("unexpected op[2]: {other:?}"),
+        }
     }
 }

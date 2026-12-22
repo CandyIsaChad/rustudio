@@ -257,6 +257,7 @@ impl Account {
         if let Ok(mut g) = self.client.lock() {
             *g = None;
         }
+        rustudio_core::assets::session_ready(None);
         self.state = SessionState::SignedOut("signed out (session closed for this run)".into());
     }
 

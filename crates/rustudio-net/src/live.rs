@@ -1,7 +1,7 @@
 //! A cancellable Team Create connection for the editor.
 //!
 //! Call `LiveSession::connect` only in response to the user's live-open action.
-//! The four embedded Studio 0.746 templates contain flag names/build constants,
+//! The four embedded Studio 0.751 templates contain flag names/build constants,
 //! never player JSON, tickets, cookies, or a captured shared-string cache.
 //!
 //! `Ready` waits for the initial place data's end marker and a 1.5-second
@@ -410,7 +410,21 @@ impl LiveSession {
     /// `InitialProgress` ticks and a single `InitialModel` before `Ready`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect_for_editor(universe: u64, place: u64) -> Result<Self> {
-        Self::connect_inner(universe, place, None, true)
+        Self::connect_inner(universe, place, None, None, true)
+    }
+
+    /// Connect for the editor UI pinned to a specific window's signed-in
+    /// account so multiple Rustudio windows signed into different accounts
+    /// never read each other's active keyring cookie and kick one another with
+    /// `0x114` (`duplicate player`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_for_editor_as(
+        universe: u64,
+        place: u64,
+        account: Option<u64>,
+        fallback_cookie: Option<rustudio_account::Cookie>,
+    ) -> Result<Self> {
+        Self::connect_inner(universe, place, account, fallback_cookie, true)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -422,7 +436,7 @@ impl LiveSession {
     /// `roblox-account-<id>` keyring entry) instead of the active session.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn connect_as(universe: u64, place: u64, account: Option<u64>) -> Result<Self> {
-        Self::connect_inner(universe, place, account, false)
+        Self::connect_inner(universe, place, account, None, false)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -430,6 +444,7 @@ impl LiveSession {
         universe: u64,
         place: u64,
         account: Option<u64>,
+        fallback_cookie: Option<rustudio_account::Cookie>,
         build_in_background: bool,
     ) -> Result<Self> {
         if universe == 0 || place == 0 {
@@ -468,6 +483,7 @@ impl LiveSession {
                     universe,
                     place,
                     account,
+                    fallback_cookie,
                     build_in_background,
                     &tx,
                     worker_cancel.clone(),
@@ -694,14 +710,52 @@ impl Drop for LiveSession {
 pub(crate) fn templates() -> (ProtocolSyncTemplate, TicketTemplate) {
     (
         ProtocolSyncTemplate {
-            head: include_bytes!("templates/studio_0746_sync_head.bin").to_vec(),
-            tail: include_bytes!("templates/studio_0746_sync_tail.bin").to_vec(),
+            head: include_bytes!("templates/studio_0751_sync_head.bin").to_vec(),
+            tail: include_bytes!("templates/studio_0751_sync_tail.bin").to_vec(),
         },
         TicketTemplate {
-            middle: include_bytes!("templates/studio_0746_ticket_middle.bin").to_vec(),
-            tail: include_bytes!("templates/studio_0746_ticket_tail.bin").to_vec(),
+            middle: include_bytes!("templates/studio_0751_ticket_middle.bin").to_vec(),
+            tail: include_bytes!("templates/studio_0751_ticket_tail.bin").to_vec(),
         },
     )
+}
+
+/// Maximum automatic retries when an RCC server transiently resets the opening
+/// handshake with `0x101` (`DisconnectBadhash`, QUIC app error `1099511628033`)
+/// before sending any schema/place data. A fresh matchmaker join + `0x92` nonce
+/// is requested for each retry; if `0x101` persists past this cap, the error is
+/// surfaced normally so a genuine protocol-retirement failure never loops.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_BADHASH_JOIN_RETRIES: u32 = 2;
+
+/// Roblox's QUIC application error code for `DisconnectBadhash` (`0x100_0000_0101`).
+const DISCONNECT_BADHASH_CODE: u64 = 0x101;
+const DISCONNECT_BADHASH_QUIC_ERROR: &str = "1099511628033";
+
+/// True when a pre-schema handshake disconnect carries Roblox's `0x101`
+/// (`DisconnectBadhash`) code either via the control notice or QUIC stream reset.
+pub(crate) fn is_badhash_disconnect(control_reason: u64, message: &str) -> bool {
+    control_reason == DISCONNECT_BADHASH_CODE
+        || message.contains(DISCONNECT_BADHASH_QUIC_ERROR)
+        || message.contains("error 257")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum RunOutcome {
+    Finished,
+    BadhashHandshakeRejected,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < duration {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    !cancel.load(Ordering::Acquire)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -710,10 +764,11 @@ fn prepare_and_run(
     universe: u64,
     place: u64,
     account: Option<u64>,
+    fallback_cookie: Option<rustudio_account::Cookie>,
     build_in_background: bool,
     tx: &EventTx,
     cancel: Arc<AtomicBool>,
-    commands: mpsc::Receiver<LiveEdit>,
+    mut commands: mpsc::Receiver<LiveEdit>,
     latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
@@ -728,87 +783,151 @@ fn prepare_and_run(
     let _ = tx.send(LiveEvent::Stage(JoinStage::SignIn));
     let cookie = match account {
         Some(id) => rustudio_account::session::account_cookie(id)
+            .or(fallback_cookie)
             .ok_or_else(|| NetError::Other(format!("No saved sign-in for account {id}")))?,
         // The same sign-in the editor uses (Client::open): the cookie file is
         // read too unless the person signed out (it is the only copy where no
         // keyring exists).
-        None => rustudio_account::session::load_cookie(
-            !rustudio_account::AccountConfig::load().map(|c| c.signed_out).unwrap_or(false),
-        )
-            .map_err(|_| NetError::Other("Could not load your Roblox sign-in".into()))?
-            .ok_or_else(|| NetError::Other("Sign in to Roblox before joining Team Create".into()))?
-            .0,
+        None => match fallback_cookie {
+            Some(cookie) => cookie,
+            None => rustudio_account::session::load_cookie(
+                !rustudio_account::AccountConfig::load().map(|c| c.signed_out).unwrap_or(false),
+            )
+                .map_err(|_| NetError::Other("Could not load your Roblox sign-in".into()))?
+                .ok_or_else(|| NetError::Other("Sign in to Roblox before joining Team Create".into()))?
+                .0,
+        },
     };
     let session = rustudio_account::Session::validate(cookie)
         .map_err(|_| NetError::Other("Your Roblox sign-in could not be validated".into()))?;
+    if let Some(expected_id) = account {
+        if session.profile.id != expected_id {
+            return Err(NetError::Other(format!(
+                "Signed-in session resolved to account {} instead of expected account {expected_id}",
+                session.profile.id
+            )));
+        }
+    }
+    log::info!(
+        "Team Create signed in as @{} ({}) for place {place}",
+        session.profile.name,
+        session.profile.id
+    );
     if cancel.load(Ordering::Acquire) {
         return Ok(());
     }
     let _ = tx.send(LiveEvent::Identity(session.profile.id));
-    let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
-    let joined = match Matchmaker::new(&session).join_with_progress_cancel(
-        universe,
-        place,
-        LiveJoinConsent::user_requested_live_join(),
-        PollBudget::default(),
-        &cancel,
-        &mut |attempt, message| {
-            if attempt > 1 {
-                let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
-            }
-        },
-    ) {
-        Ok(joined) => joined,
-        Err(_) if cancel.load(Ordering::Acquire) => return Ok(()),
-        Err(error) => {
-            return Err(match error {
-                NetError::Http { status, .. } => {
-                    NetError::Other(format!("Team Create request returned HTTP {status}"))
-                }
-                NetError::CannotCollaborate(reason) => NetError::Other(reason),
-                NetError::MatchmakerTimeout(detail) => NetError::MatchmakerTimeout(detail),
-                NetError::Other(reason) if reason.starts_with("matchmaker status ") => {
-                    NetError::Other(reason)
-                }
-                other => {
-                    log::warn!("Team Create matchmaker failed (place={place}): {other}");
-                    NetError::Other("Roblox could not prepare this Team Create session".into())
-                }
-            });
-        }
-    };
-    if cancel.load(Ordering::Acquire) {
-        return Ok(());
-    }
-    // Which server instance this is: a place left by its last editor saves
-    // and shuts down, and the next join may land on a new server loaded from
-    // that save (edits of the last moments can be missing there for a while).
-    log::info!(
-        "Team Create server for place {place}: job {}",
-        joined.join.game_id.as_deref().unwrap_or("unknown")
-    );
-    let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
-        .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
-    let targets = QuicTarget::candidates_from_join(&joined.join)
-        .map_err(|_| NetError::Other("Roblox returned unsupported transport information".into()))?;
-    let (sync, ticket) = templates();
-    let opening = vec![
-        Hello::from_client_ticket(joined.join.client_ticket.expose())
-            .and_then(|hello| hello.encode())
-            .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?,
-        handshake::shared_string_cache_message(&[])?,
-        handshake::protocol_sync(&sync, &raw),
-        handshake::fresh_place_verification()?,
-        handshake::submit_ticket(&ticket, &joined.join, &raw),
-        vec![0x8f, 0],
-    ];
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
-    runtime
-        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, latest_camera, next_id, rtt_ms, last_rx_wall_ms, transport_closed, pending_edits, pending_bytes, session.profile.id))
-        .map_err(|_| NetError::Other("The Team Create network session failed".into()))
+
+    for badhash_attempt in 0..=MAX_BADHASH_JOIN_RETRIES {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if badhash_attempt == 0 {
+            let _ = tx.send(LiveEvent::Stage(JoinStage::Matchmaking));
+        } else {
+            let backoff = Duration::from_millis(if badhash_attempt == 1 { 400 } else { 1000 });
+            log::warn!(
+                "Team Create handshake hit transient DisconnectBadhash (0x101) (place={place}, retry {badhash_attempt}/{MAX_BADHASH_JOIN_RETRIES}); retrying with fresh ticket in {}ms",
+                backoff.as_millis()
+            );
+            let _ = tx.send(LiveEvent::Waiting(
+                badhash_attempt + 1,
+                "Retrying Team Create handshake…".into(),
+            ));
+            if !sleep_cancellable(backoff, &cancel) {
+                return Ok(());
+            }
+        }
+        let joined = match Matchmaker::new(&session).join_with_progress_cancel(
+            universe,
+            place,
+            LiveJoinConsent::user_requested_live_join(),
+            PollBudget::default(),
+            &cancel,
+            &mut |attempt, message| {
+                if attempt > 1 {
+                    let _ = tx.send(LiveEvent::Waiting(attempt, message.to_string()));
+                }
+            },
+        ) {
+            Ok(joined) => joined,
+            Err(_) if cancel.load(Ordering::Acquire) => return Ok(()),
+            Err(error) => {
+                return Err(match error {
+                    NetError::Http { status, .. } => {
+                        NetError::Other(format!("Team Create request returned HTTP {status}"))
+                    }
+                    NetError::CannotCollaborate(reason) => NetError::Other(reason),
+                    NetError::MatchmakerTimeout(detail) => NetError::MatchmakerTimeout(detail),
+                    NetError::Other(reason) if reason.starts_with("matchmaker status ") => {
+                        NetError::Other(reason)
+                    }
+                    other => {
+                        log::warn!("Team Create matchmaker failed (place={place}): {other}");
+                        NetError::Other("Roblox could not prepare this Team Create session".into())
+                    }
+                });
+            }
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Which server instance this is: a place left by its last editor saves
+        // and shuts down, and the next join may land on a new server loaded from
+        // that save (edits of the last moments can be missing there for a while).
+        log::info!(
+            "Team Create server for place {place}: job {}",
+            joined.join.game_id.as_deref().unwrap_or("unknown")
+        );
+        let raw: serde_json::Value = serde_json::from_str(joined.raw.expose())
+            .map_err(|_| NetError::Other("Roblox returned invalid join information".into()))?;
+        let targets = QuicTarget::candidates_from_join(&joined.join)
+            .map_err(|_| NetError::Other("Roblox returned unsupported transport information".into()))?;
+        let (sync, ticket) = templates();
+        let opening = vec![
+            Hello::from_client_ticket(joined.join.client_ticket.expose())
+                .and_then(|hello| hello.encode())
+                .map_err(|_| NetError::Other("Roblox returned an unsupported session ticket".into()))?,
+            handshake::shared_string_cache_message(&[])?,
+            handshake::protocol_sync(&sync, &raw),
+            handshake::fresh_place_verification()?,
+            handshake::submit_ticket(&ticket, &joined.join, &raw),
+            vec![0x8f, 0],
+        ];
+        let allow_badhash_retry = badhash_attempt < MAX_BADHASH_JOIN_RETRIES;
+        let outcome = runtime
+            .block_on(run(
+                place,
+                targets,
+                opening,
+                build_in_background,
+                allow_badhash_retry,
+                tx.clone(),
+                cancel.clone(),
+                &mut commands,
+                latest_camera.clone(),
+                next_id.clone(),
+                rtt_ms.clone(),
+                last_rx_wall_ms.clone(),
+                transport_closed.clone(),
+                pending_edits.clone(),
+                pending_bytes.clone(),
+                session.profile.id,
+            ))
+            .map_err(|_| NetError::Other("The Team Create network session failed".into()))?;
+        match outcome {
+            RunOutcome::Finished => return Ok(()),
+            RunOutcome::BadhashHandshakeRejected => {
+                last_rx_wall_ms.store(0, Ordering::Relaxed);
+                continue;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1089,6 +1208,8 @@ async fn receive_lane(
     shared_sent: Arc<Mutex<crate::writer::SharedSent>>,
     shared_received: Arc<Mutex<crate::writer::SharedReceived>>,
     control_reason: Arc<AtomicU64>,
+    allow_badhash_retry: bool,
+    badhash_rejected: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
     reply_tx: tokio::sync::mpsc::UnboundedSender<ProtocolReply>,
     last_rx_wall_ms: Arc<AtomicU64>,
@@ -1151,12 +1272,20 @@ async fn receive_lane(
             Ok(frame) => frame,
             Err(error) => {
                 if primary {
+                    let mut msg = error.to_string();
+                    let ctrl = control_reason.load(Ordering::Acquire);
+                    if allow_badhash_retry
+                        && !initial.lock().unwrap().schema
+                        && is_badhash_disconnect(ctrl, &msg)
+                    {
+                        badhash_rejected.store(true, Ordering::Release);
+                        lane_ended.store(true, Ordering::Release);
+                        return;
+                    }
                     transport_closed.store(true, Ordering::Release);
                     if !pending.is_empty() {
                         let _ = emit(&tx, &cancel, LiveEvent::Batch(std::mem::take(&mut pending))).await;
                     }
-                    let mut msg = error.to_string();
-                    let ctrl = control_reason.load(Ordering::Acquire);
                     if ctrl != 0 && !msg.contains("error ") {
                         let name = rtcio::disconnect_reason_name(ctrl).unwrap_or("Disconnect");
                         msg = format!("{msg} ({name}: error {ctrl})");
@@ -1562,9 +1691,10 @@ async fn run(
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
     build_in_background: bool,
+    allow_badhash_retry: bool,
     tx: EventTx,
     cancel: Arc<AtomicBool>,
-    commands: mpsc::Receiver<LiveEdit>,
+    commands: &mut mpsc::Receiver<LiveEdit>,
     latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
@@ -1573,18 +1703,18 @@ async fn run(
     pending_edits: Arc<AtomicUsize>,
     pending_bytes: Arc<AtomicUsize>,
     local_user: u64,
-) -> Result<()> {
+) -> Result<RunOutcome> {
     emit(&tx, &cancel, LiveEvent::Stage(JoinStage::Connecting)).await;
     let total = targets.len();
     let mut connected_pair = None;
     for (idx, target) in targets.into_iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(RunOutcome::Finished);
         }
         let per_relay = if total > 1 { Duration::from_secs(5) } else { Duration::from_secs(15) };
         let attempt = tokio::select! {
             res = tokio::time::timeout(per_relay, connect_quic(&target)) => res,
-            _ = wait_cancelled(&cancel) => return Ok(()),
+            _ = wait_cancelled(&cancel) => return Ok(RunOutcome::Finished),
         };
         match attempt {
             Ok(Ok(pair)) => {
@@ -1612,12 +1742,13 @@ async fn run(
         .ok_or_else(|| NetError::Other("Could not connect to the Team Create server".into()))?;
     if cancel.load(Ordering::Acquire) {
         connection.close(0u32.into(), b"cancelled");
-        return Ok(());
+        return Ok(RunOutcome::Finished);
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
     let shared_sent = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
     let shared_received = Arc::new(Mutex::new(crate::writer::SharedReceived::default()));
     let control_reason = Arc::new(AtomicU64::new(0));
+    let badhash_rejected = Arc::new(AtomicBool::new(false));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
@@ -1764,9 +1895,21 @@ async fn run(
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), shared_received.clone(), control_reason.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), shared_received.clone(), control_reason.clone(), allow_badhash_retry, badhash_rejected.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let reason_text = err.to_string();
+                        if badhash_rejected.load(Ordering::Acquire)
+                            || (allow_badhash_retry
+                                && !initial.lock().unwrap().schema
+                                && is_badhash_disconnect(
+                                    control_reason.load(Ordering::Acquire),
+                                    &reason_text,
+                                ))
+                        {
+                            badhash_rejected.store(true, Ordering::Release);
+                            break 'session;
+                        }
                         transport_closed.store(true, Ordering::Release);
                         emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
                         break 'session;
@@ -1780,7 +1923,19 @@ async fn run(
                     last_rx_dgrams = rx_dgrams;
                     last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
                 }
-                if connection.close_reason().is_some() {
+                if let Some(close_reason) = connection.close_reason() {
+                    let reason_text = close_reason.to_string();
+                    if badhash_rejected.load(Ordering::Acquire)
+                        || (allow_badhash_retry
+                            && !initial.lock().unwrap().schema
+                            && is_badhash_disconnect(
+                                control_reason.load(Ordering::Acquire),
+                                &reason_text,
+                            ))
+                    {
+                        badhash_rejected.store(true, Ordering::Release);
+                        break 'session;
+                    }
                     transport_closed.store(true, Ordering::Release);
                     emit(&tx, &cancel, LiveEvent::Disconnected("The Team Create connection ended".into())).await;
                     break 'session;
@@ -1968,6 +2123,11 @@ async fn run(
             }
         }
     }
+    let retry_badhash = badhash_rejected.load(Ordering::Acquire);
+    connection.close(0u32.into(), b"editor closed session");
+    if retry_badhash {
+        return Ok(RunOutcome::BadhashHandshakeRejected);
+    }
     transport_closed.store(true, Ordering::Release);
     if !cancel.load(Ordering::Acquire) {
         log::info!(
@@ -1980,8 +2140,7 @@ async fn run(
             }
         }
     }
-    connection.close(0u32.into(), b"editor closed session");
-    Ok(())
+    Ok(RunOutcome::Finished)
 }
 
 /// What one queued edit turns into on the wire.
@@ -2706,6 +2865,40 @@ mod tests {
         tx.send(LiveEvent::Ready).unwrap();
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert!(matches!(session.events.try_recv(), Ok(LiveEvent::Ready)));
+    }
+
+    #[test]
+    fn badhash_disconnect_detection_matches_only_0x101() {
+        assert!(is_badhash_disconnect(
+            0x101,
+            "The replication stream ended: stream finished"
+        ));
+        assert!(is_badhash_disconnect(
+            0,
+            "The replication stream ended: stream reset by peer: error 1099511628033"
+        ));
+        assert!(!is_badhash_disconnect(
+            0x104,
+            "The replication stream ended: stream reset by peer: error 1099511628036"
+        ));
+        assert!(!is_badhash_disconnect(
+            0x114,
+            "The replication stream ended: stream reset by peer: error 1099511628052"
+        ));
+        assert!(!is_badhash_disconnect(
+            0,
+            "The replication stream ended: connection lost"
+        ));
+    }
+
+    #[test]
+    fn embedded_studio_0751_templates_have_expected_sizes() {
+        let (sync, ticket) = templates();
+        assert_eq!(sync.head.len(), 1745);
+        assert_eq!(&sync.head[..10], &[0x90, 0x01, 0x24, 0x00, 0x00, 0x00, 0x03, 0x0e, 56, 0x00]);
+        assert_eq!(sync.tail.len(), 24);
+        assert_eq!(ticket.middle.len(), 87);
+        assert_eq!(ticket.tail, [0x00, 0x00, 0x00, 0x40]);
     }
 }
 

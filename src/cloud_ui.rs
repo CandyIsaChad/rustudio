@@ -1513,7 +1513,14 @@ impl Editor {
                 self.cloud.join = Some(j);
             }
         }
-        match rustudio_net::live::LiveSession::connect_for_editor(universe, place) {
+        let account_id = self.game.account.user_id();
+        let account_cookie = self.game.account.with_client(|c| c.session.cookie());
+        match rustudio_net::live::LiveSession::connect_for_editor_as(
+            universe,
+            place,
+            account_id,
+            account_cookie,
+        ) {
             Ok(session) => {
                 session.set_read_only(read_only);
                 self.cloud.open_error = None;

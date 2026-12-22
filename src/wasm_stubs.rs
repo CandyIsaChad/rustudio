@@ -769,7 +769,11 @@ impl Editor {
                 j.found(universe, name, exp);
             }
         }
-        match rustudio_net::live::LiveSession::connect(universe, place) {
+        match rustudio_net::live::LiveSession::connect_as(
+            universe,
+            place,
+            self.game.account.user_id(),
+        ) {
             Ok(session) => {
                 session.set_read_only(read_only);
                 let now = rustudio_core::time::Instant::now();

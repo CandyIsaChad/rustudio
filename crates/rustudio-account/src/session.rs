@@ -135,30 +135,84 @@ fn keyring_disabled() -> bool {
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), not(test)))]
 mod legacy {
     use super::Cookie;
+    use std::io::Read;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub fn lookup(attrs: &[&str]) -> Option<Cookie> {
-        let out = Command::new("secret-tool")
+        let mut child = Command::new("secret-tool")
             .arg("lookup")
             .args(attrs)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .spawn()
             .ok()?;
-        if !out.status.success() {
+        let stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut s = stdout;
+            let _ = s.read_to_end(&mut buf);
+            buf
+        });
+        let deadline = Instant::now() + SECRET_TOOL_TIMEOUT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        if !status.success() {
             return None;
         }
-        Cookie::new(&String::from_utf8_lossy(&out.stdout))
+        let out = reader.join().ok()?;
+        Cookie::new(&String::from_utf8_lossy(&out))
     }
 
     pub fn clear(attrs: &[&str]) {
-        let _ = Command::new("secret-tool")
+        let Ok(mut child) = Command::new("secret-tool")
             .arg("clear")
             .args(attrs)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        else {
+            return;
+        };
+        let deadline = Instant::now() + SECRET_TOOL_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -211,15 +265,17 @@ fn secret_lookup_with_source(user: &str, legacy_attrs: &[&str]) -> Option<(Cooki
     if keyring_disabled() {
         return None;
     }
-    match crate::store::load(user) {
-        Ok(Some((v, backend))) => {
+    match crate::store::load_outcome(user) {
+        Ok(crate::store::LoadOutcome::Found(v, backend)) => {
             return Cookie::new(&String::from_utf8_lossy(&v))
                 .map(|c| (c, backend_source(backend)));
         }
-        Ok(None) => {}
-        // Don't fall back to an older `secret-tool` copy on a transient keyring
-        // error, or a stale cookie could replace/masquerade as the active one.
-        Err(_) => return None,
+        Ok(crate::store::LoadOutcome::NotFound) => {}
+        // Don't fall back to an older `secret-tool` copy when the keyring is
+        // unavailable, locked, or errored: `secret-tool` talks to the same
+        // Secret Service daemon (and can hang if it is wedged) and a transient
+        // error must not let a stale copy masquerade as the active session.
+        Ok(crate::store::LoadOutcome::Unavailable) | Err(_) => return None,
     }
     let c = legacy::lookup(legacy_attrs)?;
     if let Ok(crate::store::StorageBackend::Keyring) = crate::store::save(user, c.0.as_bytes()) {
