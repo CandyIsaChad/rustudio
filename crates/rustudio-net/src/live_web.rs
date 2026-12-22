@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytes::BytesMut;
@@ -27,8 +27,8 @@ use crate::error::{NetError, Result};
 use crate::handshake;
 use crate::live::{
     initial_stream_request, maybe_compress_outgoing, reserve_seen_ids, templates, BandwidthPacer,
-    EditGate, InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE,
-    DATA_SENDER_MAX_ITEMS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
+    EditGate, InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, WakeSlot,
+    BATCH_SIZE, DATA_SENDER_MAX_ITEMS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
 };
 use crate::matchmaker::{LiveJoinConsent, Matchmaker, PollBudget};
 use crate::pure_crypto::{pure_endpoint_config, pure_provider, PureQuicClientConfig};
@@ -38,13 +38,34 @@ use crate::rupp::RuppFramer;
 use crate::sessioncrypto::Hello;
 use crate::transport::{build_rbx_tls_config, build_transport_config, QuicTarget};
 
+#[derive(Clone)]
+struct WebEventTx {
+    tx: mpsc::Sender<LiveEvent>,
+    wake: WakeSlot,
+}
+
+impl WebEventTx {
+    fn send(&self, event: LiveEvent) -> std::result::Result<(), mpsc::SendError<LiveEvent>> {
+        self.tx.send(event)?;
+        self.wake.notify();
+        Ok(())
+    }
+}
+
 /// Spawn the browser Team Create live session task on the JS microtask queue.
 pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Result<LiveSession> {
     if universe == 0 || place == 0 {
         return Err(NetError::Other("A universe and place are required".into()));
     }
-    let (tx, events) = mpsc::channel();
+    let (raw_tx, events) = mpsc::channel();
+    let wake = WakeSlot::new();
+    let tx = WebEventTx {
+        tx: raw_tx,
+        wake: wake.clone(),
+    };
     let (commands, command_rx) = mpsc::channel();
+    let latest_camera = Arc::new(Mutex::new(None));
+    let worker_camera = latest_camera.clone();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let next_id = Arc::new(AtomicU64::new(0));
@@ -63,6 +84,7 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
             &tx,
             worker_cancel.clone(),
             command_rx,
+            worker_camera,
             worker_id,
             worker_pending_edits,
             worker_pending_bytes,
@@ -80,6 +102,8 @@ pub(crate) fn connect_web(universe: u64, place: u64, account: Option<u64>) -> Re
         events,
         cancel,
         commands,
+        latest_camera,
+        wake,
         next_id,
         rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
         last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
@@ -631,9 +655,10 @@ async fn prepare_and_run_web(
     universe: u64,
     place: u64,
     account: Option<u64>,
-    tx: &mpsc::Sender<LiveEvent>,
+    tx: &WebEventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     pending_edits: Arc<AtomicUsize>,
     pending_bytes: Arc<AtomicUsize>,
@@ -713,6 +738,7 @@ async fn prepare_and_run_web(
         tx,
         cancel,
         commands,
+        latest_camera,
         next_id,
         pending_edits,
         pending_bytes,
@@ -826,9 +852,10 @@ async fn run_web(
     place: u64,
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
-    tx: &mpsc::Sender<LiveEvent>,
+    tx: &WebEventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     pending_edits: Arc<AtomicUsize>,
     pending_bytes: Arc<AtomicUsize>,
@@ -1395,16 +1422,30 @@ async fn run_web(
         let mut items_this_tick = 0usize;
         out_packets.clear();
         while items_this_tick < DATA_SENDER_MAX_ITEMS_PER_TICK && pacer.can_send(items_this_tick) {
-            let Ok(edit) = commands.try_recv() else {
-                break;
+            let edit = match commands.try_recv() {
+                Ok(edit) => {
+                    let est = edit.estimated_bytes();
+                    let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+                    let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(est))
+                    });
+                    edit
+                }
+                Err(_) => {
+                    let Some((id, value)) = latest_camera.lock().ok().and_then(|mut g| g.take())
+                    else {
+                        break;
+                    };
+                    LiveEdit::Property {
+                        id,
+                        class: "Player".into(),
+                        name: "CloudEditCameraCoordinateFrame".into(),
+                        value,
+                    }
+                }
             };
-            let est = edit.estimated_bytes();
-            let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
-            let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(est))
-            });
             if rejected_document_edit
                 && matches!(
                     &edit,

@@ -280,6 +280,7 @@ pub mod cloud_ui {
         pub labels: HashMap<u64, String>,
         pub unsynced: Vec<String>,
         pub sync_failed: bool,
+        pub wake_attached: bool,
         pub last_camera: Option<[f32; 5]>,
         pub last_selection: Option<Vec<Ref>>,
         pub last_active: Option<bool>,
@@ -803,6 +804,7 @@ impl Editor {
                     labels: std::collections::HashMap::new(),
                     unsynced: Vec::new(),
                     sync_failed: false,
+                    wake_attached: false,
                     last_camera: None,
                     last_selection: None,
                     last_active: None,
@@ -1667,6 +1669,11 @@ impl Editor {
             self.poll_live_reconnect_web(ctx);
             return;
         };
+        if !live.wake_attached {
+            let wake_ctx = ctx.clone();
+            live.session.set_wake(move || wake_ctx.request_repaint());
+            live.wake_attached = true;
+        }
         if let Some(live_doc) = live.document_id {
             if live_doc != self.game.doc.id {
                 // Play shows its own document and keeps the live one aside: keep
@@ -1841,6 +1848,7 @@ impl Editor {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
                     }
                     let mut terrain_packets: Vec<(u64, Vec<rustudio_net::replicator::TerrainChunk>)> = Vec::new();
+                    let mut batch_non_camera = false;
                     for op in ops {
                         if let rustudio_net::replicator::RepOp::Terrain { id, chunks } = op {
                             terrain_packets.push((id, chunks));
@@ -2466,18 +2474,37 @@ impl Editor {
                             _ => None,
                         };
                         use rustudio_net::replicator::RepOp as Op;
-                        let touched = match &op {
-                            Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
-                            Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
-                            Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
-                            Op::DeleteInstance { .. } | Op::JoinDataBegin | Op::Services(_) => {
-                                live_rebuild = true;
-                                None
+                        let is_camera_presence = matches!(
+                            &op,
+                            Op::ChangeProperty { id, name, .. }
+                                if name == "CloudEditCameraCoordinateFrame"
+                                    || (name == "CFrame"
+                                        && live
+                                            .model
+                                            .reference(*id)
+                                            .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                            .is_some_and(|i| i.class.as_str() == "Collaborator"))
+                        );
+                        if !is_camera_presence {
+                            batch_non_camera = true;
+                        }
+                        let touched = if is_camera_presence {
+                            None
+                        } else {
+                            match &op {
+                                Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
+                                Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
+                                Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
+                                Op::DeleteInstance { .. } | Op::JoinDataBegin | Op::Services(_) => {
+                                    live_rebuild = true;
+                                    None
+                                }
+                                _ => None,
                             }
-                            _ => None,
                         };
                         live.model.apply(op);
                         for r in live.model.take_resolved() {
+                            batch_non_camera = true;
                             live_marks.push(rustudio_core::doc::Mark::Prop(
                                 r,
                                 rbx_dom_weak::ustr("SolidMeshHolder"),
@@ -2558,7 +2585,9 @@ impl Editor {
                     }
                     if live.document_id.is_some() {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
-                        changed = true;
+                        if batch_non_camera {
+                            changed = true;
+                        }
                     }
                     if joining {
                         let n = live.model.instance_count();
@@ -2811,15 +2840,13 @@ impl Editor {
             }
         }
 
-        // 3. Send collaborator presence (camera, selection, active) every 200ms.
+        // 3. Send collaborator camera presence on every changed frame (coalesced to
+        //    60 Hz in LiveSession, matching Studio's RunService heartbeat), and
+        //    selection/active presence every 200ms.
         if ctx.input(|i| !i.raw.events.is_empty()) {
             live.last_activity = rustudio_core::time::Instant::now();
         }
-        if live.document_id.is_some()
-            && live
-                .last_presence
-                .is_none_or(|t| t.elapsed() >= rustudio_core::time::Duration::from_millis(200))
-        {
+        if live.document_id.is_some() {
             let camera = [
                 self.game.cam.pos.x,
                 self.game.cam.pos.y,
@@ -2836,55 +2863,55 @@ impl Editor {
                         pos: self.game.cam.pos.to_array(),
                         rot: [right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z],
                     };
-                    if live
-                        .session
-                        .send_property(id, "Player".into(), "CloudEditCameraCoordinateFrame".into(), value)
-                        .is_ok()
-                    {
-                        live.last_camera = Some(camera);
-                    }
+                    live.session.set_camera_cframe(id, value);
+                    live.last_camera = Some(camera);
                 }
             }
-            if let Some(player) = live.own_player {
-                if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
-                    let refs = self
-                        .game
-                        .doc
-                        .selection
-                        .iter()
-                        .filter_map(|r| live.model.server_id(*r))
-                        .take(512)
-                        .map(|id| rustudio_net::replicator::PropValue::Ref(Some(id)))
-                        .collect();
-                    if live
-                        .session
-                        .send_event(
-                            player,
-                            "Player".into(),
-                            "CloudEditSelectionChanged".into(),
-                            vec![rustudio_net::replicator::PropValue::Array(refs)],
-                        )
-                        .is_ok()
-                    {
-                        live.last_selection = Some(self.game.doc.selection.clone());
+            if live
+                .last_presence
+                .is_none_or(|t| t.elapsed() >= rustudio_core::time::Duration::from_millis(200))
+            {
+                if let Some(player) = live.own_player {
+                    if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
+                        let refs = self
+                            .game
+                            .doc
+                            .selection
+                            .iter()
+                            .filter_map(|r| live.model.server_id(*r))
+                            .take(512)
+                            .map(|id| rustudio_net::replicator::PropValue::Ref(Some(id)))
+                            .collect();
+                        if live
+                            .session
+                            .send_event(
+                                player,
+                                "Player".into(),
+                                "CloudEditSelectionChanged".into(),
+                                vec![rustudio_net::replicator::PropValue::Array(refs)],
+                            )
+                            .is_ok()
+                        {
+                            live.last_selection = Some(self.game.doc.selection.clone());
+                        }
                     }
+                    let active =
+                        live.last_activity.elapsed() < rustudio_core::time::Duration::from_secs(300);
+                    if live.last_active != Some(active)
+                        && live
+                            .session
+                            .send_property(
+                                player,
+                                "Player".into(),
+                                "CloudEditPlayerActive".into(),
+                                rustudio_net::replicator::PropValue::Bool(active),
+                            )
+                            .is_ok()
+                    {
+                        live.last_active = Some(active);
+                    }
+                    live.last_presence = Some(rustudio_core::time::Instant::now());
                 }
-                let active =
-                    live.last_activity.elapsed() < rustudio_core::time::Duration::from_secs(300);
-                if live.last_active != Some(active)
-                    && live
-                        .session
-                        .send_property(
-                            player,
-                            "Player".into(),
-                            "CloudEditPlayerActive".into(),
-                            rustudio_net::replicator::PropValue::Bool(active),
-                        )
-                        .is_ok()
-                {
-                    live.last_active = Some(active);
-                }
-                live.last_presence = Some(rustudio_core::time::Instant::now());
             }
         }
 
@@ -2909,7 +2936,7 @@ impl Editor {
 
         if keep {
             self.cloud.live = Some(live);
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 

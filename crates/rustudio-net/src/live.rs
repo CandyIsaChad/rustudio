@@ -327,10 +327,62 @@ fn now_wall_ms() -> u64 {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct WakeSlot(Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>);
+
+impl WakeSlot {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    pub(crate) fn set(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(wake);
+        }
+    }
+
+    pub(crate) fn notify(&self) {
+        let cb = self.0.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct EventTx {
+    tx: mpsc::SyncSender<LiveEvent>,
+    wake: WakeSlot,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EventTx {
+    fn send(&self, event: LiveEvent) -> std::result::Result<(), mpsc::SendError<LiveEvent>> {
+        self.tx.send(event)?;
+        self.wake.notify();
+        Ok(())
+    }
+
+    fn try_send(&self, event: LiveEvent) -> std::result::Result<(), mpsc::TrySendError<LiveEvent>> {
+        self.tx.try_send(event)?;
+        self.wake.notify();
+        Ok(())
+    }
+}
+
 pub struct LiveSession {
     pub events: mpsc::Receiver<LiveEvent>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) commands: mpsc::Sender<LiveEdit>,
+    /// Latest pending outgoing `Player.CloudEditCameraCoordinateFrame`,
+    /// coalesced to at most one send per 60 Hz `DataSender` tick (matching
+    /// Studio's `RunService::heartbeatSignal` + `Network::Replicator`
+    /// dirty-property coalescing).
+    pub(crate) latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
+    /// Optional UI wakeup invoked whenever a `LiveEvent` is delivered so
+    /// incoming collaborator presence renders without polling delay.
+    pub(crate) wake: WakeSlot,
     pub(crate) next_id: Arc<AtomicU64>,
     pub(crate) rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     /// Wall-clock epoch milliseconds when the last packet/frame arrived from
@@ -386,10 +438,14 @@ impl LiveSession {
         // Generous event queue capacity prevents large initial joins (500k+
         // instances) and Play Solo pauses from stalling incoming QUIC streams
         // while still bounding memory.
-        let (tx, events) = mpsc::sync_channel(4096);
+        let (raw_tx, events) = mpsc::sync_channel(4096);
+        let wake = WakeSlot::new();
+        let tx = EventTx { tx: raw_tx, wake: wake.clone() };
         // Unbounded: every queued edit must reach the worker in order (a
         // dropped one leaves the server half-edited); the worker paces them.
         let (commands, command_rx) = mpsc::channel();
+        let latest_camera = Arc::new(Mutex::new(None));
+        let worker_camera = latest_camera.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let next_id = Arc::new(AtomicU64::new(0));
@@ -416,6 +472,7 @@ impl LiveSession {
                     &tx,
                     worker_cancel.clone(),
                     command_rx,
+                    worker_camera,
                     worker_id,
                     worker_rtt,
                     worker_last_rx,
@@ -438,6 +495,8 @@ impl LiveSession {
             events,
             cancel,
             commands,
+            latest_camera,
+            wake,
             next_id,
             rtt_ms,
             last_rx_wall_ms,
@@ -529,6 +588,22 @@ impl LiveSession {
             | LiveEdit::Terrain { .. } => false,
         }
     }
+    /// Registers a wakeup callback invoked whenever a `LiveEvent` is pushed to `events`.
+    pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
+        self.wake.set(Arc::new(wake));
+    }
+
+    /// Stages the local editor's latest `Player.CloudEditCameraCoordinateFrame`
+    /// for transmission on the next 60 Hz `DataSender` tick, coalescing any
+    /// superseded camera pose from the same tick (matching Studio's `RunService`
+    /// heartbeat + `Network::Replicator` property coalescing). Always allowed in
+    /// Read-Only mode.
+    pub fn set_camera_cframe(&self, player_id: u64, value: PropValue) {
+        if let Ok(mut slot) = self.latest_camera.lock() {
+            *slot = Some((player_id, value));
+        }
+    }
+
     pub fn send_property(
         &self,
         id: u64,
@@ -636,9 +711,10 @@ fn prepare_and_run(
     place: u64,
     account: Option<u64>,
     build_in_background: bool,
-    tx: &mpsc::SyncSender<LiveEvent>,
+    tx: &EventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     last_rx_wall_ms: Arc<AtomicU64>,
@@ -731,7 +807,7 @@ fn prepare_and_run(
         .build()
         .map_err(|_| NetError::Other("Could not start Team Create network runtime".into()))?;
     runtime
-        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, next_id, rtt_ms, last_rx_wall_ms, transport_closed, pending_edits, pending_bytes, session.profile.id))
+        .block_on(run(place, targets, opening, build_in_background, tx.clone(), cancel, commands, latest_camera, next_id, rtt_ms, last_rx_wall_ms, transport_closed, pending_edits, pending_bytes, session.profile.id))
         .map_err(|_| NetError::Other("The Team Create network session failed".into()))
 }
 
@@ -769,7 +845,7 @@ impl InitialState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_blocking(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
+fn emit_blocking(tx: &EventTx, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
     loop {
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -785,7 +861,7 @@ fn emit_blocking(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut even
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_initial_builder(
-    tx: mpsc::SyncSender<LiveEvent>,
+    tx: EventTx,
     cancel: Arc<AtomicBool>,
 ) -> mpsc::Sender<BuilderMsg> {
     let (btx, brx) = mpsc::channel::<BuilderMsg>();
@@ -869,7 +945,7 @@ fn spawn_initial_builder(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn emit(tx: &mpsc::SyncSender<LiveEvent>, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
+async fn emit(tx: &EventTx, cancel: &AtomicBool, mut event: LiveEvent) -> bool {
     loop {
         if cancel.load(Ordering::Acquire) {
             return false;
@@ -1003,7 +1079,7 @@ enum ProtocolReply {
 async fn receive_lane(
     place: u64,
     mut stream: quinn::RecvStream,
-    tx: mpsc::SyncSender<LiveEvent>,
+    tx: EventTx,
     cancel: Arc<AtomicBool>,
     seen_sync: Arc<AtomicBool>,
     initial: Arc<Mutex<InitialState>>,
@@ -1486,9 +1562,10 @@ async fn run(
     targets: Vec<QuicTarget>,
     opening: Vec<Vec<u8>>,
     build_in_background: bool,
-    tx: mpsc::SyncSender<LiveEvent>,
+    tx: EventTx,
     cancel: Arc<AtomicBool>,
     commands: mpsc::Receiver<LiveEdit>,
+    latest_camera: Arc<Mutex<Option<(u64, PropValue)>>>,
     next_id: Arc<AtomicU64>,
     rtt_ms: Arc<std::sync::atomic::AtomicU32>,
     last_rx_wall_ms: Arc<AtomicU64>,
@@ -1767,14 +1844,29 @@ async fn run(
                 while items_this_tick < DATA_SENDER_MAX_ITEMS_PER_TICK
                     && pacer.can_send(items_this_tick)
                 {
-                    let Ok(edit) = commands.try_recv() else { break; };
-                    let est = edit.estimated_bytes();
-                    let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        Some(n.saturating_sub(1))
-                    });
-                    let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        Some(n.saturating_sub(est))
-                    });
+                    let edit = match commands.try_recv() {
+                        Ok(edit) => {
+                            let est = edit.estimated_bytes();
+                            let _ = pending_edits.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                Some(n.saturating_sub(1))
+                            });
+                            let _ = pending_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                Some(n.saturating_sub(est))
+                            });
+                            edit
+                        }
+                        Err(_) => {
+                            let Some((id, value)) = latest_camera.lock().ok().and_then(|mut g| g.take()) else {
+                                break;
+                            };
+                            LiveEdit::Property {
+                                id,
+                                class: "Player".into(),
+                                name: "CloudEditCameraCoordinateFrame".into(),
+                                value,
+                            }
+                        }
+                    };
                     if rejected_document_edit && matches!(&edit,LiveEdit::Event {class,name,..} if class=="TeamCreatePublishService" && name=="TeamCreatePlaceUploadRequest") {
                         emit(&tx,&cancel,LiveEvent::EditRejected("Save blocked because a local edit could not be synchronized; retain a local copy and reopen the live place".into())).await;
                         continue;
@@ -2214,7 +2306,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn background_initial_builder_emits_populated_model_before_ready() {
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (raw_tx, rx) = mpsc::sync_channel(16);
+        let tx = EventTx { tx: raw_tx, wake: WakeSlot::new() };
         let cancel = Arc::new(AtomicBool::new(false));
         let btx = spawn_initial_builder(tx, cancel);
         btx.send(BuilderMsg::Ops(vec![
@@ -2460,6 +2553,8 @@ mod tests {
             events,
             cancel: Arc::new(AtomicBool::new(false)),
             commands,
+            latest_camera: Arc::new(Mutex::new(None)),
+            wake: WakeSlot::new(),
             next_id: Arc::new(AtomicU64::new(100)),
             rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
             last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
@@ -2568,6 +2663,49 @@ mod tests {
         // Long idle clamps to max_burst, never accumulating unbounded credit.
         pacer.replenish(t0 + Duration::from_secs(10));
         assert!((pacer.budget - 32_300.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn camera_cframe_coalesces_to_latest_and_event_tx_notifies_wake() {
+        let (raw_tx, events) = mpsc::sync_channel(8);
+        let wake = WakeSlot::new();
+        let tx = EventTx { tx: raw_tx, wake: wake.clone() };
+        let (commands, _cmd_rx) = mpsc::channel();
+        let latest_camera = Arc::new(Mutex::new(None));
+        let session = LiveSession {
+            events,
+            cancel: Arc::new(AtomicBool::new(false)),
+            commands,
+            latest_camera: latest_camera.clone(),
+            wake,
+            next_id: Arc::new(AtomicU64::new(100)),
+            rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(u32::MAX)),
+            last_rx_wall_ms: Arc::new(AtomicU64::new(0)),
+            transport_closed: Arc::new(AtomicBool::new(false)),
+            read_only: Arc::new(AtomicBool::new(true)),
+            pending_edits: Arc::new(AtomicUsize::new(0)),
+            pending_bytes: Arc::new(AtomicUsize::new(0)),
+        };
+
+        // Multiple camera updates within a single 16 ms tick coalesce to the latest
+        // pose without incrementing pending_edits or being blocked by read-only mode.
+        let p1 = PropValue::CFrame { pos: [1.0, 2.0, 3.0], rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] };
+        let p2 = PropValue::CFrame { pos: [4.0, 5.0, 6.0], rot: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] };
+        session.set_camera_cframe(77, p1);
+        session.set_camera_cframe(77, p2.clone());
+        assert_eq!(session.pending_edits(), 0);
+        assert_eq!(latest_camera.lock().unwrap().take(), Some((77, p2)));
+        assert_eq!(latest_camera.lock().unwrap().take(), None);
+
+        // Delivering an event through EventTx immediately triggers the wake callback.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        session.set_wake(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+        tx.send(LiveEvent::Ready).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(matches!(session.events.try_recv(), Ok(LiveEvent::Ready)));
     }
 }
 

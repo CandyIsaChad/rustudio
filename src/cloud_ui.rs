@@ -319,6 +319,7 @@ struct LiveView {
     /// backlog after a long Play): the next poll gets a bigger budget so the
     /// catch-up ends quickly instead of replaying collaborators' cameras.
     backlogged: bool,
+    wake_attached: bool,
     initial_model_used: bool,
     drafts: crate::live_drafts::DraftStore,
     script_service: Option<u64>,
@@ -343,9 +344,11 @@ struct LiveView {
     last_camera: Option<[f32; 5]>,
     /// What each referent sent this session is (by path), for reports.
     labels: HashMap<u64,String>,
-    /// Referents this session deleted: `(local ref, path, log label)`. A later
-    /// server op naming one means the server did not apply the delete.
-    deleted: HashMap<u64, (rbx_types::Ref, String, String)>,
+    /// Referents this session deleted. A server op naming one well after
+    /// `DELETE_IN_FLIGHT_WINDOW` means the server did not apply the delete;
+    /// ops arriving sooner are normally in-flight echoes from edits/creates
+    /// sent before the delete reached the server.
+    deleted: HashMap<u64, DeletedLiveRef>,
     /// Document edits queued, deduplicated by label, for the report a
     /// disconnect gives of edits the server may not have applied.
     sent: SentEdits,
@@ -547,6 +550,83 @@ fn live_source_text(value: &rustudio_net::replicator::PropValue) -> Option<Strin
 /// How long after an edit is sent a disconnect still leaves it in doubt when
 /// the server is actively responding to pings.
 const UNCONFIRMED_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long after sending `DeleteInstanceItem` we treat incoming server
+/// property/attribute/reparent updates for that referent as in-flight echoes
+/// from work sent before the delete reached the server (e.g. a plugin creating
+/// and deleting a Model preview within one RTT while the server echoes back
+/// computed Model properties).
+const DELETE_IN_FLIGHT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct DeletedLiveRef {
+    reference: rbx_types::Ref,
+    path: String,
+    label: String,
+    deleted_at: std::time::Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeletedOpOutcome {
+    None,
+    InFlight {
+        id: u64,
+        label: String,
+        elapsed: std::time::Duration,
+    },
+    StillAlive {
+        id: u64,
+        reference: rbx_types::Ref,
+        path: String,
+        label: String,
+    },
+}
+
+fn check_deleted_conflict(
+    deleted: &mut HashMap<u64, DeletedLiveRef>,
+    op: &rustudio_net::replicator::RepOp,
+    now: std::time::Instant,
+) -> DeletedOpOutcome {
+    use rustudio_net::replicator::RepOp;
+    match op {
+        RepOp::DeleteInstance { id } => {
+            deleted.remove(id);
+            DeletedOpOutcome::None
+        }
+        RepOp::NewInstance { id, .. } => match deleted.remove(id) {
+            Some(entry) => DeletedOpOutcome::StillAlive {
+                id: *id,
+                reference: entry.reference,
+                path: entry.path,
+                label: entry.label,
+            },
+            None => DeletedOpOutcome::None,
+        },
+        RepOp::ChangeProperty { id, .. }
+        | RepOp::ChangeAttribute { id, .. }
+        | RepOp::Reparent { id, .. } => {
+            let Some(entry) = deleted.get(id) else {
+                return DeletedOpOutcome::None;
+            };
+            let elapsed = now.saturating_duration_since(entry.deleted_at);
+            if elapsed < DELETE_IN_FLIGHT_WINDOW {
+                DeletedOpOutcome::InFlight {
+                    id: *id,
+                    label: entry.label.clone(),
+                    elapsed,
+                }
+            } else {
+                let entry = deleted.remove(id).expect("checked present");
+                DeletedOpOutcome::StillAlive {
+                    id: *id,
+                    reference: entry.reference,
+                    path: entry.path,
+                    label: entry.label,
+                }
+            }
+        }
+        _ => DeletedOpOutcome::None,
+    }
+}
 
 /// Effective unconfirmed window for `live.sent`: while the server has gone
 /// silent (e.g. during a 30 s QUIC idle stall before disconnect fires), keep
@@ -1449,7 +1529,7 @@ impl Editor {
                 self.cloud.live = Some(LiveView {
                     session, model: rustudio_net::model::LiveModel::new(),
                     origin: self.cloud.live_origin.take(), place, universe, read_only, document_id: None, requested_document_id: requested_doc_id,
-                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, live_scripting: crate::live_scripting::LiveScriptingState::new(), remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
+                    owner_user: None, own_player: None, publish_service: None, save_pending: None, sync_failed: false, backlogged: false, wake_attached: false, initial_model_used: false, drafts: crate::live_drafts::DraftStore::for_place(place), script_service: None, version_control_service: None, remote_cursor_service: None, collaborators_service: None, annotations_service: None, live_scripting: crate::live_scripting::LiveScriptingState::new(), remote_cursors: HashMap::new(), vc_script_editors: HashMap::new(), vc_editing_scripts: HashSet::new(), last_collab_status: None, last_remote_cursor_sent: HashMap::new(), deleted_drafts: HashMap::new(),
                     last_presence: None, last_camera: None, labels: HashMap::new(), deleted: HashMap::new(), sent: SentEdits::default(), unsynced: Vec::new(), unsynced_keys: HashSet::new(), collaborators: HashSet::new(), players: HashMap::new(), selections: HashMap::new(), last_selection: None, last_activity: std::time::Instant::now(), last_active: None, saved_terrain: None, terrain_lods: HashMap::new(), terrain_shared: None, terrain_synced: None, last_terrain_flush: None,
                 });
                 if !auto_reconnect {
@@ -3296,11 +3376,21 @@ impl Editor {
                     let path = live.labels.get(&id).cloned().unwrap_or_else(|| crate::live_sync::path(&self.game.doc, reference));
                     let label = format!("deleted {path}");
                     log::info!("Team Create: {label} ({id:#x})");
-                    live.deleted.insert(id, (reference, path.clone(), label.clone()));
                     // 0x01 DeleteInstanceItem is the client->server delete; 0x1b DestroyInstanceItem
                     // is server->client only (ClientReplicator::readItem) and causes the TC server
                     // to reset the stream with 0x104 ("Error while receiving data").
                     let res = live.session.send_delete(id);
+                    if res.is_ok() {
+                        live.deleted.insert(
+                            id,
+                            DeletedLiveRef {
+                                reference,
+                                path: path.clone(),
+                                label: label.clone(),
+                                deleted_at: std::time::Instant::now(),
+                            },
+                        );
+                    }
                     (reference, path, label, res)
                 }
                 LiveOp::Terrain { reference, id } => {
@@ -3414,6 +3504,11 @@ impl Editor {
             self.poll_live_reconnect(ctx);
             return;
         };
+        if !live.wake_attached {
+            let wake_ctx = ctx.clone();
+            live.session.set_wake(move || wake_ctx.request_repaint());
+            live.wake_attached = true;
+        }
         if live.document_id.is_none() {
             if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.in_flight) {
                 let edit_doc = self
@@ -3663,19 +3758,29 @@ impl Editor {
                     if live.document_id.is_some() {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
                     }
+                    let mut batch_non_camera = false;
                     for op in ops {
                         if let rustudio_net::replicator::RepOp::Terrain { id, chunks } = op {
                             terrain_packets.push((id, chunks));
                             continue;
                         }
-                        if let rustudio_net::replicator::RepOp::NewInstance { id, .. } | rustudio_net::replicator::RepOp::ChangeProperty { id, .. } | rustudio_net::replicator::RepOp::ChangeAttribute { id, .. } | rustudio_net::replicator::RepOp::Reparent { id, .. } = &op {
-                            if let Some((reference, path, label)) = live.deleted.remove(id) {
+                        match check_deleted_conflict(&mut live.deleted, &op, std::time::Instant::now()) {
+                            DeletedOpOutcome::InFlight { id, label, elapsed } => {
+                                log::debug!(
+                                    "Team Create (place={}): ignoring in-flight update for recently {label} ({id:#x}, {}ms after delete)",
+                                    live.place,
+                                    elapsed.as_millis()
+                                );
+                                continue;
+                            }
+                            DeletedOpOutcome::StillAlive { id, reference, path, label } => {
                                 let message = format!("{label}: the server still has it (it sent a change to it after the delete); delete it again or in Roblox Studio");
                                 log::warn!("Team Create (place={}): {message} ({id:#x})", live.place);
                                 self.error(format!("Team Create: {message}"));
                                 live.sync_failed = true;
                                 live.record_unsynced(UnsyncedEdit { reference: Some(reference), path: Some(path), message });
                             }
+                            DeletedOpOutcome::None => {}
                         }
                         if let rustudio_net::replicator::RepOp::Event {id,name,args} = &op {
                             if Some(*id)==live.script_service && name=="LiveScriptingService.SendAtomicUpdateResponse" {
@@ -4213,44 +4318,64 @@ impl Editor {
                         };
                         let collaborator = match &op { rustudio_net::replicator::RepOp::NewInstance {id, class, ..} if class=="Collaborator" => Some(*id), _ => None };
                         use rustudio_net::replicator::RepOp as Op;
-                        let touched = match &op {
-                            Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
-                            Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
-                            Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
-                            Op::DeleteInstance { id } => {
-                                if live.drafts.get(*id).is_some() {
-                                    if let Some(inst) = live
-                                        .model
-                                        .reference(*id)
-                                        .and_then(|r| live.model.dom_mut().get_by_ref(r))
-                                    {
-                                        let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
-                                            Some(rbx_types::Variant::String(g)) => g.clone(),
-                                            _ => String::new(),
-                                        };
-                                        live.deleted_drafts.insert(
-                                            *id,
-                                            (inst.name.clone(), inst.class.to_string(), guid),
-                                        );
+                        let is_camera_presence = matches!(
+                            &op,
+                            Op::ChangeProperty { id, name, .. }
+                                if name == "CloudEditCameraCoordinateFrame"
+                                    || (name == "CFrame"
+                                        && live
+                                            .model
+                                            .reference(*id)
+                                            .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                            .is_some_and(|i| i.class.as_str() == "Collaborator"))
+                        );
+                        if !is_camera_presence {
+                            batch_non_camera = true;
+                        }
+                        let touched = if is_camera_presence {
+                            None
+                        } else {
+                            match &op {
+                                Op::NewInstance { id, .. } | Op::Reparent { id, .. } => Some((*id, None)),
+                                Op::ChangeProperty { id, name, .. } => Some((*id, Some(name.clone()))),
+                                Op::ChangeAttribute { id, .. } => Some((*id, Some("Attributes".to_string()))),
+                                Op::DeleteInstance { id } => {
+                                    if live.drafts.get(*id).is_some() {
+                                        if let Some(inst) = live
+                                            .model
+                                            .reference(*id)
+                                            .and_then(|r| live.model.dom_mut().get_by_ref(r))
+                                        {
+                                            let guid = match inst.properties.get(&rbx_dom_weak::ustr("ScriptGuid")) {
+                                                Some(rbx_types::Variant::String(g)) => g.clone(),
+                                                _ => String::new(),
+                                            };
+                                            live.deleted_drafts.insert(
+                                                *id,
+                                                (inst.name.clone(), inst.class.to_string(), guid),
+                                            );
+                                        }
                                     }
+                                    live_rebuild = true;
+                                    None
                                 }
-                                live_rebuild = true;
-                                None
+                                Op::JoinDataBegin => { live_rebuild = true; None }
+                                // A listed service may be made here, with children parked for it.
+                                Op::Services(_) => { live_rebuild = true; None }
+                                Op::Presence { .. } | Op::Event { .. } | Op::Ping(_) | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } | Op::StreamInfo { .. } | Op::StreamRegions(_) => None,
                             }
-                            Op::JoinDataBegin => { live_rebuild = true; None }
-                            // A listed service may be made here, with children parked for it.
-                            Op::Services(_) => { live_rebuild = true; None }
-                            Op::Presence { .. } | Op::Event { .. } | Op::Ping(_) | Op::Unhandled { .. } | Op::NetAsset { .. } | Op::Terrain { .. } | Op::StreamInfo { .. } | Op::StreamRegions(_) => None,
                         };
                         live.model.apply(op);
                         // Unions whose geometry just arrived on the 0xa5 channel.
                         for r in live.model.take_resolved() {
+                            batch_non_camera = true;
                             if !joining {
                                 live_marks.push(rustudio_core::doc::Mark::Prop(r, rbx_dom_weak::ustr("SolidMeshHolder")));
                             }
                         }
                         // References sent before the instances they name, filled in now.
                         for (r, name) in live.model.take_resolved_refs() {
+                            batch_non_camera = true;
                             if !joining {
                                 live_marks.push(rustudio_core::doc::Mark::Prop(r, name));
                             }
@@ -4304,7 +4429,9 @@ impl Editor {
                     }
                     if live.document_id.is_some() {
                         std::mem::swap(live.model.dom_mut(), &mut self.game.doc.dom);
-                        changed = true;
+                        if batch_non_camera {
+                            changed = true;
+                        }
                     }
                     if joining {
                         let n = live.model.instance_count();
@@ -4634,28 +4761,32 @@ impl Editor {
             if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.place_revision); }
         }
         if ctx.input(|i| !i.raw.events.is_empty()) {live.last_activity=std::time::Instant::now();}
-        if live.document_id.is_some()
-            && live
-                .last_presence
-                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200))
-        {
+        if live.document_id.is_some() {
+            // Studio updates `Player.CloudEditCameraCoordinateFrame` whenever the local
+            // camera changes, coalesced to one send per 60 Hz DataSender tick.
             let camera = [self.game.cam.pos.x, self.game.cam.pos.y, self.game.cam.pos.z, self.game.cam.yaw, self.game.cam.pitch];
             if live.last_camera != Some(camera) {
                 if let Some(id) = live.own_player {
                     let right = self.game.cam.right(); let up = self.game.cam.up(); let back = -self.game.cam.forward();
                     let value = rustudio_net::replicator::PropValue::CFrame { pos: self.game.cam.pos.to_array(),
                         rot: [right.x, up.x, back.x, right.y, up.y, back.y, right.z, up.z, back.z] };
-                    if live.session.send_property(id, "Player".into(), "CloudEditCameraCoordinateFrame".into(), value).is_ok() { live.last_camera = Some(camera); }
+                    live.session.set_camera_cframe(id, value);
+                    live.last_camera = Some(camera);
                 }
             }
-            if let Some(player)=live.own_player {
-                if self.marquee.is_none() && live.last_selection.as_ref()!=Some(&self.game.doc.selection) {
-                    let refs=self.game.doc.selection.iter().filter_map(|r|live.model.server_id(*r)).take(512).map(|id|rustudio_net::replicator::PropValue::Ref(Some(id))).collect();
-                    if live.session.send_event(player,"Player".into(),"CloudEditSelectionChanged".into(),vec![rustudio_net::replicator::PropValue::Array(refs)]).is_ok() {live.last_selection=Some(self.game.doc.selection.clone());}
+            if live
+                .last_presence
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(200))
+            {
+                if let Some(player) = live.own_player {
+                    if self.marquee.is_none() && live.last_selection.as_ref() != Some(&self.game.doc.selection) {
+                        let refs = self.game.doc.selection.iter().filter_map(|r| live.model.server_id(*r)).take(512).map(|id| rustudio_net::replicator::PropValue::Ref(Some(id))).collect();
+                        if live.session.send_event(player, "Player".into(), "CloudEditSelectionChanged".into(), vec![rustudio_net::replicator::PropValue::Array(refs)]).is_ok() { live.last_selection = Some(self.game.doc.selection.clone()); }
+                    }
+                    let active = live.last_activity.elapsed() < std::time::Duration::from_secs(300);
+                    if live.last_active != Some(active) && live.session.send_property(player, "Player".into(), "CloudEditPlayerActive".into(), rustudio_net::replicator::PropValue::Bool(active)).is_ok() { live.last_active = Some(active); }
+                    live.last_presence = Some(std::time::Instant::now());
                 }
-                let active=live.last_activity.elapsed()<std::time::Duration::from_secs(300);
-                if live.last_active!=Some(active) && live.session.send_property(player,"Player".into(),"CloudEditPlayerActive".into(),rustudio_net::replicator::PropValue::Bool(active)).is_ok() {live.last_active=Some(active);}
-                live.last_presence = Some(std::time::Instant::now());
             }
         }
         if live.document_id.is_some() {
@@ -4679,7 +4810,9 @@ impl Editor {
             if backlogged {
                 ctx.request_repaint();
             } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                // Incoming server batches wake the UI immediately via `LiveSession::set_wake`;
+                // keep a light periodic fallback for idle presence, draft flushes, and RTT updates.
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
         } else {
             self.fail_live_save(&mut live, "Team Create disconnected before confirming the save; check Version History before retrying");
@@ -7643,5 +7776,91 @@ mod saved_terrain_tests {
         let (mat, occ) = grid.get(20, 3, -5);
         assert_eq!(mat, 8, "new Rock cell must replicate");
         assert!((occ - 0.5).abs() < 0.02, "occupancy should round-trip: {occ}");
+    }
+
+    #[test]
+    fn deleted_conflict_ignores_in_flight_echoes_and_catches_late_changes() {
+        use rustudio_net::replicator::{PropValue, RepOp};
+        use std::time::{Duration, Instant};
+
+        let mut deleted = std::collections::HashMap::new();
+        let t0 = Instant::now();
+        let r = rbx_types::Ref::new();
+        let id = 0x6000_0040c;
+        deleted.insert(
+            id,
+            super::DeletedLiveRef {
+                reference: r,
+                path: "Workspace.Model".into(),
+                label: "deleted Workspace.Model".into(),
+                deleted_at: t0,
+            },
+        );
+
+        let prop_op = RepOp::ChangeProperty {
+            id,
+            name: "WorldPivotData".into(),
+            value: PropValue::Bool(false),
+        };
+        // 10 ms after Delete: server echo from Create sent earlier is in-flight.
+        assert!(matches!(
+            super::check_deleted_conflict(&mut deleted, &prop_op, t0 + Duration::from_millis(10)),
+            super::DeletedOpOutcome::InFlight { id: got, .. } if got == id
+        ));
+        // Still tracked in case the delete genuinely wasn't applied.
+        assert!(deleted.contains_key(&id));
+
+        // Past DELETE_IN_FLIGHT_WINDOW: genuinely still alive on server.
+        assert_eq!(
+            super::check_deleted_conflict(
+                &mut deleted,
+                &prop_op,
+                t0 + super::DELETE_IN_FLIGHT_WINDOW + Duration::from_millis(1),
+            ),
+            super::DeletedOpOutcome::StillAlive {
+                id,
+                reference: r,
+                path: "Workspace.Model".into(),
+                label: "deleted Workspace.Model".into(),
+            }
+        );
+        assert!(!deleted.contains_key(&id));
+
+        // Explicit server DeleteInstance clears tracking cleanly.
+        deleted.insert(
+            id,
+            super::DeletedLiveRef {
+                reference: r,
+                path: "Workspace.Model".into(),
+                label: "deleted Workspace.Model".into(),
+                deleted_at: t0,
+            },
+        );
+        assert_eq!(
+            super::check_deleted_conflict(&mut deleted, &RepOp::DeleteInstance { id }, t0 + Duration::from_millis(20)),
+            super::DeletedOpOutcome::None
+        );
+        assert!(!deleted.contains_key(&id));
+
+        // NewInstance for a deleted id always reports StillAlive immediately.
+        deleted.insert(
+            id,
+            super::DeletedLiveRef {
+                reference: r,
+                path: "Workspace.Model".into(),
+                label: "deleted Workspace.Model".into(),
+                deleted_at: t0,
+            },
+        );
+        let new_op = RepOp::NewInstance {
+            id,
+            class: "Model".into(),
+            parent: Some(0xe),
+            props: vec![],
+        };
+        assert!(matches!(
+            super::check_deleted_conflict(&mut deleted, &new_op, t0 + Duration::from_millis(10)),
+            super::DeletedOpOutcome::StillAlive { id: got, .. } if got == id
+        ));
     }
 }
