@@ -842,6 +842,7 @@ impl RustudioApp {
         // built-in keyboard zoom fired whenever ours didn't take the key, and
         // the per-frame sync snapped it back a frame later.
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        crate::editor_chrome::configure(egui_ctx);
         rustudio_engine::mouse_lock::note_window(wayland);
         let builtin_tools = rustudio_core::rustudio_settings::BuiltinToolChoices::from_settings();
         let initial_tool = if builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
@@ -4724,6 +4725,10 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
+    fn paint_active_tab_background(&self, ui: &egui::Ui, rect: egui::Rect) -> bool {
+        crate::editor_chrome::paint(ui.painter(), rect, rustudio_addons::chrome::Role::Caption)
+    }
+
     fn paint_tab_icon(&mut self, ui: &mut egui::Ui, tab: &mut Tab, rect: egui::Rect) {
         if let Tab::Script(r) = tab {
             let class = self
@@ -6463,6 +6468,7 @@ impl RustudioApp {
         let cur_theme_rev = theme::rev();
         if cur_theme_rev != self.applied_theme_rev {
             theme::apply(&ctx);
+            crate::editor_chrome::configure(&ctx);
             self.applied_theme_rev = cur_theme_rev;
         }
         let cur_font_rev = crate::addons::font_config_rev();
@@ -6987,56 +6993,62 @@ impl RustudioApp {
             let side_r = if touch_dev { insets[2] } else { 0.0 };
             let bot_pad = if touch_dev { insets[3] } else { 0.0 };
 
-            egui::Panel::top("menu")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::menu_bar())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(6.0 + side_l),
-                            right: to_i8(6.0 + side_r),
-                            top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
-                            bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("menu_bar");
-                    let _ = ed.studio_menu_bar(ui);
-                });
-            if ed.start.visible {
-                ctx.request_repaint();
-            }
-            egui::Panel::top("testbar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::panel())
-                        .inner_margin(egui::Margin {
-                            left: to_i8(8.0 + side_l),
-                            right: to_i8(8.0 + side_r),
-                            top: if compact { 2 } else { 4 },
-                            bottom: if compact { 2 } else { 4 },
-                        }),
-                )
-                .show(ui, |ui| {
-                    let _p = rustudio_core::bench::scope("test_toolbar");
-                    ed.studio_top_row(ui);
-                });
-            if !ed.ui.space.collapsed() {
-                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
-                egui::Panel::top("toolbar")
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Menu, theme::menu_bar(), |ui, fill| {
+                egui::Panel::top("menu")
                     .frame(
                         egui::Frame::new()
-                            .fill(theme::panel())
+                            .fill(fill)
                             .inner_margin(egui::Margin {
                                 left: to_i8(6.0 + side_l),
                                 right: to_i8(6.0 + side_r),
-                                top: pad,
-                                bottom: pad,
+                                top: to_i8(if compact && touch_dev { 1.0 } else if touch_dev { 4.0 } else { 2.0 } + top_pad),
+                                bottom: if compact && touch_dev { 1 } else if touch_dev { 4 } else { 2 },
                             }),
                     )
                     .show(ui, |ui| {
-                        let _p = rustudio_core::bench::scope("ribbon");
-                        ed.studio_ribbon(ui);
-                    });
+                        let _p = rustudio_core::bench::scope("menu_bar");
+                        let _ = ed.studio_menu_bar(ui);
+                    })
+            });
+            if ed.start.visible {
+                ctx.request_repaint();
+            }
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Rail, theme::panel(), |ui, fill| {
+                egui::Panel::top("testbar")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(fill)
+                            .inner_margin(egui::Margin {
+                                left: to_i8(8.0 + side_l),
+                                right: to_i8(8.0 + side_r),
+                                top: if compact { 2 } else { 4 },
+                                bottom: if compact { 2 } else { 4 },
+                            }),
+                    )
+                    .show(ui, |ui| {
+                        let _p = rustudio_core::bench::scope("test_toolbar");
+                        ed.studio_top_row(ui);
+                    })
+            });
+            if !ed.ui.space.collapsed() {
+                let pad = if compact || ed.ui.space.icons_only() { 2 } else { 4 };
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Ribbon, theme::panel(), |ui, fill| {
+                    egui::Panel::top("toolbar")
+                        .frame(
+                            egui::Frame::new()
+                                .fill(fill)
+                                .inner_margin(egui::Margin {
+                                    left: to_i8(6.0 + side_l),
+                                    right: to_i8(6.0 + side_r),
+                                    top: pad,
+                                    bottom: pad,
+                                }),
+                        )
+                        .show(ui, |ui| {
+                            let _p = rustudio_core::bench::scope("ribbon");
+                            ed.studio_ribbon(ui);
+                        })
+                });
             } else {
                 ed.plugins_tab_hidden();
                 ed.hud.ribbon_rect = None;
@@ -7044,9 +7056,11 @@ impl RustudioApp {
             }
             let status = ed.ui.show_status_bar && !touch_dev;
             if status {
-                egui::Panel::bottom("status")
-                    .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin::symmetric(8, 3)))
-                    .show(ui, |ui| ed.status_bar(ui));
+                crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Status, theme::panel_dark(), |ui, fill| {
+                    egui::Panel::bottom("status")
+                        .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(8, 3)))
+                        .show(ui, |ui| ed.status_bar(ui))
+                });
             }
             ed.native_plugins_bottom_bars(ui);
             (side_l, side_r, if status { 0.0 } else { bot_pad })

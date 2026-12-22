@@ -1589,7 +1589,7 @@ impl Editor {
         } else {
             format!("Filter Properties ({})", crate::studio_ui::shortcut_label("Ctrl+Shift+P"))
         };
-        let filter_resp = ui.add(
+        let filter_resp = crate::editor_chrome::field(ui,
             egui::TextEdit::singleline(&mut self.props.filter)
                 .id(egui::Id::new(PROPS_FILTER_ID))
                 .hint_text(filter_hint)
@@ -1784,7 +1784,9 @@ impl Editor {
         let mut resp = p.ui.interact(band_rect, p.ui.id().with(("prop_band", name)), Sense::click());
         resp.set_intrinsic_size(size);
         let painter = p.ui.painter();
-        painter.rect_filled(r, 0.0, band());
+        if !crate::editor_chrome::paint(painter, r, rustudio_addons::chrome::Role::Band) {
+            painter.rect_filled(r, 0.0, band());
+        }
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
         rustudio_engine::ti::paint(painter, tri, if folded { "caret-right-filled" } else { "caret-down-filled" }, text());
         painter.text(

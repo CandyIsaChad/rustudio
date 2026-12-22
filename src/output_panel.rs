@@ -676,7 +676,7 @@ enum OutputAction {
 
 impl OutputState {
     fn search(&mut self, ui: &mut egui::Ui, width: f32) {
-        ui.add(
+        crate::editor_chrome::field(ui,
             egui::TextEdit::singleline(&mut self.filter)
                 .id(egui::Id::new("output_filter_edit"))
                 .hint_text("Filter...")

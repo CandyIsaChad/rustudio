@@ -81,6 +81,7 @@ pub mod fidelity;
 pub mod engine_tables;
 pub mod icons;
 mod window_chrome;
+mod editor_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
@@ -1425,6 +1426,7 @@ pub fn run() -> eframe::Result<()> {
     // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
+    editor_chrome::load_style();
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
         rustudio_core::profiler::load_saved_config();

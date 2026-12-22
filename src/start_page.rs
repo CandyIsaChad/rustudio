@@ -936,45 +936,53 @@ impl Editor {
         } else {
             let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
             let top_inset = insets[1].clamp(0.0, 120.0);
-            let top_h = 32.0 + top_inset;
+            let top_h = top_inset + if crate::editor_chrome::native_frame() { 24.0 } else { 32.0 };
             let top_side = 6.0;
 
-            egui::Panel::top("start_top")
-                .exact_size(top_h)
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: clamp_i8(insets[0].max(top_side)),
-                    right: clamp_i8(insets[2].max(top_side)),
-                    top: clamp_i8(top_inset + 2.0),
-                    bottom: 2,
-                }))
-                .show(ui, |ui| self.start_top(ui, &mut todo));
-            egui::Panel::top("start_account")
-                .exact_size(36.0)
-                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin {
-                    right: clamp_i8(insets[2].max(10.0)),
-                    ..Default::default()
-                }))
-                .show(ui, |ui| self.start_account_bar(ui, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Menu, theme::menu_bar(), |ui, fill| {
+                egui::Panel::top("start_top")
+                    .exact_size(top_h)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: clamp_i8(insets[0].max(top_side)),
+                        right: clamp_i8(insets[2].max(top_side)),
+                        top: clamp_i8(top_inset + 2.0),
+                        bottom: 2,
+                    }))
+                    .show(ui, |ui| self.start_top(ui, &mut todo))
+            });
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Rail, theme::panel(), |ui, fill| {
+                egui::Panel::top("start_account")
+                    .exact_size(36.0)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        right: clamp_i8(insets[2].max(10.0)),
+                        ..Default::default()
+                    }))
+                    .show(ui, |ui| self.start_account_bar(ui, &mut todo))
+            });
             let nav_left = insets[0].max(10.0);
-            egui::Panel::left("start_nav")
-                .exact_size(220.0)
-                .resizable(false)
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: clamp_i8(nav_left),
-                    right: 10,
-                    top: 15,
-                    bottom: clamp_i8(insets[3].max(14.0)),
-                }))
-                .show(ui, |ui| self.start_nav(ui, false, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Nav, theme::menu_bar(), |ui, fill| {
+                egui::Panel::left("start_nav")
+                    .exact_size(220.0)
+                    .resizable(false)
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: clamp_i8(nav_left),
+                        right: 10,
+                        top: 15,
+                        bottom: clamp_i8(insets[3].max(14.0)),
+                    }))
+                    .show(ui, |ui| self.start_nav(ui, false, &mut todo))
+            });
             let body_right = insets[2].max(20.0);
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
-                    left: 28,
-                    right: clamp_i8(body_right),
-                    top: 20,
-                    bottom: 12,
-                }))
-                .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo));
+            crate::editor_chrome::panel(ui, rustudio_addons::chrome::Role::Welcome, theme::menu_bar(), |ui, fill| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin {
+                        left: 28,
+                        right: clamp_i8(body_right),
+                        top: 20,
+                        bottom: 12,
+                    }))
+                    .show(ui, |ui| self.start_body(ui, false, false, insets[3], ime_h, &mut todo))
+            });
         }
 
         for d in todo {
@@ -1203,8 +1211,10 @@ impl Editor {
         let mut chosen = None;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.spacing_mut().button_padding.x = 7.0;
-            let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
-            crate::icons::paint_menu_logo(ui.painter(), badge);
+            if !crate::editor_chrome::native_frame() {
+                let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
+                crate::icons::paint_menu_logo(ui.painter(), badge);
+            }
             for (title, items) in [("File", FILE), ("Plugins", PLUGINS), ("Help", HELP)] {
                 let menu = ui.menu_button(title, |ui| self.menu_items(ui, items, &mut chosen));
                 self.ui_rects.insert(crate::studio_ui::menu_rect_key(title), menu.response.rect);
@@ -1213,7 +1223,9 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            crate::window_chrome::caption(ui, rect, "Rustudio");
+            if !crate::editor_chrome::native_frame() {
+                crate::window_chrome::caption(ui, rect, "Rustudio");
+            }
         });
         match chosen.as_deref() {
             Some("new") => todo.push(Do::Template(self.start.default_template())),
@@ -1274,7 +1286,7 @@ impl Editor {
             if settings.clicked() {
                 todo.push(Do::Settings);
             }
-            let search = ui.add(
+            let search = crate::editor_chrome::field(ui,
                 egui::TextEdit::singleline(&mut self.start.search)
                     .id(egui::Id::new("start_page_search"))
                     .hint_text("Search")
@@ -1326,6 +1338,11 @@ impl Editor {
         ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+            use rustudio_addons::chrome::Role;
+            let role = if fill == theme::accent() { Role::Selection } else { Role::Control };
+            if crate::editor_chrome::has(role) {
+                return crate::editor_chrome::button(ui, [w, btn_h], text, role);
+            }
             ui.add_sized(
                 [w, btn_h],
                 egui::Button::new(RichText::new(text).color(theme::text_on(fill)).strong())
@@ -1968,6 +1985,14 @@ impl Editor {
         let hov = !touch && ui.rect_contains_pointer(r) && !dragging && !carrying;
         let title = if renaming { "" } else { e.name() };
         paint_card(ui, r, cs, hov, title, &sub, |p, tr| match e {
+            Entry::Roblox(_) if crate::editor_chrome::with_style(|s| s.cover_thumbnails) && thumb.is_some() => {
+                // The built-in templates have square cover art. Crop equally above and below.
+                let span = (tr.height() / tr.width()).min(1.0);
+                let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), Vec2::new(1.0, span));
+                if let Some(tex) = thumb {
+                    p.image(tex, tr.shrink(3.0), uv, Color32::WHITE);
+                }
+            }
             Entry::Roblox(t) => icon_thumb(p, tr, thumb, &t.name),
             Entry::Custom(c) => custom_thumb(p, tr, thumb, c.thumb.is_none() && c.preview.is_some(), &c.name),
         });
@@ -2372,9 +2397,13 @@ fn card(ui: &mut egui::Ui, cs: CardSize, title: &str, sub: &str, thumb: impl FnO
 
 fn paint_card(ui: &egui::Ui, r: Rect, cs: CardSize, hov: bool, title: &str, sub: &str, thumb: impl FnOnce(&egui::Painter, Rect)) {
     let p = ui.painter().with_clip_rect(r);
-    p.rect_filled(r, CornerRadius::same(6), if hov { theme::active_tab() } else { theme::panel_dark() });
+    use rustudio_addons::chrome::Role;
+    if !crate::editor_chrome::paint(&p, r, if hov { Role::CardHover } else { Role::Card }) {
+        p.rect_filled(r, CornerRadius::same(6), if hov { theme::active_tab() } else { theme::panel_dark() });
+    }
     let tr = Rect::from_min_size(r.min, Vec2::new(r.width(), cs.thumb_h));
     thumb(&p.with_clip_rect(tr), tr);
+    crate::editor_chrome::card_edges(&p, r, tr);
     if hov {
         p.rect_stroke(r, CornerRadius::same(6), Stroke::new(1.5, theme::select()), egui::StrokeKind::Inside);
     }

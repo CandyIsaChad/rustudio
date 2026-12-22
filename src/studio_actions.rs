@@ -3,7 +3,7 @@
 //! yet is disabled rather than faked.
 
 
-use egui::{Rect, RichText, Sense, Vec2};
+use egui::{Color32, Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -25,16 +25,26 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, 
 }
 
 pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
+    command_item(ui, None, label, shortcut, enabled, checked, col, w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_item(ui: &mut egui::Ui, command: Option<&str>, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     let p = ui.painter();
-    if enabled && resp.hovered() {
+    if enabled && resp.hovered() && !crate::editor_chrome::paint(p, r, rustudio_addons::chrome::Role::Hover) {
         p.rect_filled(r, 2.0, theme::hover_bg());
     }
     let c = if enabled { theme::text() } else { theme::text_dim() };
     if checked == Some(true) {
         let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
         rustudio_engine::ti::paint(p, cr, "check", c);
+    }
+    if let (None | Some(false), Some(action)) = (checked, command) {
+        let ir = Rect::from_center_size(egui::pos2(r.left() + 10.0, r.center().y), Vec2::splat(16.0));
+        let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(120) };
+        crate::addons::paint_command_icon(p, ir, "menu", action, tint);
     }
     let font = egui::FontId::proportional(13.0);
     p.text(egui::pos2(r.min.x + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), c);
@@ -1576,8 +1586,10 @@ impl Editor {
             } else {
                 // Studio's desktop title bar is 32 px including the frame margins.
                 ui.spacing_mut().button_padding.x = 7.0;
-                let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
-                crate::icons::paint_menu_logo(ui.painter(), badge);
+                if !crate::editor_chrome::native_frame() {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
+                    crate::icons::paint_menu_logo(ui.painter(), badge);
+                }
             }
             for (title, items) in MENUS {
                 let expected_popup_id = ui.next_auto_id().with("popup");
@@ -1608,7 +1620,7 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            if title_rect.width() > 0.0 {
+            if title_rect.width() > 0.0 && (!crate::editor_chrome::native_frame() || self.game.doc.cloud.is_some()) {
                 #[cfg(not(target_arch = "wasm32"))]
                 let cloud = match &self.game.doc.cloud {
                     Some(o) => {
@@ -1653,6 +1665,9 @@ impl Editor {
     pub(crate) fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
         let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
+        let gutter = crate::editor_chrome::has(rustudio_addons::chrome::Role::Gutter).then(|| {
+            (ui.painter().add(egui::Shape::Noop), ui.cursor().min)
+        });
         for m in items {
             match m {
                 M::S => {
@@ -1667,7 +1682,7 @@ impl Editor {
                     };
                     let (en, ck) = self.action_state(a);
                     let eff_sc = self.ui.shortcuts.menu_display_shortcut(a, sc);
-                    if menu_item_at(ui, label, &eff_sc, en, ck, col, w).clicked() {
+                    if command_item(ui, Some(a), label, &eff_sc, en, ck, col, w).clicked() {
                         *chosen = Some(a.to_string());
                         ui.close();
                     }
@@ -1703,6 +1718,10 @@ impl Editor {
                     });
                 }
             }
+        }
+        if let Some((idx, start)) = gutter {
+            let rect = Rect::from_min_max(start, egui::pos2(start.x + 21.0, ui.cursor().top()));
+            ui.painter().set(idx, crate::editor_chrome::gutter(rect));
         }
     }
 

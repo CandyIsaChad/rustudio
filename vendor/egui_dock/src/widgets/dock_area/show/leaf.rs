@@ -553,7 +553,7 @@ impl<Tab> DockArea<'_, Tab> {
                 let response = tabs_ui
                     .scope_builder(UiBuilder::new().layer_id(layer_id), |ui| {
                         let (resp, close_resp, pop_resp, icon_rect) = self.tab_title(
-                            ui,
+                            tab_viewer, ui,
                             &tab_style,
                             id,
                             label,
@@ -592,7 +592,7 @@ impl<Tab> DockArea<'_, Tab> {
                     tabs_ui.allocate_space(vec2(tab_style.spacing, 0.0));
                 }
                 let (mut response, close_response, pop_response, icon_rect) = self.tab_title(
-                    tabs_ui,
+                    tab_viewer, tabs_ui,
                     &tab_style,
                     id,
                     label,
@@ -1232,6 +1232,7 @@ impl<Tab> DockArea<'_, Tab> {
     #[allow(clippy::too_many_arguments)]
     fn tab_title(
         &mut self,
+        tab_viewer: &impl TabViewer,
         ui: &mut Ui,
         tab_style: &TabStyle,
         id: Id,
@@ -1316,7 +1317,8 @@ impl<Tab> DockArea<'_, Tab> {
 
         // Draw the full tab first and then the stroke on top to avoid the stroke
         // mixing with the background color.
-        if tab_style.bg_fill != Color32::TRANSPARENT {
+        let painted = active && tab_viewer.paint_active_tab_background(ui, tab_rect);
+        if !painted && tab_style.bg_fill != Color32::TRANSPARENT {
             ui.painter()
                 .rect_filled(tab_rect, tab_style.corner_radius, tab_style.bg_fill);
         }
@@ -1329,7 +1331,7 @@ impl<Tab> DockArea<'_, Tab> {
                 StrokeKind::Inside,
             );
         }
-        if active && !is_being_dragged && tab_style.bg_fill != Color32::TRANSPARENT {
+        if active && !painted && !is_being_dragged && tab_style.bg_fill != Color32::TRANSPARENT {
             // Make the tab name area connect with the tab ui area.
             ui.painter().hline(
                 RangeInclusive::new(

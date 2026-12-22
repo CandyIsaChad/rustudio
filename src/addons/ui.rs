@@ -672,7 +672,23 @@ impl ManageAddonsDialog {
                         ui.add_space(8.0);
                     }
 
-                    // Contributions breakdown (read-only metadata; selection lives in dedicated tabs).
+                    // Offer a bundle action only when each choice is unambiguous.
+                    let parts = [&addon.script_theme_ids, &addon.icon_pack_ids, &addon.font_pack_ids];
+                    if addon.ui_theme_ids.len() == 1 && parts.iter().all(|p| p.len() <= 1)
+                        && parts.iter().any(|p| !p.is_empty())
+                    {
+                        if ui.add_enabled(is_enabled, egui::Button::new("Apply full theme"))
+                            .on_hover_text("Use this add-on's UI, syntax, icons and fonts where provided. Keep other choices.")
+                            .clicked()
+                        {
+                            actions.pick_ui_theme = addon.ui_theme_ids.first().cloned();
+                            actions.pick_script_theme = addon.script_theme_ids.first().cloned();
+                            actions.pick_icon_pack = addon.icon_pack_ids.first().cloned();
+                            actions.pick_font_pack = addon.font_pack_ids.first().cloned();
+                        }
+                        ui.add_space(8.0);
+                    }
+
                     ui.label(RichText::new("Contributions").strong().size(12.5));
                     ui.add_space(4.0);
                     egui::Frame::new()

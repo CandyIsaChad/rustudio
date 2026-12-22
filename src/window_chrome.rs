@@ -4,6 +4,10 @@ use egui::{pos2, vec2, Color32, Context, Rect, Sense, Stroke, Ui, ViewportComman
 use rustudio_engine::theme;
 
 pub fn enabled() -> bool {
+    supports_integrated_frame() && !crate::editor_chrome::native_frame()
+}
+
+fn supports_integrated_frame() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         cfg!(any(windows, target_os = "linux"))
@@ -13,12 +17,13 @@ pub fn enabled() -> bool {
 
 /// The setup and compact Start screens have no desktop header.
 pub fn sync(ctx: &Context, desktop_header: bool) {
-    if !enabled() {
+    if !supports_integrated_frame() {
         return;
     }
+    let desktop_header = desktop_header && !crate::editor_chrome::native_frame();
     let old = ctx.data_mut(|d| {
         let id = egui::Id::new("desktop-header");
-        let old = d.get_temp::<bool>(id).unwrap_or(true);
+        let old = d.get_temp::<bool>(id).unwrap_or_else(enabled);
         d.insert_temp(id, desktop_header);
         old
     });

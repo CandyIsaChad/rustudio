@@ -87,6 +87,19 @@ fn paint_tool_background(
     active: bool, enabled: bool, dropdown: bool,
 ) {
     let p = ui.painter();
+    use rustudio_addons::chrome::Role;
+    let role = if enabled && response.is_pointer_button_down_on() {
+        Some(Role::Pressed)
+    } else if active {
+        Some(Role::Selection)
+    } else if enabled && response.hovered() {
+        Some(Role::Hover)
+    } else {
+        None
+    };
+    if role.is_some_and(|role| crate::editor_chrome::paint(p, response.rect, role)) {
+        return;
+    }
     if active && response.rect.height() == LABELED_STRIP {
         let fill = theme::panel().lerp_to_gamma(theme::accent(), 0.22);
         let edge = fill.lerp_to_gamma(theme::accent(), 0.35);
@@ -195,7 +208,8 @@ fn ribbon_button_impl(
         theme::text()
     };
     let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
-    let painted = studio_action.is_some_and(|act| crate::addons::paint_studio_ribbon_icon(p, icon_r, act, tint));
+    let painted = studio_action.is_some_and(|act| crate::addons::paint_studio_ribbon_icon(p, icon_r, act, tint))
+        || crate::addons::paint_command_icon(p, icon_r, "tool", icon, tint);
     if !painted {
         let icon_color = icon_tint.unwrap_or_else(|| ribbon_icon_color(icon));
         let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
@@ -273,7 +287,11 @@ fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egu
         ui.painter().rect_filled(r, 3.0, theme::hover_bg());
     }
     let col = if enabled { color } else { color.gamma_multiply(0.35) };
-    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(4.0, 4.0)), icon, col);
+    let ir = r.shrink(4.0);
+    let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(110) };
+    if !crate::addons::paint_command_icon(ui.painter(), ir, "strip", icon, tint) {
+        rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+    }
     resp
 }
 
@@ -450,7 +468,10 @@ impl Editor {
                 } else {
                     Color32::TRANSPARENT
                 };
-                ui.painter().rect_filled(r, 4.0, bg);
+                let role = if active { rustudio_addons::chrome::Role::Caption } else { rustudio_addons::chrome::Role::Hover };
+                if bg != Color32::TRANSPARENT && !crate::editor_chrome::paint(ui.painter(), r, role) {
+                    ui.painter().rect_filled(r, 4.0, bg);
+                }
                 let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
                 let font = egui::FontId::proportional(13.0);
                 ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
@@ -543,7 +564,10 @@ impl Editor {
                 } else {
                     Color32::TRANSPARENT
                 };
-                child.painter().rect_filled(r, 4.0, bg);
+                let role = if active { rustudio_addons::chrome::Role::Caption } else { rustudio_addons::chrome::Role::Hover };
+                if bg != Color32::TRANSPARENT && !crate::editor_chrome::paint(child.painter(), r, role) {
+                    child.painter().rect_filled(r, 4.0, bg);
+                }
                 let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
                 let font = egui::FontId::proportional(13.0);
                 child.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
@@ -2005,6 +2029,7 @@ impl Editor {
         let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
         let painted = studio_action
             .is_some_and(|act| crate::addons::paint_studio_ribbon_icon(&p, icon_r, act, tint))
+            || crate::addons::paint_command_icon(&p, icon_r, "tool", fallback_icon, tint)
             || plugin_icon.is_some_and(|uri| self.paint_builtin_icon(&ctx, &p, icon_r, uri, tint));
         if !painted {
             let icon_color = ribbon_icon_color(fallback_icon);
