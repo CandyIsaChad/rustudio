@@ -457,7 +457,7 @@ pub(crate) fn content_file(content: &Path, rest: &str) -> Option<(PathBuf, PathB
     find(content.to_owned()).or_else(|| {
         content.canonicalize().ok().and_then(|c| c.parent().map(Path::to_owned))
             .into_iter()
-            .chain(crate::default_scripts::studio_dir())
+            .chain(crate::default_scripts::studio_dirs())
             .chain(crate::paths::installed_studio())
             .chain(crate::paths::windows_studio_install())
             .flat_map(|s| ["content", "StudioContent", "PlatformContent/pc", "ExtraContent"].map(|d| s.join(d)))
@@ -527,7 +527,7 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
                 .ok()
                 .and_then(|c| c.parent().map(|s| s.to_path_buf()))
                 .into_iter()
-                .chain(crate::default_scripts::studio_dir())
+                .chain(crate::default_scripts::studio_dirs())
                 .chain(crate::paths::installed_studio())
                 .chain(crate::paths::windows_studio_install())
                 .flat_map(|s| {
@@ -620,8 +620,12 @@ pub fn read_studio_file(rel: &str) -> Option<Arc<Vec<u8>>> {
     if let Some(b) = crate::studio_vfs::read_studio(rel) {
         return Some(b);
     }
-    let dir = crate::default_scripts::studio_dir()?;
-    std::fs::read(dir.join(rel)).ok().map(Arc::new)
+    for dir in crate::default_scripts::studio_dirs() {
+        if let Ok(bytes) = std::fs::read(dir.join(rel)) {
+            return Some(Arc::new(bytes));
+        }
+    }
+    None
 }
 
 /// Reads a UTF-8 text file relative to the Studio install root.
@@ -629,8 +633,12 @@ pub fn read_studio_text(rel: &str) -> Option<String> {
     if let Some(t) = crate::studio_vfs::read_studio_text(rel) {
         return Some(t);
     }
-    let dir = crate::default_scripts::studio_dir()?;
-    std::fs::read_to_string(dir.join(rel)).ok()
+    for dir in crate::default_scripts::studio_dirs() {
+        if let Ok(text) = std::fs::read_to_string(dir.join(rel)) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 pub enum Fetch {
@@ -5865,6 +5873,258 @@ pub fn body_template_uvs(part: &str, positions: &[Vec3]) -> Option<Vec<Vec2>> {
     Some(out)
 }
 
+/// Padded 512×512 six-face atlas for R6 (and R15-fallback) classic clothing.
+/// Sampling the raw 585×559 template directly bleeds the bright guide borders
+/// around each face rectangle across bevels via bilinear filtering and mipmaps.
+/// Packing the part's 6 faces into power-of-two-aligned tiles with 32–96 px of
+/// edge-clamped padding isolates every face up through mip 5 with zero bleed.
+pub const PART_ATLAS_SIZE: u32 = 512;
+
+/// Power-of-two tile `(tx, ty, tw, th)` in the 512×512 part atlas for each face
+/// (`front`, `back`, `px`, `nx`, `top`, `bottom`).
+const PART_ATLAS_TILES: [[u32; 4]; 6] = [
+    [0, 0, 256, 256],     // front
+    [256, 0, 256, 256],   // back
+    [0, 256, 128, 256],   // px
+    [128, 256, 128, 256], // nx
+    [256, 256, 256, 128], // top
+    [256, 384, 256, 128], // bottom
+];
+
+/// Content rectangle `[cx, cy, cw, ch]` centered inside `PART_ATLAS_TILES[face]`
+/// at 1:1 native template pixel resolution.
+fn part_atlas_content(regions: &BoxRegions, face: usize) -> [f32; 4] {
+    let src = match face {
+        0 => regions.front,
+        1 => regions.back,
+        2 => regions.px,
+        3 => regions.nx,
+        4 => regions.top,
+        _ => regions.bottom,
+    };
+    let [tx, ty, tw, th] = PART_ATLAS_TILES[face];
+    let cw = src[2];
+    let ch = src[3];
+    let cx = tx as f32 + (tw as f32 - cw) * 0.5;
+    let cy = ty as f32 + (th as f32 - ch) * 0.5;
+    [cx, cy, cw, ch]
+}
+
+fn part_atlas_regions(regions: &BoxRegions) -> BoxRegions {
+    BoxRegions {
+        front: part_atlas_content(regions, 0),
+        back: part_atlas_content(regions, 1),
+        px: part_atlas_content(regions, 2),
+        nx: part_atlas_content(regions, 3),
+        top: part_atlas_content(regions, 4),
+        bottom: part_atlas_content(regions, 5),
+    }
+}
+
+/// Like [`template_box`], but UVs target the bleed-free 512×512 [`classic_part_atlas`].
+pub fn atlas_template_box(role: &ClothingRole) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec2>) {
+    let atlas_role = ClothingRole {
+        regions: part_atlas_regions(&role.regions),
+        ..*role
+    };
+    let (pos, nrm, mut uvs) = template_box(&atlas_role);
+    let sx = TEMPLATE_W / PART_ATLAS_SIZE as f32;
+    let sy = TEMPLATE_H / PART_ATLAS_SIZE as f32;
+    for uv in &mut uvs {
+        uv.x *= sx;
+        uv.y *= sy;
+    }
+    (pos, nrm, uvs)
+}
+
+/// Like [`body_template_uvs`], but UVs target the bleed-free 512×512 [`classic_part_atlas`].
+pub fn body_atlas_template_uvs(part: &str, positions: &[Vec3]) -> Option<Vec<Vec2>> {
+    let role = clothing_role(part)?;
+    let atlas_role = ClothingRole {
+        regions: part_atlas_regions(&role.regions),
+        ..role
+    };
+    let sx = TEMPLATE_W / PART_ATLAS_SIZE as f32;
+    let sy = TEMPLATE_H / PART_ATLAS_SIZE as f32;
+    let mut out = Vec::with_capacity(positions.len());
+    for tri in positions.chunks(3) {
+        if tri.len() < 3 {
+            out.extend(tri.iter().map(|_| Vec2::ZERO));
+            continue;
+        }
+        let mut n = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+        if n.dot(tri[0] + tri[1] + tri[2]) < 0.0 {
+            n = -n;
+        }
+        out.extend(tri.iter().map(|p| {
+            let mut uv = template_uv(&atlas_role, n, *p);
+            uv.x *= sx;
+            uv.y *= sy;
+            uv
+        }));
+    }
+    Some(out)
+}
+
+/// Stable cache key tag identifying which 6 template regions `role` packs into a part atlas.
+pub fn part_atlas_slot(part: &str) -> Option<&'static str> {
+    let role = clothing_role(part)?;
+    Some(match role.layer {
+        ClothingLayer::Torso => "torso",
+        ClothingLayer::Shirt => if role.regions.front[0] < 250.0 { "rarm" } else { "larm" },
+        ClothingLayer::Pants => if role.regions.front[0] < 250.0 { "rleg" } else { "lleg" },
+    })
+}
+
+/// Composites and packs a body part's 6 clothing faces into a bleed-free 512×512
+/// atlas with 32–96 px edge-clamped borders per face, applying `Color3` tints.
+pub fn classic_part_atlas(
+    role: &ClothingRole,
+    under: Option<&Rgba>,
+    under_tint: [u8; 3],
+    over: Option<&Rgba>,
+    over_tint: [u8; 3],
+) -> Option<Rgba> {
+    if under.is_none() && over.is_none() {
+        return None;
+    }
+    let w = PART_ATLAS_SIZE;
+    let h = PART_ATLAS_SIZE;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let ut = [under_tint[0] as f32 / 255.0, under_tint[1] as f32 / 255.0, under_tint[2] as f32 / 255.0];
+    let ot = [over_tint[0] as f32 / 255.0, over_tint[1] as f32 / 255.0, over_tint[2] as f32 / 255.0];
+
+    let sample_region = |im: &Rgba, src: [f32; 4], lx: i32, ly: i32, cw: i32, ch: i32| -> [u8; 4] {
+        let sx_f = (src[0] + (lx.clamp(0, cw - 1) as f32 + 0.5)) * (im.width as f32 / TEMPLATE_W);
+        let sy_f = (src[1] + (ly.clamp(0, ch - 1) as f32 + 0.5)) * (im.height as f32 / TEMPLATE_H);
+        let min_x = (src[0] * (im.width as f32 / TEMPLATE_W)).floor().max(0.0) as i32;
+        let max_x = (((src[0] + src[2]) * (im.width as f32 / TEMPLATE_W)).ceil() as i32 - 1)
+            .clamp(min_x, im.width.saturating_sub(1) as i32);
+        let min_y = (src[1] * (im.height as f32 / TEMPLATE_H)).floor().max(0.0) as i32;
+        let max_y = (((src[1] + src[3]) * (im.height as f32 / TEMPLATE_H)).ceil() as i32 - 1)
+            .clamp(min_y, im.height.saturating_sub(1) as i32);
+        let px = (sx_f.floor() as i32).clamp(min_x, max_x) as u32;
+        let py = (sy_f.floor() as i32).clamp(min_y, max_y) as u32;
+        let i = ((py * im.width + px) * 4) as usize;
+        im.pixels
+            .get(i..i + 4)
+            .map(|s| [s[0], s[1], s[2], s[3]])
+            .unwrap_or([0, 0, 0, 0])
+    };
+
+    let src_rects = [
+        role.regions.front,
+        role.regions.back,
+        role.regions.px,
+        role.regions.nx,
+        role.regions.top,
+        role.regions.bottom,
+    ];
+
+    for (face, &src) in src_rects.iter().enumerate() {
+        let [tx, ty, tw, th] = PART_ATLAS_TILES[face];
+        let cw = src[2] as i32;
+        let ch = src[3] as i32;
+        let cx = tx as i32 + (tw as i32 - cw) / 2;
+        let cy = ty as i32 + (th as i32 - ch) / 2;
+        for y in ty..ty + th {
+            let ly = y as i32 - cy;
+            for x in tx..tx + tw {
+                let lx = x as i32 - cx;
+                let px = match (under, over) {
+                    (Some(u), None) => {
+                        let us = sample_region(u, src, lx, ly, cw, ch);
+                        [
+                            ((us[0] as u32 * under_tint[0] as u32 + 127) / 255) as u8,
+                            ((us[1] as u32 * under_tint[1] as u32 + 127) / 255) as u8,
+                            ((us[2] as u32 * under_tint[2] as u32 + 127) / 255) as u8,
+                            us[3],
+                        ]
+                    }
+                    (None, Some(o)) => {
+                        let os = sample_region(o, src, lx, ly, cw, ch);
+                        [
+                            ((os[0] as u32 * over_tint[0] as u32 + 127) / 255) as u8,
+                            ((os[1] as u32 * over_tint[1] as u32 + 127) / 255) as u8,
+                            ((os[2] as u32 * over_tint[2] as u32 + 127) / 255) as u8,
+                            os[3],
+                        ]
+                    }
+                    (Some(u), Some(o)) => {
+                        let us = sample_region(u, src, lx, ly, cw, ch);
+                        let os = sample_region(o, src, lx, ly, cw, ch);
+                        let oa = os[3] as f32 / 255.0;
+                        let ua = us[3] as f32 / 255.0;
+                        let a = oa + ua * (1.0 - oa);
+                        let mut out = [0u8; 4];
+                        for c in 0..3 {
+                            let v = if a > 0.0 {
+                                (os[c] as f32 * ot[c] * oa + us[c] as f32 * ut[c] * ua * (1.0 - oa)) / a
+                            } else {
+                                0.0
+                            };
+                            out[c] = v.round().clamp(0.0, 255.0) as u8;
+                        }
+                        out[3] = (a * 255.0).round() as u8;
+                        out
+                    }
+                    (None, None) => [0, 0, 0, 0],
+                };
+                let di = ((y * w + x) * 4) as usize;
+                pixels[di..di + 4].copy_from_slice(&px);
+            }
+        }
+    }
+
+    // Bleed opaque neighbor RGB into adjacent alpha=0 pixels (preserving alpha=0)
+    // so short-sleeve / neckline alpha cutouts never pull white transparent RGB
+    // into bilinear edges.
+    let mut has_rgb: Vec<bool> = pixels.chunks_exact(4).map(|p| p[3] > 0).collect();
+    let mut prev = pixels.clone();
+    let mut prev_has = has_rgb.clone();
+    for _ in 0..2 {
+        for &[tx, ty, tw, th] in &PART_ATLAS_TILES {
+            let (x0, x1) = (tx as usize, (tx + tw) as usize);
+            let (y0, y1) = (ty as usize, (ty + th) as usize);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = y * w as usize + x;
+                    if prev_has[idx] {
+                        continue;
+                    }
+                    let (mut r, mut g, mut b, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+                    for (nx, ny) in [
+                        (x.saturating_sub(1), y),
+                        ((x + 1).min(x1 - 1), y),
+                        (x, y.saturating_sub(1)),
+                        (x, (y + 1).min(y1 - 1)),
+                    ] {
+                        let nidx = ny * w as usize + nx;
+                        if prev_has[nidx] {
+                            let ni = nidx * 4;
+                            r += prev[ni] as u32;
+                            g += prev[ni + 1] as u32;
+                            b += prev[ni + 2] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 {
+                        let i = idx * 4;
+                        pixels[i] = (r / cnt) as u8;
+                        pixels[i + 1] = (g / cnt) as u8;
+                        pixels[i + 2] = (b / cnt) as u8;
+                        has_rgb[idx] = true;
+                    }
+                }
+            }
+        }
+        prev.copy_from_slice(&pixels);
+        prev_has.copy_from_slice(&has_rgb);
+    }
+
+    Some(Rgba { width: w, height: h, pixels })
+}
+
 /// A mesh's positions / normals / UVs as uploaded (normalized to its unit box).
 pub fn mesh_for_upload(bytes: &[u8]) -> Option<(Vec<Vec3>, Vec<Vec3>, Vec<Vec2>)> {
     let (p, n, uv, _, _, _, _) = load_mesh_projected(bytes).ok()?;
@@ -6129,15 +6389,36 @@ pub fn r15_composite(look: &R15Look, shirt: Option<&Rgba>, pants: Option<&Rgba>)
     Some(Rgba { width: w, height: h, pixels: t.px })
 }
 
-/// Shirt over pants (alpha "over"), for torso parts.
-pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba> {
+/// Multiply an RGBA image's sRGB channels by `tint` (0..=255), keeping alpha.
+fn tint_rgba(im: &Rgba, tint: [u8; 3]) -> Rgba {
+    if tint == [255, 255, 255] {
+        return im.clone();
+    }
+    let mut out = im.clone();
+    for px in out.pixels.chunks_exact_mut(4) {
+        for c in 0..3 {
+            px[c] = ((px[c] as u32 * tint[c] as u32 + 127) / 255) as u8;
+        }
+    }
+    out
+}
+
+/// Shirt over pants (alpha "over"), each tinted by its `Color3` (sRGB bytes).
+pub fn composite_over_tinted(
+    under: Option<&Rgba>,
+    under_tint: [u8; 3],
+    over: Option<&Rgba>,
+    over_tint: [u8; 3],
+) -> Option<Rgba> {
     match (under, over) {
         (None, None) => None,
-        (Some(u), None) => Some(u.clone()),
-        (None, Some(o)) => Some(o.clone()),
+        (Some(u), None) => Some(tint_rgba(u, under_tint)),
+        (None, Some(o)) => Some(tint_rgba(o, over_tint)),
         (Some(u), Some(o)) => {
             let (w, h) = (o.width, o.height);
             let mut out = o.clone();
+            let ut = [under_tint[0] as f32 / 255.0, under_tint[1] as f32 / 255.0, under_tint[2] as f32 / 255.0];
+            let ot = [over_tint[0] as f32 / 255.0, over_tint[1] as f32 / 255.0, over_tint[2] as f32 / 255.0];
             for y in 0..h {
                 for x in 0..w {
                     // Sample the under-image at the same relative position.
@@ -6157,7 +6438,7 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
                     let mut px = [0u8; 4];
                     for c in 0..3 {
                         let v = if a > 0.0 {
-                            (os[c] as f32 * oa + us[c] as f32 * ua * (1.0 - oa)) / a
+                            (os[c] as f32 * ot[c] * oa + us[c] as f32 * ut[c] * ua * (1.0 - oa)) / a
                         } else {
                             0.0
                         };
@@ -6170,6 +6451,11 @@ pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba>
             Some(out)
         }
     }
+}
+
+/// Shirt over pants (alpha "over"), for torso parts.
+pub fn composite_over(under: Option<&Rgba>, over: Option<&Rgba>) -> Option<Rgba> {
+    composite_over_tinted(under, [255, 255, 255], over, [255, 255, 255])
 }
 
 #[cfg(test)]
@@ -7594,6 +7880,57 @@ mod tests {
             })
             .unwrap();
         assert!((uvs[i] - Vec2::new(231.0 / TEMPLATE_W, 74.0 / TEMPLATE_H)).length() < 1e-5);
+    }
+
+    #[test]
+    fn composite_over_tinted_applies_pants_and_shirt_color3() {
+        let pants = Rgba { width: 1, height: 1, pixels: vec![200, 180, 160, 255] };
+        let black = composite_over_tinted(Some(&pants), [0, 0, 0], None, [255, 255, 255]).unwrap();
+        assert_eq!(black.pixels, vec![0, 0, 0, 255]);
+
+        let shirt = Rgba { width: 1, height: 1, pixels: vec![255, 255, 255, 128] };
+        let layered = composite_over_tinted(Some(&pants), [0, 0, 0], Some(&shirt), [255, 0, 0]).unwrap();
+        // 50% red shirt over 100% black pants -> ~128 red, 0 green, 0 blue, opaque alpha.
+        assert!((layered.pixels[0] as i32 - 128).abs() <= 1);
+        assert_eq!(layered.pixels[1], 0);
+        assert_eq!(layered.pixels[2], 0);
+        assert_eq!(layered.pixels[3], 255);
+    }
+
+    #[test]
+    fn classic_part_atlas_isolates_face_regions_from_template_guide_borders() {
+        // Fill a 585x559 template with bright grey guide borders (227,227,227)
+        // outside every torso face region and solid brown (62,38,26) inside.
+        let (tw, th) = (TEMPLATE_W as u32, TEMPLATE_H as u32);
+        let mut pixels = vec![227u8; (tw * th * 4) as usize];
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for rect in [TORSO.front, TORSO.back, TORSO.px, TORSO.nx, TORSO.top, TORSO.bottom] {
+            let (rx, ry, rw, rh) = (rect[0] as u32, rect[1] as u32, rect[2] as u32, rect[3] as u32);
+            for y in ry..ry + rh {
+                for x in rx..rx + rw {
+                    let i = ((y * tw + x) * 4) as usize;
+                    pixels[i..i + 4].copy_from_slice(&[62, 38, 26, 255]);
+                }
+            }
+        }
+        let template = Rgba { width: tw, height: th, pixels };
+        let role = clothing_role("Torso").unwrap();
+        let atlas = classic_part_atlas(&role, None, [255; 3], Some(&template), [255; 3]).unwrap();
+        assert_eq!((atlas.width, atlas.height), (PART_ATLAS_SIZE, PART_ATLAS_SIZE));
+        // Every single pixel in the 512x512 atlas (including the 32-64 px bleed
+        // padding around every face) must be pure brown, with zero guide border bleed.
+        for px in atlas.pixels.chunks_exact(4) {
+            assert_eq!(px, &[62, 38, 26, 255]);
+        }
+        // Box UVs for the front face land strictly inside tile 0's centered content rect.
+        let (pos, _, uvs) = atlas_template_box(&role);
+        let i = pos
+            .iter()
+            .position(|p| (p.z + 0.5).abs() < 1e-6 && (p.x - 0.5).abs() < 1e-6 && (p.y - 0.5).abs() < 1e-6)
+            .unwrap();
+        assert!((uvs[i] - Vec2::new(64.0 / 512.0, 64.0 / 512.0)).length() < 1e-5);
     }
 }
 

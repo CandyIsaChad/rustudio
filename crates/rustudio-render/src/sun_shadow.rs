@@ -261,18 +261,27 @@ impl Cascade {
         };
     }
 
-    /// Keep stationary receivers on the same shadow texels as the camera
-    /// moves. Only the near cascade follows the camera continuously.
-    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
-        let step = 2.0 * self.radius as f64 / (self.tile / atlas_scale.max(1)).max(1) as f64;
-        if !step.is_finite() || step <= 0.0 { return; }
+    /// Keep stationary receivers on the same shadow texels (and depth grid) as
+    /// the camera moves. Only the near cascade follows the camera continuously;
+    /// cascades 1..3 already snap all three light-space axes in `cascades()`.
+    pub fn stabilize_for_side(&mut self, side: u32) {
+        let step = 2.0 * self.radius as f64 / side.max(1) as f64;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
         let centre = self.centre.as_dvec3();
         let correction = |axis: Vec3| {
             let a = axis.as_dvec3();
             let offset = centre.dot(a);
             a * ((offset / step).round() * step - offset)
         };
-        self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
+        self.centre = (centre + correction(self.right) + correction(self.up) + correction(self.travel)).as_vec3();
+    }
+
+    /// Keep stationary receivers on the same shadow texels as the camera
+    /// moves. Only the near cascade follows the camera continuously.
+    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
+        self.stabilize_for_side((self.tile / atlas_scale.max(1)).max(1));
     }
 
     fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
@@ -763,11 +772,11 @@ impl SunShadows {
     }
 
     /// The cascades to redraw this frame. Cascade 0 follows the camera, so
-    /// always; the others when they moved or the scene changed (`scene`
-    /// counts changes of what stands still). With moving casters
+    /// always; the others when they moved or the scene changed (`scenes[i]`
+    /// counts changes of what stands still for cascade `i`). With moving casters
     /// (`moving`) they also come round in turn: one of them a frame,
     /// cascade 1 every 2nd, 2 every 4th, 3 every 8th.
-    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scene: u64, moving: bool) -> [bool; CASCADES] {
+    pub fn plan(&mut self, cascades: &[Cascade; CASCADES], scenes: &[u64; CASCADES], moving: bool) -> [bool; CASCADES] {
         let tiles = cascades.map(|c| c.tile);
         if self.last_tiles != Some(tiles) {
             self.last_tiles = Some(tiles);
@@ -783,7 +792,7 @@ impl SunShadows {
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
-            let now = Drawn { cascade: cascades[i], scene };
+            let now = Drawn { cascade: cascades[i], scene: scenes[i] };
             let moved_or_edited = self.drawn[i] != Some(now);
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
@@ -857,7 +866,7 @@ impl SunShadows {
 
     /// Uploads the passes' constants; before any of them is encoded.
     pub fn upload(&self, queue: &wgpu::Queue, cascades: &[Cascade; CASCADES]) {
-        let mut data = vec![0u8; (CASCADES as u64 * PASS_STRIDE) as usize];
+        let mut data = [0u8; CASCADES * PASS_STRIDE as usize];
         for (i, c) in cascades.iter().enumerate() {
             let scaled_blur = c.blur_texels / self.scale.max(1) as f32;
             let (hw, vw, vo) = evsm_kernel_weights(scaled_blur);
@@ -1039,6 +1048,35 @@ mod tests {
         c.centre += 0.8 * step * c.right;
         c.stabilize_xy(2);
         assert!(c.centre.abs_diff_eq(origin + step * c.right, 1e-5));
+    }
+
+    #[test]
+    fn near_cascade_texels_stay_locked_during_camera_motion_and_rotation() {
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882).normalize();
+        let receiver = Vec3::new(3.7, 0.0, -8.2);
+        let side = mech::SUN_CASCADE_TILES[0];
+        let mut base = cascades(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Z, [1.2, 0.7], sun, 0.0)[0];
+        base.stabilize_for_side(side);
+        let base_uv = base.local_rel().project_point3(receiver - base.centre);
+        let base_px = [base_uv.x * side as f32, base_uv.y * side as f32];
+
+        for step_idx in 1..40 {
+            let t = step_idx as f32 * 0.03;
+            let cam = Vec3::new(t * 2.3, 5.0 + (t * 1.7).sin() * 0.4, -t * 1.9);
+            let yaw = t * 0.6;
+            let pitch = -0.35 + (t * 0.8).sin() * 0.15;
+            let forward = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()).normalize();
+            let mut c = cascades(cam, forward, [1.2, 0.7], sun, 0.0)[0];
+            c.stabilize_for_side(side);
+            let uv = c.local_rel().project_point3(receiver - c.centre);
+            let px = [uv.x * side as f32, uv.y * side as f32];
+            let dx = px[0] - base_px[0];
+            let dy = px[1] - base_px[1];
+            assert!(
+                (dx - dx.round()).abs() < 1e-3 && (dy - dy.round()).abs() < 1e-3,
+                "step {step_idx}: sub-texel drift dx={dx} dy={dy}"
+            );
+        }
     }
 
     #[test]

@@ -463,14 +463,15 @@ impl ObjImages {
 fn classic_clothing(doc:&Document, sp:&scene::ScenePart, corners:&mut [Corner], c:[f32;3], alpha:f32,
     material:&mut ExportMaterial, cache:&mut ExportImageCache, notes:&mut Vec<String>) {
     use assets::ClothingLayer;
-    let Some((name,shirt,pants))=&sp.clothing else{return;};
+    let Some(cloth) = &sp.clothing else { return; };
+    let (name, shirt, pants) = (&cloth.part, &cloth.shirt, &cloth.pants);
     let Some(role)=assets::clothing_role(name) else{return;};
     let mut load=|id:&Option<String>| id.as_deref().and_then(|id|match cache.load(doc,id){
         Ok(img)=>Some(img),Err(e)=>{notes.push(format!("{name}: clothing: {e}"));None}
     });
     let s=load(shirt);let p=load(pants);drop(load);
     if s.is_none()&&p.is_none(){return;}
-    let key=format!("clothing:{:?}:{:?}:{c:?}:{}",s.as_ref().map(|i|&i.key),p.as_ref().map(|i|&i.key),name);
+    let key=format!("clothing:{:?}:{:?}:{:?}:{:?}:{c:?}:{}",s.as_ref().map(|i|&i.key),cloth.shirt_color,p.as_ref().map(|i|&i.key),cloth.pants_color,name);
     let img=if let Some(look)=sp.r15_look.as_ref().filter(|_|sp.mesh_asset.is_some()) {
         let uv:Vec<_>=corners.iter().map(|v|v.uv).collect();
         let Some(mapped)=assets::r15_atlas_uvs(name,&uv) else{return;};
@@ -483,9 +484,9 @@ fn classic_clothing(doc:&Document, sp:&scene::ScenePart, corners:&mut [Corner], 
         ExportImage{key,rgba}
     } else {
         let rgba=match role.layer {
-            ClothingLayer::Torso=>assets::composite_over(p.as_ref().map(|i|i.rgba.as_ref()),s.as_ref().map(|i|i.rgba.as_ref())),
-            ClothingLayer::Shirt=>s.as_ref().map(|i|(*i.rgba).clone()),
-            ClothingLayer::Pants=>p.as_ref().map(|i|(*i.rgba).clone()),
+            ClothingLayer::Torso=>assets::composite_over_tinted(p.as_ref().map(|i|i.rgba.as_ref()),cloth.pants_color,s.as_ref().map(|i|i.rgba.as_ref()),cloth.shirt_color),
+            ClothingLayer::Shirt=>assets::composite_over_tinted(None,[255;3],s.as_ref().map(|i|i.rgba.as_ref()),cloth.shirt_color),
+            ClothingLayer::Pants=>assets::composite_over_tinted(p.as_ref().map(|i|i.rgba.as_ref()),cloth.pants_color,None,[255;3]),
         };
         let Some(mut rgba)=rgba else{return;};
         let positions:Vec<_>=corners.iter().map(|v|v.p).collect();

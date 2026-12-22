@@ -190,6 +190,8 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, rustudio_core::terrain::Voxels)>,
+    /// Monotonic revision bumped whenever `terrain_drawn` changes content or clears.
+    pub terrain_rev: u64,
     /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
     /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
     pub terrain_grid_sig: Option<(usize, u64)>,
@@ -568,6 +570,7 @@ impl Game {
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
+            terrain_rev: 0,
             terrain_grid_sig: None,
             terrain_shared: None,
             terrain_params_dirty: true,
@@ -1084,6 +1087,7 @@ impl Game {
         self.effects = Default::default();
         self.terrain_tris = 0;
         self.terrain_drawn = None;
+        self.terrain_rev = self.terrain_rev.wrapping_add(1);
         self.terrain_grid_sig = None;
         self.terrain_shared = None;
         self.terrain_params_dirty = true;

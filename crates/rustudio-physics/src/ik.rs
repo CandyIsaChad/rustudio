@@ -1035,11 +1035,13 @@ impl IkDragger {
             for cy in c0.y..=c1.y {
                 for cx in c0.x..=c1.x {
                     let key = [cx, cy, cz];
+                    if !vox.has_solid_near(key) {
+                        continue;
+                    }
                     let tris = self.terrain_tris.entry(key).or_insert_with(|| {
-                        let verts = terrain::chunk_triangles(vox, key, &|_| false);
-                        verts
-                            .chunks_exact(3)
-                            .map(|c| [Vec3::from(c[0].pos), Vec3::from(c[1].pos), Vec3::from(c[2].pos)])
+                        terrain::chunk_query_triangles(vox, key, &|_| false)
+                            .into_iter()
+                            .map(|(p, _)| [Vec3::from(p[0]), Vec3::from(p[1]), Vec3::from(p[2])])
                             .collect()
                     });
                     for tri in tris.iter() {

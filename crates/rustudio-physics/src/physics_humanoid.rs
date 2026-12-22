@@ -3263,8 +3263,10 @@ impl Physics {
         const WATER_DRAG_SCALE: f32 = 4560.0;
         const DRAG_OCT_K: f32 = -(WATER_VISCOSITY * WATER_DRAG_SCALE / 8.0) * 0.25;
 
-        let Some((t_lo, t_hi)) = self.terrain_bounds else { return (Vec3::ZERO, Vec3::ZERO) };
-        if self.voxels.is_none() || self.gravity.abs() < 1e-6 {
+        let (Some(voxels), Some((t_lo, t_hi))) = (self.voxels.as_deref(), self.terrain_water_bounds) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        if self.gravity.abs() < 1e-6 {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
@@ -3275,6 +3277,7 @@ impl Physics {
         if !b.is_dynamic() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
+        let sampler = voxels.sampler();
         let body_pose = *b.position();
         let com = gv(b.center_of_mass());
         let v_com = gv(b.linvel());
@@ -3326,7 +3329,7 @@ impl Physics {
                     for iz in [-1.0f32, 1.0] {
                         let c_local = Vec3::new(ix * 0.25 * hp.size.x, iy * 0.25 * hp.size.y, iz * 0.25 * hp.size.z);
                         let p_w = p_xf.pos + rot * c_local;
-                        let sub = self.octant_water_submerge(p_w, oct_half_h);
+                        let sub = Self::octant_water_submerge_with(voxels, &sampler, p_w, oct_half_h);
                         if sub <= 0.0 {
                             continue;
                         }
@@ -3612,13 +3615,13 @@ impl Physics {
             }
         }
         // Uncontrolled character assemblies still experience terrain water buoyancy.
-        if self.voxels.is_some() && self.terrain_bounds.is_some() {
-            let idle: Vec<(Ref, rp::RigidBodyHandle)> = self
-                .hums
-                .by_model
-                .iter()
-                .filter_map(|(&m, hb)| (hb.ctl.is_none() && !hb.anchored && hb.seat.is_none()).then_some((m, hb.body)))
-                .collect();
+        if self.voxels.is_some() && self.terrain_water_bounds.is_some() {
+            let mut idle: Vec<(Ref, rp::RigidBodyHandle)> = Vec::new();
+            for (&m, hb) in &self.hums.by_model {
+                if hb.ctl.is_none() && !hb.anchored && hb.seat.is_none() {
+                    idle.push((m, hb.body));
+                }
+            }
             for (model, handle) in idle {
                 let dt_step = if let Some(sv) = self.studio.as_ref() {
                     let (lvl, own) = sv.next_solve(handle);
@@ -3752,7 +3755,7 @@ pub(super) fn world_inv_inertia(b: &rp::RigidBody) -> Mat3 {
 }
 
 /// A rapier rotation as glam's.
-fn quat_of(r: &rp::Rotation) -> glam::Quat {
+pub(super) fn quat_of(r: &rp::Rotation) -> glam::Quat {
     glam::Quat::from_xyzw(r.x, r.y, r.z, r.w)
 }
 

@@ -717,6 +717,76 @@ fn box_distance(p: Vec3, h: Vec3) -> f32 {
     (p.abs() - h).max_element()
 }
 
+/// Pre-caches the canonical `Enum.Material` userdata `Value` for every
+/// SmoothGrid material slot so voxel-array readers avoid per-voxel string,
+/// database, and registry lookups while preserving exact `EnumItem` identity.
+pub(crate) fn material_enum_values(lua: &Lua) -> mlua::Result<[Value; rustudio_core::terrain::MATERIAL_SLOTS]> {
+    let mut out = std::array::from_fn(|_| Value::Nil);
+    for (slot, dst) in out.iter_mut().enumerate() {
+        if let Some(e) = LEnumItem::from_name("Material", rustudio_core::terrain::material_name(slot as u8)) {
+            *dst = crate::ltypes::enum_value(lua, e)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Fast `Enum.Material` value -> SmoothGrid slot lookup (cached once).
+fn terrain_material_slot_of(e: &LEnumItem) -> Option<u8> {
+    use std::sync::OnceLock;
+    static BY_VALUE: OnceLock<rustc_hash::FxHashMap<u32, u8>> = OnceLock::new();
+    let map = BY_VALUE.get_or_init(|| {
+        let mut m = rustc_hash::FxHashMap::default();
+        for slot in 0..rustudio_core::terrain::MATERIAL_SLOTS {
+            if let Some(item) = LEnumItem::from_name("Material", rustudio_core::terrain::material_name(slot as u8)) {
+                m.insert(item.value, slot as u8);
+            }
+        }
+        m
+    });
+    map.get(&e.value)
+        .copied()
+        .or_else(|| rustudio_core::terrain::material_index(&e.name))
+}
+
+/// Borrows `LEnumItem` without cloning its heap `String`s and resolves its
+/// SmoothGrid material slot.
+#[inline]
+fn read_terrain_material_slot(v: &Value, expected_err: &str, not_terrain_prefix: &str) -> mlua::Result<u8> {
+    let Some(u) = v.as_userdata() else {
+        return Err(rt_err(expected_err));
+    };
+    let Ok(e) = u.borrow::<LEnumItem>() else {
+        return Err(rt_err(expected_err));
+    };
+    if e.enum_type != "Material" {
+        return Err(rt_err(expected_err));
+    }
+    terrain_material_slot_of(&e)
+        .ok_or_else(|| rt_err(format!("{not_terrain_prefix}: Enum.Material.{} is not a terrain material", e.name)))
+}
+
+/// Shared read-only view of Workspace.Terrain's cached decoded voxels (used by
+/// `domains::world_terrain` so read-only calls never decode per call or dirty
+/// `World::terrain_edit`).
+pub(crate) fn cached_terrain_voxels(lua: &Lua) -> mlua::Result<Option<std::sync::Arc<rustudio_core::terrain::Voxels>>> {
+    query_parts(lua)?;
+    Ok(terrain_state(lua)?.map(|(_, v, _)| v))
+}
+
+#[inline]
+fn tbl_get_opt_table(tbl: &Table, raw: bool, idx: i32) -> mlua::Result<Option<Table>> {
+    let v: Value = if raw { tbl.raw_get(idx)? } else { tbl.get(idx)? };
+    Ok(match v {
+        Value::Table(t) => Some(t),
+        _ => None,
+    })
+}
+
+#[inline]
+fn tbl_get_val(tbl: &Table, raw: bool, idx: i32) -> mlua::Result<Value> {
+    if raw { tbl.raw_get(idx) } else { tbl.get(idx) }
+}
+
 /// Scriptable Terrain API (Fill*, Clear, ReplaceMaterial, Read/WriteVoxels,
 /// Read/WriteVoxelChannels, Copy/PasteRegion, cell coordinate helpers, and
 /// material colors). Voxel edits accumulate in `World::terrain_edit` and are
@@ -982,68 +1052,90 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                     "LiquidOccupancy",
                     "SolidMaterialIndex",
                 ];
+                let sampler = voxels.sampler();
                 // (solid material, solid occupancy, liquid occupancy) of a cell.
                 let read = |v: glam::IVec3| -> (u8, f32, f32) {
-                    let (m, o) = voxels.get(v.x, v.y, v.z);
+                    let (m, o) = sampler.get(v.x, v.y, v.z);
                     if m == terrain::WATER {
                         // LiquidOccupancy reads (byte + 1) / 255 where ReadVoxels
                         // reads (byte + 1) / 256.
                         (0, 0.0, (o * 256.0 / 255.0).min(1.0))
+                    } else if m == 0 {
+                        (0, 0.0, 0.0)
                     } else {
-                        (m, o, voxels.water(v.x, v.y, v.z))
+                        let w = if o < 1.0 { voxels.water(v.x, v.y, v.z) } else { 0.0 };
+                        (m, o, w)
                     }
                 };
                 if name == "ReadVoxelChannels" {
                     let Value::Table(t) = arg(args, 3) else {
                         return Err(rt_err("Terrain:ReadVoxelChannels: channel names expected"));
                     };
-                    let mut wanted = Vec::new();
+                    let mut wanted: Vec<usize> = Vec::new();
                     for item in t.sequence_values::<Value>() {
                         let Value::String(s) = item? else {
                             return Err(rt_err("Terrain:ReadVoxelChannels: channel name string expected"));
                         };
-                        let name_str = s.to_str()?.to_string();
-                        if !CHANNELS.contains(&name_str.as_str()) {
+                        let name_str = s.to_str()?;
+                        let Some(ci) = CHANNELS.iter().position(|&c| c == &*name_str) else {
                             return Err(rt_err(format!(
                                 "Terrain:ReadVoxelChannels: invalid channel \"{name_str}\""
                             )));
-                        }
-                        if !wanted.contains(&name_str) {
-                            wanted.push(name_str);
+                        };
+                        if !wanted.contains(&ci) {
+                            wanted.push(ci);
                         }
                     }
-                    let out = lua.create_table()?;
-                    for ch in &wanted {
-                        let tbl = lua.create_table()?;
-                        for x in 0..n.x {
-                            let tx = lua.create_table()?;
-                            for y in 0..n.y {
-                                let ty = lua.create_table()?;
-                                for z in 0..n.z {
-                                    let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
-                                    let item = match ch.as_str() {
-                                        "SolidMaterial" => LEnumItem::from_name("Material", terrain::material_name(m))
-                                            .map(|e| crate::ltypes::enum_value(lua, e))
-                                            .transpose()?
-                                            .unwrap_or(Value::Nil),
-                                        "SolidMaterialIndex" => crate::lua_int(m as i64),
-                                        "SolidOccupancy" => Value::Number(so as f64),
-                                        "LiquidMaterial" => {
-                                            let lm = if lo > 0.0 { "Water" } else { "Air" };
-                                            LEnumItem::from_name("Material", lm)
-                                                .map(|e| crate::ltypes::enum_value(lua, e))
-                                                .transpose()?
-                                                .unwrap_or(Value::Nil)
-                                        }
-                                        _ => Value::Number(lo as f64),
-                                    };
-                                    ty.raw_set(z + 1, item)?;
-                                }
-                                tx.raw_set(y + 1, ty)?;
-                            }
-                            tbl.raw_set(x + 1, tx)?;
+                    let needs_mats = wanted.iter().any(|&ci| ci == 0 || ci == 2);
+                    let mat_vals = if needs_mats { Some(material_enum_values(lua)?) } else { None };
+                    let (nx, ny, nz) = (n.x as usize, n.y as usize, n.z as usize);
+                    let mut tbls: Vec<Table> = Vec::with_capacity(wanted.len());
+                    for _ in &wanted {
+                        tbls.push(lua.create_table_with_capacity(nx, 0)?);
+                    }
+                    let mut txs: Vec<Table> = Vec::with_capacity(wanted.len());
+                    let mut tys: Vec<Table> = Vec::with_capacity(wanted.len());
+                    for x in 0..n.x {
+                        txs.clear();
+                        for _ in &wanted {
+                            txs.push(lua.create_table_with_capacity(ny, 0)?);
                         }
-                        out.raw_set(ch.as_str(), tbl)?;
+                        for y in 0..n.y {
+                            tys.clear();
+                            for _ in &wanted {
+                                tys.push(lua.create_table_with_capacity(nz, 0)?);
+                            }
+                            for z in 0..n.z {
+                                let (m, so, lo) = read(a + glam::IVec3::new(x, y, z));
+                                for (k, &ci) in wanted.iter().enumerate() {
+                                    let ty = &tys[k];
+                                    match ci {
+                                        0 => {
+                                            let mv = mat_vals.as_ref().unwrap();
+                                            ty.raw_set(z + 1, mv.get(m as usize).unwrap_or(&Value::Nil))?;
+                                        }
+                                        1 => ty.raw_set(z + 1, so as f64)?,
+                                        2 => {
+                                            let mv = mat_vals.as_ref().unwrap();
+                                            let slot = if lo > 0.0 { terrain::WATER as usize } else { 0 };
+                                            ty.raw_set(z + 1, &mv[slot])?;
+                                        }
+                                        3 => ty.raw_set(z + 1, lo as f64)?,
+                                        _ => ty.raw_set(z + 1, crate::lua_int(m as i64))?,
+                                    }
+                                }
+                            }
+                            for (k, ty) in tys.drain(..).enumerate() {
+                                txs[k].raw_set(y + 1, ty)?;
+                            }
+                        }
+                        for (k, tx) in txs.drain(..).enumerate() {
+                            tbls[k].raw_set(x + 1, tx)?;
+                        }
+                    }
+                    let out = lua.create_table_with_capacity(0, wanted.len() + 1)?;
+                    for (ci, tbl) in wanted.into_iter().zip(tbls) {
+                        out.raw_set(CHANNELS[ci], tbl)?;
                     }
                     out.raw_set("Size", vec3_value(lua, n.as_vec3())?)?;
                     return Ok((false, one(Value::Table(out))?));
@@ -1062,12 +1154,15 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                         }
                     }
                 }
-                let mut given: Vec<(usize, Table)> = Vec::new();
+                let mut given: Vec<(usize, Table, bool)> = Vec::new();
                 for (i, c) in CHANNELS.iter().enumerate() {
                     let v: Value = chans.get(*c)?;
                     match v {
                         Value::Nil => {}
-                        Value::Table(t) => given.push((i, t)),
+                        Value::Table(t) => {
+                            let raw = t.metatable().is_none();
+                            given.push((i, t, raw));
+                        }
                         _ => {
                             return Err(rt_err(format!(
                                 "Terrain:WriteVoxelChannels: channel \"{c}\" must be a 3D table"
@@ -1075,84 +1170,109 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                         }
                     }
                 }
-                let mut out = Vec::new();
-                for x in 0..n.x {
-                    for y in 0..n.y {
-                        for z in 0..n.z {
-                            let v = a + glam::IVec3::new(x, y, z);
-                            let (mut m, mut so, mut lq) = read(v);
-                            let mut liquid_cleared = false;
-                            for (i, t) in &given {
+                let total = (n.x as usize).saturating_mul(n.y as usize).saturating_mul(n.z as usize);
+                let mut out = Vec::with_capacity(total);
+                if n.x > 0 && n.y > 0 && n.z > 0 {
+                    let has_solid_mat = given.iter().any(|(i, ..)| *i == 0 || *i == 4);
+                    let has_solid_occ = given.iter().any(|(i, ..)| *i == 1);
+                    let has_liq_occ = given.iter().any(|(i, ..)| *i == 3);
+                    let need_read = !(has_solid_mat && has_solid_occ && has_liq_occ);
+                    let mut txs: Vec<(usize, Table, bool)> = Vec::with_capacity(given.len());
+                    let mut tys: Vec<(usize, Table, bool)> = Vec::with_capacity(given.len());
+                    for x in 0..n.x {
+                        txs.clear();
+                        for (i, t, raw) in &given {
+                            let ch_name = CHANNELS[*i];
+                            let tx = tbl_get_opt_table(t, *raw, x + 1)?
+                                .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: {ch_name}[{}] table expected", x + 1)))?;
+                            let tx_raw = tx.metatable().is_none();
+                            txs.push((*i, tx, tx_raw));
+                        }
+                        for y in 0..n.y {
+                            tys.clear();
+                            for (i, tx, tx_raw) in &txs {
                                 let ch_name = CHANNELS[*i];
-                                let tx = t
-                                    .get::<Option<Table>>(x + 1)?
-                                    .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: {ch_name}[{}] table expected", x + 1)))?;
-                                let ty = tx
-                                    .get::<Option<Table>>(y + 1)?
+                                let ty = tbl_get_opt_table(tx, *tx_raw, y + 1)?
                                     .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: {ch_name}[{}][{}] table expected", x + 1, y + 1)))?;
-                                let cell: Value = ty.get(z + 1)?;
-                                match i {
-                                    0 => {
-                                        let e = opt_ud::<LEnumItem>(&cell)
-                                            .filter(|e| e.enum_type == "Material")
-                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for SolidMaterial"))?;
-                                        m = terrain::material_index(&e.name)
-                                            .ok_or_else(|| rt_err(format!("Terrain:WriteVoxelChannels: Enum.Material.{} is not a terrain material", e.name)))?;
-                                        if m == terrain::WATER {
-                                            m = 0;
-                                        }
-                                    }
-                                    1 => {
-                                        let o = num(&cell).unwrap_or(0.0);
-                                        so = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
-                                    }
-                                    2 => {
-                                        let e = opt_ud::<LEnumItem>(&cell)
-                                            .filter(|e| e.enum_type == "Material")
-                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for LiquidMaterial"))?;
-                                        match e.name.as_str() {
-                                            "Air" => liquid_cleared = true,
-                                            "Water" => {}
-                                            other => {
-                                                return Err(rt_err(format!(
-                                                    "Terrain:WriteVoxelChannels: Enum.Material.{other} is not a valid LiquidMaterial (expected Water or Air)"
-                                                )));
+                                let ty_raw = ty.metatable().is_none();
+                                tys.push((*i, ty, ty_raw));
+                            }
+                            for z in 0..n.z {
+                                let v = a + glam::IVec3::new(x, y, z);
+                                let (mut m, mut so, mut lq) = if need_read { read(v) } else { (0, 0.0, 0.0) };
+                                let mut liquid_cleared = false;
+                                for (i, ty, ty_raw) in &tys {
+                                    let cell = tbl_get_val(ty, *ty_raw, z + 1)?;
+                                    match i {
+                                        0 => {
+                                            m = read_terrain_material_slot(
+                                                &cell,
+                                                "Terrain:WriteVoxelChannels: Enum.Material expected for SolidMaterial",
+                                                "Terrain:WriteVoxelChannels",
+                                            )?;
+                                            if m == terrain::WATER {
+                                                m = 0;
                                             }
                                         }
-                                    }
-                                    3 => {
-                                        let o = num(&cell).unwrap_or(0.0);
-                                        lq = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
-                                    }
-                                    _ => {
-                                        let idx = num(&cell)
-                                            .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: number expected for SolidMaterialIndex"))? as i32;
-                                        m = if (0..terrain::MATERIAL_SLOTS as i32).contains(&idx) && idx as u8 != terrain::WATER {
-                                            idx as u8
-                                        } else {
-                                            0
-                                        };
+                                        1 => {
+                                            let o = num(&cell).unwrap_or(0.0);
+                                            so = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
+                                        }
+                                        2 => {
+                                            let Some(u) = cell.as_userdata() else {
+                                                return Err(rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for LiquidMaterial"));
+                                            };
+                                            let Ok(e) = u.borrow::<LEnumItem>() else {
+                                                return Err(rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for LiquidMaterial"));
+                                            };
+                                            if e.enum_type != "Material" {
+                                                return Err(rt_err("Terrain:WriteVoxelChannels: Enum.Material expected for LiquidMaterial"));
+                                            }
+                                            match e.name.as_str() {
+                                                "Air" => liquid_cleared = true,
+                                                "Water" => {}
+                                                other => {
+                                                    return Err(rt_err(format!(
+                                                        "Terrain:WriteVoxelChannels: Enum.Material.{other} is not a valid LiquidMaterial (expected Water or Air)"
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        3 => {
+                                            let o = num(&cell).unwrap_or(0.0);
+                                            lq = if o.is_finite() { o.clamp(0.0, 1.0) as f32 } else { 0.0 };
+                                        }
+                                        _ => {
+                                            let idx = num(&cell)
+                                                .ok_or_else(|| rt_err("Terrain:WriteVoxelChannels: number expected for SolidMaterialIndex"))? as i32;
+                                            m = if (0..terrain::MATERIAL_SLOTS as i32).contains(&idx) && idx as u8 != terrain::WATER {
+                                                idx as u8
+                                            } else {
+                                                0
+                                            };
+                                        }
                                     }
                                 }
+                                if liquid_cleared {
+                                    lq = 0.0;
+                                }
+                                let solid = terrain::occupancy_to_byte(so).filter(|_| m != 0);
+                                let water = (lq > 0.0).then(|| ((lq * 256.0).round() as u16).clamp(1, 256));
+                                let cell = match (solid, water) {
+                                    (Some(b), w) => (m, b, if b == 255 { 0 } else { w.unwrap_or(0) }),
+                                    (None, Some(_)) => match terrain::occupancy_to_byte(lq) {
+                                        Some(b) => (terrain::WATER, b, 0),
+                                        None => (0, 0, 0),
+                                    },
+                                    (None, None) => (0, 0, 0),
+                                };
+                                out.push((v.to_array(), cell));
                             }
-                            if liquid_cleared {
-                                lq = 0.0;
-                            }
-                            let solid = terrain::occupancy_to_byte(so).filter(|_| m != 0);
-                            let water = (lq > 0.0).then(|| ((lq * 256.0).round() as u16).clamp(1, 256));
-                            let cell = match (solid, water) {
-                                (Some(b), w) => (m, b, if b == 255 { 0 } else { w.unwrap_or(0) }),
-                                (None, Some(_)) => match terrain::occupancy_to_byte(lq) {
-                                    Some(b) => (terrain::WATER, b, 0),
-                                    None => (0, 0, 0),
-                                },
-                                (None, None) => (0, 0, 0),
-                            };
-                            out.push((v.to_array(), cell));
                         }
                     }
                 }
-                voxels.set_raw_many(out);
+                drop(sampler);
+                voxels.write_raw_cells(out);
             }
             // WriteVoxels(region, 4, materials[x][y][z], occupancies[x][y][z]) and
             // ReadVoxels(region, 4) → (materials, occupancies), each with a Size:
@@ -1163,22 +1283,22 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                 let (a, b) = region_cell_bounds(&rg);
                 let n = (b - a).max(glam::IVec3::ZERO);
                 if name == "ReadVoxels" {
-                    let mats = lua.create_table()?;
-                    let occs = lua.create_table()?;
+                    let mat_vals = material_enum_values(lua)?;
+                    let sampler = voxels.sampler();
+                    let (nx, ny, nz) = (n.x as usize, n.y as usize, n.z as usize);
+                    let mats = lua.create_table_with_capacity(nx, 1)?;
+                    let occs = lua.create_table_with_capacity(nx, 1)?;
                     for x in 0..n.x {
-                        let (mx, ox) = (lua.create_table()?, lua.create_table()?);
+                        let mx = lua.create_table_with_capacity(ny, 0)?;
+                        let ox = lua.create_table_with_capacity(ny, 0)?;
+                        let vx = a.x + x;
                         for y in 0..n.y {
-                            let (my, oy) = (lua.create_table()?, lua.create_table()?);
+                            let my = lua.create_table_with_capacity(nz, 0)?;
+                            let oy = lua.create_table_with_capacity(nz, 0)?;
+                            let vy = a.y + y;
                             for z in 0..n.z {
-                                let v = a + glam::IVec3::new(x, y, z);
-                                let (m, o) = voxels.get(v.x, v.y, v.z);
-                                let w = voxels.water(v.x, v.y, v.z);
-                                let (m, o) = if m == 0 && w > 0.0 { (terrain::WATER, w) } else { (m, o) };
-                                let item = LEnumItem::from_name("Material", terrain::material_name(m))
-                                    .map(|e| crate::ltypes::enum_value(lua, e))
-                                    .transpose()?
-                                    .unwrap_or(Value::Nil);
-                                my.raw_set(z + 1, item)?;
+                                let (m, o) = sampler.get(vx, vy, a.z + z);
+                                my.raw_set(z + 1, mat_vals.get(m as usize).unwrap_or(&Value::Nil))?;
                                 oy.raw_set(z + 1, o as f64)?;
                             }
                             mx.raw_set(y + 1, my)?;
@@ -1208,28 +1328,40 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                         }
                     }
                 }
-                let mut out = Vec::new();
+                let mats_raw = mats.metatable().is_none();
+                let occs_raw = occs.metatable().is_none();
+                let total = (n.x as usize).saturating_mul(n.y as usize).saturating_mul(n.z as usize);
+                let mut out = Vec::with_capacity(total);
                 for x in 0..n.x {
-                    let mx = mats
-                        .get::<Option<Table>>(x + 1)?
+                    let mx = tbl_get_opt_table(&mats, mats_raw, x + 1)?
                         .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: materials[{}] table expected", x + 1)))?;
-                    let ox = occs
-                        .get::<Option<Table>>(x + 1)?
+                    let ox = tbl_get_opt_table(&occs, occs_raw, x + 1)?
                         .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: occupancies[{}] table expected", x + 1)))?;
+                    let mx_raw = mx.metatable().is_none();
+                    let ox_raw = ox.metatable().is_none();
+                    let vx = a.x + x;
                     for y in 0..n.y {
-                        let my = mx
-                            .get::<Option<Table>>(y + 1)?
+                        let my = tbl_get_opt_table(&mx, mx_raw, y + 1)?
                             .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: materials[{}][{}] table expected", x + 1, y + 1)))?;
-                        let oy = ox
-                            .get::<Option<Table>>(y + 1)?
+                        let oy = tbl_get_opt_table(&ox, ox_raw, y + 1)?
                             .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: occupancies[{}][{}] table expected", x + 1, y + 1)))?;
+                        let my_raw = my.metatable().is_none();
+                        let oy_raw = oy.metatable().is_none();
+                        let vy = a.y + y;
                         for z in 0..n.z {
-                            let e = opt_ud::<LEnumItem>(&my.get::<Value>(z + 1)?)
-                                .filter(|e| e.enum_type == "Material")
-                                .ok_or_else(|| rt_err("Terrain:WriteVoxels: Enum.Material expected"))?;
-                            let m = terrain::material_index(&e.name)
-                                .ok_or_else(|| rt_err(format!("Terrain:WriteVoxels: Enum.Material.{} is not a terrain material", e.name)))?;
-                            let o: f64 = oy.get::<Option<f64>>(z + 1)?.unwrap_or(0.0);
+                            let m_val = tbl_get_val(&my, my_raw, z + 1)?;
+                            let m = read_terrain_material_slot(
+                                &m_val,
+                                "Terrain:WriteVoxels: Enum.Material expected",
+                                "Terrain:WriteVoxels",
+                            )?;
+                            let o_val = tbl_get_val(&oy, oy_raw, z + 1)?;
+                            let o: f64 = match o_val {
+                                Value::Number(v) => v,
+                                Value::Integer(i) => i as f64,
+                                Value::Nil => 0.0,
+                                other => f64::from_lua(other, lua)?,
+                            };
                             let o = if o.is_finite() { o.clamp(0.0, 1.0) } else { 0.0 };
                             // WriteVoxels truncates to byte floor(share * 255), which is
                             // the exact inverse of ReadVoxels' (byte + 1) / 256 over 1..=255.
@@ -1239,12 +1371,11 @@ fn terrain_call(lua: &Lua, name: &str, this: Ref, args: &MultiValue) -> mlua::Re
                             } else {
                                 (m, byte.min(255) as u8, 0u16)
                             };
-                            let v = a + glam::IVec3::new(x, y, z);
-                            out.push((v.to_array(), cell));
+                            out.push(([vx, vy, a.z + z], cell));
                         }
                     }
                 }
-                voxels.set_raw_many(out);
+                voxels.write_raw_cells(out);
             }
             _ => return Ok((false, MultiValue::new())),
         }
@@ -1310,13 +1441,25 @@ pub fn flush_terrain(lua: &Lua) {
     if w.d().dom.get_by_ref(r).is_none() {
         return;
     }
-    // In streamed Play the server and each client already have separate
-    // grids. Publish the server's completed batch without a SmoothGrid
-    // encode/decode round trip. Never mutate a store originating in the
-    // editor, or share mutable terrain across a delayed replication link.
-    let blob = if w.mode == RunMode::Play && w.side == Side::Server && w.has_peer
-        && crate::replicate_streaming::enabled(w.d())
-    {
+    // Publish completed script edits incrementally via `terrain_store::Shared`
+    // whenever safe (avoiding full SmoothGrid encode/decode round trips):
+    // - Streamed Play Server (server and clients already have separate grids)
+    // - Play Client (never replicates SmoothGrid back to the server)
+    // - Run mode or peerless Play (no replication link; World owns the grid
+    //   for the session lifetime and save/export materializes stand-ins).
+    // Never use a stand-in in Edit mode (the Document outlives World after a
+    // plugin/command finishes) or on a non-streaming Play Server with peers
+    // (replicate.rs copies raw SmoothGrid bytes directly to the client).
+    let can_publish_shared = match w.mode {
+        RunMode::Edit => false,
+        RunMode::Run => !w.has_peer,
+        RunMode::Play => {
+            w.side == Side::Client
+                || !w.has_peer
+                || crate::replicate_streaming::enabled(w.d())
+        }
+    };
+    let blob = if can_publish_shared {
         use rustudio_core::terrain_store::{Shared, stand_in_of};
         let current = GridVoxels::smooth_grid_bytes(&w.d().dom).and_then(Result::ok).and_then(stand_in_of);
         if let Some(grid) = w.terrain_publication.as_ref().filter(|g| current.is_some_and(|(id, _)| id == g.id())) {
@@ -1848,6 +1991,7 @@ struct CachedTerrain {
     tris: HashMap<[i32; 3], std::rc::Rc<Vec<([Vec3; 3], [u8; 3])>>>,
     water: HashMap<[i32; 3], std::rc::Rc<Vec<[Vec3; 3]>>>,
     index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
+    water_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
 }
 
 /// Workspace parts for queries, kept up to date from the document's change
@@ -1882,6 +2026,8 @@ struct QueryCache {
     /// them): a ray tests the triangles in the cells it crosses, not all
     /// of the chunk's thousands.
     terrain_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
+    /// A cell index over each chunk's `terrain_water` for water rays & sweeps.
+    terrain_water_index: HashMap<[i32; 3], std::rc::Rc<TriIndex>>,
     /// Snapshots for WorldRoot:CacheCurrentTerrain / RaycastCachedTerrain.
     cached_terrain: HashMap<String, CachedTerrain>,
     /// Reusable scratch buffers for incremental journal sync in `query_parts`.
@@ -4336,7 +4482,7 @@ fn with_live_terrain<T>(
             if v.count() == 0 {
                 return Ok(None);
             }
-            let Some((lo, hi)) = v.world_bounds() else { return Ok(None) };
+            let Some((lo, hi)) = v.chunk_world_bounds() else { return Ok(None) };
             return Ok(Some(f(w.d(), r, v, (Vec3::from(lo), Vec3::from(hi)))));
         }
     }
@@ -4597,6 +4743,7 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
                             c.terrain_tris.remove(k);
                             c.terrain_water.remove(k);
                             c.terrain_index.remove(k);
+                            c.terrain_water_index.remove(k);
                             match voxels.chunk_bounds(*k) {
                                 Some(b) => bounds.insert(*k, b),
                                 None => bounds.remove(k),
@@ -4607,6 +4754,7 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
                         c.terrain_tris.clear();
                         c.terrain_water.clear();
                         c.terrain_index.clear();
+                        c.terrain_water_index.clear();
                         *bounds = all_bounds(&*voxels);
                     }
                 }
@@ -4640,6 +4788,7 @@ fn terrain_state(lua: &Lua) -> mlua::Result<Option<(Ref, std::sync::Arc<rustudio
                 c.terrain_tris.clear();
                 c.terrain_water.clear();
                 c.terrain_index.clear();
+                c.terrain_water_index.clear();
             }
             c.terrain_valid = true;
             c.terrain.clone()
@@ -4708,12 +4857,32 @@ fn terrain_hit(
     }
     let mut best: Option<(f32, Vec3, u8)> = None;
     let chunk = VOXEL * 32.0;
-    let mut seen: HashSet<[i32; 3]> = HashSet::new();
-    let mut t = t0;
-    let step = chunk * 0.5;
+    let p0 = origin + dir_n * t0;
+    let mut cell = [
+        (p0.x / chunk).floor() as i32,
+        (p0.y / chunk).floor() as i32,
+        (p0.z / chunk).floor() as i32,
+    ];
+    let mut step = [0i32; 3];
+    let mut t_max = [f32::INFINITY; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    for k in 0..3 {
+        if dir_n[k] > 1e-9 {
+            step[k] = 1;
+            t_delta[k] = chunk / dir_n[k];
+            t_max[k] = ((cell[k] + 1) as f32 * chunk - origin[k]) / dir_n[k];
+        } else if dir_n[k] < -1e-9 {
+            step[k] = -1;
+            t_delta[k] = -chunk / dir_n[k];
+            t_max[k] = (cell[k] as f32 * chunk - origin[k]) / dir_n[k];
+        }
+    }
+    let mut seen: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    let mut t_enter = t0;
     loop {
-        let seg_end = (t + step).min(t1);
-        let (a, b) = (origin + dir_n * t, origin + dir_n * seg_end);
+        let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
+        let t_exit = t_next.max(t_enter).min(t1);
+        let (a, b) = (origin + dir_n * t_enter, origin + dir_n * t_exit);
         for key in terrain_chunk_keys(a.min(b), a.max(b)) {
             if !seen.insert(key) {
                 continue;
@@ -4724,7 +4893,8 @@ fn terrain_hit(
             // its cell index.
             if !tris.is_empty() {
                 let index = terrain_tri_index(lua, key, &tris);
-                if let Some((d, i, w)) = index.ray(&tris, origin, dir_n, t0, t1) {
+                let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
+                if let Some((d, i, w)) = index.ray(&tris, origin, dir_n, t0, cur_t1) {
                     if best.is_none_or(|(bt, _, _)| d < bt) {
                         let tri = &tris[i];
                         let n = (tri.0[1] - tri.0[0]).cross(tri.0[2] - tri.0[0]).normalize_or_zero();
@@ -4733,19 +4903,32 @@ fn terrain_hit(
                     }
                 }
             }
-            for tri in water.iter().flat_map(|w| w.iter()) {
-                if let Some((d, _)) = ray_triangle(origin, dir_n, tri) {
-                    if d >= t0 && d <= t1 && best.is_none_or(|(bt, _, _)| d < bt) {
+            if let Some(water) = water.as_ref().filter(|w| !w.is_empty()) {
+                let w_index = terrain_water_tri_index(lua, key, water);
+                let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
+                if let Some((d, i, _)) = w_index.ray(water, origin, dir_n, t0, cur_t1) {
+                    if best.is_none_or(|(bt, _, _)| d < bt) {
+                        let tri = &water[i];
                         let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
                         best = Some((d, n, rustudio_core::terrain::WATER));
                     }
                 }
             }
         }
-        if best.is_some_and(|(bt, _, _)| bt <= seg_end) || seg_end >= t1 {
+        if best.is_some_and(|(bt, _, _)| bt <= t_exit) || t_exit >= t1 {
             break;
         }
-        t = seg_end;
+        t_enter = t_exit;
+        if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            cell[0] += step[0];
+            t_max[0] += t_delta[0];
+        } else if t_max[1] <= t_max[2] {
+            cell[1] += step[1];
+            t_max[1] += t_delta[1];
+        } else {
+            cell[2] += step[2];
+            t_max[2] += t_delta[2];
+        }
     }
     Ok(best.map(|(d, n, m)| (r, origin + dir_n * d, n, d, m)))
 }
@@ -4792,30 +4975,48 @@ fn raycast_cached_terrain(
     let terrain_ref = ct.terrain;
     let mut best: Option<(f32, Vec3, u8)> = None;
     let chunk = VOXEL * 32.0;
-    let mut seen: HashSet<[i32; 3]> = HashSet::new();
-    let mut t = t0;
-    let step = chunk * 0.5;
+    let p0 = origin + dir_n * t0;
+    let mut cell = [
+        (p0.x / chunk).floor() as i32,
+        (p0.y / chunk).floor() as i32,
+        (p0.z / chunk).floor() as i32,
+    ];
+    let mut step = [0i32; 3];
+    let mut t_max = [f32::INFINITY; 3];
+    let mut t_delta = [f32::INFINITY; 3];
+    for k in 0..3 {
+        if dir_n[k] > 1e-9 {
+            step[k] = 1;
+            t_delta[k] = chunk / dir_n[k];
+            t_max[k] = ((cell[k] + 1) as f32 * chunk - origin[k]) / dir_n[k];
+        } else if dir_n[k] < -1e-9 {
+            step[k] = -1;
+            t_delta[k] = -chunk / dir_n[k];
+            t_max[k] = (cell[k] as f32 * chunk - origin[k]) / dir_n[k];
+        }
+    }
+    let mut seen: rustc_hash::FxHashSet<[i32; 3]> = Default::default();
+    let mut t_enter = t0;
     loop {
-        let seg_end = (t + step).min(t1);
-        let (a, b) = (origin + dir_n * t, origin + dir_n * seg_end);
+        let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
+        let t_exit = t_next.max(t_enter).min(t1);
+        let (a, b) = (origin + dir_n * t_enter, origin + dir_n * t_exit);
         for key in terrain_chunk_keys(a.min(b), a.max(b)) {
             if !seen.insert(key) || !ct.voxels.chunk_near(key) {
                 continue;
             }
             let solid = ct.tris.entry(key).or_insert_with(|| {
-                let verts = rustudio_core::terrain::chunk_triangles(&ct.voxels, key, &|_| false);
-                let tris: Vec<([Vec3; 3], [u8; 3])> = verts
-                    .chunks_exact(3)
-                    .map(|tri| {
-                        let mats = [0, 1, 2].map(|i| tri[0].palette[i] / 3);
-                        ([Vec3::from(tri[0].pos), Vec3::from(tri[1].pos), Vec3::from(tri[2].pos)], mats)
-                    })
-                    .collect();
+                let tris: Vec<([Vec3; 3], [u8; 3])> =
+                    rustudio_core::terrain::chunk_query_triangles(&ct.voxels, key, &|_| false)
+                        .into_iter()
+                        .map(|(p, mats)| (p.map(Vec3::from), mats))
+                        .collect();
                 std::rc::Rc::new(tris)
             }).clone();
             if !solid.is_empty() {
                 let index = ct.index.entry(key).or_insert_with(|| std::rc::Rc::new(TriIndex::build(&solid))).clone();
-                if let Some((d, i, w)) = index.ray(&solid, origin, dir_n, t0, t1) {
+                let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
+                if let Some((d, i, w)) = index.ray(&solid, origin, dir_n, t0, cur_t1) {
                     if best.is_none_or(|(bt, _, _)| d < bt) {
                         let tri = &solid[i];
                         let n = (tri.0[1] - tri.0[0]).cross(tri.0[2] - tri.0[0]).normalize_or_zero();
@@ -4832,9 +5033,12 @@ fn raycast_cached_terrain(
                         .collect();
                     std::rc::Rc::new(tris)
                 }).clone();
-                for tri in wet.iter() {
-                    if let Some((d, _)) = ray_triangle(origin, dir_n, tri) {
-                        if d >= t0 && d <= t1 && best.is_none_or(|(bt, _, _)| d < bt) {
+                if !wet.is_empty() {
+                    let w_index = ct.water_index.entry(key).or_insert_with(|| std::rc::Rc::new(TriIndex::build(&wet))).clone();
+                    let cur_t1 = best.map_or(t1, |(bt, _, _)| bt);
+                    if let Some((d, i, _)) = w_index.ray(&wet, origin, dir_n, t0, cur_t1) {
+                        if best.is_none_or(|(bt, _, _)| d < bt) {
+                            let tri = &wet[i];
                             let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]).normalize_or_zero();
                             best = Some((d, n, rustudio_core::terrain::WATER));
                         }
@@ -4842,10 +5046,20 @@ fn raycast_cached_terrain(
                 }
             }
         }
-        if best.is_some_and(|(bt, _, _)| bt <= seg_end) || seg_end >= t1 {
+        if best.is_some_and(|(bt, _, _)| bt <= t_exit) || t_exit >= t1 {
             break;
         }
-        t = seg_end;
+        t_enter = t_exit;
+        if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+            cell[0] += step[0];
+            t_max[0] += t_delta[0];
+        } else if t_max[1] <= t_max[2] {
+            cell[1] += step[1];
+            t_max[1] += t_delta[1];
+        } else {
+            cell[2] += step[2];
+            t_max[2] += t_delta[2];
+        }
     }
     Ok(best.map(|(d, n, m)| (terrain_ref, origin + dir_n * d, n, d, m)))
 }
@@ -4878,63 +5092,72 @@ fn terrain_sweep(
     let start = rustudio_core::math::Xform { pos: origin, rot: probe.2 };
     let chunk = VOXEL * 32.0;
     let step = chunk * 0.5;
-    let mut seen: HashSet<[i32; 3]> = HashSet::new();
     // (distance, point, normal, material)
     let mut best: Option<(f32, Vec3, Vec3, u8)> = None;
     let mut t = 0.0f32;
     let mut cand: Vec<(usize, [Vec3; 3])> = Vec::new();
     let mut mats: Vec<[u8; 3]> = Vec::new();
+    let pad = Vec3::splat(TriIndex::PAD);
     loop {
-        let seg_end = (t + step).min(len);
+        let max_len = best.map_or(len, |(bt, ..)| bt);
+        let seg_end = (t + step).min(max_len);
         let (a, b) = (origin + dir * t, origin + dir * seg_end);
         let (slo, shi) = (a.min(b) - ext, a.max(b) + ext);
+        let (slo_p, shi_p) = (slo - pad, shi + pad);
         cand.clear();
         mats.clear();
         for key in terrain_chunk_keys(slo, shi) {
-            if !seen.insert(key) {
-                continue;
-            }
             let (tris, water) = terrain_chunk_tris(lua, &v, key, !ignore_water);
             let near = |p: &[Vec3; 3]| {
                 let (tl, th) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
-                tl.cmple(phi).all() && th.cmpge(plo).all()
+                tl.cmple(shi_p).all() && th.cmpge(slo_p).all()
             };
-            // The triangles in the cells the swept box meets, in index
-            // order (the same candidates, in the same order, as a scan).
-            let index = (!tris.is_empty()).then(|| terrain_tri_index(lua, key, &tris));
-            let picked = index.as_ref().map(|ix| ix.in_box(plo, phi));
-            let all: Box<dyn Iterator<Item = usize>> = match &picked {
-                Some(list) => Box::new(list.iter().map(|i| *i as usize)),
-                None => Box::new(0..tris.len()),
-            };
-            for i in all {
-                let (p, m) = &tris[i];
-                if near(p) {
-                    cand.push((mats.len(), *p));
-                    mats.push(*m);
+            // The triangles in the cells the segment's swept box meets, in
+            // index order (the same candidates, in the same order, as a scan).
+            if !tris.is_empty() {
+                let index = terrain_tri_index(lua, key, &tris);
+                for i in index.in_box(slo, shi) {
+                    let (p, m) = &tris[i as usize];
+                    if near(p) {
+                        cand.push((mats.len(), *p));
+                        mats.push(*m);
+                    }
                 }
             }
-            for p in water.iter().flat_map(|w| w.iter()) {
-                if near(p) {
-                    cand.push((mats.len(), *p));
-                    mats.push([rustudio_core::terrain::WATER; 3]);
+            if let Some(water) = water.as_ref().filter(|w| !w.is_empty()) {
+                let w_index = terrain_water_tri_index(lua, key, water);
+                for i in w_index.in_box(slo, shi) {
+                    let p = &water[i as usize];
+                    if near(p) {
+                        cand.push((mats.len(), *p));
+                        mats.push([rustudio_core::terrain::WATER; 3]);
+                    }
                 }
             }
         }
-        let hit = rustudio_physics::query_shapes::sweep_triangles(&start, probe.1, probe.0, dir, len, &cand);
-        match hit {
-            Err(()) => return Ok(None),
-            Ok(Some((i, d, at, n))) if best.is_none_or(|(bt, ..)| d < bt) => {
-                let tri = cand.iter().find(|(k, _)| *k == i).map(|c| c.1).unwrap_or([at; 3]);
-                // The material of the triangle corner nearest the contact.
-                let k = (0..3)
-                    .min_by(|x, y| at.distance_squared(tri[*x]).total_cmp(&at.distance_squared(tri[*y])))
-                    .unwrap_or(0);
-                best = Some((d, at, n, mats[i][k]));
+        if !cand.is_empty() {
+            let hit = rustudio_physics::query_shapes::sweep_triangles(
+                &start,
+                probe.1,
+                probe.0,
+                dir,
+                max_len,
+                &cand,
+            );
+            match hit {
+                Err(()) => return Ok(None),
+                Ok(Some((i, d, at, n))) if best.is_none_or(|(bt, ..)| d < bt) => {
+                    let tri = cand[i].1;
+                    // The material of the triangle corner nearest the contact.
+                    let k = (0..3)
+                        .min_by(|x, y| at.distance_squared(tri[*x]).total_cmp(&at.distance_squared(tri[*y])))
+                        .unwrap_or(0);
+                    best = Some((d, at, n, mats[i][k]));
+                }
+                _ => {}
             }
-            _ => {}
         }
-        if best.is_some_and(|(bt, ..)| bt <= seg_end) || seg_end >= len {
+        if best.is_some_and(|(bt, ..)| bt <= seg_end) || seg_end >= max_len {
             break;
         }
         t = seg_end;
@@ -4961,14 +5184,11 @@ fn terrain_chunk_tris(
     let solid = match lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_tris.get(&key).cloned()) {
         Some(t) => t,
         None => {
-            let verts = rustudio_core::terrain::chunk_triangles(v, key, &|_| false);
-            let tris: Vec<([Vec3; 3], [u8; 3])> = verts
-                .chunks_exact(3)
-                .map(|t| {
-                    let mats = [0, 1, 2].map(|i| t[0].palette[i] / 3);
-                    ([Vec3::from(t[0].pos), Vec3::from(t[1].pos), Vec3::from(t[2].pos)], mats)
-                })
-                .collect();
+            let tris: Vec<([Vec3; 3], [u8; 3])> =
+                rustudio_core::terrain::chunk_query_triangles(v, key, &|_| false)
+                    .into_iter()
+                    .map(|(p, mats)| (p.map(Vec3::from), mats))
+                    .collect();
             let tris = std::rc::Rc::new(tris);
             if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
                 c.terrain_tris.insert(key, tris.clone());
@@ -4996,6 +5216,24 @@ fn terrain_chunk_tris(
     (solid, Some(wet))
 }
 
+trait TriPos {
+    fn tri_pos(&self) -> &[Vec3; 3];
+}
+
+impl TriPos for ([Vec3; 3], [u8; 3]) {
+    #[inline]
+    fn tri_pos(&self) -> &[Vec3; 3] {
+        &self.0
+    }
+}
+
+impl TriPos for [Vec3; 3] {
+    #[inline]
+    fn tri_pos(&self) -> &[Vec3; 3] {
+        self
+    }
+}
+
 /// A uniform grid of cells over a chunk's triangles (by bounding box,
 /// grown by `TriIndex::PAD`), in compressed rows: cell c's triangles are
 /// `items[starts[c]..starts[c + 1]]`, in index order.
@@ -5013,10 +5251,11 @@ impl TriIndex {
     /// in a cell the ray visits.
     const PAD: f32 = 0.01;
 
-    fn build(tris: &[([Vec3; 3], [u8; 3])]) -> TriIndex {
+    fn build<T: TriPos>(tris: &[T]) -> TriIndex {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for (t, _) in tris {
+        for item in tris {
+            let t = item.tri_pos();
             lo = lo.min(t[0]).min(t[1]).min(t[2]);
             hi = hi.max(t[0]).max(t[1]).max(t[2]);
         }
@@ -5030,8 +5269,8 @@ impl TriIndex {
             let b = t[0].max(t[1]).max(t[2]) + Vec3::splat(Self::PAD);
             (idx.cell_of(a), idx.cell_of(b))
         };
-        for (t, _) in tris {
-            let (a, b) = range(t, &idx);
+        for item in tris {
+            let (a, b) = range(item.tri_pos(), &idx);
             for x in a[0]..=b[0] {
                 for y in a[1]..=b[1] {
                     for z in a[2]..=b[2] {
@@ -5046,8 +5285,8 @@ impl TriIndex {
         }
         let mut fill = idx.starts.clone();
         idx.items = vec![0; *idx.starts.last().unwrap_or(&0) as usize];
-        for (i, (t, _)) in tris.iter().enumerate() {
-            let (a, b) = range(t, &idx);
+        for (i, item) in tris.iter().enumerate() {
+            let (a, b) = range(item.tri_pos(), &idx);
             for x in a[0]..=b[0] {
                 for y in a[1]..=b[1] {
                     for z in a[2]..=b[2] {
@@ -5100,9 +5339,9 @@ impl TriIndex {
     /// The nearest front-facing hit of the ray (unit `dir`) at a distance in
     /// [t0, t1]: (distance, triangle, barycentric weights), the lowest
     /// triangle index among equal distances: what testing every triangle
-    /// in order with `ray_triangle` finds. Walks the ray a cell length at
-    /// a time and stops once a hit lies inside the stretch walked.
-    fn ray(&self, tris: &[([Vec3; 3], [u8; 3])], o: Vec3, dir: Vec3, t0: f32, t1: f32) -> Option<(f32, usize, Vec3)> {
+    /// in order with `ray_triangle` finds. Steps through cells via 3D
+    /// Amanatides-Woo DDA and stops once a hit lies inside the stretch walked.
+    fn ray<T: TriPos>(&self, tris: &[T], o: Vec3, dir: Vec3, t0: f32, t1: f32) -> Option<(f32, usize, Vec3)> {
         // The ray's stretch inside the index's box.
         let hi = self.lo + Vec3::new(self.n[0] as f32, self.n[1] as f32, self.n[2] as f32) * Self::CELL;
         let (mut ta, mut tb) = (t0, t1);
@@ -5134,39 +5373,64 @@ impl TriIndex {
             }
             let g = *gen;
             let mut best: Option<(f32, usize, Vec3)> = None;
-            let pad = Vec3::splat(Self::PAD);
-            let mut t = ta;
+            let p0 = o + dir * ta;
+            let mut cell = self.cell_of(p0);
+            let mut step = [0i32; 3];
+            let mut t_max = [f32::INFINITY; 3];
+            let mut t_delta = [f32::INFINITY; 3];
+            for k in 0..3 {
+                if dir[k] > 1e-9 {
+                    step[k] = 1;
+                    t_delta[k] = Self::CELL / dir[k];
+                    t_max[k] = (self.lo[k] + (cell[k] + 1) as f32 * Self::CELL - o[k]) / dir[k];
+                } else if dir[k] < -1e-9 {
+                    step[k] = -1;
+                    t_delta[k] = -Self::CELL / dir[k];
+                    t_max[k] = (self.lo[k] + cell[k] as f32 * Self::CELL - o[k]) / dir[k];
+                }
+            }
             loop {
-                let end = (t + Self::CELL).min(tb);
-                let (p, q) = (o + dir * t, o + dir * end);
-                let (a, b) = (self.cell_of(p.min(q) - pad), self.cell_of(p.max(q) + pad));
-                for x in a[0]..=b[0] {
-                    for y in a[1]..=b[1] {
-                        for z in a[2]..=b[2] {
-                            let c = self.flat([x, y, z]);
-                            for &i in &self.items[self.starts[c] as usize..self.starts[c + 1] as usize] {
-                                let i = i as usize;
-                                if stamps[i] == g {
-                                    continue;
-                                }
-                                stamps[i] = g;
-                                if let Some((d, w)) = ray_triangle(o, dir, &tris[i].0) {
-                                    if d >= t0
-                                        && d <= t1
-                                        && best.is_none_or(|(bd, bi, _)| d < bd || (d == bd && i < bi))
-                                    {
-                                        best = Some((d, i, w));
-                                    }
-                                }
-                            }
+                let c = self.flat(cell);
+                for &i in &self.items[self.starts[c] as usize..self.starts[c + 1] as usize] {
+                    let i = i as usize;
+                    if stamps[i] == g {
+                        continue;
+                    }
+                    stamps[i] = g;
+                    if let Some((d, w)) = ray_triangle(o, dir, tris[i].tri_pos()) {
+                        if d >= t0
+                            && d <= t1
+                            && best.is_none_or(|(bd, bi, _)| d < bd || (d == bd && i < bi))
+                        {
+                            best = Some((d, i, w));
                         }
                     }
                 }
-                // Every triangle hit up to `end` lies in a cell visited.
-                if best.is_some_and(|(bd, ..)| bd + Self::PAD <= end) || end >= tb {
+                let t_next = t_max[0].min(t_max[1]).min(t_max[2]);
+                // Every triangle hit up to `t_next - PAD` lies in a cell visited
+                // (each triangle's AABB was expanded by `PAD` when indexed).
+                if best.is_some_and(|(bd, ..)| bd + Self::PAD <= t_next) || t_next > tb {
                     break;
                 }
-                t = end;
+                if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
+                    cell[0] += step[0];
+                    t_max[0] += t_delta[0];
+                    if cell[0] < 0 || cell[0] >= self.n[0] {
+                        break;
+                    }
+                } else if t_max[1] <= t_max[2] {
+                    cell[1] += step[1];
+                    t_max[1] += t_delta[1];
+                    if cell[1] < 0 || cell[1] >= self.n[1] {
+                        break;
+                    }
+                } else {
+                    cell[2] += step[2];
+                    t_max[2] += t_delta[2];
+                    if cell[2] < 0 || cell[2] >= self.n[2] {
+                        break;
+                    }
+                }
             }
             best
         })
@@ -5181,6 +5445,18 @@ fn terrain_tri_index(lua: &Lua, key: [i32; 3], tris: &[([Vec3; 3], [u8; 3])]) ->
     let i = std::rc::Rc::new(TriIndex::build(tris));
     if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
         c.terrain_index.insert(key, i.clone());
+    }
+    i
+}
+
+/// A chunk's water triangle index (built on its first water ray or sweep).
+fn terrain_water_tri_index(lua: &Lua, key: [i32; 3], tris: &[[Vec3; 3]]) -> std::rc::Rc<TriIndex> {
+    if let Some(i) = lua.app_data_ref::<QueryCache>().and_then(|c| c.terrain_water_index.get(&key).cloned()) {
+        return i;
+    }
+    let i = std::rc::Rc::new(TriIndex::build(tris));
+    if let Some(mut c) = lua.app_data_mut::<QueryCache>() {
+        c.terrain_water_index.insert(key, i.clone());
     }
     i
 }
@@ -10026,9 +10302,11 @@ pub fn newindex(lua: &Lua, r: Ref, class: &str, key: &str, value: &Value) -> mlu
     // PrimaryPart.CFrame⁻¹ · pivot; without one, the model keeps the pivot
     // itself (WorldPivotData). Nothing moves. (model_pivot reads both.)
     if key == "WorldPivot" && doc::is_a(class, "Model") {
-        let pivot = opt_ud::<LCFrame>(value)
-            .ok_or_else(|| rt_err("Unable to assign property WorldPivot. CFrame expected"))?
-            .0;
+        let pivot = rustudio_core::math::cf32::stored_part(
+            opt_ud::<LCFrame>(value)
+                .ok_or_else(|| rt_err("Unable to assign property WorldPivot. CFrame expected"))?
+                .0,
+        );
         store_prop(
             lua,
             r,
@@ -11685,6 +11963,7 @@ fn call_inner(lua: &Lua, name: &str, this: Ref, args: &MultiValue, domains: u16)
                             tris: HashMap::new(),
                             water: HashMap::new(),
                             index: HashMap::new(),
+                            water_index: HashMap::new(),
                         },
                     );
                 }
@@ -15818,6 +16097,60 @@ workspace.Terrain:SetMaterialColor(Enum.Material.Grass, Color3.fromRGB(50, 100, 
         assert_eq!(v.count(), 2);
         assert_eq!(v.get(0, 0, 0).0, rustudio_core::terrain::material_index("Grass").unwrap());
         assert_eq!(v.get(1, 0, 0).0, rustudio_core::terrain::material_index("Grass").unwrap());
+    }
+
+    #[test]
+    fn terrain_legacy_reads_do_not_dirty_smooth_grid() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let terrain = d.find_child(ws, "Terrain").unwrap();
+        let mut vox = rustudio_core::terrain::Voxels::empty();
+        vox.set([0, 0, 0], rustudio_core::terrain::material_index("Grass").unwrap(), 1.0);
+        vox.set([1, 0, 0], rustudio_core::terrain::WATER, 1.0);
+        d.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
+            ustr("SmoothGrid"),
+            Variant::BinaryString(vox.encode().into()),
+        );
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("ReadOnly").with_property(
+                "Source",
+                r#"
+local T = workspace.Terrain
+local cm, cb, co = T:GetCell(0, 0, 0)
+local isw = T:GetWaterCell(1, 0, 0)
+local cnt = T:CountCells()
+local r = Region3.new(Vector3.new(0, 0, 0), Vector3.new(8, 4, 4))
+local sm, so = T:SmoothRegion(r, 4, 0.5)
+local ssm = T:SmoothRegionMaterialSlots(r, 4, 0.5)
+local rm, ro = T:ReadVoxels(r, 4)
+local ch = T:ReadVoxelChannels(r, 4, {"SolidMaterial", "SolidOccupancy", "LiquidMaterial", "LiquidOccupancy"})
+print("ro", cm.Name, cb.Name, co.Name, isw, cnt, sm[1][1][1] == Enum.Material.Grass, ssm[1][1][1], rm[1][1][1] == Enum.Material.Grass, rm[2][1][1] == Enum.Material.Water, ch.LiquidMaterial[2][1][1] == Enum.Material.Water, so[1][1][1] > 0, ro[1][1][1] > 0)
+"#.to_string(),
+            ),
+        );
+        let cursor = d.journal_end();
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Edit));
+        rt.bind_globals().unwrap();
+        rt.run_script_as(s, 6);
+        let w = rt.leave();
+        let lines: Vec<String> = w
+            .output
+            .iter()
+            .map(|(_, t)| t.split("  —  ").next().unwrap_or_default().to_string())
+            .collect();
+        assert!(
+            lines.iter().any(|l| l == "ro Grass Solid NegZ true 2 true 2 true true true true true"),
+            "unexpected output: {lines:?}"
+        );
+        let list = w.d().marks_since(cursor).expect("journal marks available");
+        let smooth_u = ustr("SmoothGrid");
+        assert!(
+            !list.iter().any(|m| matches!(m, doc::Mark::Prop(r, k) if *r == terrain && *k == smooth_u)),
+            "read-only terrain calls must not mark SmoothGrid dirty: {list:?}"
+        );
     }
 
     /// Runs `src` as a Script for `steps` frames on an empty place (no

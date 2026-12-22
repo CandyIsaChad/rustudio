@@ -24,6 +24,8 @@ pub struct WaterRaw {
     pub frames: [f32; 4],
     /// xy target size (pixels), z wave fade (/ stud), w the near plane.
     pub view: [f32; 4],
+    /// rgb linear Terrain.WaterColor, w max(Terrain.WaterReflectance, 0.0).
+    pub color_refl: [f32; 4],
 }
 
 /// What a frame's water needs from the place (Terrain and time).
@@ -87,6 +89,7 @@ fn wave_speed_changes_preserve_phase_and_wrap_all_normal_intervals() {
 
 pub struct WaterPass {
     pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
     layout: wgpu::PipelineLayout,
     hdr: wgpu::TextureFormat,
     samples: u32,
@@ -185,6 +188,7 @@ impl WaterPass {
         });
         WaterPass {
             pipeline: std::sync::OnceLock::new(),
+            terrain_pipeline: std::sync::OnceLock::new(),
             layout,
             hdr,
             samples,
@@ -196,49 +200,69 @@ impl WaterPass {
         }
     }
 
+    fn build_pipeline(
+        &self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        buffers: &[Option<wgpu::VertexBufferLayout>],
+        label: &str,
+        vs: &str,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers,
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: self.samples,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_water"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.hdr,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        })
+    }
+
     pub fn pipeline(
         &self,
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         buffers: &[Option<wgpu::VertexBufferLayout>],
     ) -> &wgpu::RenderPipeline {
-        self.pipeline.get_or_init(|| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("water"),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: shader,
-                    entry_point: Some("vs_water"),
-                    compilation_options: Default::default(),
-                    buffers,
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(true),
-                    depth_compare: Some(wgpu::CompareFunction::Greater),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: self.samples,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: shader,
-                    entry_point: Some("fs_water"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.hdr,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: crate::pipeline_cache::current(),
-            })
-        })
+        self.pipeline.get_or_init(|| self.build_pipeline(device, shader, buffers, "water", "vs_water"))
+    }
+
+    /// Compact 1-buffer pipeline for streamed terrain water chunks (`vs_terrain_water`).
+    pub fn terrain_pipeline(
+        &self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        buffers: &[Option<wgpu::VertexBufferLayout>],
+    ) -> &wgpu::RenderPipeline {
+        self.terrain_pipeline
+            .get_or_init(|| self.build_pipeline(device, shader, buffers, "terrain water", "vs_terrain_water"))
     }
 
     /// Reloads the 25 animated normal map frames once Studio content finishes
@@ -282,7 +306,7 @@ impl WaterPass {
     }
 
     /// This frame's uniforms.
-    pub fn uniforms(&self, look: &WaterLook, size: [u32; 2], travel: f64) -> WaterRaw {
+    pub fn uniforms(&self, look: &WaterLook, size: [u32; 2], travel: f64, color_refl: [f32; 4]) -> WaterRaw {
         let (k, phase, t) = wave_params(look.wave_size, travel);
         let a = t.floor() as u32 % self.layers;
         let b = (a + 1) % self.layers;
@@ -296,6 +320,7 @@ impl WaterPass {
             wave: [k, phase, look.wave_size.max(0.0), t.fract() as f32],
             frames: [a as f32, b as f32, scale, 1.0 - clear],
             view: [size[0] as f32, size[1] as f32, rustudio_core::mech::WATER_WAVE_FADE, rustudio_core::mech::NEAR],
+            color_refl,
         }
     }
 }

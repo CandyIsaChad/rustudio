@@ -23,6 +23,16 @@ pub fn character_mesh_scale(size: Vec3, standard: Vec3) -> Vec3 {
 // Unions are solved in core (`mesh::union_mesh`): physics collides them.
 pub use rustudio_core::mesh::{union_mesh, MeshAsset};
 
+/// Classic clothing on a character body part (Shirt / Pants templates + Color3 tints).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassicClothing {
+    pub part: String,
+    pub shirt: Option<String>,
+    pub pants: Option<String>,
+    pub shirt_color: [u8; 3],
+    pub pants_color: [u8; 3],
+}
+
 /// A part in the scene, with the ref it came from.
 #[derive(Debug, Clone)]
 pub struct ScenePart {
@@ -40,8 +50,8 @@ pub struct ScenePart {
     pub emissive: Option<(String, [f32; 3])>,
     /// Decal / Texture children (and a T-shirt graphic on the torso).
     pub decals: Vec<DecalDesc>,
-    /// Classic clothing on a character body part: (part name, shirt id, pants id).
-    pub clothing: Option<(String, Option<String>, Option<String>)>,
+    /// Classic clothing on a character body part (part name, shirt/pants templates and Color3 tints).
+    pub clothing: Option<ClassicClothing>,
     /// An R15 body MeshPart under that clothing: its character's atlas
     /// colours (assets::r15_composite).
     pub r15_look: Option<rustudio_core::assets::R15Look>,
@@ -274,13 +284,13 @@ fn surface_details(
     (texture, decals)
 }
 
-/// Shirt / Pants templates (and the T-shirt graphic) on the part's character model.
+/// Shirt / Pants templates (with `Color3` tints) and the T-shirt graphic on the part's character model.
 fn character_clothing(
     doc: &Document,
     inst: &Instance,
 ) -> (
-    Option<(String, Option<String>, Option<String>)>,
-    Option<String>,
+    Option<ClassicClothing>,
+    Option<(String, [f32; 3])>,
 ) {
     if rustudio_core::assets::clothing_role(&inst.name).is_none() {
         return (None, None);
@@ -288,28 +298,48 @@ fn character_clothing(
     let Some(model) = doc.dom.get_by_ref(inst.parent()) else {
         return (None, None);
     };
+    let tint_u8 = |r: Ref| -> [u8; 3] {
+        color_of(doc.prop(r, "Color3")).unwrap_or([255, 255, 255])
+    };
+    let tint_f32 = |r: Ref| -> [f32; 3] {
+        let c = tint_u8(r);
+        [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+    };
     let mut shirt = None;
+    let mut shirt_color = [255u8; 3];
     let mut pants = None;
+    let mut pants_color = [255u8; 3];
     let mut graphic = None;
     for c in model.children() {
         match doc.class_of(*c).map(|s| s.to_string()).as_deref() {
             Some("Shirt") => {
                 shirt = content_string(doc.prop(*c, "ShirtTemplate"))
-                    .or_else(|| content_string(doc.prop(*c, "ShirtTemplateContent")))
+                    .or_else(|| content_string(doc.prop(*c, "ShirtTemplateContent")));
+                shirt_color = tint_u8(*c);
             }
             Some("Pants") => {
                 pants = content_string(doc.prop(*c, "PantsTemplate"))
-                    .or_else(|| content_string(doc.prop(*c, "PantsTemplateContent")))
+                    .or_else(|| content_string(doc.prop(*c, "PantsTemplateContent")));
+                pants_color = tint_u8(*c);
             }
             Some("ShirtGraphic") => {
-                graphic = content_string(doc.prop(*c, "Graphic"))
+                if let Some(id) = content_string(doc.prop(*c, "Graphic"))
                     .or_else(|| content_string(doc.prop(*c, "TextureContent")))
+                {
+                    graphic = Some((id, tint_f32(*c)));
+                }
             }
             _ => {}
         }
     }
     let torso = inst.name == "Torso" || inst.name == "UpperTorso";
-    let clothing = (shirt.is_some() || pants.is_some()).then(|| (inst.name.clone(), shirt, pants));
+    let clothing = (shirt.is_some() || pants.is_some()).then(|| ClassicClothing {
+        part: inst.name.clone(),
+        shirt,
+        pants,
+        shirt_color,
+        pants_color,
+    });
     (clothing, if torso { graphic } else { None })
 }
 
@@ -3087,11 +3117,11 @@ fn part_draw_with_ctx(
     }
     let (clothing, tshirt) = character_clothing(doc, inst);
     let r15_look = clothing.as_ref().and_then(|_| r15_look(doc, inst));
-    if let Some(g) = tshirt {
+    if let Some((g, color)) = tshirt {
         decals.push(DecalDesc {
             face: 5,
             id: g,
-            color: [1.0, 1.0, 1.0],
+            color,
             transparency: 0.0,
             base_surface: false,
             tiling: None,
@@ -3278,10 +3308,15 @@ fn part_draw_with_ctx(
             match mesh_type {
                 // Head: Studio's own head mesh (content/avatar/heads/head.mesh),
                 // round across the part's smaller horizontal side.
+                // Studio's head.mesh has raw extent (1.197849, 1.202425, 1.197849) =
+                // headK.mesh (0.958279, 0.961940, 0.958279) * 1.25, so a (2, 1, 1)
+                // Head with Scale (1.25, 1.25, 1.25) draws at ~1.198 x 1.202 x 1.198,
+                // allowing tight-fitting head accessories (1.22-1.23) to wrap outside it.
                 0 => {
+                    const HEAD_UNIT_EXTENT: Vec3 = Vec3::new(0.9582792, 0.9619397, 0.9582792);
                     head_mesh = true;
                     let m = size.x.min(size.z);
-                    draw_size = Vec3::new(m, size.y, m) * scale;
+                    draw_size = Vec3::new(m, size.y, m) * scale * HEAD_UNIT_EXTENT;
                     if let Some(head) = studio_avatar_mesh("heads/head.mesh") {
                         mesh_asset = Some(MeshAsset {
                             id: head,
@@ -5249,5 +5284,67 @@ mod tests {
         let c2 = scene.take_changes();
         assert!(c2.changed.contains(&third_torso), "reparented-out Humanoid must mark torso changed in rekey_and_diff");
         assert!(scene.get(third_torso).unwrap().mesh_asset.is_none());
+    }
+
+    #[test]
+    fn head_special_mesh_uses_native_head_extent_and_r6_clothing_keeps_color3() {
+        use rbx_dom_weak::types::{Color3, Enum, Vector3};
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Char"));
+        doc.insert(model, InstanceBuilder::new("Humanoid"));
+        let head = doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Head")
+                .with_property("Size", Vector3::new(2.0, 1.0, 1.0)),
+        );
+        doc.insert(
+            head,
+            InstanceBuilder::new("SpecialMesh")
+                .with_property("MeshType", Enum::from_u32(0))
+                .with_property("Scale", Vector3::new(1.25, 1.25, 1.25)),
+        );
+        let torso = doc.insert(
+            model,
+            InstanceBuilder::new("Part")
+                .with_name("Torso")
+                .with_property("Size", Vector3::new(2.0, 2.0, 1.0)),
+        );
+        let pants = doc.insert(
+            model,
+            InstanceBuilder::new("Pants")
+                .with_property("PantsTemplate", Variant::String("rbxassetid://17651639830".into()))
+                .with_property("Color3", Variant::Color3(Color3::new(0.0, 0.0, 0.0))),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        scene.take_changes();
+
+        let head_sp = scene.get(head).unwrap();
+        // At (2, 1, 1) with Scale (1.25, 1.25, 1.25), Head renders at Studio's
+        // head.mesh native extent (~1.1978 x 1.2024 x 1.1978), not 1.25, so
+        // tight-fitting head accessories (~1.222) wrap cleanly outside it.
+        let hs = head_sp.draw.size;
+        let (hx, hy, hz) = if head_sp.draw_rot.x_axis.y.abs() > 0.5 {
+            (hs.y, hs.x, hs.z)
+        } else {
+            (hs.x, hs.y, hs.z)
+        };
+        assert!((hx - 1.197849).abs() < 1e-3, "head width {hx}");
+        assert!((hy - 1.202425).abs() < 1e-3, "head height {hy}");
+        assert!((hz - 1.197849).abs() < 1e-3, "head depth {hz}");
+
+        let torso_sp = scene.get(torso).unwrap();
+        let cloth = torso_sp.clothing.as_ref().expect("torso clothing");
+        assert_eq!(cloth.pants_color, [0, 0, 0]);
+        assert_eq!(cloth.shirt_color, [255, 255, 255]);
+
+        // Changing Pants.Color3 must invalidate the torso part.
+        doc.set_prop_live(pants, rbx_dom_weak::ustr("Color3"), Variant::Color3(Color3::new(0.5, 0.25, 0.75)));
+        scene.sync(&mut doc);
+        let c = scene.take_changes();
+        assert!(c.changed.contains(&torso));
+        assert_eq!(scene.get(torso).unwrap().clothing.as_ref().unwrap().pants_color, [128, 64, 191]);
     }
 }

@@ -1049,7 +1049,7 @@ pub fn sweep_triangles(
 ) -> Result<Option<(usize, f32, Vec3, Vec3)>, ()> {
     let (sp, op) = parry_shape(probe_kind, probe_size);
     let pose = parry_pose(probe, op);
-    let opts = parry::query::ShapeCastOptions {
+    let mut opts = parry::query::ShapeCastOptions {
         max_time_of_impact: len,
         target_distance: 0.0,
         stop_at_penetration: true,
@@ -1081,6 +1081,7 @@ pub fn sweep_triangles(
             // its centre), as Studio reports it.
             let cn = gv(hit.normal1).normalize_or_zero();
             best = Some((*i, hit.time_of_impact, gv(hit.witness1), if cn == Vec3::ZERO { n } else { cn }));
+            opts.max_time_of_impact = hit.time_of_impact;
         }
     }
     Ok(best)

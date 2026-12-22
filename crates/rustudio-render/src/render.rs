@@ -1671,13 +1671,13 @@ mod gpu_tests {
             ([-4.,-4.,-4.],[68.,68.,68.],true,2048,1830),
             ([-4.,-68.,-4.],[68.,4.,68.],true,2048,1749),
         ] {
-            let range = GrassRange {start:0,ordinals:(0..allocated).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
+            let range = GrassRange {start:0,ordinals:(0..allocated as u32).collect(),allocated,near,lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
             assert_eq!(range.count(Vec3::new(16.,20.,-20.))/3,expected);
         }
         // Near grass batch must cull to 0 once distance >= GRASS_NEAR_RADIUS (64 studs).
         let near_far = GrassRange {
             start: 0,
-            ordinals: (0..2048).collect(),
+            ordinals: (0..2048u32).collect(),
             allocated: 2048,
             near: true,
             lo: Vec3::new(-4.0, -4.0, -4.0),
@@ -1688,7 +1688,7 @@ mod gpu_tests {
         // Regular grass batch culls at GRASS_RADIUS * radius_scale.
         let reg = GrassRange {
             start: 0,
-            ordinals: (0..1664).collect(),
+            ordinals: (0..1664u32).collect(),
             allocated: 1664,
             near: false,
             lo: Vec3::new(0.0, 0.0, 0.0),
@@ -1711,7 +1711,7 @@ mod gpu_tests {
                 (-64.0, false, 6656, -150.0, 11163),
                 (0.0, false, 6656, -150.0, 6594),
             ] {
-                let range = GrassRange { start: 0, ordinals: (0..allocated).collect(), allocated, near,
+                let range = GrassRange { start: 0, ordinals: (0..allocated as u32).collect(), allocated, near,
                     lo: Vec3::new(x-4.0, -4.0, z-4.0),
                     hi: Vec3::new(x+68.0, 68.0, z+68.0) };
                 // Single 3-vertex triangle per blade, matching native Studio 1:1.
@@ -2402,9 +2402,9 @@ mod cull_tests {
         let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some((mut r, _rs, _)) = setup() else { return };
         let cascades = crate::sun_shadow::cascades(Vec3::ZERO, -Vec3::Z, [0.5; 2], Vec3::Y, 0.2);
-        r.sun.plan(&cascades, 5, true);
-        assert!(r.sun.plan(&cascades, 5, false).into_iter().all(|due| due));
-        assert!(!r.sun.plan(&cascades, 5, false).into_iter().any(|due| due));
+        r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], true);
+        assert!(r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], false).into_iter().all(|due| due));
+        assert!(!r.sun.plan(&cascades, &[5; crate::sun_shadow::CASCADES], false).into_iter().any(|due| due));
     }
 
     #[test]
@@ -2415,7 +2415,9 @@ mod cull_tests {
             camera: Vec3::ZERO,
             ssao: [1.0; 4],
             static_gen: 4,
+            terrain_gen: 0,
             mesh_gen: 7,
+            draw_distance: 0,
         };
         let ranges = [(Pass::Opaque, (0, 0), 2, 4, 0)];
         assert!(!cache.matches(None, &[]));
@@ -2427,6 +2429,116 @@ mod cull_tests {
         assert!(!cache.matches(Some(StaticDepthKey { ssao: [0.0; 4], ..key }), &ranges));
         cache.record(None, &ranges, true, true);
         assert!(!cache.matches(Some(key), &ranges));
+    }
+
+    #[test]
+    fn terrain_slab_prepass_water_and_localized_invalidation() {
+        use rustudio_core::terrain::{MaterialMesh, TerrainVertex, WATER};
+
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, _block)) = setup() else { return };
+        let static_before = r.static_gen();
+        let caster_before = r.caster_gen;
+        let tgen_before = r.terrain_gen();
+
+        // Near solid terrain triangle + grass blade + water quad.
+        let tri = |offset: Vec3| -> Vec<TerrainVertex> {
+            [
+                offset + Vec3::new(-4.0, -2.0, -12.0),
+                offset + Vec3::new(4.0, -2.0, -12.0),
+                offset + Vec3::new(0.0, 2.0, -12.0),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(k, p)| TerrainVertex {
+                pos: p.to_array(),
+                normal: [0, 0, 127, k as i8],
+                palette: [0, 0, 0, 0],
+                axis: [8, 8, 8, 0],
+                rand: [0, 0, 0, 0],
+                wind_local: [0.0; 4],
+            })
+            .collect()
+        };
+        let near_bytes = r.set_terrain_chunk_counted(&rs.device, [0, 0, 0], &tri(Vec3::ZERO));
+        assert_eq!(near_bytes, 3 * std::mem::size_of::<SolidTerrainVertex>());
+        assert_eq!(r.terrain_triangles(), 1);
+        // Terrain streaming must NOT bump static_gen or caster_gen.
+        assert_eq!(r.static_gen(), static_before);
+        assert_eq!(r.caster_gen, caster_before);
+        assert!(r.terrain_gen() > tgen_before);
+
+        let grass_verts: Vec<TerrainVertex> = tri(Vec3::new(0.0, 0.5, 0.0))
+            .into_iter()
+            .enumerate()
+            .map(|(k, mut v)| {
+                v.palette[3] = if k == 2 { 2 } else { 1 };
+                v.wind_local = [0.0, 0.0, 1.0, 1.5];
+                v
+            })
+            .collect();
+        r.set_terrain_grass(&rs.device, [0, 0, 0], &grass_verts);
+
+        let water_mesh = MaterialMesh {
+            material: WATER,
+            positions: vec![[-4.0, -1.0, -10.0], [4.0, -1.0, -10.0], [4.0, -1.0, -16.0], [-4.0, -1.0, -16.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            rand: vec![1, 2, 3, 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+        };
+        let water_bytes = r.set_terrain_water_chunk(&rs.device, [0, 0, 0], Some(&water_mesh));
+        assert_eq!(water_bytes, 6 * std::mem::size_of::<TerrainWaterVertex>());
+        assert_eq!(r.terrain_water_triangles(), 2);
+
+        let cam = crate::camera::Camera {
+            pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, fov_deg: 70.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(96.0, 96.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.5); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, true, &irr, &irr);
+        let mut frame = Frame {
+            globals: fl.globals,
+            postfx: Default::default(),
+            quality: Some(crate::quality::Profile::at(21)),
+            cull_view_proj: cam.view_proj(rect),
+            fov_y: cam.fov_deg.to_radians(),
+            lights: &[],
+            shadows: true,
+            immediate_shadows: true,
+            sun_cascades: crate::sun_shadow::cascades(cam.pos, cam.forward(), [1.0, 1.0], fl.sun, fl.shadow_softness),
+            lines: &[],
+            adorn: &[],
+            sky: true,
+            water: Default::default(),
+            clouds: None,
+            probe: None,
+            wireframe: false,
+        };
+
+        // Render normal frame (depth prepass + sun shadows + grass + water + SSAO).
+        let val_scope = rs.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        // Streaming a distant terrain chunk at 900 studs must NOT invalidate cascade 0!
+        let c0_before = r.terrain_sun_gen[0];
+        let _ = r.set_terrain_chunk_counted(&rs.device, [7, 0, 7], &tri(Vec3::new(900.0, 0.0, 900.0)));
+        assert_eq!(r.terrain_triangles(), 2);
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        assert_eq!(r.terrain_sun_gen[0], c0_before, "far chunk should not invalidate cascade 0");
+        // Render wireframe frame (exercises terrain_wireframe + terrain_water_wireframe on slabs).
+        frame.wireframe = true;
+        assert!(r.render(&rs, [96, 96], &frame).is_some());
+        r.finish_frame(&rs);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        assert!(val_err.is_none(), "GPU validation error during terrain slab render: {val_err:?}");
+
+        r.clear_terrain();
+        assert_eq!(r.terrain_triangles(), 0);
+        assert_eq!(r.terrain_water_triangles(), 0);
+        assert_eq!(r.terrain_water_bytes(), 0);
     }
 
     #[test]
@@ -3232,6 +3344,107 @@ mod cull_tests {
             "expected both coplanar cylinders to show (Z-fighting parity with Studio), got dark_px={dark_px}, bright_px={bright_px}"
         );
     }
+
+    #[test]
+    fn sun_shadow_edges_stay_stable_across_cascade_camera_shifts() {
+        let _guard = gpu_check::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((mut r, rs, block)) = setup() else { return };
+        let floor = PartDraw {
+            color: [0.75, 0.75, 0.75],
+            ..part(block.clone(), MeshKind::Block, Vec3::new(0.0, -0.5, -10.0), Vec3::new(40.0, 1.0, 40.0))
+        };
+        // High enough that the caster casts onto the floor in view without
+        // needing its own body to provide luma contrast.
+        let caster = PartDraw {
+            color: [0.75, 0.75, 0.75],
+            ..part(block, MeshKind::Ball, Vec3::new(2.0, 6.0, -10.0), Vec3::splat(4.0))
+        };
+        r.set_item(Ref::new(), vec![floor]);
+        r.set_item(Ref::new(), vec![caster]);
+
+        let cam = crate::camera::Camera {
+            pos: Vec3::new(0.0, 9.0, 0.0),
+            yaw: 0.0,
+            pitch: -0.65,
+            fov_deg: 70.0,
+            ..Default::default()
+        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(256.0, 144.0));
+        let doc = rustudio_core::doc::Document::new_place();
+        let irr = [Vec3::splat(0.4); 6];
+        let fl = crate::lighting::globals(&doc, &cam, rect, 0, false, &irr, &irr);
+        let aspect = rect.width() / rect.height();
+        let tan_y = (cam.fov_deg.to_radians() * 0.5).tan();
+
+        let render_pose = |r: &mut Renderer, c_pos: Vec3, c_fwd: Vec3, shadows: bool, divisor: u32| -> Vec<u8> {
+            let mut cascades = crate::sun_shadow::cascades(c_pos, c_fwd, [tan_y * aspect, tan_y], fl.sun, 0.0);
+            if divisor > 1 {
+                for c in &mut cascades {
+                    c.tile /= divisor;
+                }
+            }
+            let mut globals = fl.globals;
+            globals.bloom[2] = if shadows { 1.0 } else { 0.0 };
+            (globals.sun_casc, globals.sun_sphere, globals.sun_rect) = crate::sun_shadow::uniforms(&cascades);
+            let frame = Frame {
+                globals,
+                postfx: Default::default(),
+                quality: Some(crate::quality::Profile::at(21)),
+                cull_view_proj: cam.view_proj(rect),
+                fov_y: cam.fov_deg.to_radians(),
+                lights: &[],
+                shadows,
+                immediate_shadows: true,
+                sun_cascades: cascades,
+                lines: &[],
+                adorn: &[],
+                sky: false,
+                water: Default::default(),
+                clouds: None,
+                probe: None,
+                wireframe: false,
+            };
+            r.render(&rs, [256, 144], &frame);
+            r.finish_frame(&rs);
+            crate::render_thread::wait();
+            r.read_frame(&rs).expect("read_frame").2
+        };
+
+        let unshadowed = render_pose(&mut r, cam.pos, cam.forward(), false, 1);
+        for divisor in [1u32, 2] {
+            let base = render_pose(&mut r, cam.pos, cam.forward(), true, divisor);
+            let shadowed_px = base
+                .chunks_exact(4)
+                .zip(unshadowed.chunks_exact(4))
+                .filter(|(a, b)| b[0].saturating_sub(a[0]) > 25)
+                .count();
+            assert!(
+                shadowed_px > 200,
+                "divisor={divisor}: expected visible sun shadow on floor, got shadowed_px={shadowed_px}"
+            );
+
+            let probes = [
+                (cam.pos + Vec3::new(0.23, 0.0, -0.17), (cam.forward() + Vec3::new(0.06, -0.02, 0.0)).normalize()),
+                (cam.pos + Vec3::new(-0.41, 0.12, 0.29), (cam.forward() + Vec3::new(-0.08, 0.03, 0.0)).normalize()),
+            ];
+            for (idx, (p, f)) in probes.into_iter().enumerate() {
+                let img = render_pose(&mut r, p, f, true, divisor);
+                let mut max_diff = 0u8;
+                let mut changed_px = 0usize;
+                for (a, b) in base.chunks_exact(4).zip(img.chunks_exact(4)) {
+                    let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]));
+                    max_diff = max_diff.max(d);
+                    if d > 2 {
+                        changed_px += 1;
+                    }
+                }
+                assert!(
+                    max_diff <= 2,
+                    "divisor={divisor} probe={idx}: shadow edge shimmered across cascade shift (max_diff={max_diff}, changed_px={changed_px})"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3716,6 +3929,20 @@ fn box_visible(planes: &[glam::Vec4; 5], lo: Vec3, hi: Vec3) -> bool {
 }
 
 #[inline]
+fn box_visible_planes(planes: &[glam::Vec4], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    let rlo = lo - origin;
+    let rhi = hi - origin;
+    planes.iter().all(|p| {
+        let v = Vec3::new(
+            if p.x > 0.0 { rhi.x } else { rlo.x },
+            if p.y > 0.0 { rhi.y } else { rlo.y },
+            if p.z > 0.0 { rhi.z } else { rlo.z },
+        );
+        p.truncate().dot(v) + p.w >= 0.0
+    })
+}
+
+#[inline]
 fn box_visible_rel(planes: &[glam::Vec4; 5], origin: Vec3, lo: Vec3, hi: Vec3) -> bool {
     box_visible(planes, lo - origin, hi - origin)
 }
@@ -3830,14 +4057,532 @@ const HIDDEN: InstanceRaw = InstanceRaw {
     tint: [0.0; 4],
 };
 
+fn env_cull_export() -> Option<&'static std::path::Path> {
+    static PATH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::env::var_os("RUSTUDIO_CULL_EXPORT").map(std::path::PathBuf::from))
+        .as_deref()
+}
+
+fn env_render_diagnostics() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_RENDER_DIAGNOSTICS").is_some())
+}
+
+fn env_terrain_capture_id() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some())
+}
+
+fn env_terrain_capture_no_ao() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some())
+}
+
+fn env_material_time() -> Option<f32> {
+    static TIME: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *TIME.get_or_init(|| std::env::var("RUSTUDIO_MATERIAL_TIME").ok().and_then(|t| t.parse().ok()))
+}
+
+fn env_diagnostic_back() -> bool {
+    static BACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SWITCH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    *BACK.get_or_init(|| std::env::var_os("RUSTUDIO_CULL_BACK").is_some())
+        || SWITCH
+            .get_or_init(|| std::env::var_os("RUSTUDIO_CULL_SWITCH").map(std::path::PathBuf::from))
+            .as_deref()
+            .is_some_and(|p| p.exists())
+}
+
+fn env_items_diag() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTUDIO_ITEMS_DIAG").is_some())
+}
+
+/// Compact GPU vertex for solid terrain (28 B vs 44 B `TerrainVertex`, drops unused `wind_local`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SolidTerrainVertex {
+    pos: [f32; 3],
+    normal: [i8; 4],
+    palette: [u8; 4],
+    axis: [u8; 4],
+    rnd: [u8; 4],
+}
+
+/// Compact GPU vertex for decoration grass (36 B vs 44 B `TerrainVertex`).
+/// `pal_flags = [palette[0], palette[3] (grass flag), axis[3] (near flag), 0]`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct GrassVertex {
+    pos: [f32; 3],
+    normal: [i8; 4],
+    pal_flags: [u8; 4],
+    wind_local: [f32; 4],
+}
+
+/// Compact GPU vertex for streamed terrain water (28 B vs 64 B `Vertex`, zero instance buffer).
+/// `axes = [axis0, axis1, axis2, corner]`, `rnd = [rand0, rand1, rand2, 0]`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TerrainWaterVertex {
+    pos: [f32; 3],
+    normal: [i16; 4],
+    axes: [u8; 4],
+    rnd: [u8; 4],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<SolidTerrainVertex>() == 28);
+    assert!(std::mem::size_of::<GrassVertex>() == 36);
+    assert!(std::mem::size_of::<TerrainWaterVertex>() == 28);
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VertexSlabAlloc {
+    slab_id: u32,
+    start_vert: u32,
+    count_verts: u32,
+}
+
+/// Pure coalescing free-list allocator for a single slab (tested without a GPU).
+struct FreeList {
+    cap: u32,
+    used: u32,
+    /// Sorted, non-overlapping `(start, count)` ranges.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl FreeList {
+    fn new(cap: u32, initial_used: u32) -> Self {
+        let ranges = if cap > initial_used {
+            vec![(initial_used, cap - initial_used)]
+        } else {
+            Vec::new()
+        };
+        Self { cap, used: initial_used, ranges }
+    }
+
+    fn alloc_best_fit(&mut self, count: u32) -> Option<u32> {
+        let mut best: Option<(usize, u32)> = None;
+        for (i, &(_, len)) in self.ranges.iter().enumerate() {
+            if len >= count && best.is_none_or(|(_, blen)| len < blen) {
+                best = Some((i, len));
+                if len == count {
+                    break;
+                }
+            }
+        }
+        let (idx, len) = best?;
+        let start = self.ranges[idx].0;
+        if len == count {
+            self.ranges.remove(idx);
+        } else {
+            self.ranges[idx] = (start + count, len - count);
+        }
+        self.used += count;
+        Some(start)
+    }
+
+    fn free(&mut self, start: u32, count: u32) {
+        self.used = self.used.saturating_sub(count);
+        if self.used == 0 {
+            self.ranges.clear();
+            self.ranges.push((0, self.cap));
+            return;
+        }
+        let pos = self.ranges.partition_point(|&(s, _)| s < start);
+        let merge_prev = pos > 0 && self.ranges[pos - 1].0 + self.ranges[pos - 1].1 == start;
+        let merge_next = pos < self.ranges.len() && start + count == self.ranges[pos].0;
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                let next_len = self.ranges.remove(pos).1;
+                self.ranges[pos - 1].1 += count + next_len;
+            }
+            (true, false) => {
+                self.ranges[pos - 1].1 += count;
+            }
+            (false, true) => {
+                self.ranges[pos].0 = start;
+                self.ranges[pos].1 += count;
+            }
+            (false, false) => {
+                self.ranges.insert(pos, (start, count));
+            }
+        }
+    }
+}
+
+struct VertexSlab {
+    buf: wgpu::Buffer,
+    free: FreeList,
+    dedicated: bool,
+}
+
+impl VertexSlab {
+    fn destroy_if_mobile(&mut self) {
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        self.buf.destroy();
+    }
+}
+
+/// GPU vertex slab pool for streamed terrain, grass, and water chunks.
+/// Suballocates chunks into shared `VERTEX | COPY_DST` slabs via
+/// `queue.write_buffer`, avoiding per-chunk `create_buffer` + synchronous error
+/// scopes and enabling 1–3 vertex buffer binds per pass instead of hundreds.
+struct VertexSlabPool {
+    label: &'static str,
+    stride: u32,
+    default_cap_verts: u32,
+    pooled: bool,
+    slabs: Vec<Option<VertexSlab>>,
+}
+
+impl VertexSlabPool {
+    fn new(label: &'static str, stride: u32, pooled: bool) -> Self {
+        debug_assert_eq!(stride % wgpu::COPY_BUFFER_ALIGNMENT as u32, 0);
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        let default_bytes: usize = 4 * 1024 * 1024;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        let default_bytes: usize = 16 * 1024 * 1024;
+        let default_cap_verts = (default_bytes / stride as usize).max(1) as u32;
+        Self { label, stride, default_cap_verts, pooled, slabs: Vec::new() }
+    }
+
+    fn alloc(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> Option<VertexSlabAlloc> {
+        let stride = self.stride as usize;
+        debug_assert_eq!(bytes.len() % stride, 0);
+        let count_verts = (bytes.len() / stride) as u32;
+        if count_verts == 0 {
+            return None;
+        }
+        if self.pooled && count_verts <= self.default_cap_verts {
+            let mut best: Option<(usize, u32)> = None;
+            for (slab_idx, slot) in self.slabs.iter().enumerate() {
+                let Some(slab) = slot.as_ref().filter(|s| !s.dedicated) else {
+                    continue;
+                };
+                for &(_, len) in &slab.free.ranges {
+                    if len >= count_verts && best.is_none_or(|(_, blen)| len < blen) {
+                        best = Some((slab_idx, len));
+                    }
+                }
+            }
+            if let Some((slab_idx, _)) = best {
+                if let Some(slab) = self.slabs[slab_idx].as_mut() {
+                    if let Some(start_vert) = slab.free.alloc_best_fit(count_verts) {
+                        queue.write_buffer(&slab.buf, start_vert as u64 * self.stride as u64, bytes);
+                        return Some(VertexSlabAlloc { slab_id: slab_idx as u32, start_vert, count_verts });
+                    }
+                }
+            }
+        }
+        let mut dedicated = !self.pooled || count_verts > self.default_cap_verts;
+        let mut cap_verts = if dedicated { count_verts } else { self.default_cap_verts };
+        let buf = loop {
+            let size = (cap_verts as u64 * self.stride as u64)
+                .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+                .max(wgpu::COPY_BUFFER_ALIGNMENT);
+            match try_create_buffer_with_data_sized(
+                device,
+                queue,
+                self.label,
+                size,
+                bytes,
+                wgpu::BufferUsages::VERTEX,
+            ) {
+                Ok(buf) => break buf,
+                Err(err) => {
+                    if !dedicated && count_verts < cap_verts {
+                        dedicated = true;
+                        cap_verts = count_verts;
+                        continue;
+                    }
+                    egui_wgpu::prewarm::disable_after_oom();
+                    crate::gpu_health::mark_oom(self.label, &err);
+                    return None;
+                }
+            }
+        };
+        let slab = VertexSlab {
+            buf,
+            free: FreeList::new(cap_verts, count_verts),
+            dedicated,
+        };
+        let slab_id = if let Some(slot_idx) = self.slabs.iter().position(|s| s.is_none()) {
+            self.slabs[slot_idx] = Some(slab);
+            slot_idx as u32
+        } else {
+            let id = self.slabs.len() as u32;
+            self.slabs.push(Some(slab));
+            id
+        };
+        Some(VertexSlabAlloc { slab_id, start_vert: 0, count_verts })
+    }
+
+    fn free(&mut self, alloc: VertexSlabAlloc) {
+        let idx = alloc.slab_id as usize;
+        let Some(slot) = self.slabs.get_mut(idx) else {
+            return;
+        };
+        let Some(slab) = slot.as_mut() else {
+            return;
+        };
+        slab.free.free(alloc.start_vert, alloc.count_verts);
+        if slab.free.used == 0 {
+            let reclaim = slab.dedicated
+                || self.slabs.iter().filter(|s| s.as_ref().is_some_and(|s| !s.dedicated)).count() > 2;
+            if reclaim {
+                if let Some(mut dead) = self.slabs[idx].take() {
+                    dead.destroy_if_mobile();
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.slabs {
+            if let Some(mut dead) = slot.take() {
+                dead.destroy_if_mobile();
+            }
+        }
+        self.slabs.clear();
+    }
+
+    #[inline]
+    fn buffer(&self, slab_id: u32) -> Option<&wgpu::Buffer> {
+        self.slabs.get(slab_id as usize).and_then(|s| s.as_ref()).map(|s| &s.buf)
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.slabs.iter().flatten().map(|s| s.buf.size()).sum()
+    }
+}
+
+/// Spatial super-cell size in world studs: 4×4×4 LOD-0 chunks (512 studs).
+const TERRAIN_SUPER_CELL: f32 = 512.0;
+
+trait ChunkBounds {
+    fn bounds(&self) -> (Vec3, Vec3);
+}
+
+struct SuperCell {
+    coord: [i32; 3],
+    lo: Vec3,
+    hi: Vec3,
+    indices: Vec<u32>,
+}
+
+/// Dense contiguous chunk store with 512-stud (4×4×4 chunk) hierarchical
+/// super-cells for O(1) swap-remove, cache-friendly iteration, and fast
+/// coarse frustum/distance rejection across main, shadow, water, and probe passes.
+struct SpatialChunkMap<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> {
+    items: Vec<V>,
+    keys: Vec<K>,
+    locs: Vec<(u32, u32)>,
+    map: rustc_hash::FxHashMap<K, u32>,
+    cells: Vec<SuperCell>,
+    cell_map: rustc_hash::FxHashMap<[i32; 3], u32>,
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> Default for SpatialChunkMap<K, V> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            keys: Vec::new(),
+            locs: Vec::new(),
+            map: rustc_hash::FxHashMap::default(),
+            cells: Vec::new(),
+            cell_map: rustc_hash::FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash, V: ChunkBounds> SpatialChunkMap<K, V> {
+    #[inline]
+    fn cell_coord(lo: Vec3, hi: Vec3) -> [i32; 3] {
+        let c = (lo + hi) * (0.5 / TERRAIN_SUPER_CELL);
+        [c.x.floor() as i32, c.y.floor() as i32, c.z.floor() as i32]
+    }
+
+    fn recompute_cell_bounds(&mut self, cell_idx: usize) {
+        let cell = &mut self.cells[cell_idx];
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &item_idx in &cell.indices {
+            let (ilo, ihi) = self.items[item_idx as usize].bounds();
+            lo = lo.min(ilo);
+            hi = hi.max(ihi);
+        }
+        cell.lo = lo;
+        cell.hi = hi;
+    }
+
+    fn unlink_from_cell(&mut self, item_idx: usize) {
+        let (cell_idx, pos) = self.locs[item_idx];
+        let cell_idx = cell_idx as usize;
+        let pos = pos as usize;
+        let cell = &mut self.cells[cell_idx];
+        cell.indices.swap_remove(pos);
+        if pos < cell.indices.len() {
+            let moved_item = cell.indices[pos] as usize;
+            self.locs[moved_item].1 = pos as u32;
+        }
+        if cell.indices.is_empty() {
+            let dead_coord = cell.coord;
+            self.cell_map.remove(&dead_coord);
+            self.cells.swap_remove(cell_idx);
+            if cell_idx < self.cells.len() {
+                let moved_coord = self.cells[cell_idx].coord;
+                self.cell_map.insert(moved_coord, cell_idx as u32);
+                for &moved_item in &self.cells[cell_idx].indices {
+                    self.locs[moved_item as usize].0 = cell_idx as u32;
+                }
+            }
+        } else {
+            self.recompute_cell_bounds(cell_idx);
+        }
+    }
+
+    fn link_into_cell(&mut self, item_idx: u32, lo: Vec3, hi: Vec3) -> (u32, u32) {
+        let coord = Self::cell_coord(lo, hi);
+        let cell_idx = if let Some(&ci) = self.cell_map.get(&coord) {
+            let cell = &mut self.cells[ci as usize];
+            cell.lo = cell.lo.min(lo);
+            cell.hi = cell.hi.max(hi);
+            ci
+        } else {
+            let ci = self.cells.len() as u32;
+            self.cell_map.insert(coord, ci);
+            self.cells.push(SuperCell { coord, lo, hi, indices: Vec::new() });
+            ci
+        };
+        let cell = &mut self.cells[cell_idx as usize];
+        let pos = cell.indices.len() as u32;
+        cell.indices.push(item_idx);
+        (cell_idx, pos)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let (lo, hi) = value.bounds();
+        if let Some(&idx) = self.map.get(&key) {
+            let idx_usize = idx as usize;
+            let new_coord = Self::cell_coord(lo, hi);
+            let old_cell = self.locs[idx_usize].0 as usize;
+            let old = std::mem::replace(&mut self.items[idx_usize], value);
+            if self.cells[old_cell].coord == new_coord {
+                self.recompute_cell_bounds(old_cell);
+            } else {
+                self.unlink_from_cell(idx_usize);
+                let loc = self.link_into_cell(idx, lo, hi);
+                self.locs[idx_usize] = loc;
+            }
+            return Some(old);
+        }
+        let idx = self.items.len() as u32;
+        self.items.push(value);
+        self.keys.push(key);
+        self.map.insert(key, idx);
+        let loc = self.link_into_cell(idx, lo, hi);
+        self.locs.push(loc);
+        None
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.map.remove(key)? as usize;
+        self.unlink_from_cell(idx);
+        let removed = self.items.swap_remove(idx);
+        self.keys.swap_remove(idx);
+        self.locs.swap_remove(idx);
+        if idx < self.items.len() {
+            let moved_key = self.keys[idx];
+            self.map.insert(moved_key, idx as u32);
+            let (cell_idx, pos) = self.locs[idx];
+            self.cells[cell_idx as usize].indices[pos as usize] = idx as u32;
+        }
+        Some(removed)
+    }
+
+    fn clear(&mut self) {
+        self.items.clear();
+        self.keys.clear();
+        self.locs.clear();
+        self.map.clear();
+        self.cells.clear();
+        self.cell_map.clear();
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key).map(|&i| &self.items[i as usize])
+    }
+
+    #[inline]
+    fn get_idx(&self, idx: u32) -> &V {
+        &self.items[idx as usize]
+    }
+
+    #[inline]
+    fn values(&self) -> std::slice::Iter<'_, V> {
+        self.items.iter()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.keys.iter().zip(self.items.iter())
+    }
+
+    #[inline]
+    fn for_each_visible(
+        &self,
+        planes: &[glam::Vec4; 5],
+        origin: Vec3,
+        pad: Vec3,
+        max_dist: Option<f32>,
+        mut f: impl FnMut(u32, &V),
+    ) {
+        for cell in &self.cells {
+            let clo = cell.lo - pad;
+            let chi = cell.hi + pad;
+            if !box_visible_rel(planes, origin, clo, chi) {
+                continue;
+            }
+            if let Some(md) = max_dist {
+                if box_distance(origin, clo, chi) > md {
+                    continue;
+                }
+            }
+            let all_inside = box_inside_rel(planes, origin, clo, chi);
+            for &idx in &cell.indices {
+                let item = &self.items[idx as usize];
+                let (lo, hi) = item.bounds();
+                let ilo = lo - pad;
+                let ihi = hi + pad;
+                if all_inside || box_visible_rel(planes, origin, ilo, ihi) {
+                    f(idx, item);
+                }
+            }
+        }
+    }
+}
+
 /// Terrain palette entries: 31 SmoothGrid materials (`terrain::MATERIAL_SLOTS`)
 /// × top / side / bottom. shader.wgsl's `TerrainParams` holds 4 vec4s each.
 pub const TERRAIN_PALETTE: usize = 93;
 
-/// One terrain chunk's triangles (round 21) and their bounds.
+/// One terrain chunk's grass blade ranges (round 21) and their bounds.
 struct GrassRange {
     start: u32,
-    ordinals: Vec<usize>,
+    ordinals: Vec<u32>,
     allocated: usize,
     near: bool,
     lo: Vec3,
@@ -3862,23 +4607,36 @@ impl GrassRange {
         let cap = rustudio_core::mech::GRASS_RADIUS;
         let factor = (2.0 / (1.0 + distance.min(cap) / cap) - 1.0).clamp(0.0, 1.0);
         let group = if self.near { 3 } else { 1 };
-        let limit = ((self.allocated / group) as f32 * factor).trunc() as usize * group;
+        let limit = (((self.allocated / group) as f32 * factor).trunc() as usize * group) as u32;
         (self.ordinals.partition_point(|&o| o < limit) * 3) as u32
     }
 }
-struct TerrainChunk {
-    grass_ranges: Vec<GrassRange>,
+
+struct SolidTerrainChunk {
+    alloc: VertexSlabAlloc,
+    lo: Vec3,
+    hi: Vec3,
     diagnostic_positions: Vec<[f32; 3]>,
-    vbuf: wgpu::Buffer,
-    count: u32,
+}
+
+impl ChunkBounds for SolidTerrainChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
+    }
+}
+
+struct GrassChunk {
+    alloc: VertexSlabAlloc,
+    grass_ranges: Vec<GrassRange>,
     lo: Vec3,
     hi: Vec3,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for TerrainChunk {
-    fn drop(&mut self) {
-        self.vbuf.destroy();
+impl ChunkBounds for GrassChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
     }
 }
 
@@ -3936,55 +4694,58 @@ fn try_create_buffer_with_data(
     try_create_buffer_with_data_sized(device, queue, label, contents.len() as u64, contents, usage)
 }
 
-/// One solid terrain chunk's GPU buffer and bounds (None: out of memory).
-fn terrain_chunk_buffer(
+/// Packs one solid terrain chunk into compact 28-byte `SolidTerrainVertex`
+/// format, computing its AABB in the same single pass, and uploads it into
+/// `pool` (None: empty or out of memory).
+fn terrain_chunk_alloc(
+    pool: &mut VertexSlabPool,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     verts: &[rustudio_core::terrain::TerrainVertex],
-) -> Option<TerrainChunk> {
-    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-    for v in verts {
-        lo = lo.min(Vec3::from(v.pos));
-        hi = hi.max(Vec3::from(v.pos));
+) -> Option<SolidTerrainChunk> {
+    if verts.is_empty() {
+        return None;
     }
-    let vbuf = match try_create_buffer_with_data(
-        device,
-        queue,
-        "terrain chunk",
-        bytemuck::cast_slice(verts),
-        wgpu::BufferUsages::VERTEX,
-    ) {
-        Ok(vbuf) => vbuf,
-        Err(err) => {
-            egui_wgpu::prewarm::disable_after_oom();
-            crate::gpu_health::mark_oom("terrain chunk", &err);
-            return None;
-        }
-    };
-    Some(TerrainChunk {
-        grass_ranges: Vec::new(),
-        diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() { verts.iter().map(|v| v.pos).collect() } else { Vec::new() },
-        vbuf,
-        count: verts.len() as u32,
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let mut packed = Vec::with_capacity(verts.len());
+    for v in verts {
+        let p = Vec3::from(v.pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+        packed.push(SolidTerrainVertex {
+            pos: v.pos,
+            normal: v.normal,
+            palette: v.palette,
+            axis: v.axis,
+            rnd: v.rand,
+        });
+    }
+    let alloc = pool.alloc(device, queue, bytemuck::cast_slice(&packed))?;
+    Some(SolidTerrainChunk {
+        alloc,
         lo,
         hi,
+        diagnostic_positions: if env_cull_export().is_some() {
+            verts.iter().map(|v| v.pos).collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
-/// One streamed 32^3 terrain water chunk, drawn directly in world space with
-/// `terrain_water_instance_buf` and dropped cleanly on eviction (no leak in `meshes`).
+/// One streamed terrain water chunk suballocated in `terrain_water_pool`
+/// (`TerrainWaterVertex`, 28 B/vert, zero instance buffer).
 struct WaterChunk {
-    vbuf: wgpu::Buffer,
-    count: u32,
+    alloc: VertexSlabAlloc,
     lo: Vec3,
     hi: Vec3,
     bytes: usize,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-impl Drop for WaterChunk {
-    fn drop(&mut self) {
-        self.vbuf.destroy();
+impl ChunkBounds for WaterChunk {
+    #[inline]
+    fn bounds(&self) -> (Vec3, Vec3) {
+        (self.lo, self.hi)
     }
 }
 
@@ -4026,41 +4787,47 @@ fn water_normals_smooth_complete_fans_and_preserve_seam_gradients() {
     assert_eq!(water_surface_normals(&mesh), [Vec3::X; 5]);
 }
 
-/// One terrain water chunk's GPU buffer and bounds (None: no triangles, or
-/// out of memory).
+/// Packs one terrain water chunk into compact 28-byte `TerrainWaterVertex`
+/// format (`Snorm16x4` normals + per-triangle axes/rnd + corner index) and
+/// suballocates it in `pool` (None: no triangles, or out of memory).
 ///
 /// Expects `m.positions` to already have `WATER_RAY_DROP` applied (as
 /// `terrain::chunk_water_mesh` produces) and writes them in world space
 /// without an extra drop or whole-map normalization.
-fn water_chunk_buffer(
+fn water_chunk_alloc(
+    pool: &mut VertexSlabPool,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     m: &rustudio_core::terrain::MaterialMesh,
+    distant: bool,
 ) -> Option<WaterChunk> {
     let normals = water_surface_normals(m);
     let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
     let mut verts = Vec::with_capacity(m.indices.len());
+    let pack_snorm16 = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    let dist_flag = u8::from(distant);
     // Studio projects three independent ripples per triangle. Each
-    // corner packs the projection axis and its cell's detiling byte.
+    // corner stores its projection axis and its cell's detiling byte.
+    // `rnd[3]` flags coarse/distant quads (up to 128x128 studs) so the vertex
+    // shader disables aliased per-vertex sine-wave displacement and the
+    // fragment shader uses counter-rotated dual-layer ripples instead of
+    // repeating a single 20-stud normal tile coherently across huge quads.
     for t in m.indices.chunks_exact(3) {
-        let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
-            let axis = rustudio_core::terrain::studio_axis(normals[i as usize].to_array(), false);
-            let random = m.rand.get(i as usize).copied().unwrap_or(0);
-            f32::from(axis) + 32.0 * f32::from(random)
+        let ax = [t[0], t[1], t[2]].map(|i| {
+            rustudio_core::terrain::studio_axis(normals[i as usize].to_array(), false)
         });
-        let tri_uvs = [[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+        let rn = [t[0], t[1], t[2]].map(|i| m.rand.get(i as usize).copied().unwrap_or(0));
         for k in 0..3 {
             let idx = t[k] as usize;
             let p = m.positions[idx];
-            let n = normals[idx].to_array();
+            let n = normals[idx].normalize_or(Vec3::Y);
             lo = lo.min(Vec3::from(p));
             hi = hi.max(Vec3::from(p));
-            verts.push(Vertex {
+            verts.push(TerrainWaterVertex {
                 pos: p,
-                normal: n,
-                projection: [a, b, c, 1.0],
-                uv: tri_uvs[k],
-                color: [0.0; 4],
+                normal: [pack_snorm16(n.x), pack_snorm16(n.y), pack_snorm16(n.z), 0],
+                axes: [ax[0], ax[1], ax[2], k as u8],
+                rnd: [rn[0], rn[1], rn[2], dist_flag],
             });
         }
     }
@@ -4068,21 +4835,8 @@ fn water_chunk_buffer(
         return None;
     }
     let bytes = std::mem::size_of_val(verts.as_slice());
-    let vbuf = match try_create_buffer_with_data(
-        device,
-        queue,
-        "terrain water chunk",
-        bytemuck::cast_slice(&verts),
-        wgpu::BufferUsages::VERTEX,
-    ) {
-        Ok(vbuf) => vbuf,
-        Err(err) => {
-            egui_wgpu::prewarm::disable_after_oom();
-            crate::gpu_health::mark_oom("terrain water chunk", &err);
-            return None;
-        }
-    };
-    Some(WaterChunk { vbuf, count: verts.len() as u32, lo, hi, bytes })
+    let alloc = pool.alloc(device, queue, bytemuck::cast_slice(&verts))?;
+    Some(WaterChunk { alloc, lo, hi, bytes })
 }
 
 /// Neutral fallback texels for an unpopulated 1×1 `MaterialArrays` stub:
@@ -5139,7 +5893,9 @@ struct StaticDepthKey {
     camera: Vec3,
     ssao: [f32; 4],
     static_gen: u64,
+    terrain_gen: u64,
     mesh_gen: u64,
+    draw_distance: u32,
 }
 
 #[derive(Default)]
@@ -5441,6 +6197,7 @@ struct ViewportPipelines {
     ssao_apply: std::sync::OnceLock<wgpu::RenderPipeline>,
     ssao_apply_msaa: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_depth: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
     grass: std::sync::OnceLock<wgpu::RenderPipeline>,
     grass_low: Option<std::sync::OnceLock<wgpu::RenderPipeline>>,
@@ -5456,6 +6213,7 @@ struct ViewportPipelines {
     linear_decal_color: std::sync::OnceLock<wgpu::RenderPipeline>,
     part_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
     terrain_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
+    terrain_water_wireframe: std::sync::OnceLock<wgpu::RenderPipeline>,
 }
 
 // SSAO stores `(occlusion, linear_depth)` in `Rg16Float` on every backend
@@ -5480,8 +6238,20 @@ const PART_INSTANCE_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
 ];
 const LINE_VERTEX_ATTRS: &[wgpu::VertexAttribute] =
     &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
-const TERRAIN_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4
+const SOLID_TERRAIN_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4
+];
+const SOLID_TERRAIN_POS_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3
+];
+const GRASS_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Float32x4
+];
+const TERRAIN_WATER_VERTEX_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Snorm16x4, 2 => Uint8x4, 3 => Uint8x4
+];
+const TERRAIN_WATER_POS_ATTRS: &[wgpu::VertexAttribute] = &wgpu::vertex_attr_array![
+    0 => Float32x3
 ];
 
 fn part_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
@@ -5499,11 +6269,43 @@ fn part_vertex_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     ]
 }
 
-fn terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+fn solid_terrain_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
+        array_stride: std::mem::size_of::<SolidTerrainVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: TERRAIN_VERTEX_ATTRS,
+        attributes: SOLID_TERRAIN_VERTEX_ATTRS,
+    }
+}
+
+fn solid_terrain_pos_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<SolidTerrainVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: SOLID_TERRAIN_POS_ATTRS,
+    }
+}
+
+fn grass_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<GrassVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: GRASS_VERTEX_ATTRS,
+    }
+}
+
+fn terrain_water_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TerrainWaterVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: TERRAIN_WATER_VERTEX_ATTRS,
+    }
+}
+
+fn terrain_water_pos_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<TerrainWaterVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: TERRAIN_WATER_POS_ATTRS,
     }
 }
 
@@ -5764,6 +6566,7 @@ impl ViewportPipelines {
             ssao_apply: std::sync::OnceLock::new(),
             ssao_apply_msaa: std::sync::OnceLock::new(),
             terrain: std::sync::OnceLock::new(),
+            terrain_depth: std::sync::OnceLock::new(),
             terrain_low: (samples == 1).then(std::sync::OnceLock::new),
             grass: std::sync::OnceLock::new(),
             grass_low: (samples == 1).then(std::sync::OnceLock::new),
@@ -5777,6 +6580,7 @@ impl ViewportPipelines {
             linear_decal_color: std::sync::OnceLock::new(),
             part_wireframe: std::sync::OnceLock::new(),
             terrain_wireframe: std::sync::OnceLock::new(),
+            terrain_water_wireframe: std::sync::OnceLock::new(),
         }
     }
 
@@ -5986,7 +6790,7 @@ impl ViewportPipelines {
                 // an unreferenced override constant to a vertex stage fails
                 // strict WebGPU pipeline validation (WebKit / iOS Safari).
                 compilation_options: Default::default(),
-                buffers: &[Some(terrain_vertex_layout())],
+                buffers: &[Some(solid_terrain_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6024,7 +6828,7 @@ impl ViewportPipelines {
                 module: &self.shader,
                 entry_point: Some("vs_grass"),
                 compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-                buffers: &[Some(terrain_vertex_layout())],
+                buffers: &[Some(grass_vertex_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -6237,8 +7041,32 @@ impl ViewportPipelines {
         crate::with_shader_stack(|| self.water.pipeline(device, &self.shader, &buffers))
     }
 
+    fn water_terrain_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        let buffers = [Some(terrain_water_vertex_layout())];
+        crate::with_shader_stack(|| self.water.terrain_pipeline(device, &self.shader, &buffers))
+    }
+
     fn terrain(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
         self.terrain.get_or_init(|| self.build_terrain_pipeline(device, "terrain", "fs_terrain_enc", SCENE_FORMAT, &[]))
+    }
+
+    /// Depth-only solid terrain prepass (`vs_terrain_depth`, `@invariant` clip
+    /// matching `vs_terrain`) so Early-Z rejects occluded hills and parts behind them.
+    fn terrain_depth(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_depth.get_or_init(|| {
+            self.make(
+                device,
+                "terrain depth prepass",
+                "vs_terrain_depth",
+                "fs_depth_prepass",
+                &[Some(solid_terrain_pos_layout())],
+                wgpu::PrimitiveTopology::TriangleList,
+                Some(wgpu::Face::Back),
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                None,
+            )
+        })
     }
 
     fn terrain_low(&self, device: &wgpu::Device) -> Option<&wgpu::RenderPipeline> {
@@ -6281,7 +7109,7 @@ impl ViewportPipelines {
                         module: &self.shader,
                         entry_point: Some("vs_terrain_wireframe"),
                         compilation_options: Default::default(),
-                        buffers: &[Some(terrain_vertex_layout())],
+                        buffers: &[Some(solid_terrain_vertex_layout())],
                     },
                     primitive: wgpu::PrimitiveState {
                         topology: wgpu::PrimitiveTopology::LineList,
@@ -6310,6 +7138,23 @@ impl ViewportPipelines {
                     cache: crate::pipeline_cache::current(),
                 })
             })
+        })
+    }
+
+    fn terrain_water_wireframe(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.terrain_water_wireframe.get_or_init(|| {
+            self.make(
+                device,
+                "terrain-water-wireframe",
+                "vs_terrain_water_wireframe",
+                "fs_wireframe",
+                &[Some(terrain_water_pos_layout())],
+                wgpu::PrimitiveTopology::LineList,
+                None,
+                true,
+                wgpu::CompareFunction::GreaterEqual,
+                Some(wgpu::BlendState::ALPHA_BLENDING),
+            )
         })
     }
 
@@ -6465,7 +7310,9 @@ impl ViewportPipelines {
             return;
         }
         let _ = self.water_pipeline(device);
+        let _ = self.water_terrain_pipeline(device);
         let _ = self.terrain(device);
+        let _ = self.terrain_depth(device);
         let _ = self.terrain_low(device);
         let _ = self.grass(device);
         let _ = self.grass_low(device);
@@ -6848,31 +7695,63 @@ pub struct Renderer {
     /// the last frame so touched distant cascades redraw immediately without
     /// waiting for the staggered moving-caster turn.
     dynamic_caster_dirty: Vec<(Vec3, f32)>,
-    /// Smooth terrain (round 21): per-chunk triangle buffers, drawn with
+    /// Smooth terrain (round 21): slab-pooled triangle buffers, drawn with
     /// Studio's terrain shading, and their per-palette parameters.
     terrain_shadow: wgpu::RenderPipeline,
     terrain_shadow_back: wgpu::RenderPipeline,
+    grass_shadow: wgpu::RenderPipeline,
     terrain_params_buf: wgpu::Buffer,
     terrain_bg: wgpu::BindGroup,
-    terrain_chunks: HashMap<[i32; 3], TerrainChunk>,
+    terrain_solid_pool: VertexSlabPool,
+    terrain_grass_pool: VertexSlabPool,
+    terrain_water_pool: VertexSlabPool,
+    terrain_chunks: SpatialChunkMap<[i32; 3], SolidTerrainChunk>,
     /// Coarse terrain levels' chunks by (level, chunk of cells): distant
     /// terrain, drawn with `terrain_chunks`.
-    terrain_lod_chunks: HashMap<(u8, [i32; 3]), TerrainChunk>,
+    terrain_lod_chunks: SpatialChunkMap<(u8, [i32; 3]), SolidTerrainChunk>,
+    /// Distant macro-tile solid terrain fallback covering chunks outside LOD-0
+    /// `ChunkStreamer` residency.
+    terrain_distant_chunks: SpatialChunkMap<[i32; 3], SolidTerrainChunk>,
     /// Decoration grass blades by chunk (color and sun shadow passes).
-    terrain_grass: HashMap<[i32; 3], TerrainChunk>,
-    /// Streamed terrain water chunks (world-space `Vertex` buffers, dropped on eviction).
-    terrain_water_chunks: HashMap<[i32; 3], WaterChunk>,
+    terrain_grass: SpatialChunkMap<[i32; 3], GrassChunk>,
+    /// Streamed terrain water chunks (compact 28B `TerrainWaterVertex` slabs).
+    terrain_water_chunks: SpatialChunkMap<[i32; 3], WaterChunk>,
     /// Coarse terrain levels' water by (level, chunk of cells), drawn with
     /// `terrain_water_chunks`.
-    terrain_lod_water: HashMap<(u8, [i32; 3]), WaterChunk>,
-    /// Single identity `InstanceRaw` carrying Terrain's WaterColor/Transparency/Reflectance.
-    terrain_water_instance_buf: wgpu::Buffer,
+    terrain_lod_water: SpatialChunkMap<(u8, [i32; 3]), WaterChunk>,
+    /// Distant macro-tile water fallback covering chunks outside LOD-0
+    /// `ChunkStreamer` residency.
+    terrain_distant_water: SpatialChunkMap<[i32; 3], WaterChunk>,
+    /// Linear WaterColor RGB + max(WaterReflectance, 0.0) packed as `f32::to_bits`
+    /// so `set_terrain_water_look(&self, ...)` stays lock-free and `&self`.
+    terrain_water_color_refl: [std::sync::atomic::AtomicU32; 4],
     /// Camera-nearest streaming & memory budget state for solid terrain and water.
     pub terrain_stream: crate::terrain_stream::TerrainStreamState,
+    /// Bumped on any solid/lod/distant terrain chunk insert, update, remove, or
+    /// clear — decoupled from `static_gen` / `caster_gen` so terrain streaming
+    /// never invalidates local-light shadows, `per_frame_bounds`, or untouched
+    /// sun cascades.
+    terrain_gen: u64,
+    /// Per-cascade terrain generation bumped only when a dirty terrain AABB
+    /// intersects cascade `ci`'s caster frustum.
+    terrain_sun_gen: [u64; crate::sun_shadow::CASCADES],
+    /// Dirty solid/lod/distant terrain AABBs awaiting localized sun shadow
+    /// cascade & `SunCache` invalidation.
+    terrain_dirty_boxes: Vec<(Vec3, Vec3)>,
+    /// Set on `clear_terrain()` or dirty-box overflow to invalidate all cascades.
+    terrain_dirty_all: bool,
+    /// Bumped when a dirty terrain chunk falls within `env_probe_gpu::FAR` of
+    /// the probe origin (checked in `probe_revision`).
+    terrain_probe_gen: u64,
+    terrain_probe_dirty: Vec<(Vec3, Vec3)>,
+    /// Cached O(1) triangle count for `terrain_chunks` + `terrain_distant_chunks`.
+    terrain_tris_count: usize,
+    /// Cached O(1) triangle and byte counts for `terrain_water_chunks`.
+    terrain_water_tris_count: usize,
+    terrain_water_bytes_count: usize,
     /// Bumped when decoration grass chunks stream in/out (without invalidating
     /// static_gen / caster_gen / SunCache / lshadow / EnvProbe).
     grass_shadow_gen: u64,
-    last_grass_shadow_gen: u64,
     globals_buf: wgpu::Buffer,
     globals_bg: wgpu::BindGroup,
     /// The globals alone, for the shadow pass (its map can't be bound there).
@@ -7125,6 +8004,16 @@ struct CullScratch {
     static_ranges: Vec<StaticRange>,
     /// Cache key for skipping redundant `OcclusionBuffer::build` when camera and occluders are unchanged.
     occ_build_key: Option<([u32; 16], [u32; 3], u32, bool, (u64, u64, u64, usize))>,
+    /// Culled solid terrain chunks for depth prepass & main pass: `(dist, slab_id, start_vert, count_verts)`.
+    terrain_order: Vec<(f32, u32, u32, u32)>,
+    /// Culled decoration grass chunks for main pass: `(dist, chunk_idx)`.
+    grass_order: Vec<(f32, u32)>,
+    /// Culled streamed water chunks for water & wireframe pass: `(dist, slab_id, start_vert, count_verts)`.
+    visible_water_chunks: Vec<(f32, u32, u32, u32)>,
+    /// Culled solid terrain draws for sun shadows & env probe: `(slab_id, start_vert, count_verts)`.
+    shadow_terrain_draws: Vec<(u32, u32, u32)>,
+    /// Culled grass draws for sun shadows: `(slab_id, chunk_idx)`.
+    shadow_grass_draws: Vec<(u32, u32)>,
 }
 
 impl Renderer {
@@ -7892,11 +8781,6 @@ impl Renderer {
                 resource: terrain_params_buf.as_entire_binding(),
             }],
         });
-        let terrain_vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<rustudio_core::terrain::TerrainVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Snorm8x4, 2 => Uint8x4, 3 => Uint8x4, 4 => Uint8x4, 5 => Float32x4],
-        };
         let terrain_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("terrain shadow"),
             layout: Some(&shadow_layout),
@@ -7904,7 +8788,7 @@ impl Renderer {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
                 compilation_options: shadow_vs_opts.clone(),
-                buffers: &[Some(terrain_vertex_layout.clone())],
+                buffers: &[Some(solid_terrain_pos_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
@@ -7925,17 +8809,44 @@ impl Renderer {
             cache: crate::pipeline_cache::current(),
         });
         let terrain_shadow_back = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("terrain shadow"),
+            label: Some("terrain shadow back"),
             layout: Some(&shadow_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("vs_terrain_shadow"),
-                compilation_options: shadow_vs_opts,
-                buffers: &[Some(terrain_vertex_layout.clone())],
+                compilation_options: shadow_vs_opts.clone(),
+                buffers: &[Some(solid_terrain_pos_layout())],
             },
             primitive: wgpu::PrimitiveState {
                 topology: T::TriangleList,
                 cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: shadow_depth_clamp,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(C::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: crate::pipeline_cache::current(),
+        });
+        let grass_shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("grass shadow"),
+            layout: Some(&shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_grass_shadow"),
+                compilation_options: shadow_vs_opts,
+                buffers: &[Some(grass_vertex_layout())],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: T::TriangleList,
+                cull_mode: None,
                 unclipped_depth: shadow_depth_clamp,
                 ..Default::default()
             },
@@ -8004,28 +8915,52 @@ impl Renderer {
             sun_cache,
             terrain_shadow,
             terrain_shadow_back,
+            grass_shadow,
             terrain_params_buf,
             terrain_bg,
-            terrain_chunks: HashMap::new(),
-            terrain_lod_chunks: HashMap::new(),
-            terrain_grass: HashMap::new(),
-            terrain_water_chunks: HashMap::new(),
-            terrain_lod_water: HashMap::new(),
-            terrain_water_instance_buf: {
-                let raw = terrain_water_instance_raw(
-                    rustudio_core::mech::WATER_COLOR_DEFAULT,
-                    rustudio_core::mech::WATER_TRANSPARENCY_DEFAULT,
-                    rustudio_core::mech::WATER_REFLECTANCE_DEFAULT,
-                );
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("terrain water instance"),
-                    contents: bytemuck::bytes_of(&raw),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                })
+            terrain_solid_pool: VertexSlabPool::new(
+                "terrain solid slab",
+                std::mem::size_of::<SolidTerrainVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_grass_pool: VertexSlabPool::new(
+                "terrain grass slab",
+                std::mem::size_of::<GrassVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_water_pool: VertexSlabPool::new(
+                "terrain water slab",
+                std::mem::size_of::<TerrainWaterVertex>() as u32,
+                use_mesh_pool,
+            ),
+            terrain_chunks: SpatialChunkMap::default(),
+            terrain_lod_chunks: SpatialChunkMap::default(),
+            terrain_distant_chunks: SpatialChunkMap::default(),
+            terrain_grass: SpatialChunkMap::default(),
+            terrain_water_chunks: SpatialChunkMap::default(),
+            terrain_lod_water: SpatialChunkMap::default(),
+            terrain_distant_water: SpatialChunkMap::default(),
+            terrain_water_color_refl: {
+                let rgb = rustudio_core::mech::WATER_COLOR_DEFAULT;
+                let refl = rustudio_core::mech::WATER_REFLECTANCE_DEFAULT.max(0.0);
+                [
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[0]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[1]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(crate::scene::srgb_to_linear(rgb[2]).to_bits()),
+                    std::sync::atomic::AtomicU32::new(refl.to_bits()),
+                ]
             },
             terrain_stream: Default::default(),
+            terrain_gen: 0,
+            terrain_sun_gen: [0; crate::sun_shadow::CASCADES],
+            terrain_dirty_boxes: Vec::new(),
+            terrain_dirty_all: false,
+            terrain_probe_gen: 0,
+            terrain_probe_dirty: Vec::new(),
+            terrain_tris_count: 0,
+            terrain_water_tris_count: 0,
+            terrain_water_bytes_count: 0,
             grass_shadow_gen: 0,
-            last_grass_shadow_gen: 0,
             globals_buf,
             globals_bg,
             shadow_globals_bg,
@@ -8360,6 +9295,53 @@ impl Renderer {
     /// probe's world revision (env_probe.rs).
     pub fn static_gen(&self) -> u64 {
         self.static_gen
+    }
+
+    pub fn terrain_gen(&self) -> u64 {
+        self.terrain_gen
+    }
+
+    /// Combined scene + localized terrain revision for the environment probe:
+    /// bumps only when static parts change OR a dirty terrain chunk falls within
+    /// `env_probe_gpu::FAR` of `probe_pos`.
+    pub fn probe_revision(&mut self, probe_pos: Vec3) -> u64 {
+        if !self.terrain_probe_dirty.is_empty() {
+            let hit = self
+                .terrain_probe_dirty
+                .drain(..)
+                .any(|(lo, hi)| box_distance(probe_pos, lo, hi) <= env_probe_gpu::FAR);
+            if hit {
+                self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
+            }
+        }
+        self.static_gen.wrapping_add(self.terrain_probe_gen.rotate_left(32))
+    }
+
+    fn terrain_water_color_refl(&self) -> [f32; 4] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [
+            f32::from_bits(self.terrain_water_color_refl[0].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[1].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[2].load(Relaxed)),
+            f32::from_bits(self.terrain_water_color_refl[3].load(Relaxed)),
+        ]
+    }
+
+    fn record_terrain_dirty(&mut self, lo: Vec3, hi: Vec3) {
+        if !self.terrain_dirty_all {
+            if self.terrain_dirty_boxes.len() >= 1024 {
+                self.terrain_dirty_all = true;
+                self.terrain_dirty_boxes.clear();
+            } else {
+                self.terrain_dirty_boxes.push((lo, hi));
+            }
+        }
+        if self.terrain_probe_dirty.len() >= 256 {
+            self.terrain_probe_dirty.clear();
+            self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
+        } else {
+            self.terrain_probe_dirty.push((lo, hi));
+        }
     }
 
     /// Raw RGBA16Float scene before bloom/tone, for render diagnostics.
@@ -9872,32 +10854,32 @@ impl Renderer {
     }
 
     /// Replaces one terrain chunk's triangles and returns the uploaded GPU
-    /// buffer byte size (0 when cleared, empty, or OOM-skipped).
+    /// vertex byte size (0 when cleared, empty, or OOM-skipped).
     pub fn set_terrain_chunk_counted(
         &mut self,
         device: &wgpu::Device,
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) -> usize {
+        if let Some(old) = self.terrain_chunks.remove(&key) {
+            self.terrain_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
         if verts.is_empty() {
-            if self.terrain_chunks.remove(&key).is_some() {
-                self.static_gen += 1;
-                self.caster_gen += 1;
-            }
             return 0;
         }
-        // (the sun's cascades and the lights' shadow maps hold the terrain)
-        self.static_gen += 1;
-        self.caster_gen += 1;
-        match terrain_chunk_buffer(device, &self.pool.queue, verts) {
+        match terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
             Some(chunk) => {
+                let bytes = chunk.alloc.count_verts as usize * std::mem::size_of::<SolidTerrainVertex>();
+                self.terrain_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.record_terrain_dirty(chunk.lo, chunk.hi);
+                self.terrain_gen = self.terrain_gen.wrapping_add(1);
                 self.terrain_chunks.insert(key, chunk);
-                std::mem::size_of_val(verts)
+                bytes
             }
-            None => {
-                self.terrain_chunks.remove(&key);
-                0
-            }
+            None => 0,
         }
     }
 
@@ -9911,35 +10893,39 @@ impl Renderer {
         key: [i32; 3],
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
-        let chunk = if verts.is_empty() { None } else { terrain_chunk_buffer(device, &self.pool.queue, verts) };
-        let changed = match chunk {
-            Some(chunk) => {
-                self.terrain_lod_chunks.insert((level, key), chunk);
-                true
-            }
-            None => self.terrain_lod_chunks.remove(&(level, key)).is_some(),
-        };
-        if changed {
-            self.static_gen += 1;
-            self.caster_gen += 1;
+        if let Some(old) = self.terrain_lod_chunks.remove(&(level, key)) {
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
+        if verts.is_empty() {
+            return;
+        }
+        if let Some(chunk) = terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
+            self.record_terrain_dirty(chunk.lo, chunk.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+            self.terrain_lod_chunks.insert((level, key), chunk);
         }
     }
 
-    /// Updates the uniform instance parameters (color, transparency, reflectance)
+    /// Updates the uniform parameters (color, transparency, reflectance)
     /// shared by all streamed terrain water chunks without remeshing them.
     pub fn set_terrain_water_look(
         &self,
-        queue: &wgpu::Queue,
+        _queue: &wgpu::Queue,
         rgb: [u8; 3],
-        transparency: f32,
+        _transparency: f32,
         reflectance: f32,
     ) {
-        let raw = terrain_water_instance_raw(rgb, transparency, reflectance);
-        queue.write_buffer(&self.terrain_water_instance_buf, 0, bytemuck::bytes_of(&raw));
+        use std::sync::atomic::Ordering::Relaxed;
+        self.terrain_water_color_refl[0].store(crate::scene::srgb_to_linear(rgb[0]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[1].store(crate::scene::srgb_to_linear(rgb[1]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[2].store(crate::scene::srgb_to_linear(rgb[2]).to_bits(), Relaxed);
+        self.terrain_water_color_refl[3].store(reflectance.max(0.0).to_bits(), Relaxed);
     }
 
     /// Replaces one streamed terrain water chunk's triangles (none = drop and
-    /// free its GPU buffer immediately). Returns uploaded GPU buffer bytes.
+    /// return its slab range immediately). Returns uploaded GPU vertex bytes.
     ///
     /// Expects `mesh.positions` to already have `WATER_RAY_DROP` applied (as
     /// `terrain::chunk_water_mesh` produces) and writes them in world space
@@ -9950,16 +10936,20 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) -> usize {
-        match mesh.and_then(|m| water_chunk_buffer(device, &self.pool.queue, m)) {
+        if let Some(old) = self.terrain_water_chunks.remove(&key) {
+            self.terrain_water_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_water_bytes_count -= old.bytes;
+            self.terrain_water_pool.free(old.alloc);
+        }
+        match mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, false)) {
             Some(chunk) => {
                 let bytes = chunk.bytes;
+                self.terrain_water_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.terrain_water_bytes_count += bytes;
                 self.terrain_water_chunks.insert(key, chunk);
                 bytes
             }
-            None => {
-                self.terrain_water_chunks.remove(&key);
-                0
-            }
+            None => 0,
         }
     }
 
@@ -9972,14 +10962,73 @@ impl Renderer {
         key: [i32; 3],
         mesh: Option<&rustudio_core::terrain::MaterialMesh>,
     ) {
-        match mesh.and_then(|m| water_chunk_buffer(device, &self.pool.queue, m)) {
-            Some(chunk) => {
-                self.terrain_lod_water.insert((level, key), chunk);
-            }
-            None => {
-                self.terrain_lod_water.remove(&(level, key));
-            }
+        if let Some(old) = self.terrain_lod_water.remove(&(level, key)) {
+            self.terrain_water_pool.free(old.alloc);
         }
+        if let Some(chunk) = mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, true)) {
+            self.terrain_lod_water.insert((level, key), chunk);
+        }
+    }
+
+    /// Replaces one distant solid macro-tile's triangles and returns uploaded
+    /// GPU vertex buffer bytes (0 when cleared, empty, or OOM-skipped).
+    pub fn set_terrain_distant_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        tile: [i32; 3],
+        verts: &[rustudio_core::terrain::TerrainVertex],
+    ) -> usize {
+        if let Some(old) = self.terrain_distant_chunks.remove(&tile) {
+            self.terrain_tris_count -= old.alloc.count_verts as usize / 3;
+            self.terrain_solid_pool.free(old.alloc);
+            self.record_terrain_dirty(old.lo, old.hi);
+            self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        }
+        if verts.is_empty() {
+            return 0;
+        }
+        match terrain_chunk_alloc(&mut self.terrain_solid_pool, device, &self.pool.queue, verts) {
+            Some(chunk) => {
+                let bytes = chunk.alloc.count_verts as usize * std::mem::size_of::<SolidTerrainVertex>();
+                self.terrain_tris_count += chunk.alloc.count_verts as usize / 3;
+                self.record_terrain_dirty(chunk.lo, chunk.hi);
+                self.terrain_gen = self.terrain_gen.wrapping_add(1);
+                self.terrain_distant_chunks.insert(tile, chunk);
+                bytes
+            }
+            None => 0,
+        }
+    }
+
+    /// Replaces one distant water macro-tile's geometry and returns uploaded
+    /// GPU vertex buffer bytes (0 when cleared, empty, or OOM-skipped).
+    pub fn set_terrain_distant_water_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        tile: [i32; 3],
+        mesh: Option<&rustudio_core::terrain::MaterialMesh>,
+    ) -> usize {
+        if let Some(old) = self.terrain_distant_water.remove(&tile) {
+            self.terrain_water_pool.free(old.alloc);
+        }
+        match mesh.and_then(|m| water_chunk_alloc(&mut self.terrain_water_pool, device, &self.pool.queue, m, true)) {
+            Some(chunk) => {
+                let bytes = chunk.bytes;
+                self.terrain_distant_water.insert(tile, chunk);
+                bytes
+            }
+            None => 0,
+        }
+    }
+
+    /// Number of currently resident distant solid macro-tiles on the GPU.
+    pub fn terrain_distant_chunk_count(&self) -> usize {
+        self.terrain_distant_chunks.len()
+    }
+
+    /// Number of currently resident distant water macro-tiles on the GPU.
+    pub fn terrain_distant_water_chunk_count(&self) -> usize {
+        self.terrain_distant_water.len()
     }
 
     /// Number of currently resident solid terrain chunks on the GPU.
@@ -9992,14 +11041,14 @@ impl Renderer {
         self.terrain_water_chunks.len()
     }
 
-    /// Triangles in the currently resident streamed terrain water chunks.
+    /// Triangles in the currently resident streamed terrain water chunks (O(1)).
     pub fn terrain_water_triangles(&self) -> usize {
-        self.terrain_water_chunks.values().map(|c| c.count as usize / 3).sum()
+        self.terrain_water_tris_count
     }
 
-    /// Total GPU vertex bytes held by resident streamed terrain water chunks.
+    /// Total GPU vertex bytes held by resident streamed terrain water chunks (O(1)).
     pub fn terrain_water_bytes(&self) -> usize {
-        self.terrain_water_chunks.values().map(|c| c.bytes).sum()
+        self.terrain_water_bytes_count
     }
 
     /// Compact one-line breakdown of GPU & CPU render buffers (in MiB) for
@@ -10034,9 +11083,9 @@ impl Renderer {
                 remap_bytes += r.len() * std::mem::size_of::<u32>();
             }
         }
-        let terrain_solid_bytes: u64 = self.terrain_chunks.values().map(|c| c.vbuf.size()).sum();
-        let terrain_water_bytes = self.terrain_water_bytes();
-        let terrain_grass_bytes: u64 = self.terrain_grass.values().map(|c| c.vbuf.size()).sum();
+        let terrain_solid_bytes = self.terrain_solid_pool.total_bytes();
+        let terrain_water_bytes = self.terrain_water_pool.total_bytes();
+        let terrain_grass_bytes = self.terrain_grass_pool.total_bytes();
         let inst_bytes = self.instance_buf.size() + self.static_buf.size();
         let (mut vf_cnt, mut vf_bytes) = self.vf.target_memory();
         for ev in self.extra_viewports.values() {
@@ -10096,18 +11145,30 @@ impl Renderer {
     pub fn clear_terrain(&mut self) {
         self.terrain_chunks.clear();
         self.terrain_lod_chunks.clear();
+        self.terrain_distant_chunks.clear();
         self.terrain_grass.clear();
         self.terrain_water_chunks.clear();
         self.terrain_lod_water.clear();
+        self.terrain_distant_water.clear();
+        self.terrain_solid_pool.clear();
+        self.terrain_grass_pool.clear();
+        self.terrain_water_pool.clear();
         self.terrain_stream.clear();
-        self.static_gen += 1;
-        self.caster_gen += 1;
+        self.terrain_tris_count = 0;
+        self.terrain_water_tris_count = 0;
+        self.terrain_water_bytes_count = 0;
+        self.terrain_gen = self.terrain_gen.wrapping_add(1);
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        self.terrain_dirty_all = true;
+        self.terrain_dirty_boxes.clear();
+        self.terrain_probe_dirty.clear();
+        self.terrain_probe_gen = self.terrain_probe_gen.wrapping_add(1);
     }
 
     /// Replaces one chunk's decoration grass (none = drop it).
     /// Does not bump `static_gen` or `caster_gen`, so streaming grass chunks
-    /// during camera zoom/pan never invalidates SunCache, local-light shadow
-    /// atlases, or EnvProbe.
+    /// during camera zoom/pan never invalidates SunCache (except cascade 1),
+    /// local-light shadow atlases, or EnvProbe.
     pub fn set_terrain_grass(
         &mut self,
         device: &wgpu::Device,
@@ -10115,63 +11176,112 @@ impl Renderer {
         verts: &[rustudio_core::terrain::TerrainVertex],
     ) {
         self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if let Some(old) = self.terrain_grass.remove(&key) {
+            self.terrain_grass_pool.free(old.alloc);
+        }
         if verts.is_empty() {
-            self.terrain_grass.remove(&key);
             return;
         }
         let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
         let mut wind = 0.0_f32;
+        let mut packed = Vec::with_capacity(verts.len());
         for v in verts {
             let p = Vec3::from(v.pos);
             lo = lo.min(p);
             hi = hi.max(p);
             wind = wind.max(0.2 * v.wind_local[2]);
+            packed.push(GrassVertex {
+                pos: v.pos,
+                normal: v.normal,
+                pal_flags: [v.palette[0], v.palette[3], v.axis[3], 0],
+                wind_local: v.wind_local,
+            });
         }
         // |noise| <= 1; native default direction=.5, amplitude=1.0275.
         let pad = Vec3::new(wind, 0.0, wind);
         lo -= pad;
         hi += pad;
-        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain grass"),
-            contents: bytemuck::cast_slice(verts),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let Some(alloc) = self.terrain_grass_pool.alloc(device, &self.pool.queue, bytemuck::cast_slice(&packed)) else {
+            return;
+        };
         self.terrain_grass.insert(
             key,
-            TerrainChunk {
+            GrassChunk {
+                alloc,
                 grass_ranges: Vec::new(),
-                diagnostic_positions: if std::env::var_os("RUSTUDIO_CULL_EXPORT").is_some() {
-                    verts.iter().map(|v| v.pos).collect()
-                } else {
-                    Vec::new()
-                },
-                vbuf,
-                count: verts.len() as u32,
                 lo,
                 hi,
             },
         );
     }
 
-    pub fn set_terrain_grass_geometry(&mut self, device: &wgpu::Device, key: [i32; 3], geometry: rustudio_core::terrain::GrassGeometry) {
-        let mut vertices = Vec::new();
-        let mut ranges = Vec::new();
+    pub fn set_terrain_grass_geometry(
+        &mut self,
+        device: &wgpu::Device,
+        key: [i32; 3],
+        geometry: rustudio_core::terrain::GrassGeometry,
+    ) {
+        self.grass_shadow_gen = self.grass_shadow_gen.wrapping_add(1);
+        if let Some(old) = self.terrain_grass.remove(&key) {
+            self.terrain_grass_pool.free(old.alloc);
+        }
+        let mut packed = Vec::with_capacity(geometry.vertices.len());
+        let mut ranges = Vec::with_capacity(geometry.cells.len());
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let mut wind = 0.0_f32;
+        let mut push_vert = |packed: &mut Vec<GrassVertex>, v: &rustudio_core::terrain::TerrainVertex| {
+            let p = Vec3::from(v.pos);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            wind = wind.max(0.2 * v.wind_local[2]);
+            packed.push(GrassVertex {
+                pos: v.pos,
+                normal: v.normal,
+                pal_flags: [v.palette[0], v.palette[3], v.axis[3], 0],
+                wind_local: v.wind_local,
+            });
+        };
         for cell in geometry.cells {
-            let start = vertices.len() as u32;
-            let mut ordinals = Vec::new();
+            let start = packed.len() as u32;
+            let mut ordinals = Vec::with_capacity(cell.batch.blades.len());
             for (ordinal, first) in cell.batch.blades {
-                ordinals.push(ordinal);
-                vertices.extend_from_slice(&geometry.vertices[first..first + 3]);
+                ordinals.push(ordinal as u32);
+                for v in &geometry.vertices[first..first + 3] {
+                    push_vert(&mut packed, v);
+                }
             }
-            ranges.push(GrassRange { start, ordinals, allocated: cell.batch.allocated, near: cell.near, lo: cell.lo, hi: cell.hi });
+            ranges.push(GrassRange {
+                start,
+                ordinals,
+                allocated: cell.batch.allocated,
+                near: cell.near,
+                lo: cell.lo,
+                hi: cell.hi,
+            });
         }
         if ranges.is_empty() {
-            vertices = geometry.vertices;
+            for v in &geometry.vertices {
+                push_vert(&mut packed, v);
+            }
         }
-        self.set_terrain_grass(device, key, &vertices);
-        if let Some(chunk) = self.terrain_grass.get_mut(&key) {
-            chunk.grass_ranges = ranges;
+        if packed.is_empty() {
+            return;
         }
+        let pad = Vec3::new(wind, 0.0, wind);
+        lo -= pad;
+        hi += pad;
+        let Some(alloc) = self.terrain_grass_pool.alloc(device, &self.pool.queue, bytemuck::cast_slice(&packed)) else {
+            return;
+        };
+        self.terrain_grass.insert(
+            key,
+            GrassChunk {
+                alloc,
+                grass_ranges: ranges,
+                lo,
+                hi,
+            },
+        );
     }
 
     /// Triangles of each level of detail mesh `index` holds, finest first.
@@ -10185,9 +11295,9 @@ impl Renderer {
         }
     }
 
-    /// Triangles in the drawn terrain chunks.
+    /// Triangles in the drawn terrain chunks (O(1)).
     pub fn terrain_triangles(&self) -> usize {
-        self.terrain_chunks.values().map(|c| c.count as usize / 3).sum()
+        self.terrain_tris_count
     }
 
     /// The terrain shader's per-palette parameters (4 vec4s per entry, see
@@ -11982,10 +13092,21 @@ impl Renderer {
         // cam_pos.w is unused by the camera math. Keep material animation
         // continuous across scene rebuilds, independently of lighting time.
         let mut globals = frame.globals;
+        let mut sun_cascades = frame.sun_cascades;
+        if frame.shadows {
+            // Snap cascade 0 to the actual rendered shadow tile's texel grid
+            // before deriving both caster and receiver matrices so stationary
+            // shadow edges never crawl or flicker as the camera moves/rotates.
+            let max_shadow = self.shadow_tex.width().min(self.caps.limits.max_texture_dimension_2d.max(1));
+            let side = self.sun.tile_side(sun_cascades[0].tile).min(max_shadow);
+            sun_cascades[0].stabilize_for_side(side);
+            (globals.sun_casc, globals.sun_sphere, globals.sun_rect) =
+                crate::sun_shadow::uniforms(&sun_cascades);
+        }
         self.last_view_proj = Mat4::from_cols_array_2d(&frame.globals.view_proj);
         self.last_cam_pos = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
         self.last_cull_vp = frame.cull_view_proj;
-        if std::env::var_os("RUSTUDIO_RENDER_DIAGNOSTICS").is_some() {
+        if env_render_diagnostics() {
             static LAST: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
             let state = [globals.cc_tint[3], globals.bloom[1], globals.bloom[0], globals.params[1]];
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -12005,15 +13126,15 @@ impl Renderer {
             globals.env_spec[3] = pf.blend;
         }
         self.last_postfx = frame.postfx;
-        self.last_postfx.terrain_capture_id = std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some();
+        self.last_postfx.terrain_capture_id = env_terrain_capture_id();
         self.last_postfx.fxaa_allowed = frame.postfx.fxaa_allowed
             && !frame.wireframe
             && !low_detail
             && frame.quality.is_none_or(|p| p.level() >= 4 || !rustudio_core::rustudio_settings::weak_gpu());
         globals.cam_pos[3] = self.material_epoch.elapsed().as_secs_f32();
         // Deterministic isolated render probes (no effect in ordinary runs).
-        if let Ok(t) = std::env::var("RUSTUDIO_MATERIAL_TIME") {
-            if let Ok(t) = t.parse::<f32>() { globals.cam_pos[3] = t; }
+        if let Some(t) = env_material_time() {
+            globals.cam_pos[3] = t;
         }
         if let Some(n) = crate::grass_temporal::index() {
             globals.cam_pos[3] = crate::grass_temporal::time(n);
@@ -12326,8 +13447,7 @@ impl Renderer {
         let shadow_cull = frame.quality.unwrap_or(crate::quality::Profile::at(21)).shadow_cull_texels();
         // Each cascade's caster box (cascade-relative) and its smallest caster radius (studs).
         let cascade_reach: Vec<([glam::Vec4; 5], Vec3, f32)> = if frame.shadows {
-            frame
-                .sun_cascades
+            sun_cascades
                 .iter()
                 .map(|c| {
                     (
@@ -12357,7 +13477,7 @@ impl Renderer {
         // reaches the view [verified: Studio 0.748
         // ShadowCascadeDispatchView::shouldVisitNode tests the node swept
         // 2000 studs along the light against the camera's planes].
-        let sweep = frame.sun_cascades[0].travel * rustudio_core::mech::SUN_SHADOW_SWEEP;
+        let sweep = sun_cascades[0].travel * rustudio_core::mech::SUN_SHADOW_SWEEP;
         let shadow_in_view = |c: Vec3, r: f32| {
             let rel = c - cam;
             planes.iter().all(|p| {
@@ -12715,19 +13835,63 @@ impl Renderer {
         }
 
         // The sun's shadow cascades (sun_shadow.rs): which to redraw.
-        let diagnostic_back = std::env::var_os("RUSTUDIO_CULL_BACK").is_some() || std::env::var_os("RUSTUDIO_CULL_SWITCH").is_some_and(|p| std::path::Path::new(&p).exists());
+        let diagnostic_back = env_diagnostic_back();
         let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GRASS_SHADOW").is_none());
-        let grass_radius_scale = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
+        let grass_radius_scale: f32 = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
         let preserve_shadow_cache = std::mem::take(&mut self.preserve_shadow_cache);
+        if frame.shadows {
+            let dirty_all = std::mem::take(&mut self.terrain_dirty_all);
+            let dirty_boxes = std::mem::take(&mut self.terrain_dirty_boxes);
+            if dirty_all {
+                self.sun_cache.invalidate_all();
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            } else if !dirty_boxes.is_empty() {
+                self.sun_cache.invalidate_boxes(&dirty_boxes);
+                for (ci, (c_planes, c_origin, _)) in cascade_reach.iter().enumerate() {
+                    if dirty_boxes.iter().any(|&(lo, hi)| box_visible_rel(c_planes, *c_origin, lo, hi)) {
+                        self.terrain_sun_gen[ci] = self.terrain_sun_gen[ci].wrapping_add(1);
+                    }
+                }
+            }
+        } else if !preserve_shadow_cache {
+            let dirty_all = std::mem::take(&mut self.terrain_dirty_all);
+            let dirty_boxes = std::mem::take(&mut self.terrain_dirty_boxes);
+            if dirty_all {
+                self.sun_cache.invalidate_all();
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            } else if !dirty_boxes.is_empty() {
+                self.sun_cache.invalidate_boxes(&dirty_boxes);
+                for g in &mut self.terrain_sun_gen {
+                    *g = g.wrapping_add(1);
+                }
+            }
+        }
+        let grass_cascade_gen = if grass_shadows {
+            self.grass_shadow_gen
+                .rotate_left(33)
+                .wrapping_add((grass_radius_scale.to_bits() as u64).rotate_left(49))
+        } else {
+            0
+        };
+        let cascade_scene_gens: [u64; crate::sun_shadow::CASCADES] = std::array::from_fn(|ci| {
+            let mut gen = scene_gen.wrapping_add(self.terrain_sun_gen[ci].rotate_left(17));
+            if ci <= 1 {
+                gen = gen.wrapping_add(grass_cascade_gen);
+            }
+            gen
+        });
         let mut sun_due = if frame.shadows {
-            self.sun.upload(queue, &frame.sun_cascades);
             // Grass shadow casters pass wind=false (static), so grass chunks
             // do not force continuous shadow redraws while idle.
             self.sun.plan(
-                &frame.sun_cascades,
-                scene_gen,
+                &sun_cascades,
+                &cascade_scene_gens,
                 !opaque_runs.is_empty()
                     || !cutout_runs.is_empty()
                     || !shadow_opaque.is_empty()
@@ -12741,13 +13905,6 @@ impl Renderer {
             }
             [false; crate::sun_shadow::CASCADES]
         };
-        if frame.shadows && grass_shadows && self.grass_shadow_gen != self.last_grass_shadow_gen {
-            self.last_grass_shadow_gen = self.grass_shadow_gen;
-            sun_due[0] = true;
-            if sun_due.len() > 1 {
-                sun_due[1] = true;
-            }
-        }
         let dyn_dirty = std::mem::take(&mut self.dynamic_caster_dirty);
         if frame.shadows && !dyn_dirty.is_empty() && (frame.immediate_shadows || dyn_dirty.len() <= 32) {
             for ci in 1..crate::sun_shadow::CASCADES {
@@ -12757,10 +13914,13 @@ impl Renderer {
                 if let Some((c_planes, centre, r_min)) = cascade_reach.get(ci) {
                     if dyn_dirty.iter().any(|&(c, r)| r >= *r_min && sphere_visible_rel(c_planes, *centre, c, r)) {
                         sun_due[ci] = true;
-                        self.sun.mark_drawn(ci, &frame.sun_cascades[ci], scene_gen);
+                        self.sun.mark_drawn(ci, &sun_cascades[ci], cascade_scene_gens[ci]);
                     }
                 }
             }
+        }
+        if frame.shadows && sun_due.iter().any(|&d| d) {
+            self.sun.upload(queue, &sun_cascades);
         }
 
         // Upgrade water from flat fallback normals once background Studio assets
@@ -12880,11 +14040,21 @@ impl Renderer {
                 let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
                 ensure_mesh_wire(r.0 .0, lod);
             }
-            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                max_seq_corners = max_seq_corners.max(c.count);
+            for c in self
+                .terrain_chunks
+                .values()
+                .chain(self.terrain_lod_chunks.values())
+                .chain(self.terrain_distant_chunks.values())
+            {
+                max_seq_corners = max_seq_corners.max(c.alloc.count_verts);
             }
-            for c in self.terrain_water_chunks.values().chain(self.terrain_lod_water.values()) {
-                max_seq_corners = max_seq_corners.max(c.count);
+            for c in self
+                .terrain_water_chunks
+                .values()
+                .chain(self.terrain_lod_water.values())
+                .chain(self.terrain_distant_water.values())
+            {
+                max_seq_corners = max_seq_corners.max(c.alloc.count_verts);
             }
             let max_tris_bytes = device.limits().max_buffer_size / (6 * 4);
             let clamped_corners = max_seq_corners.min((max_tris_bytes.min(u32::MAX as u64 / 6) as u32) * 3);
@@ -12968,7 +14138,7 @@ impl Renderer {
             self.sun.clear_atlas_if_needed(&mut encoder);
         }
         let r_scope = rustudio_core::bench::scope("r_sun_encode");
-        for (ci, cascade) in frame.sun_cascades.iter().enumerate() {
+        for (ci, cascade) in sun_cascades.iter().enumerate() {
             if !sun_due[ci] {
                 continue;
             }
@@ -13034,7 +14204,18 @@ impl Renderer {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 // (in-place caster writes are handled by their spheres)
                 let global = scene_gen.wrapping_sub(self.caster_flushes);
-                (global, side, self.mesh_gen, lod_k.to_bits(), trim_bias.to_bits()).hash(&mut h);
+                (
+                    global,
+                    self.terrain_sun_gen[ci],
+                    side,
+                    self.mesh_gen,
+                    lod_k.to_bits(),
+                    trim_bias.to_bits(),
+                )
+                    .hash(&mut h);
+                if ci == 1 {
+                    (grass_shadows, self.grass_shadow_gen, grass_radius_scale.to_bits()).hash(&mut h);
+                }
                 trim_from.to_array().map(f32::to_bits).hash(&mut h);
                 cascade.view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
                 cascade.caster_view_proj().to_cols_array().map(f32::to_bits).hash(&mut h);
@@ -13046,6 +14227,8 @@ impl Renderer {
             let cached_entry = cache_key.and_then(|k| self.sun_cache.lookup(ci, side, k));
             let mut shadow_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
             let mut shadow_cutout_ranges: Vec<((usize, usize), u32, u32)> = Vec::new();
+            scratch.shadow_terrain_draws.clear();
+            scratch.shadow_grass_draws.clear();
             if cached_entry.is_none() {
                 scratch.sun_cell_vis.clear();
                 scratch.sun_cell_vis.reserve(self.st.cells.list.len());
@@ -13073,6 +14256,31 @@ impl Renderer {
                         _ => dst.push((b.key, b.start, b.start + n)),
                     }
                 }
+                // Pre-cull solid terrain via 4×4×4 super-cells and group by slab_id
+                // so vertex buffer binding happens once per slab (1–3 times total).
+                let out = &mut scratch.shadow_terrain_draws;
+                self.terrain_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                self.terrain_lod_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                self.terrain_distant_chunks.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |_, c| {
+                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                });
+                out.sort_unstable_by_key(|&(slab_id, start, _)| (slab_id, start));
+            }
+            // Cascade 0 grass draws with moving work; cascade 1 grass is static
+            // (wind=false, snapped cascade.centre) and cached inside SunCache.
+            let need_grass_cull = grass_shadows
+                && !self.terrain_grass.is_empty()
+                && (ci == 0 || (ci == 1 && cached_entry.is_none()));
+            if need_grass_cull {
+                let out = &mut scratch.shadow_grass_draws;
+                self.terrain_grass.for_each_visible(&sp, c_origin, Vec3::ZERO, None, |idx, c| {
+                    out.push((c.alloc.slab_id, idx));
+                });
+                out.sort_unstable_by_key(|&(slab_id, _)| slab_id);
             }
             let depth_pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str, clear: bool| {
                 let mut pass = encoder
@@ -13106,31 +14314,45 @@ impl Renderer {
                     mesh.draw_bound(pass, range, &cast_bound);
                 }
             };
-            let terrain = |pass: &mut wgpu::RenderPass, solid: bool| {
-                // Grass blades are sub-texel noise in far cascades 2 & 3.
-                if !solid && (!grass_shadows || ci > 1 || self.terrain_grass.is_empty()) {
+            let draw_terrain_solid = |pass: &mut wgpu::RenderPass| {
+                if scratch.shadow_terrain_draws.is_empty() {
                     return;
                 }
-                if solid && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty() {
-                    return;
-                }
-                pass.set_pipeline(if solid && diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
-                let chunks: Box<dyn Iterator<Item = &TerrainChunk>> = if solid {
-                    Box::new(self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()))
-                } else {
-                    Box::new(self.terrain_grass.values())
-                };
-                for c in chunks {
-                    if !box_visible_rel(&sp, c_origin, c.lo, c.hi) {
-                        continue;
+                pass.set_pipeline(if diagnostic_back { &self.terrain_shadow_back } else { &self.terrain_shadow });
+                let mut last_slab: Option<u32> = None;
+                for &(slab_id, start, count) in &scratch.shadow_terrain_draws {
+                    if last_slab != Some(slab_id) {
+                        let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                            continue;
+                        };
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        last_slab = Some(slab_id);
                     }
+                    rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (count / 3) as u64);
+                    draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
+                    pass.draw(start..start + count, 0..1);
+                }
+            };
+            let draw_terrain_grass = |pass: &mut wgpu::RenderPass| {
+                if scratch.shadow_grass_draws.is_empty() {
+                    return;
+                }
+                pass.set_pipeline(&self.grass_shadow);
+                let mut last_slab: Option<u32> = None;
+                for &(slab_id, chunk_idx) in &scratch.shadow_grass_draws {
+                    let c = self.terrain_grass.get_idx(chunk_idx);
                     if c.grass_ranges.is_empty() {
-                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (c.count / 3) as u64);
-                        draw_top::add(1 + ci as u8, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_grass_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (c.alloc.count_verts / 3) as u64);
+                        draw_top::add(1 + ci as u8, usize::MAX, (c.alloc.count_verts / 3) as u64, 1);
+                        pass.draw(c.alloc.start_vert..c.alloc.start_vert + c.alloc.count_verts, 0..1);
                     } else {
-                        let mut bound = false;
                         for range in &c.grass_ranges {
                             if !box_visible_rel(&sp, c_origin, range.lo, range.hi) {
                                 continue;
@@ -13139,33 +14361,38 @@ impl Renderer {
                             if count == 0 {
                                 continue;
                             }
-                            if !bound {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                bound = true;
+                            if last_slab != Some(slab_id) {
+                                let Some(buf) = self.terrain_grass_pool.buffer(slab_id) else {
+                                    break;
+                                };
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                last_slab = Some(slab_id);
                             }
                             rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SHADOW, 1, (count / 3) as u64);
                             draw_top::add(1 + ci as u8, usize::MAX, (count / 3) as u64, 1);
-                            pass.draw(range.start..range.start + count, 0..1);
+                            let start = c.alloc.start_vert + range.start;
+                            pass.draw(start..start + count, 0..1);
                         }
                     }
                 }
             };
-            if let Some(dir) = std::env::var_os("RUSTUDIO_CULL_EXPORT") {
-                let dir = std::path::PathBuf::from(dir);
-                std::fs::create_dir_all(&dir).unwrap();
+            if let Some(dir) = env_cull_export() {
+                std::fs::create_dir_all(dir).unwrap();
                 let vp = cascade.view_proj();
                 let mut clip = Vec::<[f32;4]>::new();
                 let mut chunks = Vec::new();
-                for (key,c) in &self.terrain_chunks {
+                for (key, c) in self.terrain_chunks.iter() {
                     if box_visible_rel(&sp, c_origin, c.lo, c.hi) {
-                        chunks.push((*key,c.count));
+                        chunks.push((*key, c.alloc.count_verts));
                         clip.extend(c.diagnostic_positions.iter().map(|p| (vp * Vec3::from(*p).extend(1.0)).to_array()));
                     }
                 }
                 std::fs::write(dir.join(format!("cascade{ci}-clip.bin")),bytemuck::cast_slice(&clip)).unwrap();
                 std::fs::write(dir.join(format!("cascade{ci}.json")),serde_json::to_vec_pretty(&serde_json::json!({"vp":vp.to_cols_array(),"tile":cascade.tile,"chunks":chunks,"vertices":clip.len()})).unwrap()).unwrap();
             }
-            // The static casters: cells and solid terrain.
+            // The static casters: cells, solid terrain, and cascade-1 grass
+            // (cascade-1 grass has wind=false and snapped cascade.centre, so it
+            // is static and cached inside SunCache).
             // (skinned meshes are rewritten by the compute pass in place:
             // they cast with the moving parts)
             let skinned = |key: (usize, usize)| self.meshes.get(key.0).is_some_and(|m| m.storage);
@@ -13209,10 +14436,13 @@ impl Renderer {
                     pass.set_vertex_buffer(1, self.static_buf.slice(..));
                     cast_cutout_list(pass, &shadow_cutout_ranges, if all { None } else { Some(false) });
                 }
-                terrain(pass, true);
+                draw_terrain_solid(pass);
+                if ci == 1 {
+                    draw_terrain_grass(pass);
+                }
             };
-            // This frame's moving parts and the grass (its blades depend on
-            // the camera's distance).
+            // This frame's moving parts and cascade-0 grass (cascade 0 follows
+            // the camera continuously and is not SunCache'd).
             let draw_moving = |pass: &mut wgpu::RenderPass, skinned_static: Option<(&[((usize, usize), u32, u32)], &[((usize, usize), u32, u32)])>| {
                 cast_bound.set(UNBOUND);
                 pass.set_pipeline(&self.shadow);
@@ -13241,7 +14471,9 @@ impl Renderer {
                     cast_cutout_list(pass, &moving_cutout_ranges, None);
                     cast_cutout_list(pass, &blend_cast_cutout_runs, None);
                 }
-                terrain(pass, false);
+                if ci == 0 {
+                    draw_terrain_grass(pass);
+                }
             };
             // Cascade 0 follows the camera (redrawn every frame anyway, and
             // small); 1..3 snap and hold still in an LRU ring of cached static
@@ -13280,7 +14512,6 @@ impl Renderer {
                             || !moving_cutout_ranges.is_empty()
                             || !entry.skinned_ranges.is_empty()
                             || !entry.skinned_cutout_ranges.is_empty()
-                            || (grass_shadows && ci <= 1 && !self.terrain_grass.is_empty())
                     };
                     if has_moving_work && slot.ensure_work(device, &self.sun) {
                         if let Some(work) = slot.work.as_ref() {
@@ -13873,33 +15104,31 @@ impl Renderer {
             }
         }
         crate::gpu_timing::mark(&mut encoder, "gpu: light shadows");
-        // Collect visible streamed terrain water chunks (frustum + draw distance + occlusion).
+        // Collect visible streamed terrain water chunks (4×4×4 super-cells +
+        // frustum + draw distance + occlusion) into reusable scratch.
         let wave_pad = Vec3::new(
             0.0,
             2.0 * frame.water.wave_size.max(0.0),
             0.0,
         );
-        let mut visible_water_chunks: Vec<(f32, &WaterChunk)> = self
-            .terrain_water_chunks
-            .values()
-            .chain(self.terrain_lod_water.values())
-            .filter_map(|c| {
+        scratch.visible_water_chunks.clear();
+        {
+            let out = &mut scratch.visible_water_chunks;
+            let occ = &self.occlusion;
+            let mut push_water = |_: u32, c: &WaterChunk| {
                 let lo = c.lo - wave_pad;
                 let hi = c.hi + wave_pad;
-                if !box_visible_rel(&planes, cam, lo, hi) {
-                    return None;
-                }
                 let dist = box_distance(cam, lo, hi);
-                if dist > draw_distance
-                    || self.occlusion.is_occluded(lo, hi)
-                {
-                    return None;
+                if dist <= draw_distance && !occ.is_occluded(lo, hi) {
+                    out.push((dist, c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
                 }
-                Some((dist, c))
-            })
-            .collect();
-        visible_water_chunks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let has_chunk_water = !visible_water_chunks.is_empty();
+            };
+            self.terrain_water_chunks.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            self.terrain_lod_water.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            self.terrain_distant_water.for_each_visible(&planes, cam, wave_pad, Some(draw_distance), &mut push_water);
+            out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        }
+        let has_chunk_water = !scratch.visible_water_chunks.is_empty();
         let has_water = !frame.wireframe && (water_seen || !water_runs.is_empty() || has_chunk_water);
         let refract_glass = !frame.wireframe && has_glass;
         let snapshot = has_water || (!frame.wireframe && (has_glass || has_neon));
@@ -14087,13 +15316,34 @@ impl Renderer {
                             pass.set_pipeline(if self.culls_back(r.0.0) { pv.linear_cutout(device) } else { pv.linear_cutout_two_sided(device) });
                             draw_uncounted(&mut pass, r.0, r.1..r.2, 0);
                         }
-                        if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
-                            pass.set_pipeline(pv.linear_terrain(device));
-                            pass.set_bind_group(1, &self.terrain_bg, &[]);
-                            for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                                if box_visible_rel(&face_planes, centre, c.lo, c.hi) {
-                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                    pass.draw(0..c.count, 0..1);
+                        if !self.terrain_chunks.is_empty()
+                            || !self.terrain_lod_chunks.is_empty()
+                            || !self.terrain_distant_chunks.is_empty()
+                        {
+                            scratch.shadow_terrain_draws.clear();
+                            let out = &mut scratch.shadow_terrain_draws;
+                            let mut push_probe_terrain = |_: u32, c: &SolidTerrainChunk| {
+                                if box_distance(centre, c.lo, c.hi) <= env_probe_gpu::FAR {
+                                    out.push((c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                                }
+                            };
+                            self.terrain_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            self.terrain_lod_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            self.terrain_distant_chunks.for_each_visible(&face_planes, centre, Vec3::ZERO, Some(env_probe_gpu::FAR), &mut push_probe_terrain);
+                            if !out.is_empty() {
+                                out.sort_unstable_by_key(|&(slab_id, start, _)| (slab_id, start));
+                                pass.set_pipeline(pv.linear_terrain(device));
+                                pass.set_bind_group(1, &self.terrain_bg, &[]);
+                                let mut last_slab: Option<u32> = None;
+                                for &(slab_id, start, count) in out.iter() {
+                                    if last_slab != Some(slab_id) {
+                                        let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                            continue;
+                                        };
+                                        pass.set_vertex_buffer(0, buf.slice(..));
+                                        last_slab = Some(slab_id);
+                                    }
+                                    pass.draw(start..start + count, 0..1);
                                 }
                             }
                         }
@@ -14278,7 +15528,6 @@ impl Renderer {
             && opaque_runs.is_empty() && !has_cutout
             && surface_decal_runs.is_empty() && decal_runs.is_empty()
             && !has_static_decals && frame.lines.is_empty()
-            && self.terrain_chunks.is_empty() && self.terrain_lod_chunks.is_empty()
             && self.terrain_grass.is_empty()
             && !blended.iter().any(|b| b.2.extra[3] == DECAL_TEX_MODE)
             && static_ranges.iter().all(|(_, (mesh, _), ..)| *mesh < BUILTIN_MESHES))
@@ -14287,7 +15536,9 @@ impl Renderer {
                 camera: cam,
                 ssao: globals.ssao,
                 static_gen: self.static_gen,
+                terrain_gen: self.terrain_gen,
                 mesh_gen: self.mesh_gen,
+                draw_distance: draw_distance.to_bits(),
             });
         let same_depth = target.depth_history.matches(depth_key, &static_ranges);
         let reuse_ao = same_depth && target.depth_history.ao;
@@ -14471,39 +15722,52 @@ impl Renderer {
                     let lod = scene_lod(r.0, &raw[r.1 as usize..r.2 as usize]);
                     draw_wire(&mut pass, r.0 .0, r.1..r.2, lod, &mut calls);
                 }
-                if !visible_water_chunks.is_empty() {
+                if !scratch.visible_water_chunks.is_empty() {
                     if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
-                        pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
+                        pass.set_pipeline(viewport.terrain_water_wireframe(device));
                         pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        for (_, c) in &visible_water_chunks {
-                            let tris = c.count.min(*seq_cap) / 3;
+                        let stride = std::mem::size_of::<TerrainWaterVertex>() as u64;
+                        for &(_, slab_id, start, count) in &scratch.visible_water_chunks {
+                            let tris = count.min(*seq_cap) / 3;
                             if tris > 0 {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                pass.draw_indexed(0..tris * 6, 0, 0..1);
-                                calls += 1;
+                                if let Some(buf) = self.terrain_water_pool.buffer(slab_id) {
+                                    let b0 = start as u64 * stride;
+                                    let b1 = (start + count) as u64 * stride;
+                                    pass.set_vertex_buffer(0, buf.slice(b0..b1));
+                                    pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                    calls += 1;
+                                }
                             }
                         }
                     }
                 }
-                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                if !self.terrain_chunks.is_empty()
+                    || !self.terrain_lod_chunks.is_empty()
+                    || !self.terrain_distant_chunks.is_empty()
+                {
                     if let Some((seq_buf, seq_cap)) = self.wire_seq.as_ref() {
                         pass.set_bind_group(1, &self.terrain_bg, &[]);
                         pass.set_pipeline(viewport.terrain_wireframe(device));
                         pass.set_index_buffer(seq_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        for c in self.terrain_chunks.values().chain(self.terrain_lod_chunks.values()) {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                continue;
-                            }
+                        let stride = std::mem::size_of::<SolidTerrainVertex>() as u64;
+                        let mut draw_wire_terrain = |_: u32, c: &SolidTerrainChunk| {
                             if box_distance(cam, c.lo, c.hi) > draw_distance {
-                                continue;
+                                return;
                             }
-                            let tris = c.count.min(*seq_cap) / 3;
+                            let tris = c.alloc.count_verts.min(*seq_cap) / 3;
                             if tris > 0 {
-                                pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                pass.draw_indexed(0..tris * 6, 0, 0..1);
-                                calls += 1;
+                                if let Some(buf) = self.terrain_solid_pool.buffer(c.alloc.slab_id) {
+                                    let b0 = c.alloc.start_vert as u64 * stride;
+                                    let b1 = (c.alloc.start_vert + c.alloc.count_verts) as u64 * stride;
+                                    pass.set_vertex_buffer(0, buf.slice(b0..b1));
+                                    pass.draw_indexed(0..tris * 6, 0, 0..1);
+                                    calls += 1;
+                                }
                             }
-                        }
+                        };
+                        self.terrain_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
+                        self.terrain_lod_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
+                        self.terrain_distant_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut draw_wire_terrain);
                         pass.set_bind_group(1, &self.textures[0], &[]);
                     }
                 }
@@ -14558,12 +15822,34 @@ impl Renderer {
                 }
             };
 
+            // Pre-cull visible solid terrain chunks ONCE via 4×4×4 super-cells +
+            // occlusion so both the desktop depth prepass and the main pass share
+            // the exact same culled list with zero per-frame allocations.
+            scratch.terrain_order.clear();
+            if !self.terrain_chunks.is_empty()
+                || !self.terrain_lod_chunks.is_empty()
+                || !self.terrain_distant_chunks.is_empty()
+            {
+                let out = &mut scratch.terrain_order;
+                let occ = &self.occlusion;
+                let mut push_terrain = |_: u32, c: &SolidTerrainChunk| {
+                    let dist = box_distance(cam, c.lo, c.hi);
+                    if dist <= draw_distance && !occ.is_occluded(c.lo, c.hi) {
+                        out.push((dist, c.alloc.slab_id, c.alloc.start_vert, c.alloc.count_verts));
+                    }
+                };
+                self.terrain_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+                self.terrain_lod_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+                self.terrain_distant_chunks.for_each_visible(&planes, cam, Vec3::ZERO, Some(draw_distance), &mut push_terrain);
+            }
+
             // Depth prepass (Studio's DepthPrePass scope and DefaultDepthFS
-            // shader): every opaque part's depth first (see
-            // ViewportPipelines::depth_prepass), so the shading below runs
-            // about once per covered sample instead of once per layer drawn.
-            // (Low profiles' parts use vs_part_opaque_low; water may discard;
-            // skipped on mobile TBDR GPUs and GL/GLES via caps.use_depth_prepass.)
+            // shader): every opaque part and solid terrain chunk's depth first
+            // (see ViewportPipelines::depth_prepass / terrain_depth), so the
+            // shading below runs about once per covered sample instead of once
+            // per layer drawn. (Low profiles' parts use vs_part_opaque_low;
+            // water may discard; skipped on mobile TBDR GPUs and GL/GLES via
+            // caps.use_depth_prepass.)
             static NO_DEPTH_PREPASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let mut bound = PipelineBinder::new();
             if low_opaque_shadowed.is_none()
@@ -14586,6 +15872,23 @@ impl Renderer {
                         draw_dynamic_uncounted(&mut pass, r.0, r.1..r.2);
                     }
                 }
+                if !scratch.terrain_order.is_empty() {
+                    // Group by slab_id (front-to-back within each slab): 1 vertex
+                    // buffer bind per slab for the entire terrain depth prepass.
+                    scratch.terrain_order.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
+                    bound.bind(viewport.terrain_depth(device), |p| pass.set_pipeline(p));
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.terrain_order {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        pass.draw(start..start + count, 0..1);
+                    }
+                }
             }
             unbind();
             pass.set_vertex_buffer(1, self.static_buf.slice(..));
@@ -14599,39 +15902,29 @@ impl Renderer {
                 draw_scene_dynamic(&mut pass, r.0, r.1..r.2, &mut calls);
             }
             // Terrain chunks (front-to-back for early-Z) and decoration grass in view.
-            if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() || !self.terrain_grass.is_empty() {
+            if !scratch.terrain_order.is_empty() || !self.terrain_grass.is_empty() {
                 let use_low = crate::quality::use_low_detail_path(frame.quality, globals.perf[0]);
                 pass.set_bind_group(1, &self.terrain_bg, &[]);
-                if !self.terrain_chunks.is_empty() || !self.terrain_lod_chunks.is_empty() {
+                if !scratch.terrain_order.is_empty() {
                     let terrain = if use_low {
                         viewport.terrain_low(device).unwrap_or_else(|| viewport.terrain(device))
                     } else {
                         viewport.terrain(device)
                     };
                     pass.set_pipeline(terrain);
-                    let mut terrain_order: Vec<(f32, &TerrainChunk)> = self
-                        .terrain_chunks
-                        .values()
-                        .chain(self.terrain_lod_chunks.values())
-                        .filter_map(|c| {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                return None;
-                            }
-                            let dist = box_distance(cam, c.lo, c.hi);
-                            if dist > draw_distance
-                                || self.occlusion.is_occluded(c.lo, c.hi)
-                            {
-                                return None;
-                            }
-                            Some((dist, c))
-                        })
-                        .collect();
-                    terrain_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, c) in terrain_order {
-                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                    scratch.terrain_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.terrain_order {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_solid_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
+                        rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (count / 3) as u64);
+                        draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                        pass.draw(start..start + count, 0..1);
                     }
                 }
                 if !self.terrain_grass.is_empty() {
@@ -14642,32 +15935,35 @@ impl Renderer {
                     };
                     pass.set_pipeline(grass_pipe);
                     let camera = Vec3::new(frame.globals.cam_pos[0], frame.globals.cam_pos[1], frame.globals.cam_pos[2]);
-                    let mut grass_order: Vec<(f32, &TerrainChunk)> = self
-                        .terrain_grass
-                        .values()
-                        .filter_map(|c| {
-                            if !box_visible_rel(&planes, cam, c.lo, c.hi) {
-                                return None;
-                            }
+                    let grass_max_r = rustudio_core::mech::GRASS_RADIUS * grass_radius_scale;
+                    let max_d = draw_distance.min(grass_max_r);
+                    scratch.grass_order.clear();
+                    {
+                        let out = &mut scratch.grass_order;
+                        let occ = &self.occlusion;
+                        self.terrain_grass.for_each_visible(&planes, cam, Vec3::ZERO, Some(max_d), |idx, c| {
                             let dist = box_distance(cam, c.lo, c.hi);
-                            if dist > draw_distance
-                                || dist >= rustudio_core::mech::GRASS_RADIUS * grass_radius_scale
-                                || self.occlusion.is_occluded(c.lo, c.hi)
-                            {
-                                return None;
+                            if dist <= draw_distance && dist < grass_max_r && !occ.is_occluded(c.lo, c.hi) {
+                                out.push((dist, idx));
                             }
-                            Some((dist, c))
-                        })
-                        .collect();
-                    grass_order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                    for (_, c) in grass_order {
+                        });
+                        out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                    }
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, chunk_idx) in &scratch.grass_order {
+                        let c = self.terrain_grass.get_idx(chunk_idx);
                         if c.grass_ranges.is_empty() {
-                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.count / 3) as u64);
-                            draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                            pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                            pass.draw(0..c.count, 0..1);
+                            if last_slab != Some(c.alloc.slab_id) {
+                                let Some(buf) = self.terrain_grass_pool.buffer(c.alloc.slab_id) else {
+                                    continue;
+                                };
+                                pass.set_vertex_buffer(0, buf.slice(..));
+                                last_slab = Some(c.alloc.slab_id);
+                            }
+                            rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (c.alloc.count_verts / 3) as u64);
+                            draw_top::add(0, usize::MAX, (c.alloc.count_verts / 3) as u64, 1);
+                            pass.draw(c.alloc.start_vert..c.alloc.start_vert + c.alloc.count_verts, 0..1);
                         } else {
-                            let mut bound = false;
                             for range in &c.grass_ranges {
                                 if !box_visible_rel(&planes, cam, range.lo, range.hi) {
                                     continue;
@@ -14676,13 +15972,17 @@ impl Renderer {
                                 if count == 0 {
                                     continue;
                                 }
-                                if !bound {
-                                    pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                                    bound = true;
+                                if last_slab != Some(c.alloc.slab_id) {
+                                    let Some(buf) = self.terrain_grass_pool.buffer(c.alloc.slab_id) else {
+                                        break;
+                                    };
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    last_slab = Some(c.alloc.slab_id);
                                 }
                                 rustudio_core::bench::perf::draw(rustudio_core::bench::perf::SCENE, 1, (count / 3) as u64);
                                 draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
-                                pass.draw(range.start..range.start + count, 0..1);
+                                let start = c.alloc.start_vert + range.start;
+                                pass.draw(start..start + count, 0..1);
                             }
                         }
                     }
@@ -14799,7 +16099,7 @@ impl Renderer {
                 ("ssao apply", apply_pipe, 4, apply_view, apply_resolve, false),
             ];
             for (label, pipeline, bg, view, resolve_target, clear) in steps.into_iter().skip(if reuse_ao { 3 } else { 0 }) {
-                if label == "ssao apply" && (std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some() || std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some()) { continue; }
+                if label == "ssao apply" && (env_terrain_capture_no_ao() || env_terrain_capture_id()) { continue; }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -14914,7 +16214,7 @@ impl Renderer {
             let glass_depth = (layered || effects.is_some()) && refract_glass;
             if let Some(wd) = (has_water || glass_depth).then_some(water_depth).flatten() {
                 if has_water {
-                    let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel);
+                    let u = normal_viewport.water.uniforms(&frame.water, target.size, water_travel, self.terrain_water_color_refl());
                     queue.write_buffer(&normal_viewport.water.buf, 0, bytemuck::bytes_of(&u));
                 }
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -14956,17 +16256,24 @@ impl Renderer {
                     }
                 }
                 if has_chunk_water {
+                    pass.set_pipeline(viewport.water_terrain_pipeline(device));
                     pass.set_bind_group(1, &self.textures[0], &[]);
-                    pass.set_vertex_buffer(1, self.terrain_water_instance_buf.slice(..));
-                    for &(_, c) in &visible_water_chunks {
+                    let mut last_slab: Option<u32> = None;
+                    for &(_, slab_id, start, count) in &scratch.visible_water_chunks {
+                        if last_slab != Some(slab_id) {
+                            let Some(buf) = self.terrain_water_pool.buffer(slab_id) else {
+                                continue;
+                            };
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            last_slab = Some(slab_id);
+                        }
                         rustudio_core::bench::perf::draw(
                             rustudio_core::bench::perf::SCENE,
                             1,
-                            (c.count / 3) as u64,
+                            (count / 3) as u64,
                         );
-                        draw_top::add(0, usize::MAX, (c.count / 3) as u64, 1);
-                        pass.set_vertex_buffer(0, c.vbuf.slice(..));
-                        pass.draw(0..c.count, 0..1);
+                        draw_top::add(0, usize::MAX, (count / 3) as u64, 1);
+                        pass.draw(start..start + count, 0..1);
                         calls += 1;
                     }
                 }
@@ -15302,6 +16609,34 @@ impl SunCache {
                 {
                     entry.key = None;
                 }
+            }
+        }
+    }
+
+    /// Drops the cached cascades whose orthographic caster box intersects any
+    /// dirty terrain AABB (prevents stale LRU hits when looking back).
+    fn invalidate_boxes(&mut self, boxes: &[(Vec3, Vec3)]) {
+        if boxes.is_empty() {
+            return;
+        }
+        for slot in self.slots.iter_mut().flatten() {
+            for entry in &mut slot.entries {
+                if entry.key.is_some()
+                    && boxes
+                        .iter()
+                        .any(|&(lo, hi)| box_visible_planes(&entry.planes, entry.centre, lo, hi))
+                {
+                    entry.key = None;
+                }
+            }
+        }
+    }
+
+    /// Invalidates all cached cascade entries (e.g. `clear_terrain`).
+    fn invalidate_all(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            for entry in &mut slot.entries {
+                entry.key = None;
             }
         }
     }
@@ -15986,7 +17321,7 @@ impl Renderer {
             return;
         }
         self.last_quiet_scan = Instant::now();
-        if std::env::var_os("RUSTUDIO_ITEMS_DIAG").is_some() {
+        if env_items_diag() {
             let (mut dynamic, mut pending, mut recent, mut blend) = (0, 0, 0, 0);
             for r in &self.per_frame {
                 let Some(item) = self.items.get(r) else { continue };
@@ -16454,38 +17789,6 @@ pub fn material_reflectance(material: u32, reflectance: f32) -> f32 {
     }
 }
 
-fn terrain_water_instance_raw(rgb: [u8; 3], transparency: f32, reflectance: f32) -> InstanceRaw {
-    let draw = PartDraw {
-        xf: Xform {
-            pos: Vec3::ZERO,
-            rot: glam::Mat3::IDENTITY,
-        },
-        size: Vec3::ONE,
-        color: [
-            crate::scene::srgb_to_linear(rgb[0]),
-            crate::scene::srgb_to_linear(rgb[1]),
-            crate::scene::srgb_to_linear(rgb[2]),
-        ],
-        alpha: 0.99,
-        mesh: MeshKind::Block,
-        material: 5.0,
-        placeholder: false,
-        reflectance: 0.0,
-        custom_mesh: Some(0),
-        texture: None,
-        tex_mode: TexMode::None,
-        uvt: PartDraw::NO_UVT,
-        emissive: [reflectance, transparency, 0.0],
-        tex_albedo: 1.0,
-        surfaces: 0,
-        material_id: 256,
-        mat_layer: -1,
-        surface_tint: None,
-        cast_shadow: false,
-    };
-    to_raw(&draw)
-}
-
 fn to_raw(p: &PartDraw) -> InstanceRaw {
     let r = p.xf.rot;
     let pos = p.xf.pos;
@@ -16679,7 +17982,7 @@ fn shader_source_all() -> String {
         m::EVSM_NEG_EXP,
         m::EVSM_SHADOW_BIAS,
         m::EVSM_BLEED_CUT,
-        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}{}", std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_ID").is_some(), std::env::var_os("RUSTUDIO_TERRAIN_CAPTURE_NO_AO").is_some(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
+        format!("const TERRAIN_CAPTURE_ID: bool = {};\nconst TERRAIN_CAPTURE_NO_AO: bool = {};\nconst DETILE_LEVELS: f32 = {:?};\nconst WANG_CELLS: f32 = {:?};\nconst MATERIAL_DIFFUSE_FADE_DEPTH: f32 = {:?};\nconst MATERIAL_LQ_DIFFUSE_CUTOFF: f32 = {:?};\n{}{}", env_terrain_capture_id(), env_terrain_capture_no_ao(), m::DETILE_LEVELS, m::WANG_CELLS, m::MATERIAL_DIFFUSE_FADE_DEPTH, m::MATERIAL_LQ_DIFFUSE_CUTOFF, shadow_consts(), format!("{grass}{}", include_str!("shader.wgsl")))
     )
 }
 
@@ -17735,6 +19038,79 @@ mod gles_shader_tests {
     }
 
     #[test]
+    fn free_list_coalesces_and_reuses_best_fit() {
+        let mut fl = FreeList::new(100, 0);
+        let a = fl.alloc_best_fit(20).unwrap();
+        let b = fl.alloc_best_fit(30).unwrap();
+        let c = fl.alloc_best_fit(10).unwrap();
+        assert_eq!((a, b, c), (0, 20, 50));
+        assert_eq!(fl.used, 60);
+        fl.free(a, 20);
+        fl.free(c, 10);
+        let d = fl.alloc_best_fit(15).unwrap();
+        assert_eq!(d, 0);
+        fl.free(b, 30);
+        fl.free(d, 15);
+        assert_eq!(fl.used, 0);
+        assert_eq!(fl.ranges, vec![(0, 100)]);
+    }
+
+    #[test]
+    fn spatial_chunk_map_invariants_and_culling() {
+        #[derive(Clone, Copy, Debug)]
+        struct BoxItem {
+            id: u32,
+            lo: Vec3,
+            hi: Vec3,
+        }
+        impl ChunkBounds for BoxItem {
+            fn bounds(&self) -> (Vec3, Vec3) {
+                (self.lo, self.hi)
+            }
+        }
+        let mut m: SpatialChunkMap<[i32; 3], BoxItem> = SpatialChunkMap::default();
+        for x in -3..=3 {
+            for z in -3..=3 {
+                let lo = Vec3::new(x as f32 * 128.0, 0.0, z as f32 * 128.0);
+                let hi = lo + Vec3::splat(128.0);
+                m.insert([x, 0, z], BoxItem { id: ((x + 3) * 7 + (z + 3)) as u32, lo, hi });
+            }
+        }
+        assert_eq!(m.len(), 49);
+        m.insert([0, 0, 0], BoxItem { id: 999, lo: Vec3::new(10.0, 0.0, 10.0), hi: Vec3::new(120.0, 64.0, 120.0) });
+        m.insert([1, 0, 1], BoxItem { id: 888, lo: Vec3::new(2000.0, 0.0, 2000.0), hi: Vec3::new(2128.0, 64.0, 2128.0) });
+        for x in -3..=-1 {
+            for z in -3..=-1 {
+                assert!(m.remove(&[x, 0, z]).is_some());
+            }
+        }
+        assert_eq!(m.len(), 40);
+        for (k, &idx) in &m.map {
+            assert_eq!(m.keys[idx as usize], *k);
+            let (ci, pos) = m.locs[idx as usize];
+            assert_eq!(m.cells[ci as usize].indices[pos as usize], idx);
+        }
+        let cam = Vec3::new(0.0, 50.0, 0.0);
+        let proj = Mat4::perspective_rh(60f32.to_radians(), 16.0 / 9.0, 0.1, 1000.0);
+        let view = Mat4::look_to_rh(Vec3::ZERO, Vec3::new(0.8, -0.2, 0.6).normalize(), Vec3::Y);
+        let planes = frustum(proj * view);
+        let mut hier: Vec<u32> = Vec::new();
+        m.for_each_visible(&planes, cam, Vec3::ZERO, Some(600.0), |_, item| {
+            if box_distance(cam, item.lo, item.hi) <= 600.0 {
+                hier.push(item.id);
+            }
+        });
+        let mut brute: Vec<u32> = m
+            .values()
+            .filter(|item| box_visible_rel(&planes, cam, item.lo, item.hi) && box_distance(cam, item.lo, item.hi) <= 600.0)
+            .map(|item| item.id)
+            .collect();
+        hier.sort_unstable();
+        brute.sort_unstable();
+        assert_eq!(hier, brute);
+    }
+
+    #[test]
     fn tight_bindings_fragment_shaders_fit_powervr_13_units() {
         // Test both GLES 3.00 (no SSBOs) and GLES 3.20 (SSBOs enabled, e.g.
         // PowerVR Rogue GE8320 OpenGL ES 3.2) using `gl_shader` directly so
@@ -17789,8 +19165,14 @@ mod gles_shader_tests {
             for entry in [
                 "vs_part",
                 "vs_terrain",
+                "vs_terrain_depth",
+                "vs_terrain_shadow",
+                "vs_terrain_wireframe",
                 "vs_grass",
+                "vs_grass_shadow",
                 "vs_water",
+                "vs_terrain_water",
+                "vs_terrain_water_wireframe",
                 "vs_sky",
                 "vs_post",
                 "vs_line",
@@ -17834,7 +19216,21 @@ mod gles_shader_tests {
             let src = shader_source(true, true, storage_lights, false)
                 .replace("const VIEWPORT_SAMPLES: i32 = 4;", "const VIEWPORT_SAMPLES: i32 = 1;");
             let gl_src = crate::gpu_caps::gl_shader(&single_sample_shader(src));
-            for entry in ["vs_part", "vs_terrain", "vs_grass", "vs_water", "vs_sky", "vs_post", "vs_line"] {
+            for entry in [
+                "vs_part",
+                "vs_terrain",
+                "vs_terrain_depth",
+                "vs_terrain_shadow",
+                "vs_terrain_wireframe",
+                "vs_grass",
+                "vs_grass_shadow",
+                "vs_water",
+                "vs_terrain_water",
+                "vs_terrain_water_wireframe",
+                "vs_sky",
+                "vs_post",
+                "vs_line",
+            ] {
                 let glsl = compile_gles(&gl_src, naga::ShaderStage::Vertex, entry, gles_ver);
                 check(&format!("shader.wgsl:{entry} (ES {gles_ver}, ssbo={storage_lights})"), naga::ShaderStage::Vertex, &glsl);
             }

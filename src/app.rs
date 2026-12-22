@@ -334,6 +334,8 @@ pub struct Editor {
     pub output_view: crate::output_panel::OutputState,
     /// Dragging parts with the Select / Move tool (src/part_drag.rs).
     pub part_drag: Option<crate::part_drag::PartDrag>,
+    /// Persistent per-chunk accelerated solid-terrain triangle cache for part dragging.
+    pub(crate) drag_terrain_cache: crate::part_drag::DragTerrainCache,
     pub explorer: ExplorerState,
     pub props: PropertiesState,
     pub(crate) panel_cache: crate::panel_cache::Panels,
@@ -896,6 +898,7 @@ impl RustudioApp {
             adorn_picks: Vec::new(),
             output_view: Default::default(),
             part_drag: None,
+            drag_terrain_cache: Default::default(),
             explorer: ExplorerState::default(),
             props: PropertiesState::default(),
             panel_cache: Default::default(),
@@ -3372,6 +3375,37 @@ impl Editor {
         }
         let r = self.game.doc.insert(parent, b);
         self.select_created(vec![r]);
+    }
+
+    /// Raycast solid (non-water) terrain triangles up to `max_t`.
+    pub(crate) fn ray_terrain(
+        &self,
+        ray: &rustudio_core::math::Ray,
+        max_t: f32,
+    ) -> Option<(f32, Vec3, Vec3)> {
+        if let Some((vox, _, _)) = self.game.terrain_brushed.as_ref().filter(|(v, _, _)| v.count() > 0) {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        if let Some((_, _, vox)) = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .filter(|(id, _, v)| *id == self.game.doc.id && v.count() > 0)
+        {
+            return crate::part_drag::ray_terrain_surface(vox, ray, max_t);
+        }
+        let has_current_drawn = self
+            .game
+            .terrain_drawn
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == self.game.doc.id);
+        if !has_current_drawn && self.dom_has_terrain() {
+            let vox = self.terrain_voxels();
+            if vox.count() > 0 {
+                return crate::part_drag::ray_terrain_surface(&vox, ray, max_t);
+            }
+        }
+        None
     }
 
     /// Where a new part lands: the point under the screen centre, snapped.
