@@ -136,7 +136,14 @@ impl Editor {
         }
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
-        self.game.allow_multi_window = !self.harness.run.no_ui;
+        // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
+        // so enabling multi-window Play there only duplicates Server + Client
+        // DataModels, 3D scenes, extra GPU targets, per-frame hidden Server
+        // `scene.sync`, and `render_thread::wait()` viewport swaps.
+        self.game.allow_multi_window = allow_multi_window_for(
+            self.harness.run.no_ui,
+            rustudio_core::rustudio_settings::mobile_ui(),
+        );
         // Deterministic editor self-tests inspect intermediate VM state.
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
         let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
@@ -180,7 +187,14 @@ impl Editor {
             && rustudio_core::rustudio_settings::studio_flag("Studio", "Clear Output On Start", true);
         let live_ids = self.live_team_create_ids();
         self.game.keep_game_settings = self.harness.keeps_game_settings();
-        self.game.allow_multi_window = !self.harness.run.no_ui;
+        // Mobile UI only ever renders a single full-bleed viewport (`mobile_ui.rs`),
+        // so enabling multi-window Play there only duplicates Server + Client
+        // DataModels, 3D scenes, extra GPU targets, per-frame hidden Server
+        // `scene.sync`, and `render_thread::wait()` viewport swaps.
+        self.game.allow_multi_window = allow_multi_window_for(
+            self.harness.run.no_ui,
+            rustudio_core::rustudio_settings::mobile_ui(),
+        );
         let threaded = self.game.use_gameplay_worker() && self.harness.selftest.is_none();
         let async_start = threaded && self.harness.plain() && self.game.fixed_dt.is_none();
         #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -360,5 +374,25 @@ impl Editor {
         if self.game.close_finished() {
             self.stop_play();
         }
+    }
+}
+
+/// Multi-window Play (separate Server and Client viewport tabs/scenes) is only
+/// used in Desktop UI; headless `--no-ui` and Mobile UI always render a single
+/// full-bleed viewport.
+pub(crate) fn allow_multi_window_for(no_ui: bool, mobile_ui: bool) -> bool {
+    !no_ui && !mobile_ui
+}
+
+#[cfg(test)]
+mod multi_window_policy_tests {
+    use super::allow_multi_window_for;
+
+    #[test]
+    fn disables_multi_window_on_mobile_ui_and_no_ui() {
+        assert!(allow_multi_window_for(false, false));
+        assert!(!allow_multi_window_for(false, true));
+        assert!(!allow_multi_window_for(true, false));
+        assert!(!allow_multi_window_for(true, true));
     }
 }

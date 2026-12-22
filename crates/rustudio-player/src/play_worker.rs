@@ -1408,6 +1408,19 @@ sg:WaitForChild("RowFrame"):AddTag("Row")
         assert!(!game.is_playing());
         assert!(!game.has_play_worker());
     }
+
+    #[test]
+    fn parallel_clients_disabled_by_default_on_mobile_platforms() {
+        use std::ffi::OsStr;
+        assert!(parallel_clients_enabled(RunMode::Play, None, None, false, None));
+        assert!(!parallel_clients_enabled(RunMode::Play, None, None, true, None));
+        assert!(!parallel_clients_enabled(RunMode::Play, Some(2), None, true, None));
+        assert!(parallel_clients_enabled(RunMode::Play, None, None, true, Some(OsStr::new("1"))));
+        assert!(!parallel_clients_enabled(RunMode::Play, None, None, false, Some(OsStr::new("0"))));
+        assert!(!parallel_clients_enabled(RunMode::Run, None, None, false, Some(OsStr::new("1"))));
+        assert!(!parallel_clients_enabled(RunMode::Play, Some(0), None, false, Some(OsStr::new("1"))));
+        assert!(!parallel_clients_enabled(RunMode::Play, None, Some(1.0 / 60.0), false, Some(OsStr::new("1"))));
+    }
 }
 use egui::Rect;
 use rbx_dom_weak::{Instance, InstanceBuilder, Ustr, types::{Ref, Variant}};
@@ -2916,6 +2929,31 @@ impl Publication {
     }
 }
 
+/// Whether Play spawns dedicated `LocalClientWorker` threads communicating with
+/// `PlayWorker` over `LocalTransport`.
+///
+/// Desktop uses parallel client threads so multi-window viewports and high-Hz
+/// displays stay decoupled from server ticks. On mobile (iOS and Android),
+/// keeping Server + Client in lockstep on `PlayWorker` avoids duplicating extra
+/// proxy/mirror DataModels and thread contention on mobile SoCs while still
+/// keeping `android_main` ANR-free via `PlayWorker`.
+pub(crate) fn parallel_clients_enabled(
+    mode: RunMode,
+    multi_clients: Option<usize>,
+    fixed_dt: Option<f32>,
+    is_mobile_platform: bool,
+    env_override: Option<&std::ffi::OsStr>,
+) -> bool {
+    if mode != RunMode::Play || multi_clients == Some(0) || fixed_dt.is_some() {
+        return false;
+    }
+    match env_override {
+        Some(v) if v == std::ffi::OsStr::new("0") => false,
+        Some(v) if v == std::ffi::OsStr::new("1") => true,
+        _ => !is_mobile_platform,
+    }
+}
+
 impl Game {
     /// On for Play and Run; `RUSTUDIO_PLAY_WORKER=0` steps on the main
     /// thread. A `--fixed-dt` replay steps directly unless it is set to 1:
@@ -3167,11 +3205,13 @@ impl Game {
         }
 
         let multi_window = mode == RunMode::Play && self.render_state.is_some() && self.allow_multi_window;
-        let parallel_clients = mode == RunMode::Play
-            && multi_clients != Some(0)
-            && fixed_dt.is_none()
-            && !cfg!(target_os = "ios")
-            && std::env::var_os("RUSTUDIO_PARALLEL_PLAY").as_deref() != Some(std::ffi::OsStr::new("0"));
+        let parallel_clients = parallel_clients_enabled(
+            mode,
+            multi_clients,
+            fixed_dt,
+            cfg!(any(target_os = "ios", target_os = "android")),
+            std::env::var_os("RUSTUDIO_PARALLEL_PLAY").as_deref(),
+        );
         let local_showing = if multi_window {
             Side::Server
         } else if show_client {

@@ -465,6 +465,10 @@ struct HostClockSync {
     max_delay_s: f64,
     /// Smoothed arrival jitter above the built-in headroom (seconds).
     jitter_s: f64,
+    /// Smoothed interval between consecutive host ticks (seconds), so sub-60 Hz
+    /// hosts widen the playout buffer past one host step instead of freezing at
+    /// `samples[n - 1]` between ticks.
+    host_step_s: f64,
     /// Highest host timestamp observed so far (seconds).
     last_host_time: Option<f64>,
     /// Last monotonic playout timestamp returned by `render_time`.
@@ -479,6 +483,8 @@ impl HostClockSync {
     /// Network playout floor: 1.5 host ticks (25 ms), adapting up to 50 ms on jitter.
     const NET_MIN_DELAY_S: f64 = 1.5 / 60.0;
     const MAX_DELAY_S: f64 = 0.050;
+    /// Adaptive upper bound when the host consistently steps slower than 60 Hz.
+    const SLOW_HOST_MAX_DELAY_S: f64 = 0.110;
     const RESYNC_ERR_S: f64 = 0.15;
 
     fn new(is_local: bool) -> Self {
@@ -498,6 +504,7 @@ impl HostClockSync {
             min_delay_s,
             max_delay_s: Self::MAX_DELAY_S,
             jitter_s: 0.0,
+            host_step_s: 1.0 / 60.0,
             last_host_time: None,
             last_render_t: None,
             synced: false,
@@ -518,28 +525,51 @@ impl HostClockSync {
             self.offset_s = observed_offset;
             self.interp_delay_s = self.min_delay_s;
             self.jitter_s = 0.0;
+            self.host_step_s = 1.0 / 60.0;
             self.last_host_time = Some(host_time);
             self.last_render_t = Some(host_time - self.interp_delay_s);
             self.synced = true;
             return;
         }
-        if self.last_host_time.is_some_and(|prev| host_time <= prev) {
+        let Some(prev_host) = self.last_host_time else {
+            self.last_host_time = Some(host_time);
+            return;
+        };
+        if host_time <= prev_host {
             return;
         }
+        let host_dt = host_time - prev_host;
         self.last_host_time = Some(host_time);
+        if host_dt <= PoseInterpEntry::STALE_GAP_S {
+            let clamped_step = host_dt.clamp(1.0 / 60.0, PoseInterpEntry::STALE_GAP_S);
+            let s_gain = if clamped_step > self.host_step_s { 0.35 } else { 0.02 };
+            self.host_step_s += (clamped_step - self.host_step_s) * s_gain;
+        }
+        let step_floor = self.min_delay_s.max(self.host_step_s * 1.15);
+        let max_delay = self
+            .max_delay_s
+            .max((self.host_step_s * 1.35).min(Self::SLOW_HOST_MAX_DELAY_S));
+
         // Upper-envelope tracking: fresher (lower-latency) arrivals have a
         // larger `host_time - local_s`, so follow upward promptly and drift
-        // downward slowly to ignore late dequeue spikes.
+        // downward slowly to ignore late dequeue spikes — unless the host has
+        // fallen more than an entire playout buffer behind wall time (e.g.
+        // MAX_FRAME_DT clamping under heavy load).
         let err = observed_offset - self.offset_s;
-        let gain = if err > 0.0 { 0.25 } else { 0.01 };
+        let gain = if err > 0.0 || -err > max_delay { 0.25 } else { 0.01 };
         self.offset_s += err * gain;
 
         let delay_err = (-err).max(0.0);
         let excess_jitter = (delay_err - (1.0 / 240.0)).max(0.0);
         let j_gain = if excess_jitter > self.jitter_s { 0.25 } else { 0.01 };
         self.jitter_s += (excess_jitter - self.jitter_s) * j_gain;
-        let target_delay = (self.min_delay_s + self.jitter_s * 1.25).clamp(self.min_delay_s, self.max_delay_s);
-        self.interp_delay_s += (target_delay - self.interp_delay_s) * 0.05;
+        let target_delay = (step_floor + self.jitter_s * 1.25).clamp(step_floor, max_delay);
+        let d_gain = if target_delay > self.interp_delay_s && step_floor > self.min_delay_s {
+            0.20
+        } else {
+            0.05
+        };
+        self.interp_delay_s += (target_delay - self.interp_delay_s) * d_gain;
     }
 
     fn render_time(&mut self, now: Instant) -> Option<f64> {
@@ -6504,6 +6534,95 @@ mod parallel_solo_parity_tests {
             assert!(
                 max_err < speed * disp_dt as f32 * 0.25,
                 "{fps} Hz max velocity error too high: {max_err:.5}"
+            );
+        }
+    }
+
+    #[test]
+    fn pose_interp_adapts_playout_delay_for_sub_60hz_host_without_freezes() {
+        let speed = 24.0_f32;
+        let host_dt = 1.0_f64 / 30.0; // 30 Hz host on a heavy place
+        let disp_dt = 1.0_f64 / 60.0; // 60 Hz display
+        let origin = Instant::now();
+        let mut clock = HostClockSync::new_at(origin, true);
+        let mut entry: Option<PoseInterpEntry> = None;
+
+        let mut next_host = host_dt;
+        let mut host_tick = 0usize;
+        let mut prev_pos: Option<Vec3> = None;
+        let mut freezes = 0usize;
+        let mut measured = 0usize;
+        let mut cur_s = 0.0_f64;
+        while cur_s < 2.0 {
+            let now = origin + Duration::from_secs_f64(cur_s);
+            while next_host <= cur_s + 1e-9 {
+                host_tick += 1;
+                let host_t = host_tick as f64 * host_dt;
+                let ev_now = origin + Duration::from_secs_f64(next_host);
+                let xf = Xform {
+                    pos: Vec3::new((host_t as f32) * speed, 5.0, 0.0),
+                    rot: Mat3::IDENTITY,
+                };
+                clock.observe(host_t, ev_now);
+                match entry.as_mut() {
+                    Some(e) => {
+                        let snapped = e.push(host_t, xf, ev_now);
+                        assert!(!snapped, "30 Hz host must not snap at tick {host_tick}");
+                    }
+                    None => {
+                        let prev_xf = Xform {
+                            pos: Vec3::new(0.0, 5.0, 0.0),
+                            rot: Mat3::IDENTITY,
+                        };
+                        let (e, _) = PoseInterpEntry::new_with_prev(prev_xf, 0.0, xf, host_t, ev_now);
+                        entry = Some(e);
+                    }
+                }
+                next_host += host_dt;
+            }
+            if let (Some(e), Some(render_t)) = (entry.as_ref(), clock.render_time(now)) {
+                let pos = e.sample_at(render_t).pos;
+                if cur_s >= 0.6 {
+                    if let Some(p) = prev_pos {
+                        let expected = speed * disp_dt as f32;
+                        let delta = pos.x - p.x;
+                        if delta < expected * 0.5 {
+                            freezes += 1;
+                        }
+                        assert!(
+                            delta > expected * 0.6 && delta < expected * 1.4,
+                            "30 Hz host stuttered on 60 Hz display at t={cur_s:.3}: delta={delta:.4}, expected={expected:.4}"
+                        );
+                        measured += 1;
+                    }
+                    prev_pos = Some(pos);
+                }
+            }
+            cur_s += disp_dt;
+        }
+        assert!(measured > 50);
+        assert_eq!(freezes, 0, "sub-60 Hz host must not freeze between ticks");
+    }
+
+    #[test]
+    fn host_clock_tracks_downward_when_clamped_host_lags_wall_time() {
+        let origin = Instant::now();
+        let mut clock = HostClockSync::new_at(origin, true);
+        // Host steps every 90 ms wall time, clamped to MAX_FRAME_DT (1/15 s ≈ 66.7 ms).
+        let wall_step = 0.090_f64;
+        let sim_step = 1.0_f64 / 15.0;
+        let mut host_t = 0.0_f64;
+        let mut local_s = 0.0_f64;
+        for _ in 0..30 {
+            local_s += wall_step;
+            host_t += sim_step;
+            let now = origin + Duration::from_secs_f64(local_s);
+            clock.observe(host_t, now);
+            let rt = clock.render_time(now).unwrap();
+            // Playhead must never drift far ahead of the host and starve interpolation.
+            assert!(
+                rt - host_t < HostClockSync::RESYNC_ERR_S * 0.75,
+                "render_t drifted too far ahead of clamped host: rt={rt:.3} host_t={host_t:.3}"
             );
         }
     }
