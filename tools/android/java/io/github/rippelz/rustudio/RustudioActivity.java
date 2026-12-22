@@ -25,6 +25,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.DocumentsContract;
@@ -101,6 +102,7 @@ public class RustudioActivity extends NativeActivity {
     };
     private boolean windowMetricsObserverInstalled = false;
     private ClipboardManager.OnPrimaryClipChangedListener clipboardListener = null;
+    private PowerManager.OnThermalStatusChangedListener thermalStatusListener = null;
     private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
     private ImeBridgeView imeView = null;
@@ -162,6 +164,8 @@ public class RustudioActivity extends NativeActivity {
     static native void nativeHardwareKeyboardChanged(boolean active);
     static native void nativeLowMemory();
     static native void nativeHasClipboardText(boolean hasText);
+    static native void nativeThermalStatusChanged(int status);
+    static native void nativeDisplayRefreshHz(float hz);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -176,6 +180,7 @@ public class RustudioActivity extends NativeActivity {
         installImeBridgeView();
         installCaptureView();
         installWindowMetricsObserver();
+        installThermalObserver();
     }
 
     private void installCaptureView() {
@@ -337,6 +342,70 @@ public class RustudioActivity extends NativeActivity {
         try {
             nativeHasClipboardText(hasText);
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeThermalStatusChanged(int status) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeThermalStatusChanged(status);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeDisplayRefreshHz(float hz) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeDisplayRefreshHz(hz);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    /**
+     * Registers a Java PowerManager thermal status listener on Android 10 (API 29),
+     * where NDK AThermal_* APIs do not exist yet. On Android 11+ (API 30+), native
+     * android_adpf.rs registers AThermal_registerThermalStatusListener directly to
+     * avoid duplicate binder callbacks.
+     */
+    private void installThermalObserver() {
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) {
+            return;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return;
+            }
+            safeNativeThermalStatusChanged(pm.getCurrentThermalStatus());
+            if (thermalStatusListener == null) {
+                thermalStatusListener = status -> safeNativeThermalStatusChanged(status);
+                pm.addThermalStatusListener(thermalStatusListener);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "installThermalObserver failed", t);
+        }
+    }
+
+    /**
+     * API 30 fallback for PowerManager.getThermalHeadroom (NDK AThermal_getThermalHeadroom
+     * was introduced in API 31). Returns NaN when unsupported.
+     */
+    public float getThermalHeadroom(int forecastSeconds) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return Float.NaN;
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) {
+                return Float.NaN;
+            }
+            return pm.getThermalHeadroom(forecastSeconds);
+        } catch (Throwable ignored) {
+            return Float.NaN;
         }
     }
 
@@ -893,6 +962,7 @@ public class RustudioActivity extends NativeActivity {
                 window.setAttributes(lp);
                 Log.i(TAG, "Requested display mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz)");
             }
+            safeNativeDisplayRefreshHz(best.getRefreshRate());
         } catch (Throwable t) {
             Log.w(TAG, "applyPreferredRefreshRate failed", t);
         }

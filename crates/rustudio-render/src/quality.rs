@@ -256,7 +256,7 @@ fn saved_places(gpu: &str) -> Vec<(String, u8)> {
 ///   (<= 2.5 GB) and low-RAM Android (<= 4 GB / 32-bit).
 /// - Native desktop: L21.
 pub fn max_auto_level() -> u8 {
-    max_auto_level_for(
+    let base = max_auto_level_for(
         cfg!(target_arch = "wasm32"),
         cfg!(any(target_os = "ios", target_os = "android")),
         rustudio_core::rustudio_settings::mobile_ui(),
@@ -267,7 +267,17 @@ pub fn max_auto_level() -> u8 {
         } else {
             false
         },
-    )
+    );
+    apply_thermal_cap(base, rustudio_core::thermal::pressure())
+}
+
+/// Applies the proactive thermal quality ceiling to a platform's automatic
+/// quality cap. `ThermalPressure::Nominal` leaves `base_cap` untouched.
+pub fn apply_thermal_cap(
+    base_cap: u8,
+    pressure: rustudio_core::thermal::ThermalPressure,
+) -> u8 {
+    base_cap.min(pressure.quality_cap()).clamp(1, MAX_LEVEL)
 }
 
 pub fn max_auto_level_for(
@@ -1132,5 +1142,28 @@ mod tests {
         // Manual High always uses full PBR (even on mobile / weak GPUs).
         assert!(!use_low_detail_path_for(None, 2.0, true));
         assert!(!use_low_detail_path_for(None, 2.0, false));
+    }
+
+    #[test]
+    fn thermal_pressure_proactively_caps_auto_quality_before_frame_drop() {
+        use rustudio_core::thermal::ThermalPressure;
+
+        // Nominal leaves platform cap untouched; higher pressure steps down monotonically.
+        assert_eq!(apply_thermal_cap(15, ThermalPressure::Nominal), 15);
+        assert_eq!(apply_thermal_cap(15, ThermalPressure::Light), 14);
+        assert_eq!(apply_thermal_cap(15, ThermalPressure::Moderate), 10);
+        assert_eq!(apply_thermal_cap(15, ThermalPressure::Severe), 6);
+        assert_eq!(apply_thermal_cap(15, ThermalPressure::Critical), 3);
+        // Never raises above a lower platform cap (e.g. low-RAM Android at 10).
+        assert_eq!(apply_thermal_cap(10, ThermalPressure::Light), 10);
+        assert_eq!(apply_thermal_cap(10, ThermalPressure::Severe), 6);
+
+        // Even while frames are still hitting 16 ms (before SoC hard-throttles),
+        // dropping max_level immediately clamps Automatic down to the thermal cap.
+        let mut auto = Automatic { level: 15, up_delay: 0, down_delay: 0, ..Automatic::default() };
+        auto.observe_for(16.0, Some(10.0), true, apply_thermal_cap(15, ThermalPressure::Moderate));
+        assert_eq!(auto.level, 10);
+        auto.observe_for(16.0, Some(10.0), true, apply_thermal_cap(15, ThermalPressure::Severe));
+        assert_eq!(auto.level, 6);
     }
 }

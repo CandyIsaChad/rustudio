@@ -4887,10 +4887,19 @@ pub(crate) fn mobile_render_dpr_cap() -> Option<f32> {
     }
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
-        return Some(1.75);
+        return combine_render_dpr_cap(Some(1.75), rustudio_core::thermal::render_dpr_cap());
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     None
+}
+
+pub(crate) fn combine_render_dpr_cap(base_cap: Option<f32>, thermal_cap: Option<f32>) -> Option<f32> {
+    match (base_cap, thermal_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 /// Scales egui's `pixels_per_point` (= `native_ppp * zoom_factor`) so that the
@@ -9000,6 +9009,13 @@ mod decal_tests {
         // Below the cap (e.g. 1.5x display) or uncapped desktop: unchanged.
         assert!((capped_render_ppp(1.2, 1.5, cap) - 1.2).abs() < 1e-6);
         assert!((capped_render_ppp(2.4, 3.0, None) - 2.4).abs() < 1e-6);
+
+        // Thermal DPR scaling tightens the 3D scene cap without ever exceeding 1.75.
+        assert_eq!(combine_render_dpr_cap(Some(1.75), None), Some(1.75));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.5)), Some(1.5));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.25)), Some(1.25));
+        assert_eq!(combine_render_dpr_cap(Some(1.75), Some(1.0)), Some(1.0));
+        assert_eq!(combine_render_dpr_cap(Some(1.25), Some(1.5)), Some(1.25));
     }
 
     #[test]

@@ -7928,8 +7928,43 @@ impl RustudioApp {
         let work_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         ed.last_work_ms = work_ms;
         ed.game.quality_frame_cpu_ms = Some(work_ms);
+        #[cfg(target_os = "android")]
+        {
+            rustudio_core::thermal::tick();
+            let mut target_fps = rustudio_core::android_ffi::display_refresh_hz();
+            if let rustudio_core::rustudio_settings::FpsLimit::Cap(cap) =
+                rustudio_core::rustudio_settings::fps_limit_mode()
+            {
+                if cap > 0.0 {
+                    target_fps = target_fps.min(cap);
+                }
+            }
+            if let Some(t_cap) = rustudio_core::thermal::fps_cap() {
+                target_fps = target_fps.min(t_cap);
+            }
+            let target_frame_ms = 1000.0 / target_fps.clamp(15.0, 240.0);
+            let work_ns = (work_ms * 1_000_000.0) as i64;
+            let frame_start_mono_ns = rustudio_core::thermal::monotonic_clock_ns()
+                .saturating_sub(work_ns.max(0));
+            rustudio_core::thermal::report_frame_work(
+                frame_start_mono_ns,
+                work_ms,
+                rustudio_render::gpu_timing::last_scene_ms(),
+                target_frame_ms,
+            );
+        }
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
+            if rustudio_core::thermal::take_memory_trim_request() {
+                rustudio_core::assets::clear_mesh_triangles_cache();
+                rustudio_engine::gui::clear_measured_cache();
+                rustudio_engine::bytecode_cache::clear_memory();
+                rustudio_core::heap::trim();
+                log::info!(
+                    target: "rustudio::mem",
+                    "trimmed loose CPU caches after thermal escalation"
+                );
+            }
             rustudio_core::android_telemetry::record_frame(dt * 1000.0, work_ms);
             let mode = if ed.game.is_playing() {
                 "play"

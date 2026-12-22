@@ -49,6 +49,7 @@ static THREAD: LazyLock<Option<Thread>> = LazyLock::new(|| {
         .name("rustudio-render".into())
         .stack_size(crate::SHADER_STACK_SIZE)
         .spawn(move || {
+        rustudio_core::thermal::register_current_render_thread();
         // (waits for this initializer to finish)
         let Some(me) = THREAD.as_ref() else { return };
         for job in rx {

@@ -378,6 +378,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
             rustudio_account::quick_login::set_app_suspended(false);
             rustudio_core::android_telemetry::reset_perf_window();
             rustudio_core::android_telemetry::push("lifecycle", "resumed");
+            rustudio_core::thermal::on_resumed();
             #[cfg(target_os = "android")]
             rustudio_core::android_ffi::refresh_window_metrics();
         }
@@ -442,6 +443,7 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
+            rustudio_core::thermal::on_suspended();
             rustudio_core::android_telemetry::push("lifecycle", "suspended");
             rustudio_core::android_telemetry::flush_now();
         }
@@ -714,6 +716,8 @@ impl NativeLoop<'_> {
             rustudio_core::rustudio_settings::FpsLimit::Cap(f) => (f * 1000.0).round() as u32,
             _ => 0,
         };
+        let (unlimited, cap_mhz) =
+            apply_thermal_fps_cap(unlimited, cap_mhz, rustudio_core::thermal::fps_cap());
         let mailbox = eframe::egui_wgpu::winit::root_surface_uses_mailbox();
         let refresh = if self.wayland {
             crate::present_pacing::refresh_mhz().unwrap_or_else(|| self.refresh_mhz(event_loop))
@@ -826,6 +830,25 @@ fn effective_cap_mhz(wayland: bool, mailbox: bool, cap_mhz: u32, refresh_mhz: u3
         }
     }
     Some(cap_mhz)
+}
+
+/// Applies an active thermal FPS ceiling (only set under `Severe`/`Critical`
+/// thermal pressure on Android) on top of the user's FPS limit mode.
+fn apply_thermal_fps_cap(
+    unlimited: bool,
+    cap_mhz: u32,
+    thermal_fps_cap: Option<f32>,
+) -> (bool, u32) {
+    let Some(fps) = thermal_fps_cap.filter(|f| f.is_finite() && *f >= 15.0) else {
+        return (unlimited, cap_mhz);
+    };
+    let thermal_mhz = (fps * 1000.0).round() as u32;
+    let effective = if cap_mhz > 0 {
+        cap_mhz.min(thermal_mhz)
+    } else {
+        thermal_mhz
+    };
+    (false, effective)
 }
 
 /// The redraw cap for mailbox presentation on non-Wayland platforms: the
@@ -1265,6 +1288,16 @@ mod tests {
         assert_eq!(android_hardware_mouse_signal(&touch_start, false, false), None);
         assert_eq!(android_hardware_mouse_signal(&touch_start, true, false), Some(false));
         assert_eq!(android_hardware_mouse_signal(&touch_move, true, false), None);
+    }
+
+    #[test]
+    fn thermal_fps_cap_overrides_unlimited_and_preserves_lower_user_cap() {
+        assert_eq!(apply_thermal_fps_cap(true, 0, None), (true, 0));
+        assert_eq!(apply_thermal_fps_cap(false, 60_000, None), (false, 60_000));
+        assert_eq!(apply_thermal_fps_cap(true, 0, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 0, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 60_000, Some(30.0)), (false, 30_000));
+        assert_eq!(apply_thermal_fps_cap(false, 24_000, Some(30.0)), (false, 24_000));
     }
 }
 

@@ -62,6 +62,9 @@ unsafe extern "C" {
     fn rustudio_ios_set_objc_exception_cb(
         cb: Option<extern "C" fn(*const c_char, *const c_char, *const c_char)>,
     );
+    fn rustudio_ios_set_thermal_cb(cb: Option<extern "C" fn(i32, bool)>);
+    fn rustudio_ios_thermal_state() -> i32;
+    fn rustudio_ios_low_power_mode() -> bool;
 }
 
 fn take_owned_string(ptr: *mut c_char) -> Option<String> {
@@ -280,4 +283,20 @@ pub fn set_objc_exception_callback(
     cb: extern "C" fn(*const c_char, *const c_char, *const c_char),
 ) {
     unsafe { rustudio_ios_set_objc_exception_cb(Some(cb)) };
+}
+
+/// Registers a C callback invoked whenever `ProcessInfo.thermalState` or
+/// `isLowPowerModeEnabled` changes (and immediately once with the current values).
+pub fn set_thermal_callback(cb: Option<extern "C" fn(i32, bool)>) {
+    unsafe { rustudio_ios_set_thermal_cb(cb) };
+}
+
+/// Current `ProcessInfo.processInfo.thermalState.rawValue` (`0`..=`3`).
+pub fn thermal_state() -> i32 {
+    unsafe { rustudio_ios_thermal_state() }
+}
+
+/// Current `ProcessInfo.processInfo.isLowPowerModeEnabled`.
+pub fn low_power_mode() -> bool {
+    unsafe { rustudio_ios_low_power_mode() }
 }

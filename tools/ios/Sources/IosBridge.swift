@@ -1323,6 +1323,7 @@ private final class RustudioIosBridge: NSObject {
     private var heldKeyUsages = Set<Int>()
     private var pendingInputEvents: [String] = []
     private var inputWakeCb: (@convention(c) () -> Void)?
+    private var thermalCb: (@convention(c) (Int32, Bool) -> Void)?
     private var lastMemoryWarning: Date?
     private var pendingMemoryWarningTrim: Bool = false
     private var pendingOpenPaths: [String] = []
@@ -1586,6 +1587,22 @@ private final class RustudioIosBridge: NSObject {
         }
 
         nc.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.notifyThermalState()
+        }
+
+        nc.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.notifyThermalState()
+        }
+
+        nc.addObserver(
             forName: NSNotification.Name.GCKeyboardDidConnect,
             object: nil,
             queue: .main
@@ -1751,6 +1768,32 @@ private final class RustudioIosBridge: NSObject {
         let cb = inputWakeCb
         lock.unlock()
         cb?()
+    }
+
+    func setThermalCallback(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
+        lock.lock()
+        thermalCb = cb
+        lock.unlock()
+        if cb != nil {
+            notifyThermalState()
+        }
+    }
+
+    private func notifyThermalState() {
+        lock.lock()
+        let cb = thermalCb
+        lock.unlock()
+        guard let cb else { return }
+        let info = ProcessInfo.processInfo
+        cb(Int32(info.thermalState.rawValue), info.isLowPowerModeEnabled)
+    }
+
+    func currentThermalState() -> Int32 {
+        Int32(ProcessInfo.processInfo.thermalState.rawValue)
+    }
+
+    func isLowPowerModeEnabled() -> Bool {
+        ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     func hasHardwareKeyboard() -> Bool {
@@ -3518,4 +3561,19 @@ public func rustudio_ios_set_objc_exception_cb(
     _ cb: (@convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void)?
 ) {
     RustudioIosBridge.shared.setObjcExceptionCallback(cb)
+}
+
+@_cdecl("rustudio_ios_set_thermal_cb")
+public func rustudio_ios_set_thermal_cb(_ cb: (@convention(c) (Int32, Bool) -> Void)?) {
+    RustudioIosBridge.shared.setThermalCallback(cb)
+}
+
+@_cdecl("rustudio_ios_thermal_state")
+public func rustudio_ios_thermal_state() -> Int32 {
+    RustudioIosBridge.shared.currentThermalState()
+}
+
+@_cdecl("rustudio_ios_low_power_mode")
+public func rustudio_ios_low_power_mode() -> Bool {
+    RustudioIosBridge.shared.isLowPowerModeEnabled()
 }
