@@ -320,8 +320,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
-    Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
-    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate when Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
+    Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Display refresh matches your monitor; Unlimited runs uncapped with Low latency presentation. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
+    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate on Display refresh, or uncapped on Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
     Opt {
@@ -1842,8 +1842,9 @@ pub fn set_virtual_mouse_layout(layout: &VirtualMouseLayout) {
     set_virtual_mouse_layout_for(mobile_ui(), layout);
 }
 
-/// The Editor frame limit's presets (any other whole number can be typed in).
+/// The Editor frame limit's presets (any other number can be typed in).
 pub const FPS_PRESETS: &[(&str, &str)] = &[
+    ("display", "Display refresh"),
     ("unlimited", "Unlimited"),
     ("30", "30 FPS"),
     ("60", "60 FPS"),
@@ -1856,11 +1857,55 @@ pub const FPS_PRESETS: &[(&str, &str)] = &[
     ("360", "360 FPS"),
 ];
 
-/// The Editor frame limit in frames per second (None: Unlimited). A preset
-/// or a typed number, from RUSTUDIO_PERF_FPS or the saved setting.
+/// Resolved Editor frame limit mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FpsLimit {
+    /// Pace redraws to the display's refresh rate (default).
+    Display,
+    /// Do not pace redraws (uncapped on Mailbox / Low latency presentation).
+    Unlimited,
+    /// Explicit redraw cap in frames per second.
+    Cap(f32),
+}
+
+/// The Editor frame limit mode from `RUSTUDIO_PERF_FPS` or the saved setting
+/// (defaults to `FpsLimit::Display`, matching the screen's refresh rate).
+pub fn fps_limit_mode() -> FpsLimit {
+    let Some(v) = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned)) else {
+        return FpsLimit::Display;
+    };
+    parse_fps_limit(&v).unwrap_or(FpsLimit::Display)
+}
+
+/// The explicit numeric Editor frame limit in frames per second, if set.
 pub fn fps_limit() -> Option<f32> {
-    let v = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned))?;
-    parse_fps(&v)
+    match fps_limit_mode() {
+        FpsLimit::Cap(f) => Some(f),
+        FpsLimit::Display | FpsLimit::Unlimited => None,
+    }
+}
+
+/// Parses a frame limit string: `""` / `"display"` / `"auto"` / `"refresh"` →
+/// `Display`, `"unlimited"` / `"uncapped"` / `"off"` / `"0"` → `Unlimited`,
+/// `"144"` / `"97.5 fps"` → `Cap(f)`, invalid text → `None`.
+pub fn parse_fps_limit(v: &str) -> Option<FpsLimit> {
+    let t = v.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("display")
+        || t.eq_ignore_ascii_case("display refresh")
+        || t.eq_ignore_ascii_case("auto")
+        || t.eq_ignore_ascii_case("refresh")
+    {
+        return Some(FpsLimit::Display);
+    }
+    if t.eq_ignore_ascii_case("unlimited")
+        || t.eq_ignore_ascii_case("uncapped")
+        || t.eq_ignore_ascii_case("off")
+        || t == "0"
+    {
+        return Some(FpsLimit::Unlimited);
+    }
+    parse_fps(t).map(FpsLimit::Cap)
 }
 
 /// "144", "144 FPS", "97.5" → frames per second; "unlimited", 0 or junk → None.
@@ -2476,6 +2521,18 @@ mod tests {
         assert_eq!(parse_fps("-5"), None);
         assert_eq!(parse_fps("5000"), Some(1000.0));
         assert_eq!(parse_fps("abc"), None);
+
+        assert_eq!(parse_fps_limit(""), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("display"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("Display refresh"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("auto"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("unlimited"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("Unlimited"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("0"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("144"), Some(FpsLimit::Cap(144.0)));
+        assert_eq!(parse_fps_limit(" 97.5 fps"), Some(FpsLimit::Cap(97.5)));
+        assert_eq!(parse_fps_limit("-5"), None);
+        assert_eq!(parse_fps_limit("abc"), None);
     }
 
     #[test]

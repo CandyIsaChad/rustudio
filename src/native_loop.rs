@@ -270,9 +270,10 @@ struct NativeLoop<'a> {
     /// display's refresh rate.
     wayland: bool,
     /// Mailbox presentation on platforms without compositor frame callbacks
-    /// (X11, Windows, macOS): an Unlimited frame limit means the display's
-    /// refresh rate, as Studio's own frame cap does, so the GPU never runs
-    /// unbounded (FIFO did this pacing by blocking the main thread).
+    /// (X11, Windows, macOS): Display refresh mode paces redraws to the
+    /// display's refresh rate, as Studio's own frame cap does, so the GPU
+    /// never runs unbounded by default (FIFO did this pacing by blocking the
+    /// main thread). Explicit Unlimited skips this cap.
     pace_refresh: bool,
     /// (when read, mHz): the fastest connected display, re-read every 2 s.
     refresh_mhz: Option<(Instant, u32)>,
@@ -707,7 +708,12 @@ impl ApplicationHandler<UserEvent> for NativeLoop<'_> {
 
 impl NativeLoop<'_> {
     fn pace_period(&mut self, event_loop: &ActiveEventLoop) -> Option<Duration> {
-        let cap_mhz = rustudio_core::rustudio_settings::fps_limit().map_or(0, |f| (f * 1000.0).round() as u32);
+        let limit = rustudio_core::rustudio_settings::fps_limit_mode();
+        let unlimited = matches!(limit, rustudio_core::rustudio_settings::FpsLimit::Unlimited);
+        let cap_mhz = match limit {
+            rustudio_core::rustudio_settings::FpsLimit::Cap(f) => (f * 1000.0).round() as u32,
+            _ => 0,
+        };
         let mailbox = eframe::egui_wgpu::winit::root_surface_uses_mailbox();
         let refresh = if self.wayland {
             crate::present_pacing::refresh_mhz().unwrap_or_else(|| self.refresh_mhz(event_loop))
@@ -716,10 +722,12 @@ impl NativeLoop<'_> {
         };
         if self.wayland {
             crate::present_pacing::set_bypass_frame_callback(
-                wayland_bypass_frame_callback(self.wayland, mailbox, cap_mhz, refresh),
+                wayland_bypass_frame_callback(self.wayland, mailbox, unlimited, cap_mhz, refresh),
             );
         }
-        let mhz = if cap_mhz > 0 {
+        let mhz = if unlimited {
+            return None;
+        } else if cap_mhz > 0 {
             effective_cap_mhz(self.wayland, mailbox, cap_mhz, refresh)?
         } else if self.pace_refresh && mailbox {
             self.refresh_mhz(event_loop)
@@ -744,12 +752,13 @@ impl NativeLoop<'_> {
         self.app_handle.borrow().as_ref().and_then(Weak::upgrade).and_then(|app| app.borrow().last_ui_frame)
     }
 
-    /// Wayland, with the compositor's presentation clock and no frame cap
-    /// below the refresh: when the next root frame begins (maybe already
-    /// past). One begins each refresh, timed by the recent redraws so it is
-    /// ready mid-refresh (see present_pacing.rs). None elsewhere.
+    /// Wayland, with the compositor's presentation clock and Display refresh
+    /// pacing (not Unlimited or an active software cap): when the next root
+    /// frame begins (maybe already past). One begins each refresh, timed by
+    /// the recent redraws so it is ready mid-refresh (see present_pacing.rs).
+    /// None elsewhere.
     fn vblank_slot(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
-        if !self.wayland || self.pace_period(event_loop).is_some() {
+        if !self.wayland || self.pace_period(event_loop).is_some() || crate::present_pacing::bypass_frame_callback() {
             return None;
         }
         let (vblank, period) = crate::present_pacing::vblank()?;
@@ -783,10 +792,18 @@ fn is_wayland(event_loop: &EventLoop<UserEvent>) -> bool {
 }
 
 /// Whether Wayland should bypass `wl_surface.frame` vblank throttling because
-/// the user set an explicit FPS cap strictly above the display's refresh rate
-/// (+1 Hz tolerance) on a Mailbox surface.
-fn wayland_bypass_frame_callback(wayland: bool, mailbox: bool, cap_mhz: u32, refresh_mhz: u32) -> bool {
-    wayland && mailbox && cap_mhz > 0 && (refresh_mhz == 0 || cap_mhz > refresh_mhz.saturating_add(1_000))
+/// the user selected Unlimited or an explicit FPS cap strictly above the
+/// display's refresh rate (+1 Hz tolerance) on a Mailbox surface.
+fn wayland_bypass_frame_callback(
+    wayland: bool,
+    mailbox: bool,
+    unlimited: bool,
+    cap_mhz: u32,
+    refresh_mhz: u32,
+) -> bool {
+    wayland
+        && mailbox
+        && (unlimited || (cap_mhz > 0 && (refresh_mhz == 0 || cap_mhz > refresh_mhz.saturating_add(1_000))))
 }
 
 /// On Wayland, `wl_surface.frame` (and `vblank_slot`) already pace frames to
@@ -1037,30 +1054,37 @@ mod tests {
         // cannot beat against vblank and halve FPS.
         assert_eq!(effective_cap_mhz(true, true, 144_000, 143_912), None);
         assert_eq!(effective_cap_mhz(true, true, 144_000, 144_001), None);
-        assert!(!wayland_bypass_frame_callback(true, true, 144_000, 143_912));
-        assert!(!wayland_bypass_frame_callback(true, true, 144_000, 144_001));
+        assert!(!wayland_bypass_frame_callback(true, true, false, 144_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, true, false, 144_000, 144_001));
 
         // Explicitly above refresh on Mailbox: honor the requested cap and
         // bypass Wayland's wl_surface.frame vblank throttling.
         assert_eq!(effective_cap_mhz(true, true, 240_000, 143_912), Some(240_000));
         assert_eq!(effective_cap_mhz(true, true, 360_000, 143_912), Some(360_000));
-        assert!(wayland_bypass_frame_callback(true, true, 240_000, 143_912));
-        assert!(wayland_bypass_frame_callback(true, true, 360_000, 143_912));
-        assert!(wayland_bypass_frame_callback(true, true, 360_000, 0));
+        assert!(wayland_bypass_frame_callback(true, true, false, 240_000, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, false, 360_000, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, false, 360_000, 0));
+
+        // Explicit Unlimited on Mailbox: bypass Wayland's wl_surface.frame throttle.
+        assert!(wayland_bypass_frame_callback(true, true, true, 0, 143_912));
+        assert!(wayland_bypass_frame_callback(true, true, true, 0, 0));
 
         // FIFO vsync cannot exceed display refresh: skip redundant software timer
         // and never bypass frame callbacks.
         assert_eq!(effective_cap_mhz(true, false, 360_000, 143_912), None);
-        assert!(!wayland_bypass_frame_callback(true, false, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, false, false, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, false, true, 0, 143_912));
 
-        // Unlimited (0) and caps below refresh keep normal Wayland pacing.
-        assert!(!wayland_bypass_frame_callback(true, true, 0, 143_912));
+        // Display refresh (default: unlimited=false, cap=0) and caps below refresh
+        // keep normal Wayland pacing.
+        assert!(!wayland_bypass_frame_callback(true, true, false, 0, 143_912));
         assert_eq!(effective_cap_mhz(true, true, 60_000, 143_912), Some(60_000));
-        assert!(!wayland_bypass_frame_callback(true, true, 60_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(true, true, false, 60_000, 143_912));
 
         // Non-Wayland always uses the explicit cap directly.
         assert_eq!(effective_cap_mhz(false, true, 144_000, 143_912), Some(144_000));
-        assert!(!wayland_bypass_frame_callback(false, true, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(false, true, false, 360_000, 143_912));
+        assert!(!wayland_bypass_frame_callback(false, true, true, 0, 143_912));
     }
 
     #[test]

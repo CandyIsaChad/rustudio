@@ -1573,7 +1573,7 @@ impl Dialog {
                 (OptKind::Choice(items), Shown::Choice(_)) if o.key == "fps" => {
                     let ei = DEFS.len() + i;
                     let fmt = |f: f32| if f.fract() == 0.0 { format!("{}", f as u32) } else { format!("{f}") };
-                    let current = rs::fps_limit();
+                    let current = rs::fps_limit_mode();
                     let arrow = Rect::from_min_max(Pos2::new(top.max.x - 20.0, top.min.y + 1.0), Pos2::new(top.max.x - 2.0, top.max.y - 2.0));
                     let id = egui::Id::new(("rustudio_option_choice", i));
                     let editing = self.editing.as_ref().is_some_and(|(e, _)| *e == ei);
@@ -1584,7 +1584,7 @@ impl Dialog {
                             er,
                             egui::TextEdit::singleline(&mut text)
                                 .id(egui::Id::new(("rustudio_option_edit", i)))
-                                .hint_text("FPS (empty: Unlimited)")
+                                .hint_text("FPS (empty: Display refresh)")
                                 .font(font.clone())
                                 .margin(egui::Margin::symmetric(2, 1)),
                         );
@@ -1596,22 +1596,31 @@ impl Dialog {
                         if esc {
                             self.editing = None;
                         } else if te.lost_focus() || enter {
-                            let t = text.trim();
-                            if t.is_empty() || t.eq_ignore_ascii_case("unlimited") {
-                                rs::set_choice(o.key, "unlimited", items[0].0);
-                            } else if let Some(f) = rs::parse_fps(t) {
-                                rs::set_choice(o.key, &fmt(f), items[0].0);
+                            match rs::parse_fps_limit(text.trim()) {
+                                Some(rs::FpsLimit::Display) => rs::set_choice(o.key, "display", items[0].0),
+                                Some(rs::FpsLimit::Unlimited) => rs::set_choice(o.key, "unlimited", items[0].0),
+                                Some(rs::FpsLimit::Cap(f)) => rs::set_choice(o.key, &fmt(f), items[0].0),
+                                None => {}
                             }
                             self.editing = None;
                         } else {
                             self.editing = Some((ei, text));
                         }
                     } else {
-                        let label = current.map_or_else(|| "Unlimited".to_string(), |f| format!("{} FPS", fmt(f)));
+                        let label = match current {
+                            rs::FpsLimit::Display => "Display refresh".to_string(),
+                            rs::FpsLimit::Unlimited => "Unlimited".to_string(),
+                            rs::FpsLimit::Cap(f) => format!("{} FPS", fmt(f)),
+                        };
                         p.text(Pos2::new(vx + 3.0, top.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), tc);
                         let on_arrow = ui.input(|inp| inp.pointer.interact_pos()).is_some_and(|q| arrow.contains(q));
                         if vresp.clicked() && !on_arrow && !disabled {
-                            self.editing = Some((ei, current.map(fmt).unwrap_or_default()));
+                            let initial = match current {
+                                rs::FpsLimit::Display => String::new(),
+                                rs::FpsLimit::Unlimited => "Unlimited".to_string(),
+                                rs::FpsLimit::Cap(f) => fmt(f),
+                            };
+                            self.editing = Some((ei, initial));
                         }
                         if vresp.clicked() && on_arrow && !disabled {
                             egui::Popup::open_id(ui.ctx(), id);
@@ -1630,7 +1639,7 @@ impl Dialog {
                             ui.set_width(width - 4.0);
                             ui.spacing_mut().item_spacing = Vec2::ZERO;
                             for (n, (v, s)) in items.iter().enumerate() {
-                                let sel = rs::parse_fps(v) == current;
+                                let sel = rs::parse_fps_limit(v) == Some(current);
                                 let (ir, iresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 19.0), Sense::click());
                                 if sel || iresp.hovered() {
                                     ui.painter().rect_filled(ir, 0.0, if sel { c::list_sel() } else { c::list_hover() });

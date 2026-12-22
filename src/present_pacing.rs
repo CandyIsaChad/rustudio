@@ -52,13 +52,22 @@ pub fn refresh_mhz() -> Option<u32> {
     None
 }
 
-/// Whether Wayland should bypass `wl_surface.frame` vblank throttling (for an
-/// explicit FPS cap above the display refresh rate on a Mailbox surface).
+/// Whether Wayland should bypass `wl_surface.frame` vblank throttling (for
+/// Unlimited or an explicit FPS cap above the display refresh rate on a
+/// Mailbox surface).
 pub fn set_bypass_frame_callback(bypass: bool) {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     wayland::set_bypass_frame_callback(bypass);
     #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
     let _ = bypass;
+}
+
+/// Whether Wayland `wl_surface.frame` vblank throttling is currently bypassed.
+pub fn bypass_frame_callback() -> bool {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    return wayland::bypass_frame_callback();
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    false
 }
 
 /// CLOCK_MONOTONIC in µs, the clock of presentation feedback.
@@ -147,6 +156,10 @@ mod wayland {
 
     pub(super) fn set_bypass_frame_callback(bypass: bool) {
         BYPASS_FRAME_CALLBACK.store(bypass, Ordering::Relaxed);
+    }
+
+    pub(super) fn bypass_frame_callback() -> bool {
+        BYPASS_FRAME_CALLBACK.load(Ordering::Relaxed)
     }
 
     pub(super) fn refresh_mhz() -> Option<u32> {
