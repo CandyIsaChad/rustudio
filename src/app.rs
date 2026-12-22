@@ -749,7 +749,9 @@ impl RustudioApp {
                 }
             }
             if let Ok(wh) = cc.window_handle() {
-                if !harness.run.no_ui && crate::window_chrome::enabled() {
+                // Resizing also needs to work after switching from a native
+                // title bar to an integrated one. The callback checks the current frame.
+                if !harness.run.no_ui && crate::window_chrome::supports_integrated_frame() {
                     cc.egui_ctx.on_end_pass("window resize", std::sync::Arc::new(crate::window_chrome::resize));
                     #[cfg(windows)]
                     if let RawWindowHandle::Win32(win) = wh.as_raw() {

@@ -1397,7 +1397,11 @@ fn edit_finishes(ui: &mut egui::Ui, theme: &mut UiTheme) -> bool {
     let mut changed = false;
     let chrome = &mut theme.chrome;
     if cfg!(any(windows, target_os = "linux")) {
-        changed |= ui.checkbox(&mut chrome.native_frame, "Use system title bar").changed();
+        if crate::editor_chrome::system_caption_available() {
+            changed |= ui.checkbox(&mut chrome.native_frame, "Use system title bar").changed();
+        } else {
+            ui.weak("Hyprland uses Rustudio’s built-in title bar.");
+        }
     }
     changed |= ui.checkbox(&mut chrome.cover_thumbnails, "Fill template thumbnails").changed();
     let seed = [Ink(theme.panel_alt), Ink(theme.panel_dark)];

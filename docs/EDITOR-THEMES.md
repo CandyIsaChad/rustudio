@@ -70,7 +70,9 @@ channel to control intensity.
 
 Additional colors in `[chrome]` are `window_border`, `control_border`,
 `hover_border`, `open_border`, `open_fill`, `card_rim` and `card_divider`.
-The system title bar option applies on Linux and Windows. The existing
+The system title bar option applies on Linux and Windows. Under Hyprland,
+Rustudio keeps its integrated window controls even when a theme requests
+a native frame. This leaves the saved preference intact for KDE. The existing
 `RUSTUDIO_NATIVE_TITLEBAR` environment override still forces native controls.
 Your desktop provides any actual translucent outer frame.
 

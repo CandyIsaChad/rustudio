@@ -15,8 +15,22 @@ pub fn with_style<T>(f: impl FnOnce(&Chrome) -> T) -> T {
     STYLE.with_borrow(f)
 }
 
+/// A theme can request system decorations. Hyprland draws a border without
+/// a caption, so the editor must keep its own title and window buttons.
+pub fn system_caption_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(|| !crate::hypr::active())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(windows)
+    }
+}
+
 pub fn native_frame() -> bool {
-    with_style(|s| s.native_frame) && cfg!(any(windows, target_os = "linux"))
+    with_style(|s| s.native_frame) && system_caption_available()
 }
 
 fn color(c: Ink) -> Color32 {
@@ -311,6 +325,13 @@ radius = 3
         crate::addons::preview_ui_theme(&theme);
         configure(&ctx);
         assert!(has(Role::Welcome));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(native_frame(), !crate::hypr::active());
+            if std::env::var_os("RUSTUDIO_NATIVE_TITLEBAR").is_none() {
+                assert_eq!(crate::window_chrome::enabled(), crate::hypr::active());
+            }
+        }
         crate::addons::restore_active_ui_theme();
         configure(&ctx);
         assert!(!has(Role::Welcome));

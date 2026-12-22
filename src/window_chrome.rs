@@ -7,7 +7,7 @@ pub fn enabled() -> bool {
     supports_integrated_frame() && !crate::editor_chrome::native_frame()
 }
 
-fn supports_integrated_frame() -> bool {
+pub(crate) fn supports_integrated_frame() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         cfg!(any(windows, target_os = "linux"))
