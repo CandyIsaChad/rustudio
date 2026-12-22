@@ -1813,7 +1813,7 @@ icon_packs = ["icons.toml"]
         assert!(active_chrome().surfaces.contains_key(&rustudio_addons::chrome::Role::Ribbon));
         let ctx = egui::Context::default();
         apply_fonts(&ctx);
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             let paint = |scope, key| paint_command_icon(ui.painter(),
                 egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(24.)),
                 scope, key, Color32::WHITE);
@@ -1824,6 +1824,7 @@ icon_packs = ["icons.toml"]
             assert!(select_icon_pack(rs::DEFAULT_ICON_PACK));
             assert!(!paint("ribbon", "tool_move"));
         });
+        out.textures_delta.clear();
         assert!(select_ui_theme(DEFAULT_UI_THEME_ID));
         assert_eq!(active_chrome(), Default::default());
         init(DiscoveryConfig::builtins_only());
