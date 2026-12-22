@@ -771,6 +771,23 @@ impl Drop for LiveDocGuard {
     }
 }
 
+/// Host-side snapshot of RusTudio's currently signed-in Roblox account.
+///
+/// Shared between [`AddonHost`] and active [`AddonBridge`] instances so addons
+/// granted `Capability::RobloxAuth` can query sign-in metadata and ask
+/// `rustudio.http.request({ ..., auth = "roblox" })` to attach RusTudio's
+/// session cookie on the Rust side without exposing the raw `.ROBLOSECURITY`
+/// cookie value to Luau.
+#[derive(Clone, Default)]
+pub struct AddonRobloxAuth {
+    pub signed_in: bool,
+    pub user_id: Option<u64>,
+    pub username: String,
+    pub display_name: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub client: Option<rustudio_core::assets::SharedClient>,
+}
+
 struct AddonBridge {
     addon_id: String,
     addon_name: String,
@@ -778,6 +795,7 @@ struct AddonBridge {
     http_domains: Vec<String>,
     next_http_id: u64,
     pending_http: HashMap<u64, std::sync::mpsc::Receiver<AddonHttpResponse>>,
+    roblox_auth: Rc<RefCell<AddonRobloxAuth>>,
     storage: AddonKvStore,
     doc_cell: Rc<RefCell<DocSnapshotCell>>,
     pending_doc_commands: Vec<DocCommand>,
@@ -902,6 +920,7 @@ pub struct AddonHost {
     /// Enabled addon load order (top = highest precedence) for deterministic hook dispatch.
     load_order: Vec<String>,
     doc_cell: Rc<RefCell<DocSnapshotCell>>,
+    roblox_auth: Rc<RefCell<AddonRobloxAuth>>,
     pending_doc_commands: Vec<DocCommand>,
     last_badge_refresh: Option<Instant>,
     badges_dirty: bool,
@@ -944,6 +963,7 @@ impl Default for AddonHost {
             synced_rev: u64::MAX,
             load_order: Vec::new(),
             doc_cell: Rc::new(RefCell::new(DocSnapshotCell::default())),
+            roblox_auth: Rc::new(RefCell::new(AddonRobloxAuth::default())),
             pending_doc_commands: Vec::new(),
             last_badge_refresh: None,
             badges_dirty: false,
@@ -1996,6 +2016,35 @@ impl AddonHost {
     }
 
     // ------------------------------------------------------------------ Phase 2C: Document, Explorer & Properties Hooks
+
+    /// Synchronizes RusTudio's current signed-in Roblox account state for
+    /// addons granted `Capability::RobloxAuth`.
+    pub fn sync_roblox_auth(
+        &mut self,
+        signed_in: bool,
+        user_id: Option<u64>,
+        username: Option<&str>,
+        display_name: Option<&str>,
+        #[cfg(not(target_arch = "wasm32"))] client: Option<rustudio_core::assets::SharedClient>,
+    ) {
+        let mut auth = self.roblox_auth.borrow_mut();
+        auth.signed_in = signed_in;
+        auth.user_id = if signed_in { user_id } else { None };
+        auth.username = if signed_in {
+            username.unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        auth.display_name = if signed_in {
+            display_name.unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            auth.client = if signed_in { client } else { None };
+        }
+    }
 
     /// Scopes an immutable reference to `doc` for synchronous addon callbacks so any
     /// `rustudio.doc.*` tree read can lazily materialize a fresh [`DocSnapshot`] on demand.
@@ -3105,6 +3154,7 @@ impl AddonHost {
             http_domains: addon.manifest.permissions.http_domains.clone(),
             next_http_id: 1,
             pending_http: HashMap::new(),
+            roblox_auth: Rc::clone(&self.roblox_auth),
             storage,
             doc_cell: Rc::clone(&self.doc_cell),
             pending_doc_commands: Vec::new(),
@@ -4660,11 +4710,73 @@ fn install_sandboxed_globals(
                     .get::<Option<u64>>("timeout_ms")?
                     .unwrap_or(15_000)
                     .clamp(500, 120_000);
+                let auth_mode = opts
+                    .get::<Option<String>>("auth")?
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let use_roblox_auth = match auth_mode.as_str() {
+                    "" | "none" => false,
+                    "roblox" => {
+                        require_cap(&b, Capability::RobloxAuth)?;
+                        if !is_roblox_https_url_for_addon(&url) {
+                            return Err(LuaError::RuntimeError(format!(
+                                "auth = \"roblox\" is only allowed for https://*.roblox.com URLs (got {url:?})"
+                            )));
+                        }
+                        true
+                    }
+                    other => {
+                        return Err(LuaError::RuntimeError(format!(
+                            "unsupported HTTP auth mode {other:?} (expected \"roblox\" or nil)"
+                        )));
+                    }
+                };
                 let req_id = b.next_http_id;
                 b.next_http_id = b.next_http_id.wrapping_add(1).max(1);
-                let rx = spawn_addon_http_request(method, url, body, headers, timeout_ms);
+                let rx = if use_roblox_auth {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let client = b.roblox_auth.borrow().client.clone();
+                    let allowed_domains = b.http_domains.clone();
+                    spawn_addon_roblox_http_request(
+                        method,
+                        url,
+                        body,
+                        headers,
+                        timeout_ms,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        client,
+                        allowed_domains,
+                    )
+                } else {
+                    spawn_addon_http_request(method, url, body, headers, timeout_ms)
+                };
                 b.pending_http.insert(req_id, rx);
                 Ok(req_id)
+            })?,
+        )?;
+    }
+    {
+        let br = Rc::clone(bridge);
+        http_tbl.set(
+            "roblox_auth_status",
+            lua.create_function(move |lua, ()| {
+                let b = br.borrow();
+                require_cap(&b, Capability::RobloxAuth)?;
+                let auth = b.roblox_auth.borrow();
+                let tbl = lua.create_table()?;
+                tbl.set("signed_in", auth.signed_in)?;
+                if auth.signed_in {
+                    if let Some(uid) = auth.user_id {
+                        tbl.set("user_id", uid)?;
+                    }
+                    if !auth.username.is_empty() {
+                        tbl.set("username", auth.username.as_str())?;
+                    }
+                    if !auth.display_name.is_empty() {
+                        tbl.set("display_name", auth.display_name.as_str())?;
+                    }
+                }
+                Ok(tbl)
             })?,
         )?;
     }
@@ -6570,6 +6682,116 @@ fn encode_base64_bytes(input: &[u8]) -> String {
         out.push('=');
     }
     out
+}
+
+fn is_roblox_https_url_for_addon(url: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        rustudio_account::is_roblox_https_url(url)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let trimmed = url.trim();
+        let Some(rest) = trimmed.strip_prefix("https://") else {
+            return false;
+        };
+        let Some(authority) = rest.split(['/', '?', '#']).next() else {
+            return false;
+        };
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let host = authority.strip_suffix(":443").unwrap_or(authority);
+        let mut labels = host.rsplit('.');
+        labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+            && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("roblox"))
+            && labels.all(|s| {
+                !s.is_empty()
+                    && !s.starts_with('-')
+                    && !s.ends_with('-')
+                    && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_addon_roblox_http_request(
+    method: String,
+    url: String,
+    body: Option<Vec<u8>>,
+    headers: Vec<(String, String)>,
+    timeout_ms: u64,
+    client: Option<rustudio_core::assets::SharedClient>,
+    allowed_domains: Vec<String>,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let session = client.and_then(|shared| {
+        shared
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|c| c.session.downloader()))
+    });
+    let Some(session) = session else {
+        let _ = tx.send(AddonHttpResponse {
+            ok: false,
+            status: 401,
+            body: Vec::new(),
+            headers: HashMap::new(),
+            error: Some("RusTudio is not signed in to a Roblox account".to_string()),
+        });
+        return rx;
+    };
+    std::thread::spawn(move || {
+        let resp = match session.send_authenticated_request(
+            &method,
+            &url,
+            body.as_deref(),
+            &headers,
+            std::time::Duration::from_millis(timeout_ms),
+            MAX_HTTP_BODY_BYTES,
+            |next_url| {
+                extract_http_url_host(next_url)
+                    .is_some_and(|h| is_http_host_allowed(&h, &allowed_domains))
+            },
+        ) {
+            Ok(r) => AddonHttpResponse {
+                ok: (200..300).contains(&r.status),
+                status: r.status,
+                body: r.body,
+                headers: r.headers,
+                error: None,
+            },
+            Err(err) => AddonHttpResponse {
+                ok: false,
+                status: 0,
+                body: Vec::new(),
+                headers: HashMap::new(),
+                error: Some(err),
+            },
+        };
+        let _ = tx.send(resp);
+    });
+    rx
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_addon_roblox_http_request(
+    _method: String,
+    _url: String,
+    _body: Option<Vec<u8>>,
+    _headers: Vec<(String, String)>,
+    _timeout_ms: u64,
+    _allowed_domains: Vec<String>,
+) -> std::sync::mpsc::Receiver<AddonHttpResponse> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(AddonHttpResponse {
+        ok: false,
+        status: 0,
+        body: Vec::new(),
+        headers: HashMap::new(),
+        error: Some("rustudio.http is only available on Desktop/Mobile native builds".to_string()),
+    });
+    rx
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8719,5 +8941,127 @@ mod tests {
             host.runtime_status("test.panel_runaway"),
             AddonRuntimeStatus::Error(ref msg) if msg.contains("consecutive timeouts")
         ));
+    }
+
+    #[test]
+    fn http_roblox_auth_capability_status_and_origin_enforcement() {
+        // 1. Addon WITHOUT `roblox.auth` cannot query status or send `auth = "roblox"`.
+        let mut unprivileged = make_addon(
+            "test.http_no_roblox_auth",
+            r#"
+            rustudio.commands.register("check", { title = "Check" }, function()
+                local ok1, err1 = pcall(function()
+                    return rustudio.http.roblox_auth_status()
+                end)
+                assert(not ok1 and tostring(err1):find("roblox.auth", 1, true))
+                local ok2, err2 = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "https://users.roblox.com/v1/users/authenticated",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok2 and tostring(err2):find("roblox.auth", 1, true))
+                rustudio.log("denied_ok")
+            end)
+            "#,
+            &[],
+            &["commands", "http"],
+        );
+        unprivileged.manifest.permissions.http_domains = vec!["users.roblox.com".to_string()];
+
+        let mut host = AddonHost::in_memory();
+        host.activate_addon_direct(
+            &unprivileged,
+            cap_set(&[Capability::Commands, Capability::Http]),
+        )
+        .expect("activate unprivileged");
+        host.invoke_command("test.http_no_roblox_auth:check").unwrap();
+        assert!(
+            host.addon_logs("test.http_no_roblox_auth")
+                .iter()
+                .any(|l| l.message == "denied_ok")
+        );
+
+        // 2. Addon WITH `roblox.auth` sees signed-out vs signed-in metadata, cannot send
+        //    `auth = "roblox"` to non-`https://*.roblox.com` hosts, and gets a clean 401
+        //    when RusTudio is signed out.
+        let mut authed = make_addon(
+            "test.http_with_roblox_auth",
+            r#"
+            local pending_id = nil
+            rustudio.commands.register("check_signed_out", { title = "Check Out" }, function()
+                local st = rustudio.http.roblox_auth_status()
+                assert(st.signed_in == false and st.user_id == nil)
+                local ok_bad_host, err_bad_host = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "https://evil.example.com/steal",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok_bad_host and tostring(err_bad_host):find("https://*.roblox.com", 1, true))
+                local ok_http, err_http = pcall(function()
+                    return rustudio.http.request({
+                        method = "GET",
+                        url = "http://users.roblox.com/v1/users/authenticated",
+                        auth = "roblox",
+                    })
+                end)
+                assert(not ok_http and tostring(err_http):find("https://*.roblox.com", 1, true))
+                pending_id = rustudio.http.request({
+                    method = "GET",
+                    url = "https://users.roblox.com/v1/users/authenticated",
+                    auth = "roblox",
+                })
+                local resp = rustudio.http.poll(pending_id)
+                assert(resp ~= nil and resp.ok == false and resp.status == 401)
+                rustudio.log("signed_out_ok")
+            end)
+            rustudio.commands.register("check_signed_in", { title = "Check In" }, function()
+                local st = rustudio.http.roblox_auth_status()
+                assert(st.signed_in == true)
+                assert(st.user_id == 12345678)
+                assert(st.username == "BuilderBob")
+                assert(st.display_name == "Bob")
+                rustudio.log("signed_in_ok")
+            end)
+            "#,
+            &[],
+            &["commands", "http", "roblox.auth"],
+        );
+        authed.manifest.permissions.http_domains = vec![
+            "users.roblox.com".to_string(),
+            "evil.example.com".to_string(),
+        ];
+
+        host.activate_addon_direct(
+            &authed,
+            cap_set(&[Capability::Commands, Capability::Http, Capability::RobloxAuth]),
+        )
+        .expect("activate authed");
+        host.invoke_command("test.http_with_roblox_auth:check_signed_out")
+            .unwrap();
+        assert!(
+            host.addon_logs("test.http_with_roblox_auth")
+                .iter()
+                .any(|l| l.message == "signed_out_ok")
+        );
+
+        host.sync_roblox_auth(
+            true,
+            Some(12345678),
+            Some("BuilderBob"),
+            Some("Bob"),
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        );
+        host.invoke_command("test.http_with_roblox_auth:check_signed_in")
+            .unwrap();
+        assert!(
+            host.addon_logs("test.http_with_roblox_auth")
+                .iter()
+                .any(|l| l.message == "signed_in_ok")
+        );
     }
 }

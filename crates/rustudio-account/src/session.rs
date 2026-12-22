@@ -619,6 +619,64 @@ fn asset_cdn_url(location: &str) -> bool {
         })
 }
 
+/// Result of a host-proxied authenticated Roblox HTTP request (such as from a
+/// sandboxed addon granted `roblox.auth`).
+#[derive(Clone, Debug)]
+pub struct AuthenticatedHttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub headers: std::collections::HashMap<String, String>,
+}
+
+/// Returns `true` iff `url` is an `https://` URL whose host is `roblox.com` or
+/// a valid subdomain of `roblox.com` on the default HTTPS port (no userinfo,
+/// no alternate port).
+pub fn is_roblox_https_url(url: &str) -> bool {
+    let Ok(uri) = url.trim().parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let authority = authority.as_str();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let mut labels = host.rsplit('.');
+    labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+        && labels.next().is_some_and(|s| s.eq_ignore_ascii_case("roblox"))
+        && labels.all(|s| {
+            !s.is_empty()
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Some(loc.to_string());
+    }
+    let base = current_url.parse::<ureq::http::Uri>().ok()?;
+    let scheme = base.scheme_str()?;
+    let authority = base.authority()?.as_str();
+    if loc.starts_with("//") {
+        return Some(format!("{scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{scheme}://{authority}{loc}"));
+    }
+    None
+}
+
 /// The `.ROBLOSECURITY` value a reply rotated out (`Set-Cookie`), if any.
 fn trusted_rotation_origin(uri: &ureq::http::Uri) -> bool {
     uri.scheme_str() == Some("https")
@@ -1393,6 +1451,204 @@ impl Session {
         )
         .map(|version| version.to_string())
     }
+
+    /// Executes an HTTP request carrying this session's `.ROBLOSECURITY` cookie
+    /// strictly to `https://*.roblox.com` (default HTTPS port 443).
+    ///
+    /// Security invariants:
+    /// - The initial URL must pass [`is_roblox_https_url`].
+    /// - Any caller-supplied `Cookie` header is ignored so only this session's
+    ///   cookie is attached.
+    /// - Redirects are followed manually (at most 5 hops). Each redirect target
+    ///   must pass `allow_redirect_url`, and the `Cookie` header is ONLY
+    ///   attached when the hop also passes [`is_roblox_https_url`] (so
+    ///   redirects to `*.rbxcdn.com` never receive `.ROBLOSECURITY`).
+    /// - Cookie rotation (`Set-Cookie`) on trusted Roblox origins is applied to
+    ///   this session automatically.
+    /// - All `set-cookie` response headers and any header/error containing the
+    ///   cookie value are stripped/redacted before returning.
+    pub fn send_authenticated_request(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &[(String, String)],
+        timeout: Duration,
+        max_body_bytes: usize,
+        allow_redirect_url: impl FnMut(&str) -> bool,
+    ) -> std::result::Result<AuthenticatedHttpResponse, String> {
+        if !is_roblox_https_url(url) {
+            return Err("auth = \"roblox\" is only allowed for https://*.roblox.com URLs".into());
+        }
+        self.send_authenticated_request_inner(
+            method,
+            url,
+            body,
+            headers,
+            timeout,
+            max_body_bytes,
+            true,
+            allow_redirect_url,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_authenticated_request_inner(
+        &self,
+        method: &str,
+        url: &str,
+        body: Option<&[u8]>,
+        headers: &[(String, String)],
+        timeout: Duration,
+        max_body_bytes: usize,
+        require_roblox_https: bool,
+        mut allow_redirect_url: impl FnMut(&str) -> bool,
+    ) -> std::result::Result<AuthenticatedHttpResponse, String> {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(timeout))
+            .build();
+        let agent = ureq::Agent::new_with_config(config);
+
+        let mut current_url = url.to_string();
+        let mut current_method = method.to_string();
+        let mut current_body = body;
+        let mut redirects = 0usize;
+
+        loop {
+            let attach_cookie = if require_roblox_https {
+                is_roblox_https_url(&current_url)
+            } else {
+                // Test-only mode: attach only on the initial origin (first hop).
+                redirects == 0
+            };
+            let held = self.held();
+            let filtered_headers = headers
+                .iter()
+                .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("cookie"));
+
+            let result = match current_method.as_str() {
+                "GET" => {
+                    let mut req = agent.get(&current_url);
+                    for (k, v) in filtered_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if attach_cookie {
+                        req = req.header("Cookie", &held.header());
+                    }
+                    req.call()
+                }
+                "DELETE" => {
+                    let mut req = agent.delete(&current_url);
+                    for (k, v) in filtered_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if attach_cookie {
+                        req = req.header("Cookie", &held.header());
+                    }
+                    req.call()
+                }
+                "POST" => {
+                    let mut req = agent.post(&current_url);
+                    for (k, v) in filtered_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if attach_cookie {
+                        req = req.header("Cookie", &held.header());
+                    }
+                    req.send(current_body.unwrap_or(&[]))
+                }
+                "PUT" => {
+                    let mut req = agent.put(&current_url);
+                    for (k, v) in filtered_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if attach_cookie {
+                        req = req.header("Cookie", &held.header());
+                    }
+                    req.send(current_body.unwrap_or(&[]))
+                }
+                "PATCH" => {
+                    let mut req = agent.patch(&current_url);
+                    for (k, v) in filtered_headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if attach_cookie {
+                        req = req.header("Cookie", &held.header());
+                    }
+                    req.send(current_body.unwrap_or(&[]))
+                }
+                other => {
+                    return Err(format!("unsupported HTTP method {other}"));
+                }
+            };
+
+            let mut r = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if held.appears_in(&msg) {
+                        return Err("HTTP request failed (sensitive details redacted)".into());
+                    }
+                    return Err(msg);
+                }
+            };
+
+            if attach_cookie {
+                self.apply_rotation(&r);
+            }
+
+            let status = r.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc_val) = r.headers().get("location").and_then(|v| v.to_str().ok()) {
+                    if redirects >= 5 {
+                        return Err("too many HTTP redirects".into());
+                    }
+                    let Some(next_url) = resolve_redirect_url(&current_url, loc_val) else {
+                        return Err("invalid HTTP redirect location".into());
+                    };
+                    if !allow_redirect_url(&next_url) {
+                        return Err("HTTP redirect target is not allowlisted".into());
+                    }
+                    if matches!(status, 301 | 302 | 303) && current_method != "GET" {
+                        current_method = "GET".to_string();
+                        current_body = None;
+                    }
+                    current_url = next_url;
+                    redirects += 1;
+                    continue;
+                }
+            }
+
+            let mut resp_headers = std::collections::HashMap::new();
+            for (k, v) in r.headers() {
+                let name = k.as_str().to_ascii_lowercase();
+                if name == "set-cookie" {
+                    continue;
+                }
+                if let Ok(val) = v.to_str() {
+                    if held.appears_in(val) || SECRET_COOKIES.iter().any(|s| val.contains(s)) {
+                        continue;
+                    }
+                    resp_headers.insert(name, val.to_string());
+                }
+            }
+
+            let bytes = r
+                .body_mut()
+                .with_config()
+                .limit(max_body_bytes as u64)
+                .read_to_vec()
+                .map_err(|e| format!("failed to read HTTP body: {e}"))?;
+
+            return Ok(AuthenticatedHttpResponse {
+                status,
+                body: bytes,
+                headers: resp_headers,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1845,6 +2101,100 @@ mod rotation {
         assert_eq!(
             s.cookie().cache_key(),
             Cookie::new("stale-value").unwrap().cache_key()
+        );
+    }
+
+    #[test]
+    fn roblox_https_url_validation_is_strict() {
+        assert!(is_roblox_https_url("https://users.roblox.com/v1/users/authenticated"));
+        assert!(is_roblox_https_url("https://apis.roblox.com:443/assets/v1/assets"));
+        assert!(is_roblox_https_url("https://roblox.com/home"));
+        assert!(is_roblox_https_url("https://groups.roblox.com/v1/users/1/groups/roles"));
+
+        assert!(!is_roblox_https_url("http://users.roblox.com/v1/users/authenticated"));
+        assert!(!is_roblox_https_url("https://users.roblox.com:8443/v1/users/authenticated"));
+        assert!(!is_roblox_https_url("https://user@users.roblox.com/v1/users/authenticated"));
+        assert!(!is_roblox_https_url("https://evilroblox.com/"));
+        assert!(!is_roblox_https_url("https://roblox.com.evil.com/"));
+        assert!(!is_roblox_https_url("https://127.0.0.1/"));
+        assert!(!is_roblox_https_url("https://c0.rbxcdn.com/abc"));
+    }
+
+    #[test]
+    fn send_authenticated_request_injects_cookie_strips_set_cookie_and_drops_cookie_on_redirect() {
+        let secret = "super-secret-roblosecurity-value-999";
+        let s = Session::unchecked(Cookie::new(secret).unwrap(), mock(""));
+
+        // Public API rejects non-https://*.roblox.com URLs outright.
+        let err = s
+            .send_authenticated_request(
+                "GET",
+                "https://evil.example.com/steal",
+                None,
+                &[],
+                Duration::from_secs(2),
+                1024,
+                |_| true,
+            )
+            .unwrap_err();
+        assert!(err.contains("https://*.roblox.com"), "unexpected error: {err}");
+
+        // Server verifies cookie injection, caller Cookie override, Set-Cookie stripping,
+        // and that redirect hops do NOT receive the Cookie header.
+        let seen_cookies: std::sync::Arc<std::sync::Mutex<Vec<(String, Option<String>)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = seen_cookies.clone();
+        let server = MockServer::start(std::sync::Arc::new(move |req: &MockRequest| {
+            let cookie_hdr = req.header("cookie").map(|s| s.to_string());
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((req.path.clone(), cookie_hdr));
+            if req.path == "/start" {
+                MockReply::json(302, "")
+                    .with_header("Location", "/cdn-hop")
+                    .with_header("Set-Cookie", ".ROBLOSECURITY=rotated-secret-value; Path=/")
+            } else {
+                MockReply::json(200, r#"{"ok":true}"#)
+                    .with_header("Set-Cookie", ".ROBLOSECURITY=leaked-cookie; Path=/")
+                    .with_header("X-Custom", "hello")
+            }
+        }))
+        .unwrap();
+
+        let resp = s
+            .send_authenticated_request_inner(
+                "GET",
+                &format!("{}/start", server.base),
+                None,
+                &[("Cookie".into(), ".ROBLOSECURITY=spoofed".into())],
+                Duration::from_secs(5),
+                4096,
+                false,
+                |_| true,
+            )
+            .expect("authenticated request should succeed");
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, br#"{"ok":true}"#);
+        assert_eq!(resp.headers.get("x-custom").map(String::as_str), Some("hello"));
+        assert!(
+            !resp.headers.contains_key("set-cookie"),
+            "Set-Cookie must never be returned to addons"
+        );
+
+        let calls = seen_cookies.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/start");
+        assert_eq!(
+            calls[0].1.as_deref(),
+            Some(".ROBLOSECURITY=super-secret-roblosecurity-value-999"),
+            "initial hop must carry session cookie and ignore caller Cookie header"
+        );
+        assert_eq!(calls[1].0, "/cdn-hop");
+        assert_eq!(
+            calls[1].1, None,
+            "redirect hop must NOT carry .ROBLOSECURITY cookie"
         );
     }
 }

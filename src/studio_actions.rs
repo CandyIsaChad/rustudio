@@ -1887,6 +1887,24 @@ impl Editor {
     /// drains logs to Output, and opens `default_open` panels.
     pub fn addons_host_tick(&mut self, ctx: &egui::Context) {
         let _prof = rustudio_core::bench::scope("addons_host_tick");
+        let signed_in = self.game.account.signed_in();
+        let user_id = self.game.account.user_id();
+        let (username, display_name) = self
+            .game
+            .account
+            .profile()
+            .map(|p| (p.name.as_str(), p.display_name.as_str()))
+            .unwrap_or(("", ""));
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared_client = self.game.account.shared_client();
+        self.ui.addon_host.sync_roblox_auth(
+            signed_in,
+            user_id,
+            Some(username),
+            Some(display_name),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_client,
+        );
         self.ui.addon_host.sync_if_needed();
         if self.game.play.is_none() && !self.game.is_play_starting() {
             self.ui.addon_host.sync_document_lazy(&self.game.doc);
