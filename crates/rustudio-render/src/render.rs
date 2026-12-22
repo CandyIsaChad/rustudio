@@ -8751,7 +8751,7 @@ impl Renderer {
             multiview_mask: None,
             cache: crate::pipeline_cache::current(),
         });
-        let sun_cache = SunCache::new(device, tight);
+        let sun_cache = SunCache::new(&caps, tight);
         // Smooth terrain (round 21): its own vertices (terrain.rs
         // TerrainVertex) and per-palette parameters in group 1.
         let terrain_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -13838,7 +13838,8 @@ impl Renderer {
         let diagnostic_back = env_diagnostic_back();
         let scene_gen = self.caster_gen.wrapping_add(if diagnostic_back { 1u64 << 63 } else { 0 });
         static GRASS_SHADOWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GRASS_SHADOW").is_none());
+        let grass_shadows = *GRASS_SHADOWS.get_or_init(|| std::env::var_os("RUSTUDIO_NO_GRASS_SHADOW").is_none())
+            && self.caps.use_grass_shadows();
         let grass_radius_scale: f32 = if frame.quality.is_some_and(|p| p.grass() == 1) { 0.5 } else { 1.0 };
         let preserve_shadow_cache = std::mem::take(&mut self.preserve_shadow_cache);
         if frame.shadows {
@@ -15168,11 +15169,14 @@ impl Renderer {
         let has_adorn_opaque = adorn_scene.is_some_and(|(_, p)| p.has_opaque());
         let has_adorn_blend = adorn_scene.is_some_and(|(_, p)| p.has_blend());
         // Only seed the secondary depth buffer when another translucent
-        // surface (or translucent adornment) can overlap a refractor and
-        // `water_depth` is available.
+        // surface (or translucent adornment) can overlap a refractor, the GPU
+        // supports Depth32Float texture-to-texture copies, and `water_depth`
+        // is available.
         let want_layered = (has_water && (!blended.is_empty() || has_adorn_blend))
             || (refract_glass && (blended.len() > 1 || has_adorn_blend));
-        let layered = want_layered && target.water_depth(device).is_some();
+        let layered = self.caps.use_depth_texture_copy()
+            && want_layered
+            && target.water_depth(device).is_some();
         let prepared = fx.and_then(|f| {
             let effects = self.world_gui[sample_slot(samples)].as_mut()?;
             effects.prepare_scene(
@@ -16365,7 +16369,12 @@ impl Renderer {
         crate::gpu_timing::end_scene_encoder(&mut encoder);
         static HOLD_SUBMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hold = *HOLD_SUBMIT.get_or_init(|| std::env::var("RUSTUDIO_HOLD_SCENE_SUBMIT").ok().as_deref() == Some("1"));
-        if !hold && !self.tight && !crate::render_thread::is_inline() && self.caps.backend != wgpu::Backend::Gl {
+        if !hold
+            && !self.tight
+            && !cfg!(any(target_os = "android", target_os = "ios"))
+            && !crate::render_thread::is_inline()
+            && self.caps.backend != wgpu::Backend::Gl
+        {
             crate::render_thread::perform(queue, vec![encoder], after);
         } else {
             crate::render_thread::finish(queue, vec![encoder], after);
@@ -16572,15 +16581,12 @@ impl SunCache {
         }
     }
 
-    fn new(device: &wgpu::Device, tight: bool) -> Self {
-        let info = device.adapter_info();
-        // OpenGL/GLES and legacy PowerVR Rogue drivers do not reliably support
-        // Depth32Float texture-to-texture copies; modern Vulkan/Metal/DX12
-        // (including Android Mali/Adreno and iOS Apple GPUs) handle hardware
-        // depth copies cleanly with zero `@builtin(frag_depth)` penalty.
-        let enabled = Self::on()
-            && info.backend != wgpu::Backend::Gl
-            && !crate::gpu_caps::is_powervr_rogue_gpu(&info.name);
+    fn new(caps: &crate::gpu_caps::GpuCaps, tight: bool) -> Self {
+        // OpenGL/GLES and PowerVR Rogue / A/B-Series Vulkan drivers do not
+        // reliably support Depth32Float texture-to-texture copies; modern
+        // Vulkan/Metal/DX12 (including Android Mali/Adreno and iOS Apple GPUs)
+        // handle hardware depth copies cleanly with zero `@builtin(frag_depth)` penalty.
+        let enabled = Self::on() && caps.use_sun_cache();
         let max_entries = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) || tight {
             1
         } else {

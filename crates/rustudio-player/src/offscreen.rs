@@ -382,16 +382,26 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
                 d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                let adapter_info = adapter.get_info();
                 // Hardware per-fragment depth clamping for sun shadow cascades
                 // (prevents giant parts like Baseplate from clipping out of cascade 0).
-                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers where
+                // depth clamping on depth-only passes can trigger TBDR faults.
+                if !rustudio_render::gpu_caps::skip_depth_clip_control(&adapter_info) {
+                    d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                }
                 // RUSTUDIO_GPU_TIMING: timestamp queries (gpu_timing.rs).
-                d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers to avoid
+                // per-frame query resolves and `"gpu timing read"` map_async
+                // readbacks on TBDR drivers.
+                if !rustudio_render::gpu_caps::skip_timestamp_queries(&adapter_info) {
+                    d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
+                }
                 // The driver's pipeline cache, kept between runs (Vulkan;
                 // pipeline_cache.rs): a second start skips the shader compiles
                 // of its first. Skipped on PowerVR / low-limit Android Vulkan
                 // drivers whose pipeline-cache IO crashes on launch.
-                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter.get_info(), &adapter.limits()) {
+                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter_info, &adapter.limits()) {
                     d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
                 }
                 // GPU memory in blocks sized for memory use (8-64 MB), not

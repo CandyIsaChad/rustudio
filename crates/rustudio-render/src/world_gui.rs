@@ -3170,14 +3170,15 @@ impl WorldGuiPass {
                 *start < *end
             }
         });
-        if self.scratch_draws.is_empty() {
+        if self.scratch_draws.is_empty() || crate::gpu_health::lost().is_some() {
+            self.scratch_draws.clear();
             return None;
         }
         // WebKit's WebGPU (iOS/macOS Safari) rejects `queue.submit` with
         // `Validation failure.` when a `StagingBelt` encodes multiple
         // `copyBufferToBuffer` commands from a still-mapped `mappedAtCreation`
-        // chunk and schedules `map_buffer_on_submit`, and legacy PowerVR Rogue
-        // Vulkan drivers can trip `DeviceLost: Out of memory` on multi-offset
+        // chunk and schedules `map_buffer_on_submit`, and PowerVR Rogue /
+        // A/B-Series Vulkan drivers can trip `DeviceLost` on multi-offset
         // staging copies / `map_async`. Use `queue.write_buffer` directly when
         // `self.direct_queue` is set.
         let direct_queue = self.direct_queue;
