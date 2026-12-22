@@ -11619,6 +11619,7 @@ pub fn prefetch_for_play() {
     }
     *started = Some(path.clone());
     rustudio_core::core_scripts::prefetch(path);
+    let _ = rustudio_core::client_flags::load();
     rustudio_engine::runtime::domains::services::prefetch_for_core_scripts();
 }
 
