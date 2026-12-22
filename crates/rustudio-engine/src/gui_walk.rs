@@ -3378,11 +3378,18 @@ impl<M: AutoText> Sizer<'_, M> {
             // (growing with room to grow into, its items size against that
             // room, `list_item_in_room`)
             let in_room = (auto & 1 != 0 && kid_room.x.is_finite()) || (auto & 2 != 0 && kid_room.y.is_finite());
+            let own_auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
+            let is_flex = boolp(d, lay, "Wraps", false)
+                || ["HorizontalFlex", "VerticalFlex", "ItemLineAlignment"]
+                    .iter()
+                    .any(|p| enum_u32(eff_prop(d, lay, p)).unwrap_or(0) != 0)
+                || kids.iter().any(|k| child_of_class(d, *k, "UIFlexItem").is_some());
+            let flex_room_axes = if is_flex { auto & own_auto } else { 0 };
             let mut sizes: Vec<egui::Vec2> = kids
                 .iter()
                 .map(|k| {
                     let s = if in_room {
-                        self.list_item_in_room(*k, inner, kid_room, scale, auto, vertical, depth + 1)
+                        self.list_item_in_room(*k, inner, kid_room, scale, auto, flex_room_axes, depth + 1)
                     } else {
                         self.auto_child_size(*k, inner, kid_room, scale, auto, depth + 1)
                     };
@@ -3769,18 +3776,24 @@ impl<M: AutoText> Sizer<'_, M> {
     /// label in an AutomaticSize X list frame with 290 px to grow into makes
     /// it 145 wide and is 72.5 there; AutomaticSize X, it stays 145.
     ///
-    /// Leaf items resolve Scale against `room`, while non-leaf containers
-    /// (`holds`) report their content extent on growing axes rather than
-    /// resolving Scale against `room` (preventing `Scale * room` feedback
-    /// loops when an AutomaticSize page sits inside a ScrollingFrame whose
-    /// CanvasSize tracks the page's AbsoluteSize, as in Roblox CoreGui's
-    /// `TouchHelpPage`).
+    /// - Non-flex, non-wrap lists (`flex_room_axes == 0`): leaf items resolve
+    ///   Scale against `room`, while non-leaf containers (`holds`) report their
+    ///   content extent on growing axes (`ReportTypeSelector`).
+    /// - Flex or wrapping lists (`Wraps`, `HorizontalFlex`, `VerticalFlex`,
+    ///   `ItemLineAlignment`, or a child `UIFlexItem`) that are themselves
+    ///   `AutomaticSize` on an axis (`flex_room_axes & axis != 0`): the flex
+    ///   auto-size pass resolves each child's `Size` against `room`
+    ///   (`maxAutomaticSize`) and overrides only axes where the child itself
+    ///   has `AutomaticSize`. This lets `size-0-full` columns and `size-full`
+    ///   containers inside Roblox CoreGui's `TouchHelpPage` (`auto-y
+    ///   flex-x-between row size-full-0`) span the full Help panel height
+    ///   without recursing into nested `Scale * room` feedback loops.
     #[allow(clippy::too_many_arguments)]
-    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, _vertical: bool, depth: usize) -> egui::Vec2 {
+    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, flex_room_axes: u32, depth: usize) -> egui::Vec2 {
         let d = self.d;
         let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
-        let use_room_x = auto & 1 != 0 && room.x.is_finite() && !holds;
-        let use_room_y = auto & 2 != 0 && room.y.is_finite() && !holds;
+        let use_room_x = auto & 1 != 0 && room.x.is_finite() && (flex_room_axes & 1 != 0 || !holds);
+        let use_room_y = auto & 2 != 0 && room.y.is_finite() && (flex_room_axes & 2 != 0 || !holds);
         let basis = egui::vec2(
             if use_room_x { room.x } else { inner.width() },
             if use_room_y { room.y } else { inner.height() },
@@ -3793,8 +3806,8 @@ impl<M: AutoText> Sizer<'_, M> {
         if holds && auto != 0 && depth < 24 && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
             let sz = udim2(d, k, "Size");
             let k_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
-            let gx = auto & 1 != 0 && sz[0] != 0.0 && k_auto & 1 == 0;
-            let gy = auto & 2 != 0 && sz[2] != 0.0 && k_auto & 2 == 0;
+            let gx = !use_room_x && auto & 1 != 0 && sz[0] != 0.0 && k_auto & 1 == 0;
+            let gy = !use_room_y && auto & 2 != 0 && sz[2] != 0.0 && k_auto & 2 == 0;
             if gx || gy {
                 let axes = (gx as u32) | ((gy as u32) << 1);
                 let ui_scale = child_of_class(d, k, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
@@ -11820,6 +11833,8 @@ mod layout_tests {
             Arc::ptr_eq(&g1, &g2),
             "translating a gradient-tinted label must reuse cached Arc<Galley> (nodes={})",
             gui.text_fit.nodes.len(),
+        );
+    }
 
     /// Touch Help tab regression: a nested `UIListLayout` container sized with
     /// `Size.Y.Scale = 1` (`size-0-full` / `size-full`) inside an
@@ -11929,7 +11944,7 @@ mod layout_tests {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(625.0, parent_h));
             let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
             let mut out = ctx.run_ui(Default::default(), |ui| {
-                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
                 walk.children(inner_frame, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
                 let h = walk.boxes.iter().find(|(k, _)| *k == help_page).unwrap().1.size[1];
                 heights.push(h);
@@ -11944,6 +11959,358 @@ mod layout_tests {
             heights[0] < 200.0,
             "Help page height should match content (~153 px), not parent_h: {heights:?}"
         );
+    }
+
+    /// Touch Help tab (landscape + portrait): `pageComponent` is a Foundation
+    /// `auto-y flex-x-between row size-full-0` (`AutomaticSize.Y`, Horizontal
+    /// `UIListLayout` with `HorizontalFlex = SpaceBetween`) inside
+    /// `HelpPage.Page` (`AutomaticSize.Y`) -> `TouchHelpPage` root `View`
+    /// (`Size = (1, 0, 1, 0)` when `FFlagTouchHelpPageResponsiveUnits` is on,
+    /// or `(1, 0, 0, vp_y - offset)` when off).
+    ///
+    /// Flex/wrap `AutomaticSize` lists resolve non-auto child Scale axes against
+    /// `maxAutomaticSize`, so `leftColumn`/`middleColumn`/`rightColumn`
+    /// (`size-0-full`, `auto-x`) fill the full Help panel height, pushing
+    /// `Move`, `Equip/unequip tools`, and `Jump` to the bottom while keeping
+    /// `PageView.CanvasSize.Y = HelpPage.Page.AbsoluteSize.Y` stable across frames.
+    #[test]
+    fn touch_help_landscape_and_portrait_fill_height_without_feedback_loop() {
+        // 1. Landscape TouchHelpPage (exact CorePackages TouchHelpPage hierarchy).
+        for &responsive_units in &[true, false] {
+            let mut doc = Document::new_place();
+            let root = doc.dom.root_ref();
+            let page_view = doc.dom.insert(
+                root,
+                InstanceBuilder::new("ScrollingFrame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 625), UDim::new(0.0, 300)))
+                    .with_property("CanvasSize", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                    .with_property("ScrollBarThickness", 0i32),
+            );
+            let inner_frame = doc.dom.insert(
+                page_view,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+            doc.dom.insert(
+                inner_frame,
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingTop", UDim::new(0.0, 5)),
+            );
+            let help_page = doc.dom.insert(
+                inner_frame,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            let touch_root = doc.dom.insert(
+                help_page,
+                InstanceBuilder::new("Frame")
+                    .with_property(
+                        "Size",
+                        if responsive_units {
+                            UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))
+                        } else {
+                            UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 240))
+                        },
+                    )
+                    .with_property("ClipsDescendants", true),
+            );
+            let page_comp = doc.dom.insert(
+                touch_root,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            doc.dom.insert(
+                page_comp,
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingLeft", UDim::new(0.0, 24))
+                    .with_property("PaddingRight", UDim::new(0.0, 24))
+                    .with_property("PaddingTop", UDim::new(0.0, 12))
+                    .with_property("PaddingBottom", UDim::new(0.0, 12)),
+            );
+            doc.dom.insert(
+                page_comp,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(0))
+                    .with_property("HorizontalFlex", Enum::from_u32(3))
+                    .with_property("SortOrder", Enum::from_u32(2)),
+            );
+            let left_col = doc.dom.insert(
+                page_comp,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1))
+                    .with_property("LayoutOrder", 1i32),
+            );
+            doc.dom.insert(
+                left_col,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalFlex", Enum::from_u32(3))
+                    .with_property("SortOrder", Enum::from_u32(2)),
+            );
+            let zoom = doc.dom.insert(
+                left_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65)))
+                    .with_property("LayoutOrder", 1i32),
+            );
+            let move_act = doc.dom.insert(
+                left_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65)))
+                    .with_property("LayoutOrder", 2i32),
+            );
+            let mid_col = doc.dom.insert(
+                page_comp,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1))
+                    .with_property("LayoutOrder", 2i32),
+            );
+            doc.dom.insert(
+                mid_col,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalFlex", Enum::from_u32(1))
+                    .with_property("SortOrder", Enum::from_u32(2)),
+            );
+            let top_mid = doc.dom.insert(
+                mid_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1))
+                    .with_property("LayoutOrder", 1i32),
+            );
+            doc.dom.insert(
+                top_mid,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalAlignment", Enum::from_u32(0)),
+            );
+            let use_tool = doc.dom.insert(
+                top_mid,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 80), UDim::new(0.0, 65))),
+            );
+            let bot_mid = doc.dom.insert(
+                mid_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(3))
+                    .with_property("LayoutOrder", 2i32),
+            );
+            let equip = doc.dom.insert(
+                bot_mid,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 25))),
+            );
+            let right_col = doc.dom.insert(
+                page_comp,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1))
+                    .with_property("LayoutOrder", 3i32),
+            );
+            doc.dom.insert(
+                right_col,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalFlex", Enum::from_u32(3))
+                    .with_property("SortOrder", Enum::from_u32(2)),
+            );
+            doc.dom.insert(
+                right_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65)))
+                    .with_property("LayoutOrder", 1i32),
+            );
+            let jump = doc.dom.insert(
+                right_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65)))
+                    .with_property("LayoutOrder", 2i32),
+            );
+
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(625.0, 300.0));
+            let expected_h = if responsive_units { 295.0f32 } else { 240.0f32 };
+            // Simulate 5 frames of SettingsHub syncing CanvasSize = HelpPage.AbsoluteSize.Y.
+            for frame in 0..5 {
+                let mut page_h = 0.0f32;
+                let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
+                    walk.children(root, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                    let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+                    page_h = b(help_page).size[1];
+                    assert!(
+                        (page_h - expected_h).abs() < 1.0,
+                        "responsive={responsive_units} frame={frame}: help_page.h={page_h}, expected {expected_h}"
+                    );
+                    assert!(
+                        (b(page_comp).size[1] - expected_h).abs() < 1.0,
+                        "responsive={responsive_units} frame={frame}: page_comp.h={:?}, expected {expected_h}",
+                        b(page_comp).size
+                    );
+                    assert!(
+                        (b(left_col).size[1] - (expected_h - 24.0)).abs() < 1.0,
+                        "left_col should fill padded height: {:?}",
+                        b(left_col).size
+                    );
+                    // Zoom at top, Move & Jump pushed to bottom by SpaceBetween, Use tool centered, Equip at bottom.
+                    let top_y = 5.0 + 12.0;
+                    let bot_y = 5.0 + expected_h - 12.0;
+                    assert!((b(zoom).pos[1] - top_y).abs() < 1.0, "zoom={:?}", b(zoom).pos);
+                    assert!((b(move_act).pos[1] + 65.0 - bot_y).abs() < 1.0, "move={:?} bot_y={bot_y}", b(move_act).pos);
+                    assert!((b(jump).pos[1] + 65.0 - bot_y).abs() < 1.0, "jump={:?} bot_y={bot_y}", b(jump).pos);
+                    assert!(b(use_tool).pos[1] > top_y + 30.0, "use_tool should be vertically centered: {:?}", b(use_tool).pos);
+                    assert!((b(equip).pos[1] + 25.0 - bot_y).abs() < 5.0, "equip should sit near bottom: {:?} bot_y={bot_y}", b(equip).pos);
+                });
+                out.textures_delta.clear();
+                // Mirror SettingsHub.lua:2976: PageView.CanvasSize = UDim2.new(0, 0, 0, pageSize.Y).
+                doc.dom
+                    .get_by_ref_mut(page_view)
+                    .unwrap()
+                    .properties
+                    .insert("CanvasSize".into(), Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, page_h.round() as i32))));
+            }
+        }
+
+        // 2. Portrait TouchHelpPage: pageComponent (HorizontalFlex=SpaceBetween)
+        //    -> Inner (size-full, VerticalFlex=Fill, padding-y-large) -> TopRow + BottomRow.
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let page_view = doc.dom.insert(
+            root,
+            InstanceBuilder::new("ScrollingFrame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 360), UDim::new(0.0, 600)))
+                .with_property("CanvasSize", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("ScrollBarThickness", 0i32),
+        );
+        let inner_frame = doc.dom.insert(
+            page_view,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        doc.dom.insert(
+            inner_frame,
+            InstanceBuilder::new("UIPadding").with_property("PaddingTop", UDim::new(0.0, 5)),
+        );
+        let help_page = doc.dom.insert(
+            inner_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        let touch_root = doc.dom.insert(
+            help_page,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("ClipsDescendants", true),
+        );
+        let page_comp = doc.dom.insert(
+            touch_root,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            page_comp,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("HorizontalFlex", Enum::from_u32(3)),
+        );
+        let inner = doc.dom.insert(
+            page_comp,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+        );
+        doc.dom.insert(
+            inner,
+            InstanceBuilder::new("UIPadding")
+                .with_property("PaddingTop", UDim::new(0.0, 12))
+                .with_property("PaddingBottom", UDim::new(0.0, 12)),
+        );
+        doc.dom.insert(
+            inner,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(1))
+                .with_property("VerticalFlex", Enum::from_u32(1))
+                .with_property("SortOrder", Enum::from_u32(2)),
+        );
+        let top_row = doc.dom.insert(
+            inner,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2))
+                .with_property("LayoutOrder", 1i32),
+        );
+        let cols = doc.dom.insert(
+            top_row,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2)),
+        );
+        doc.dom.insert(
+            cols,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(0))
+                .with_property("HorizontalFlex", Enum::from_u32(3)),
+        );
+        let lcol = doc.dom.insert(
+            cols,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(1)),
+        );
+        doc.dom.insert(
+            lcol,
+            InstanceBuilder::new("UIListLayout")
+                .with_property("FillDirection", Enum::from_u32(1))
+                .with_property("VerticalFlex", Enum::from_u32(3)),
+        );
+        doc.dom.insert(lcol, InstanceBuilder::new("Frame").with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65))));
+        doc.dom.insert(lcol, InstanceBuilder::new("Frame").with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 65))));
+        let bot_row = doc.dom.insert(
+            inner,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                .with_property("AutomaticSize", Enum::from_u32(2))
+                .with_property("LayoutOrder", 2i32),
+        );
+        doc.dom.insert(bot_row, InstanceBuilder::new("UIPadding").with_property("PaddingTop", UDim::new(0.0, 24)));
+        doc.dom.insert(bot_row, InstanceBuilder::new("Frame").with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 25))));
+
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 600.0));
+        for frame in 0..5 {
+            let mut page_h = 0.0f32;
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new(), clip_stack: Vec::new() };
+                walk.children(root, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let b = |r: Ref| walk.boxes.iter().find(|(k, _)| *k == r).unwrap().1;
+                page_h = b(help_page).size[1];
+                assert!(
+                    (page_h - 595.0).abs() < 1.0,
+                    "portrait frame={frame}: help_page.h={page_h}, expected 595.0"
+                );
+            });
+            out.textures_delta.clear();
+            doc.dom
+                .get_by_ref_mut(page_view)
+                .unwrap()
+                .properties
+                .insert("CanvasSize".into(), Variant::UDim2(UDim2::new(UDim::new(0.0, 0), UDim::new(0.0, page_h.round() as i32))));
+        }
     }
 
 }
