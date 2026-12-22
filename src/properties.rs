@@ -14,9 +14,9 @@ use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::{Mat3, Vec3};
 use rbx_dom_weak::types::{
     Attributes, Axes, BrickColor, CFrame, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint,
-    CustomPhysicalProperties, Enum, Faces, Font as RbxFont, FontStyle, FontWeight, NumberRange, NumberSequence,
-    NumberSequenceKeypoint, PhysicalProperties, Ray, Rect as RbxRect, Ref, Tags, UDim, UDim2, Variant, Vector2,
-    Vector2int16, Vector3, Vector3int16,
+    CustomPhysicalProperties, Enum, Faces, Font as RbxFont, FontStyle, FontWeight, MaterialColors,
+    NumberRange, NumberSequence, NumberSequenceKeypoint, PhysicalProperties, Ray, Rect as RbxRect, Ref,
+    Tags, TerrainMaterials, UDim, UDim2, Variant, Vector2, Vector2int16, Vector3, Vector3int16,
 };
 use rbx_dom_weak::ustr;
 
@@ -459,6 +459,68 @@ fn number_like(like: &Variant, x: f64) -> Variant {
         Variant::Int64(_) => Variant::Int64(x.round() as i64),
         _ => Variant::Float32(x as f32),
     }
+}
+
+/// Editable Terrain material slots shown under `Terrain.MaterialColors` in Studio's
+/// alphabetical order.
+const TERRAIN_MATERIAL_COLORS: &[(&str, TerrainMaterials)] = &[
+    ("Asphalt", TerrainMaterials::Asphalt),
+    ("Basalt", TerrainMaterials::Basalt),
+    ("Brick", TerrainMaterials::Brick),
+    ("Cobblestone", TerrainMaterials::Cobblestone),
+    ("Concrete", TerrainMaterials::Concrete),
+    ("CrackedLava", TerrainMaterials::CrackedLava),
+    ("Glacier", TerrainMaterials::Glacier),
+    ("Grass", TerrainMaterials::Grass),
+    ("Ground", TerrainMaterials::Ground),
+    ("Ice", TerrainMaterials::Ice),
+    ("LeafyGrass", TerrainMaterials::LeafyGrass),
+    ("Limestone", TerrainMaterials::Limestone),
+    ("Mud", TerrainMaterials::Mud),
+    ("Pavement", TerrainMaterials::Pavement),
+    ("Rock", TerrainMaterials::Rock),
+    ("Salt", TerrainMaterials::Salt),
+    ("Sand", TerrainMaterials::Sand),
+    ("Sandstone", TerrainMaterials::Sandstone),
+    ("Slate", TerrainMaterials::Slate),
+    ("Snow", TerrainMaterials::Snow),
+    ("WoodPlanks", TerrainMaterials::WoodPlanks),
+];
+
+fn default_terrain_material_colors() -> MaterialColors {
+    let mut mc = MaterialColors::new();
+    for &(name, mat) in TERRAIN_MATERIAL_COLORS {
+        if let Some(slot) = rustudio_core::terrain::material_index(name) {
+            let [r, g, b] = rustudio_core::terrain::material_color(slot);
+            mc.set_color(mat, Color3uint8::new(r, g, b));
+        }
+    }
+    mc
+}
+
+fn decode_material_colors(v: Option<&Variant>) -> MaterialColors {
+    match v {
+        Some(Variant::MaterialColors(mc)) => mc.clone(),
+        Some(other) => rustudio_core::terrain_mat::material_colors_bytes(other)
+            .and_then(|bytes| MaterialColors::decode(&bytes).ok())
+            .unwrap_or_else(default_terrain_material_colors),
+        None => default_terrain_material_colors(),
+    }
+}
+
+fn material_color_sub_edit(old: &Variant, mat: TerrainMaterials, rgb: [u8; 3]) -> Variant {
+    let mut mc = decode_material_colors(Some(old));
+    mc.set_color(mat, Color3uint8::new(rgb[0], rgb[1], rgb[2]));
+    Variant::MaterialColors(mc)
+}
+
+fn parse_material_color_dialog_key(prop: &str) -> Option<(&str, TerrainMaterials)> {
+    let (base, mat_name) = prop.split_once('.')?;
+    if base != "MaterialColors" {
+        return None;
+    }
+    let &(_, mat) = TERRAIN_MATERIAL_COLORS.iter().find(|&&(n, _)| n == mat_name)?;
+    Some((base, mat))
 }
 
 /// `rgb` in the same colour type as `like` (Color3uint8 for parts, constant
@@ -1186,6 +1248,7 @@ enum SubEdit {
     RayOriginAxis(usize, f32),
     RayDir(Vec3),
     RayDirAxis(usize, f32),
+    MaterialColor(TerrainMaterials, [u8; 3]),
 }
 
 impl SubEdit {
@@ -1285,6 +1348,7 @@ impl SubEdit {
                 a[*i] = *x;
                 Variant::Ray(Ray::new(r.origin, Vector3::new(a[0], a[1], a[2])))
             }
+            (SubEdit::MaterialColor(mat, rgb), _) => material_color_sub_edit(old, *mat, *rgb),
             _ => return None,
         })
     }
@@ -2415,6 +2479,9 @@ impl Editor {
                     stored
                 }
             }
+            "MaterialColors" if class == "Terrain" => Some(Variant::MaterialColors(
+                decode_material_colors(self.game.doc.prop(r, "MaterialColors").as_ref()),
+            )),
             "Use2022Materials" if class == "MaterialService" => {
                 let on = self
                     .game
@@ -2491,6 +2558,7 @@ impl Editor {
                 | Some(Variant::Faces(_))
                 | Some(Variant::Axes(_))
                 | Some(Variant::Ray(_))
+                | Some(Variant::MaterialColors(_))
         );
         if is_active {
             // Studio's selected row: the name cell in the selection blue.
@@ -3053,6 +3121,68 @@ impl Editor {
                                             edits.push(Edit::SubProp(name.to_string(), se));
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Variant::MaterialColors(mc) => {
+                if clicked_value {
+                    if !self.props.open_rows.remove(name) {
+                        self.props.open_rows.insert(name.to_string());
+                    }
+                }
+                if open {
+                    for &(mat_name, mat) in TERRAIN_MATERIAL_COLORS {
+                        let key = format!("{name}.{mat_name}");
+                        let (sr, sv, sresp) = Self::cells(p, &key);
+                        self.props.row_rects.insert(key.clone(), sr);
+                        Self::name_text(p, sr, 1.0, mat_name, color, None);
+                        let c = mc.get_color(mat);
+                        let rgb = [c.r, c.g, c.b];
+                        let sub_mixed = self.any_sel_other(sel, name, |o| {
+                            let omc = decode_material_colors(o);
+                            let oc = omc.get_color(mat);
+                            [oc.r, oc.g, oc.b] != rgb
+                        });
+                        let sw = Rect::from_min_size(Pos2::new(sv.min.x + 2.0, sv.center().y - 6.0), Vec2::splat(12.0));
+                        p.ui.painter().rect_filled(
+                            sw,
+                            1.0,
+                            if sub_mixed { box_off() } else { Color32::from_rgb(rgb[0], rgb[1], rgb[2]) },
+                        );
+                        p.ui.painter().rect_stroke(sw, 1.0, Stroke::new(1.0, band()), egui::StrokeKind::Inside);
+                        let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, sv.min.y), sv.max);
+                        let shown = if sub_mixed { String::new() } else { format!("[{}, {}, {}]", rgb[0], rgb[1], rgb[2]) };
+                        let plain = if sub_mixed { String::new() } else { format!("{}, {}, {}", rgb[0], rgb[1], rgb[2]) };
+                        let on_sub_val = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x);
+                        let on_swatch = sresp.interact_pointer_pos().is_some_and(|q| q.x >= sv.min.x && q.x < tv.min.x);
+                        if ro {
+                            Self::value_label(p, tv, &shown, color);
+                        } else {
+                            if sresp.clicked() && on_swatch {
+                                self.open_color_dialog(&key, rgb);
+                            }
+                            let editing = self.props.editing.as_ref().is_some_and(|(k, _)| k == &key);
+                            if !editing {
+                                Self::value_label(p, tv, &shown, color);
+                            }
+                            if let Some(t) = self.text_cell(
+                                p,
+                                &key,
+                                if editing { tv } else { Rect::NOTHING },
+                                &plain,
+                                false,
+                                sresp.clicked() && on_sub_val && !on_swatch,
+                            ) {
+                                if let Some(n) = parse_nums(&t, 3) {
+                                    let next = [
+                                        n[0].round().clamp(0.0, 255.0) as u8,
+                                        n[1].round().clamp(0.0, 255.0) as u8,
+                                        n[2].round().clamp(0.0, 255.0) as u8,
+                                    ];
+                                    edits.push(Edit::SubProp(name.to_string(), SubEdit::MaterialColor(mat, next)));
                                 }
                             }
                         }
@@ -4050,6 +4180,7 @@ impl Editor {
 
     /// Opens Studio's Select Color dialog for `prop` on the selection.
     pub fn open_color_dialog(&mut self, prop: &str, rgb: [u8; 3]) {
+        let base_prop = parse_material_color_dialog_key(prop).map_or(prop, |(base, _)| base);
         let originals = self
             .game
             .doc
@@ -4057,10 +4188,10 @@ impl Editor {
             .iter()
             .filter_map(|&r| {
                 let c = self.game.doc.class_of(r)?;
-                if !has_prop(&c, prop) {
+                if !has_prop(&c, base_prop) {
                     return None;
                 }
-                self.prop_value(r, &c, prop).map(|v| (r, v))
+                self.prop_value(r, &c, base_prop).map(|v| (r, v))
             })
             .collect();
         self.props.color_dialog = Some(crate::color_editors::ColorDialog::new(prop, originals, rgb, self.game.frame_no));
@@ -4383,12 +4514,20 @@ impl Editor {
             let out = color_dialog_ui(ctx, &mut d, &mut custom, self.game.frame_no);
             self.ui_rects.insert("color.dialog", Rect::from_min_size(d.origin(ctx), crate::color_editors::DIALOG_SIZE));
             self.props.custom_colors = custom;
+            let (doc_prop, mat_slot) = match parse_material_color_dialog_key(&d.prop) {
+                Some((base, mat)) => (base, Some(mat)),
+                None => (d.prop.as_str(), None),
+            };
+            let next_variant = |old: &Variant, c: [u8; 3]| match mat_slot {
+                Some(mat) => material_color_sub_edit(old, mat, c),
+                None => color_variant(old, c),
+            };
             match out {
                 DialogOut::None => self.props.color_dialog = Some(d),
                 DialogOut::Changed(c) => {
-                    // Live, as Studio: the part changes while the dialog is open.
+                    // Live, as Studio: the part or terrain material changes while the dialog is open.
                     for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), color_variant(old, c));
+                        self.game.doc.set_prop_live(*r, ustr(doc_prop), next_variant(old, c));
                     }
                     self.props.color_dialog = Some(d);
                 }
@@ -4397,7 +4536,7 @@ impl Editor {
                     let changes: Vec<_> = d
                         .originals
                         .iter()
-                        .map(|(r, old)| (*r, ustr(&d.prop), Some(old.clone()), color_variant(old, d.rgb)))
+                        .map(|(r, old)| (*r, ustr(doc_prop), Some(old.clone()), next_variant(old, d.rgb)))
                         .collect();
                     for (r, n, _, v) in &changes {
                         self.game.doc.set_prop_live(*r, *n, v.clone());
@@ -4406,7 +4545,7 @@ impl Editor {
                 }
                 DialogOut::Cancel => {
                     for (r, old) in &d.originals {
-                        self.game.doc.set_prop_live(*r, ustr(&d.prop), old.clone());
+                        self.game.doc.set_prop_live(*r, ustr(doc_prop), old.clone());
                     }
                 }
             }
@@ -6111,6 +6250,9 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
     if name == "Name" {
         return matches!(value, Variant::String(s) if s != class);
     }
+    if class == "Terrain" && name == "MaterialColors" {
+        return matches!(value, Variant::MaterialColors(mc) if *mc != default_terrain_material_colors());
+    }
     let Some(def) = doc::class_default(class, name) else {
         return false;
     };
@@ -6155,6 +6297,7 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
                     T::Axes => Variant::Axes(Axes::all()),
                     T::Ray => Variant::Ray(Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0))),
                     T::Font => Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json")),
+                    T::MaterialColors => Variant::MaterialColors(default_terrain_material_colors()),
                     T::Ref => Variant::Ref(Ref::none()),
                     T::Content => Variant::Content(rbx_dom_weak::types::Content::from(String::new())),
                     T::ContentId => Variant::ContentId(String::new().into()),
@@ -6202,6 +6345,7 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
                     ],
                 })),
                 ("DataType", "Font") => Some(Variant::Font(RbxFont::regular("rbxasset://fonts/families/SourceSansPro.json"))),
+                ("DataType", "MaterialColors") => Some(Variant::MaterialColors(default_terrain_material_colors())),
                 ("DataType", "Content") => Some(Variant::Content(rbx_dom_weak::types::Content::from(String::new()))),
                 ("DataType", "ContentId") => Some(Variant::ContentId(String::new().into())),
                 _ => None,
@@ -8910,5 +9054,60 @@ mod tests {
             props.editing_active(),
             "tapping inside a keyboard-lifted Properties field must NOT close text editing"
         );
+    }
+
+    #[test]
+    fn terrain_material_colors_sub_edit_and_dialog_key() {
+        use super::*;
+        use rbx_dom_weak::InstanceBuilder;
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let terrain = ed
+            .game
+            .doc
+            .find_child(ws, "Terrain")
+            .unwrap_or_else(|| ed.game.doc.dom.insert(ws, InstanceBuilder::new("Terrain")));
+
+        // Normalizes missing/BinaryString property into MaterialColors with defaults.
+        let initial = ed.prop_value(terrain, "Terrain", "MaterialColors").unwrap();
+        let Variant::MaterialColors(mc0) = initial else {
+            panic!("expected MaterialColors variant");
+        };
+        let orig_sand = mc0.get_color(TerrainMaterials::Sand);
+
+        // Editing one material via SubEdit updates only that slot and is undoable.
+        ed.apply_prop_edits(
+            &[terrain],
+            terrain,
+            vec![super::Edit::SubProp(
+                "MaterialColors".into(),
+                super::SubEdit::MaterialColor(TerrainMaterials::Grass, [12, 34, 56]),
+            )],
+        );
+        let Variant::MaterialColors(mc1) = ed.prop_value(terrain, "Terrain", "MaterialColors").unwrap() else {
+            panic!("expected MaterialColors after edit");
+        };
+        assert_eq!(mc1.get_color(TerrainMaterials::Grass), Color3uint8::new(12, 34, 56));
+        assert_eq!(mc1.get_color(TerrainMaterials::Sand), orig_sand);
+
+        // Color dialog key parses to ("MaterialColors", TerrainMaterials::Grass).
+        assert_eq!(
+            super::parse_material_color_dialog_key("MaterialColors.Grass"),
+            Some(("MaterialColors", TerrainMaterials::Grass))
+        );
+        assert_eq!(super::parse_material_color_dialog_key("Color"), None);
+
+        // Undo reverts Terrain.MaterialColors.
+        assert!(ed.game.doc.undo().is_some());
+        let Variant::MaterialColors(mc2) = ed.prop_value(terrain, "Terrain", "MaterialColors").unwrap() else {
+            panic!("expected MaterialColors after undo");
+        };
+        assert_eq!(mc2.get_color(TerrainMaterials::Grass), mc0.get_color(TerrainMaterials::Grass));
     }
 }
