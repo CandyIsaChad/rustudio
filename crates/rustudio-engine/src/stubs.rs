@@ -683,7 +683,7 @@ fn should_full_prevalidate(class: &str, member: &str) -> bool {
             | ("InsertService", "CreateMeshPartAsync" | "GetCollection" | "GetFreeDecals" | "GetFreeDecalsAsync" | "GetFreeModels" | "GetFreeModelsAsync" | "GetLatestAssetVersionAsync" | "GetUserCategories" | "GetUserSets" | "LoadAsset" | "LoadAssetVersion")
             | ("JointsService", "SetJoinAfterMoveInstance" | "SetJoinAfterMoveTarget")
             | ("Lighting", "SetMinutesAfterMidnight")
-            | ("MarketplaceService", "BindReceiptHandler" | "CanUsersTransferRobuxAsync" | "GetPassOwnershipAsync" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "PromptVIPServerPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
+            | ("MarketplaceService", "BindReceiptHandler" | "GetProductInfo" | "GetProductInfoAsync" | "GetRobloxSubscriptionDetailsAsync" | "GetUsersPriceLevelsAsync" | "OpenShop" | "PlayerOwnsAsset" | "PlayerOwnsAssetAsync" | "PlayerOwnsBundle" | "PlayerOwnsBundleAsync" | "PromptBundlePurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptProductPurchase" | "PromptPurchase" | "PromptRobloxSubscriptionPurchase" | "RankProductsAsync" | "RecommendTopProductsAsync" | "UserOwnsGamePassAsync")
             | ("MatchmakingService", "InitializeServerAttributesForStudio" | "SetServerAttribute")
             | ("MicroProfilerService", "GetDataSize")
             | ("ModerationService", "BindReviewableContentEventProcessor" | "BindViolationProcessor" | "CreateReviewableContentKey" | "MockViolationCallbackAsync")
@@ -906,9 +906,6 @@ fn client_side_refusal(lua: &Lua, class: &str, member: &str) -> Option<&'static 
         }
         ("MarketplaceService", "GetRobloxSubscriptionDetailsAsync") => {
             "Can only call GetRobloxSubscriptionDetailsAsync from Script with RunContext = Server"
-        }
-        ("MarketplaceService", "PromptRobuxTransferAsync") => {
-            "Can only call PromptRobuxTransferAsync from Script with RunContext = Server"
         }
         ("ModerationService", "BindReviewableContentEventProcessor") => {
             "BindReviewableContentEventProcessor() may only be called on the server"

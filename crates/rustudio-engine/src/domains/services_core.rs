@@ -443,6 +443,27 @@ fn known_flag(lua: &Lua, name: &str, like: &Fast) -> mlua::Result<Option<Fast>> 
     }
 }
 
+/// Queries a fast flag by name (DataModel-defined flags first, then Studio/served
+/// defaults, defaulting to `false`). Used by sibling domains (e.g. `web_social`).
+pub(crate) fn fast_flag(lua: &Lua, name: &str) -> bool {
+    if let Some(st) = lua.app_data_ref::<super::State>() {
+        if let Some(Fast::Flag(b)) = st.fast_flags.0.get(name) {
+            return *b;
+        }
+    }
+    matches!(
+        known_flag(lua, name, &Fast::Flag(false)),
+        Ok(Some(Fast::Flag(true)))
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_fast_flag_for_test(lua: &Lua, name: &str, value: bool) {
+    if let Ok(mut st) = super::state(lua) {
+        st.fast_flags.0.insert(name.to_string(), Fast::Flag(value));
+    }
+}
+
 pub(super) fn get_global_flag(lua: &Lua, method: &str, flag: &str) -> mlua::Result<MultiValue> {
     let defined = super::state(lua)?.fast_flags.0.get(flag).cloned();
     if method == "GetFFlag" {

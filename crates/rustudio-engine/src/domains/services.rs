@@ -389,9 +389,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("HandleSelfieConsentResult", "AvatarCreationService"),
     ("HandleSelfieQRResult", "AvatarCreationService"),
     ("CreateCageMeshPartsWithScaleForExportAsync", "AvatarCreationService"),
-    ("ClearProductInfoCaches", "MarketplaceService"),
-    ("IsPurchaseSimulated", "MarketplaceService"),
-    ("PlayerCanMakePurchases", "MarketplaceService"),
     ("PrepareCollectiblesPurchase", "MarketplaceService"),
     ("PromptCollectiblesPurchase", "MarketplaceService"),
     ("PromptNativePurchase", "MarketplaceService"),
@@ -409,7 +406,6 @@ pub const METHODS: &[(&str, &str)] = &[
     ("SignalClientPurchaseSuccess", "MarketplaceService"),
     ("SignalMockPurchasePremium", "MarketplaceService"),
     ("SignalMockPurchaseRobloxSubscription", "MarketplaceService"),
-    ("SignalPromptBulkPurchaseFinished", "MarketplaceService"),
     ("SignalPromptBundlePurchaseFinished", "MarketplaceService"),
     ("SignalPromptGamePassPurchaseFinished", "MarketplaceService"),
     ("SignalPromptPremiumPurchaseFinished", "MarketplaceService"),
@@ -426,12 +422,9 @@ pub const METHODS: &[(&str, &str)] = &[
     ("GetUserSubscriptionDetailsInternalAsync", "MarketplaceService"),
     ("PerformBulkPurchase", "MarketplaceService"),
     ("PerformCancelSubscription", "MarketplaceService"),
-    ("PerformPurchase", "MarketplaceService"),
-    ("PerformPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchase", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV2", "MarketplaceService"),
     ("PerformSubscriptionPurchaseV3Async", "MarketplaceService"),
-    ("PerformSubscriptionPurchaseWithRobuxAsync", "MarketplaceService"),
     // PlayerScripts / TelemetryService CoreScript members
     ("GetRegisteredComputerCameraMovementModes", "PlayerScripts"),
     ("GetRegisteredComputerMovementModes", "PlayerScripts"),
@@ -4671,6 +4664,57 @@ fn sync_ugs_side_effects(lua: &Lua, r: Ref, key: &str, v: &Value) -> mlua::Resul
                 crate::audio::set_master_global(*n as f32);
             }
         }
+        "MouseSensitivity" => {
+            let f = match v {
+                Value::Number(n) if n.is_finite() => Some(*n as f32),
+                Value::Integer(n) => Some(*n as f32),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                for sibling in ["MouseSensitivityFirstPerson", "MouseSensitivityThirdPerson"] {
+                    let same = matches!(
+                        t.raw_get::<Value>(sibling),
+                        Ok(Value::UserData(ref u))
+                            if u.borrow::<crate::ltypes::LVector2>()
+                                .is_ok_and(|cur| (cur.0.x - f).abs() <= 1e-6 && (cur.0.y - f).abs() <= 1e-6)
+                    );
+                    if !same {
+                        let ud = Value::UserData(
+                            lua.create_userdata(crate::ltypes::LVector2(glam::Vec2::splat(f)))?,
+                        );
+                        t.raw_set(sibling, ud)?;
+                        let mut w = world(lua)?;
+                        w.fire(r, "Changed", vec![Value::String(lua.create_string(sibling)?)]);
+                        w.fire(r, &format!("Changed:{sibling}"), vec![]);
+                    }
+                }
+            }
+        }
+        "MouseSensitivityFirstPerson" | "MouseSensitivityThirdPerson" => {
+            let f = match v {
+                Value::UserData(u) => u
+                    .borrow::<crate::ltypes::LVector2>()
+                    .ok()
+                    .map(|v2| v2.0.x as f64)
+                    .filter(|n| n.is_finite()),
+                _ => None,
+            };
+            if let (Some(f), Ok(t)) = (f, ugs(lua)) {
+                let prev = match t.raw_get::<Value>("MouseSensitivity") {
+                    Ok(Value::Number(n)) => Some(n),
+                    Ok(Value::Integer(n)) => Some(n as f64),
+                    _ => None,
+                };
+                if prev.is_none_or(|p| (p - f).abs() > 1e-6) {
+                    let nv = Value::Number(f);
+                    t.raw_set("MouseSensitivity", nv.clone())?;
+                    persist_ugs_prop("MouseSensitivity", &nv);
+                    let mut w = world(lua)?;
+                    w.fire(r, "Changed", vec![Value::String(lua.create_string("MouseSensitivity")?)]);
+                    w.fire(r, "Changed:MouseSensitivity", vec![]);
+                }
+            }
+        }
         "PerformanceStatsVisible" => {
             let on = matches!(v, Value::Boolean(true));
             world(lua)?.fire(r, "PerformanceStatsVisibleChanged", vec![Value::Boolean(on)]);
@@ -5842,5 +5886,56 @@ mod fixed_simulation_bind_tests {
             output.iter().all(|(_, msg)| !msg.contains("is a stub")),
             "unexpected stub warning: {output:?}"
         );
+    }
+
+    #[test]
+    fn ugs_mouse_sensitivity_syncs_scalar_and_vector_properties() {
+        let rt = server_world(false);
+        let run = |code: &str| {
+            crate::runtime::security::with_main_identity(&rt.lua, crate::runtime::security::CORE, || {
+                rt.lua
+                    .load(code)
+                    .set_name("=CoreGui.RobloxGui.CoreScripts/SensSyncTest")
+                    .exec()
+                    .unwrap();
+            });
+            rt.dispatch();
+        };
+
+        run(r#"
+            _G.ugs = UserSettings():GetService("UserGameSettings")
+            _G.ms_fires, _G.fp_fires, _G.tp_fires = 0, 0, 0
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivity"):Connect(function() _G.ms_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityFirstPerson"):Connect(function() _G.fp_fires += 1 end)
+            _G.ugs:GetPropertyChangedSignal("MouseSensitivityThirdPerson"):Connect(function() _G.tp_fires += 1 end)
+            _G.ugs.MouseSensitivity = 0.52
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityFirstPerson.Y - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.X - 0.52) < 1e-5)
+            assert(math.abs(ugs.MouseSensitivityThirdPerson.Y - 0.52) < 1e-5)
+            assert(_G.ms_fires == 1 and _G.fp_fires == 1 and _G.tp_fires == 1,
+                string.format("counts: %d %d %d", _G.ms_fires, _G.fp_fires, _G.tp_fires))
+
+            -- CoreScripts GameSettings.lua writes FirstPerson then ThirdPerson with the same Vector2.
+            ugs.MouseSensitivityFirstPerson = Vector2.new(0.68, 0.68)
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.68, 0.68)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.68) < 1e-5)
+            assert(_G.ms_fires == 2, "expected one MouseSensitivity signal, got " .. tostring(_G.ms_fires))
+
+            ugs.MouseSensitivityThirdPerson = Vector2.new(0.36, 0.36)
+        "#);
+        run(r#"
+            local ugs = _G.ugs
+            assert(math.abs(ugs.MouseSensitivity - 0.36) < 1e-5)
+            assert(_G.ms_fires == 3, "expected MouseSensitivity signal from ThirdPerson, got " .. tostring(_G.ms_fires))
+            _G.ok = true
+        "#);
+        assert_eq!(global(&rt, "return tostring(_G.ok)"), "true");
     }
 }

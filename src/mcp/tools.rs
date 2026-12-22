@@ -172,6 +172,39 @@ pub static TOOLS: &[ToolDef] = &[
             "include_icons": {"type": "boolean", "description": "Also fetch localized icon entries (default true)"},
             "width": {"type": "integer", "minimum": 1, "description": "Optional width filter for localized icons"},
             "height": {"type": "integer", "minimum": 1, "description": "Optional height filter for localized icons"}}"#, ["badge_id"]),
+    tool!("list_game_passes", Read, false, false,
+        "Lists Game Passes belonging to a Roblox experience (`universe_id`, defaulting to the open cloud place's universe). Supports pagination (`page_size` 1..=100, `page_token`) or `fetch_all: true` to fetch every page automatically.",
+        r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Page size: 1..=100 (default 50)"},
+            "page_token": {"type": "string", "description": "Pagination token from a previous call"},
+            "fetch_all": {"type": "boolean", "description": "Auto-paginate through all pages (default false)"}}"#, []),
+    tool!("get_game_pass", Read, false, false,
+        "Gets full creator details for a Roblox Game Pass (`game_pass_id`) in an experience (`universe_id`, defaulting to the open cloud place's universe), optionally including its thumbnail URL (`include_thumbnail`).",
+        r#"{"game_pass_id": {"type": "integer", "minimum": 1, "description": "Roblox Game Pass ID"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "include_thumbnail": {"type": "boolean", "description": "Also fetch the Game Pass icon thumbnail URL (default false)"}}"#, ["game_pass_id"]),
+    tool!("list_developer_products", Read, false, false,
+        "Lists Developer Products belonging to a Roblox experience (`universe_id`, defaulting to the open cloud place's universe). Supports pagination (`page_size` 1..=100, `page_token`) or `fetch_all: true` to fetch every page automatically.",
+        r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "page_size": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Page size: 1..=100 (default 50)"},
+            "page_token": {"type": "string", "description": "Pagination token from a previous call"},
+            "fetch_all": {"type": "boolean", "description": "Auto-paginate through all pages (default false)"}}"#, []),
+    tool!("get_developer_product", Read, false, false,
+        "Gets full creator details for a Roblox Developer Product (`product_id`) in an experience (`universe_id`, defaulting to the open cloud place's universe).",
+        r#"{"product_id": {"type": "integer", "minimum": 1, "description": "Roblox Developer Product ID"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, ["product_id"]),
+    tool!("list_subscriptions", Read, false, false,
+        "Lists Experience Subscriptions belonging to a Roblox experience (`universe_id`, defaulting to the open cloud place's universe). Supports pagination (`page_token`) or `fetch_all: true` to fetch every page automatically.",
+        r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "page_token": {"type": "string", "description": "Pagination token from a previous call"},
+            "fetch_all": {"type": "boolean", "description": "Auto-paginate through all pages (default false)"}}"#, []),
+    tool!("get_subscription", Read, false, false,
+        "Gets full details for an Experience Subscription (`subscription_id`) in a Roblox experience (`universe_id`, defaulting to the open cloud place's universe).",
+        r#"{"subscription_id": {"type": "string", "description": "Roblox Experience Subscription ID"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, ["subscription_id"]),
+    tool!("get_monetization_settings", Read, false, false,
+        "Gets an experience's monetization settings and summary: Paid Access (`is_for_sale`, `price`), Private/VIP Servers (`allow_private_servers`, `private_server_price`, `active_vip_servers`, `active_vip_subscriptions`), `allow_third_party_sales`, `allow_rewarded_ads`, `rewarded_ads_eligible`, marketplace `tax_rate` / `minimum_fee`, and counts for `game_passes`, `dev_products`, `subscriptions`, and `badges`.",
+        r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, []),
     // ---- edit
     tool!("run_luau", Edit, true, false,
         "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
@@ -309,6 +342,55 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("remove_user_badge", Places, true, false,
         "Removes a badge (`badge_id`) from the signed-in Roblox user's own inventory (`DELETE /v1/user/badges/{badgeId}`).",
         r#"{"badge_id": {"type": "integer", "minimum": 1, "description": "Roblox badge ID to remove from the signed-in user"}}"#, ["badge_id"]),
+    tool!("create_game_pass", Places, true, false,
+        "Creates a new Game Pass under a Roblox experience (`universe_id`, defaulting to the open Roblox place's universe). `is_for_sale` defaults to true when `price_in_robux` is provided and false otherwise; when `is_for_sale` is true, `price_in_robux` must be at least 1 Robux.",
+        r#"{"name": {"type": "string", "description": "Game Pass name (non-empty)"},
+            "description": {"type": "string", "description": "Game Pass description (default empty)"},
+            "price_in_robux": {"type": "integer", "minimum": 0, "description": "Price in Robux (must be >= 1 when is_for_sale is true)"},
+            "is_for_sale": {"type": "boolean", "description": "Whether the Game Pass is for sale (default true if price_in_robux is given, else false)"},
+            "is_regional_pricing_enabled": {"type": "boolean", "description": "Enable Roblox regional pricing (default false)"},
+            "icon_path": {"type": "string", "description": "Optional absolute path to a local icon image (.png, .jpg, .jpeg, .bmp, .tga)"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, ["name"]),
+    tool!("update_game_pass", Places, true, false,
+        "Updates an existing Roblox Game Pass (`game_pass_id`). Provide at least one field to update (`name`, `description`, `price_in_robux`, `is_for_sale`, `is_regional_pricing_enabled`, or `icon_path`).",
+        r#"{"game_pass_id": {"type": "integer", "minimum": 1, "description": "Roblox Game Pass ID to update"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "name": {"type": "string", "description": "New Game Pass name"},
+            "description": {"type": "string", "description": "New Game Pass description"},
+            "price_in_robux": {"type": "integer", "minimum": 1, "description": "New price in Robux (>= 1)"},
+            "is_for_sale": {"type": "boolean", "description": "Enable or disable Game Pass sales"},
+            "is_regional_pricing_enabled": {"type": "boolean", "description": "Enable or disable Roblox regional pricing"},
+            "icon_path": {"type": "string", "description": "Optional absolute path to a local icon image (.png, .jpg, .jpeg, .bmp, .tga)"}}"#, ["game_pass_id"]),
+    tool!("create_developer_product", Places, true, false,
+        "Creates a new Developer Product under a Roblox experience (`universe_id`, defaulting to the open Roblox place's universe). `price_in_robux` must be at least 1 Robux when `is_for_sale` is true (default true).",
+        r#"{"name": {"type": "string", "description": "Developer Product name (non-empty)"},
+            "price_in_robux": {"type": "integer", "minimum": 0, "description": "Price in Robux (must be >= 1 when is_for_sale is true)"},
+            "description": {"type": "string", "description": "Developer Product description (default empty)"},
+            "is_for_sale": {"type": "boolean", "description": "Whether the Developer Product is for sale (default true)"},
+            "is_regional_pricing_enabled": {"type": "boolean", "description": "Enable Roblox regional pricing (default false)"},
+            "store_page_enabled": {"type": "boolean", "description": "Show Developer Product on the experience store page (default false)"},
+            "icon_path": {"type": "string", "description": "Optional absolute path to a local icon image (.png, .jpg, .jpeg, .bmp, .tga)"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"}}"#, ["name", "price_in_robux"]),
+    tool!("update_developer_product", Places, true, false,
+        "Updates an existing Roblox Developer Product (`product_id`). Provide at least one field to update (`name`, `price_in_robux`, `description`, `is_for_sale`, `is_regional_pricing_enabled`, `store_page_enabled`, or `icon_path`).",
+        r#"{"product_id": {"type": "integer", "minimum": 1, "description": "Roblox Developer Product ID to update"},
+            "universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "name": {"type": "string", "description": "New Developer Product name"},
+            "price_in_robux": {"type": "integer", "minimum": 0, "description": "New price in Robux (>= 1 when for sale)"},
+            "description": {"type": "string", "description": "New Developer Product description"},
+            "is_for_sale": {"type": "boolean", "description": "Enable or disable Developer Product sales"},
+            "is_regional_pricing_enabled": {"type": "boolean", "description": "Enable or disable Roblox regional pricing"},
+            "store_page_enabled": {"type": "boolean", "description": "Show or hide on the experience store page"},
+            "icon_path": {"type": "string", "description": "Optional absolute path to a local icon image (.png, .jpg, .jpeg, .bmp, .tga)"}}"#, ["product_id"]),
+    tool!("update_monetization_settings", Places, true, false,
+        "Updates an experience's monetization settings via `PATCH develop/v2/universes/{universeId}/configuration`: Paid Access (`is_for_sale`, `price` 25..=1000 Robux), Private/VIP Servers (`allow_private_servers`, `private_server_price` 0 for free or >= 10 Robux), `allow_third_party_sales`, and `allow_rewarded_ads`. Returns structured `vip_price_cooldown` info if Roblox rejects a VIP server price change during cooldown.",
+        r#"{"universe_id": {"type": "integer", "minimum": 1, "description": "Experience universe ID (defaults to the open Roblox place's universe)"},
+            "is_for_sale": {"type": "boolean", "description": "Enable or disable Paid Access"},
+            "price": {"type": "integer", "minimum": 25, "maximum": 1000, "description": "Paid Access price in Robux (25..=1000)"},
+            "allow_private_servers": {"type": "boolean", "description": "Enable or disable Private/VIP Servers"},
+            "private_server_price": {"type": "integer", "minimum": 0, "description": "Private server monthly price in Robux (0 for free, or >= 10)"},
+            "allow_third_party_sales": {"type": "boolean", "description": "Allow third-party in-experience sales"},
+            "allow_rewarded_ads": {"type": "boolean", "description": "Allow rewarded on-demand video ads"}}"#, []),
     // ---- live
     tool!("team_create_commit_drafts", Live, true, false,
         "Commits live script drafts to the Team Create server (all of them, or the given scripts), as the script tab's Commit button. Only needed when Collaborative Editing (Drafts) is enabled; in Live Scripting mode script edits sync automatically. Reports what was sent; the server confirms commits asynchronously (see team_create_status).",
@@ -356,6 +438,18 @@ pub fn available_on_target(name: &str) -> bool {
                 | "reorder_badges"
                 | "manage_badge_localization"
                 | "remove_user_badge"
+                | "list_game_passes"
+                | "get_game_pass"
+                | "create_game_pass"
+                | "update_game_pass"
+                | "list_developer_products"
+                | "get_developer_product"
+                | "create_developer_product"
+                | "update_developer_product"
+                | "list_subscriptions"
+                | "get_subscription"
+                | "get_monetization_settings"
+                | "update_monetization_settings"
         )
     }
     #[cfg(not(target_arch = "wasm32"))]

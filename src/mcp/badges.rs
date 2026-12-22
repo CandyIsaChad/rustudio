@@ -194,7 +194,7 @@ pub(crate) fn parse_ordering_bins(a: &J) -> R<Vec<OrderingBin>> {
     Err("Provide \"badge_ids\" or \"ordering_bins\" to reorder_badges".into())
 }
 
-fn spawn_badge_op<F>(label: &'static str, timeout_secs: u64, f: F) -> R<Step>
+pub(crate) fn spawn_bg_json<F>(label: &'static str, timeout_secs: u64, f: F) -> R<Step>
 where
     F: FnOnce() -> R<J> + Send + 'static,
 {
@@ -212,7 +212,7 @@ where
 }
 
 impl Editor {
-    fn mcp_roblox_session(&self) -> R<(rustudio_account::session::Session, u64)> {
+    pub(crate) fn mcp_roblox_session(&self) -> R<(rustudio_account::session::Session, u64)> {
         if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
             return Err(
                 "Not signed in to a Roblox account (sign in via the account button in the top-right corner)."
@@ -233,7 +233,7 @@ impl Editor {
             })
     }
 
-    fn mcp_open_universe_id(&self) -> Option<u64> {
+    pub(crate) fn mcp_open_universe_id(&self) -> Option<u64> {
         self.game
             .doc
             .cloud
@@ -248,7 +248,7 @@ impl Editor {
             })
     }
 
-    fn mcp_resolve_universe_id(&self, a: &J) -> R<u64> {
+    pub(crate) fn mcp_resolve_universe_id(&self, a: &J) -> R<u64> {
         if let Some(u) = opt_u64(a, "universe_id")? {
             return Ok(u);
         }
@@ -263,7 +263,7 @@ impl Editor {
         let include_localizations = flag(a, "include_localizations", false);
         let include_thumbnail = flag(a, "include_thumbnail", false);
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("get_badge", 45, move || {
+        spawn_bg_json("get_badge", 45, move || {
             let api = BadgesApi::new(session);
             let mut out = api.get_badge(badge_id).map_err(|e| e.0)?;
             if let Some(icon_id) = out.get("iconImageId").and_then(J::as_u64).filter(|&id| id > 0) {
@@ -316,7 +316,7 @@ impl Editor {
         let cursor = s(a, "cursor").map(str::to_owned);
         let all = flag(a, "all", false);
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("list_badges", 60, move || {
+        spawn_bg_json("list_badges", 60, move || {
             let api = BadgesApi::new(session);
             if all {
                 api.list_all_universe_badges(universe_id, sort_by.as_deref(), sort_order.as_deref())
@@ -345,7 +345,7 @@ impl Editor {
             None => self.mcp_open_universe_id(),
         };
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("get_badge_metadata", 45, move || {
+        spawn_bg_json("get_badge_metadata", 45, move || {
             let api = BadgesApi::new(session);
             let metadata = api.get_metadata().map_err(|e| e.0)?;
             let mut out = json!({ "metadata": metadata });
@@ -386,7 +386,7 @@ impl Editor {
         let limit = opt_u32(a, "limit")?;
         let cursor = s(a, "cursor").map(str::to_owned);
         let all = flag(a, "all", false);
-        spawn_badge_op("get_user_badges", 60, move || {
+        spawn_bg_json("get_user_badges", 60, move || {
             let api = BadgesApi::new(session);
             if let Some(bid) = single_badge_id {
                 return api
@@ -440,7 +440,7 @@ impl Editor {
         let width = opt_u32(a, "width")?;
         let height = opt_u32(a, "height")?;
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("get_badge_icons", 45, move || {
+        spawn_bg_json("get_badge_icons", 45, move || {
             let api = BadgesApi::new(session);
             match (badge_ids, localized_badge_id) {
                 (Some(ids), None) => api
@@ -472,7 +472,7 @@ impl Editor {
         let width = opt_u32(a, "width")?;
         let height = opt_u32(a, "height")?;
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("get_badge_localizations", 45, move || {
+        spawn_bg_json("get_badge_localizations", 45, move || {
             let api = BadgesApi::new(session);
             let text = api.get_badge_localizations(badge_id).map_err(|e| e.0)?;
             let mut out = json!({
@@ -521,7 +521,7 @@ impl Editor {
             }
         };
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("create_badge", 90, move || {
+        spawn_bg_json("create_badge", 90, move || {
             let api = BadgesApi::new(session);
             let icon_ref = icon.as_ref().map(|(f, m, b)| BadgeIconUpload {
                 filename: f,
@@ -575,7 +575,7 @@ impl Editor {
             );
         }
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("update_badge", 90, move || {
+        spawn_bg_json("update_badge", 90, move || {
             let api = BadgesApi::new(session);
             let mut out = json!({ "badge_id": badge_id });
             if has_meta {
@@ -609,7 +609,7 @@ impl Editor {
         let universe_id = self.mcp_resolve_universe_id(a)?;
         let bins = parse_ordering_bins(a)?;
         let (session, _) = self.mcp_roblox_session()?;
-        spawn_badge_op("reorder_badges", 45, move || {
+        spawn_bg_json("reorder_badges", 45, move || {
             let api = BadgesApi::new(session);
             let reply = api.reorder_badges(universe_id, &bins).map_err(|e| e.0)?;
             Ok(json!({
@@ -647,7 +647,7 @@ impl Editor {
                     );
                 }
                 let (session, _) = self.mcp_roblox_session()?;
-                spawn_badge_op("manage_badge_localization", 90, move || {
+                spawn_bg_json("manage_badge_localization", 90, move || {
                     let api = BadgesApi::new(session);
                     let mut out = json!({
                         "badge_id": badge_id,
@@ -692,7 +692,7 @@ impl Editor {
                     ));
                 }
                 let (session, _) = self.mcp_roblox_session()?;
-                spawn_badge_op("manage_badge_localization", 60, move || {
+                spawn_bg_json("manage_badge_localization", 60, move || {
                     let api = BadgesApi::new(session);
                     let mut out = json!({
                         "badge_id": badge_id,
@@ -726,7 +726,7 @@ impl Editor {
     pub(crate) fn mcp_remove_user_badge(&self, a: &J) -> R<Step> {
         let badge_id = req_u64(a, "badge_id")?;
         let (session, user_id) = self.mcp_roblox_session()?;
-        spawn_badge_op("remove_user_badge", 45, move || {
+        spawn_bg_json("remove_user_badge", 45, move || {
             let api = BadgesApi::new(session);
             let mut res = api.remove_user_badge(badge_id).map_err(|e| e.0)?;
             res["userId"] = json!(user_id);

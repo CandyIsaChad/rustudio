@@ -13,6 +13,19 @@ fn login_session() -> Result<Arc<rustudio_account::Session>, String> {
     if rustudio_core::assets::offline() {
         return Err("HTTP unknown error (HttpError: ConnectFail)".into());
     }
+    if std::env::var_os("RUSTUDIO_NO_SESSION").is_some() {
+        return Err("signed out".into());
+    }
+    // Reuse the editor's already-validated session (same as services_http,
+    // data_store, players_chat, and assets) so Play doesn't re-read the
+    // login keyring or re-validate the cookie on every session.
+    if let Some(shared) = rustudio_core::assets::session_client() {
+        if let Ok(guard) = shared.lock() {
+            if let Some(client) = guard.as_ref() {
+                return Ok(Arc::new(client.session.downloader()));
+            }
+        }
+    }
     let config = rustudio_account::AccountConfig::load().map_err(|e| e.to_string())?;
     let (cookie, _) = rustudio_account::session::load_cookie(!config.signed_out)
         .map_err(|e| e.to_string())?
@@ -93,6 +106,13 @@ impl Jobs {
 
 pub const LUA_METHODS: &[(&str, &str)] = &[
     ("OpenShop", "MarketplaceService"),
+    ("PromptBulkPurchase", "MarketplaceService"),
+    ("SignalPromptBulkPurchaseFinished", "MarketplaceService"),
+    ("PromptVIPServerPurchase", "MarketplaceService"),
+    ("PromptRobuxTransferAsync", "MarketplaceService"),
+    ("GetPassOwnershipAsync", "MarketplaceService"),
+    ("PromptCommerceProductPurchase", "CommerceService"),
+    ("SignalPromptCommerceProductPurchaseFinished", "CommerceService"),
     ("PromptExperienceDetailsAsync", "TeleportService"),
     ("PromptFeedbackSubmissionAsync", "SocialService"),
     ("GetCampaignEligibilityAsync", "AdService"),
@@ -307,13 +327,25 @@ pub(super) fn background(
     });
     Ok(id)
 }
+pub(super) fn clear_caches(lua: &Lua) {
+    if let Some(mut jobs) = lua.app_data_mut::<Jobs>() {
+        jobs.scope = rustudio_account::web_social::CacheScope::default();
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    lua.globals().set(
+        "__ws_fast_flag",
+        lua.create_function(|lua, name: String| {
+            Ok(crate::runtime::domains::services::core_members::fast_flag(lua, &name))
+        })?,
+    )?;
     lua.globals().set("__ws_info_type", lua.create_function(|_, value: Value| {
         Ok(opt_ud::<LEnumItem>(&value).filter(|item| item.enum_type == "InfoType").map(|item| item.name.clone()))
     })?)?;
     lua.globals().set(
         "__ws_owned",
-        lua.create_function(|lua, (kind, user, id): (String, u64, u64)| {
+        lua.create_function(|lua, (kind, user, id): (String, i64, i64)| {
             state(lua)?.raw_get::<Option<bool>>(format!("owned:{kind}:{user}:{id}"))
         })?,
     )?;
@@ -768,6 +800,29 @@ M.UserOwnsGamePassAsync=function(self,user,id)
     end
     return false
 end
+M.GetPassOwnershipAsync=function(self,player,gamePassId)
+    if not (__ws_fast_flag and __ws_fast_flag('GamePassOwnershipOverrides_API1463')) then
+        error('MarketplaceService:GetPassOwnershipAsync() is not enabled',0)
+    end
+    if player==nil or typeof(player)~='Instance' or not player:IsA('Player') then
+        error('MarketplaceService:GetPassOwnershipAsync() requires a valid player',0)
+    end
+    local players=game:GetService('Players')
+    if player.Parent==nil or (players and player.Parent~=players) then
+        error('MarketplaceService:GetPassOwnershipAsync() requires a player that is in the game',0)
+    end
+    if game:GetService('RunService'):IsClient() and player~=players.LocalPlayer then
+        error('MarketplaceService:GetPassOwnershipAsync() can only query local player',0)
+    end
+    local pass_id=tonumber(gamePassId)
+    if not pass_id then error('Argument 2 missing or nil',2) end
+    pass_id=math.floor(pass_id)
+    local uid=tonumber(player.UserId) or 0
+    if uid<0 then return {Owned=false,Active=false} end
+    if __ws_owned('GamePass',uid,pass_id)==true then return {Owned=true,Active=true} end
+    local owned=M.UserOwnsGamePassAsync(self,uid,pass_id)==true
+    return {Owned=owned,Active=owned}
+end
 -- Native  parses per-user locations;  overlays
 -- connected players, removes stale local entries, and sorts newest join first.
 local party_requests=0;local party_window=0
@@ -1063,6 +1118,10 @@ M.GetUserInfosByUserIdsAsync=function(self,ids)
         table.insert(out,{Id=v.id,Username=v.name,DisplayName=v.displayName,HasVerifiedBadge=v.hasVerifiedBadge==true})
     end
     return out
+end
+__ws_clear_http_caches=function()
+    table.clear(ranking_cache)
+    table.clear(campaign_cache)
 end
 "#).set_name("web_social_http").exec()
 }
