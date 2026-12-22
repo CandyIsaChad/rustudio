@@ -86,6 +86,7 @@ impl BeeAnimatePlugin {
                         }
                     }
                     for (name, kind) in [
+                        ("Rig & Accessories", ProToolTab::Rig),
                         ("Motion tools", ProToolTab::RetimePhysics),
                         ("Camera", ProToolTab::PropsCamera),
                         ("Pose library", ProToolTab::PosesExport),
@@ -176,6 +177,57 @@ impl BeeAnimatePlugin {
                         }
                     }
                 });
+            }
+            let quick_rig_label = if has_rig {
+                let acc_welded = self
+                    .inner
+                    .state
+                    .rig_cache
+                    .root_ref
+                    .map(|r| {
+                        super::rig_setup::scan_rig_accessories(ctx.doc, r)
+                            .into_iter()
+                            .filter(|a| {
+                                matches!(
+                                    a.status,
+                                    super::rig_setup::AccessoryAnimStatus::Welded { .. }
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if let Some((_, name, _, _)) = self
+                    .inner
+                    .state
+                    .rig_cache
+                    .root_ref
+                    .and_then(|r| super::rig_setup::selection_attachable_to_rig(ctx.doc, r))
+                {
+                    let short = if name.chars().count() > 14 {
+                        format!("{}…", name.chars().take(12).collect::<String>())
+                    } else {
+                        name
+                    };
+                    Some(format!("+ Rig/Attach {short}"))
+                } else if acc_welded > 0 && !compact {
+                    Some(format!(
+                        "Accessories ({acc_welded})"
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(lbl) = quick_rig_label {
+                if ui
+                    .button(RichText::new(lbl).size(11.5))
+                    .on_hover_text("Open Rig & Accessories tools")
+                    .clicked()
+                {
+                    self.extras.pro_tab = ProToolTab::Rig;
+                    self.extras.inspector_open = true;
+                }
             }
             if !p.message.is_empty() && ui.available_width() > 70. {
                 ui.add(egui::Label::new(RichText::new(&p.message).size(11.)).truncate())
@@ -599,13 +651,17 @@ impl BeeAnimatePlugin {
         ui.spacing_mut().slider_width = 121.;
         let t = AceTheme::from_egui(ui.visuals());
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 3. * ui.spacing().item_spacing.x) / 4.;
-            for (kind, name, icon) in [
+            let tabs = [
+                (ProToolTab::Rig, "Rig", "link"),
                 (ProToolTab::RetimePhysics, "Motion", "wave-sine"),
                 (ProToolTab::PropsCamera, "Camera", "camera"),
                 (ProToolTab::PosesExport, "Poses", "body-scan"),
                 (ProToolTab::Track, "Track", "timeline"),
-            ] {
+            ];
+            let width =
+                (ui.available_width() - (tabs.len() - 1) as f32 * ui.spacing().item_spacing.x)
+                    / tabs.len() as f32;
+            for (kind, name, icon) in tabs {
                 let selected = self.extras.pro_tab == kind;
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 50.), Sense::click());
                 if selected || resp.hovered() {
@@ -665,6 +721,9 @@ impl BeeAnimatePlugin {
                         ctx.cam,
                         &mut act,
                     );
+                }
+                ProToolTab::Rig => {
+                    self.rig_tools_ui(ui, ctx, &mut act);
                 }
                 ProToolTab::Track => {
                     self.track_list(ui, ctx);

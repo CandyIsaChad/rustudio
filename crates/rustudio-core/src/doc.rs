@@ -4883,6 +4883,26 @@ impl Document {
         self.undo.len()
     }
 
+    /// Combines all undo entries recorded after `mark` into a single atomic undo
+    /// step with the given `label`. No-op if nothing was recorded since `mark`.
+    pub fn squash_undo_since(&mut self, mark: usize, label: impl Into<String>) {
+        if self.undo.len() <= mark {
+            return;
+        }
+        let mut drained = self.undo.drain(mark..);
+        let Some(mut first) = drained.next() else {
+            return;
+        };
+        first.label = label.into();
+        first.display = None;
+        first.merge_key = None;
+        for mut cmd in drained {
+            first.changes.append(&mut cmd.changes);
+            first.at = cmd.at;
+        }
+        self.undo.push(first);
+    }
+
     pub fn can_undo(&self) -> Option<&str> {
         self.undo.last().map(|c| c.label.as_str())
     }

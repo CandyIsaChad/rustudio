@@ -5,6 +5,7 @@
 pub mod extras;
 pub mod host;
 pub mod ops;
+pub mod rig_setup;
 pub mod ui;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use ui::CollapseMode;
 
 mod preview;
 pub mod project;
+mod rig_ui;
 mod timeline;
 pub(crate) mod live;
 #[cfg(not(target_arch = "wasm32"))]

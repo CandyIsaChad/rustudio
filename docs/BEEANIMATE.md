@@ -2,6 +2,14 @@
 
 Open **Avatar → Clip Editor+** in Edit mode. To use the original editor, choose **Window → Avatar → Legacy Clip Editor**. Select one or more rigs in Explorer. Selecting another rig keeps the previous rig in the scene. The last selection becomes the active rig. Create a clip if the rig has no saved animation. Clip Editor+ keeps the Animation Clip Editor’s DopeSheet and Curves visible when you add rigs. Switch rigs below the joint list.
 
+## Animate Models & Accessories (built-in rigging)
+
+You do not need an external rigging plugin to animate plain `Model`s or `Accessory` instances:
+
+- **Plain `Model` or standalone `Accessory`:** Select it in Explorer while Clip Editor+ has no active rig to show the **Rig & Animate** card (or open **Project → Rig & Accessories** / the link icon on the Clip Editor+ bar). One click adds an `AnimationController` + `Animator`, a `PrimaryPart` root, and native `Motor6D` joints (unanchoring moving parts and fixing duplicate names) in a single **Ctrl+Z** undo step. Expand **Options** to choose **All parts**, **Sub-models as limbs**, or **Whole model**, pick an existing root part, or set the joint pivot.
+- **Accessories on a character rig:** Open the **Rig** tab in Clip Editor+ Tools to see every `Accessory` inside the active rig. Click **Animate** to convert its `AccessoryWeld` / `RigidConstraint` into a native `Motor6D` while preserving its exact world pose (auto-renaming duplicate `Handle` parts if you animate multiple accessories). Re-parent it to another limb, adjust its pivot, **Revert** back to `AccessoryWeld`, or click **Copy runtime helper (Luau)** for games where players equip accessories dynamically at runtime.
+- **Attach external Models/Accessories & Custom Joints:** Select any external `Model`, `Accessory`, or `BasePart` in Explorer while a rig is active and click **Attach & Animate** to mount it to a limb as a `Motor6D` joint. Use **Custom joints (Motor6D)** to create, re-pivot, or delete individual joints directly inside Clip Editor+. Because every joint is a standard Roblox `Motor6D`, animations publish to Roblox and play natively with `Animator:LoadAnimation`.
+
 ## Rotate selected joints
 
 Shift-click or Ctrl-click joints in the viewport to select them together. Press **R** to switch between Move and Rotate. With IK off, use the dropdown beside **Local** or **World** in the timeline toolbar.

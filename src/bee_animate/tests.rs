@@ -1286,3 +1286,432 @@ return table.concat(out, "|")
         "Curve Bounce preset must synthesize bounce interior keyframes"
     );
 }
+
+#[test]
+fn rig_model_all_modes_validate_and_undo_in_one_step() {
+    use crate::anim_editor::rig;
+    use crate::anim_editor::state::ValidationSeverity;
+    use crate::bee_animate::rig_setup::{
+        rig_model_for_animation, selection_rig_candidate, JointPivotMode, ModelRigMode,
+        ModelRigOptions, RootChoice, SelectionRigCandidate,
+    };
+    use rbx_dom_weak::types::{Variant, Vector3};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::{cf_inv, cf_mul};
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+
+    // 1. Plain unrigged model with duplicate "Part" names and all parts Anchored = true
+    let chest = doc.insert(ws, InstanceBuilder::new("Model").with_name("TreasureChest"));
+    let p_base_cf = Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY };
+    let p_lid_cf = Xform {
+        pos: Vec3::new(0.0, 4.0, -1.0),
+        rot: Mat3::from_rotation_x(0.25),
+    };
+    let p_base = doc.insert(
+        chest,
+        InstanceBuilder::new("Part")
+            .with_name("Part")
+            .with_property("CFrame", Variant::CFrame(p_base_cf.to_cframe()))
+            .with_property("Size", Variant::Vector3(Vector3::new(4.0, 2.0, 2.0)))
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let p_lid = doc.insert(
+        chest,
+        InstanceBuilder::new("Part")
+            .with_name("Part")
+            .with_property("CFrame", Variant::CFrame(p_lid_cf.to_cframe()))
+            .with_property("Size", Variant::Vector3(Vector3::new(4.0, 1.0, 2.0)))
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+
+    doc.selection = vec![chest];
+    assert!(matches!(
+        selection_rig_candidate(&doc),
+        Some(SelectionRigCandidate::UnriggedModel { model_ref, part_count: 2, .. }) if model_ref == chest
+    ));
+
+    let undo_before = doc.undo_len();
+    let res = rig_model_for_animation(
+        &mut doc,
+        chest,
+        &ModelRigOptions {
+            mode: ModelRigMode::AllParts,
+            root: RootChoice::CreateRootPart,
+            pivot: JointPivotMode::ChildCenter,
+            unanchor_moving_parts: true,
+            fix_duplicate_names: true,
+        },
+    )
+    .expect("rig_model_for_animation should succeed");
+
+    assert_eq!(res.model_ref, chest);
+    assert_eq!(res.motor_count, 2);
+    assert_eq!(
+        doc.undo_len(),
+        undo_before + 1,
+        "rigging a model must squash into a single undo step"
+    );
+    assert!(rig::is_valid_rig_candidate(&doc, chest));
+    let issues = rig::validate_rig(&doc, chest);
+    assert!(
+        issues.is_empty(),
+        "rigged model should have zero validation issues, got: {issues:?}"
+    );
+    assert!(
+        selection_rig_candidate(&doc).is_none(),
+        "valid rig must no longer show as unrigged candidate"
+    );
+
+    // Check exact world-pose preservation via Motor6D (Part0 * C0 * C1^-1 == Part1)
+    let cache = rig::build_rig_cache(&doc, chest);
+    let root_cf = cache.root_cframe.unwrap();
+    for (part_ref, expected_cf) in [(p_base, p_base_cf), (p_lid, p_lid_cf)] {
+        let name = doc.dom.get_by_ref(part_ref).unwrap().name.clone();
+        let j = cache.joints_by_part.get(&name).expect("part must have joint");
+        let solved = cf_mul(&cf_mul(&root_cf, &j.c0), &cf_inv(&j.c1));
+        assert!(
+            (solved.pos - expected_cf.pos).length() < 1e-4,
+            "pos drift on {name}: {:?} vs {:?}",
+            solved.pos,
+            expected_cf.pos
+        );
+    }
+
+    // Single Ctrl+Z reverts the entire rig setup cleanly!
+    assert!(doc.undo().is_some());
+    assert!(!rig::is_valid_rig_candidate(&doc, chest));
+    assert_eq!(doc.dom.get_by_ref(p_base).unwrap().name, "Part");
+    assert_eq!(doc.dom.get_by_ref(p_lid).unwrap().name, "Part");
+
+    // 2. SubModelsAsLimbs mode
+    let mech = doc.insert(ws, InstanceBuilder::new("Model").with_name("Mech"));
+    let arm_sub = doc.insert(mech, InstanceBuilder::new("Model").with_name("LeftArm"));
+    let _a1 = doc.insert(
+        arm_sub,
+        InstanceBuilder::new("Part")
+            .with_name("Part")
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let _a2 = doc.insert(
+        arm_sub,
+        InstanceBuilder::new("Part")
+            .with_name("Part")
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let leg_sub = doc.insert(mech, InstanceBuilder::new("Model").with_name("LeftLeg"));
+    let _l1 = doc.insert(
+        leg_sub,
+        InstanceBuilder::new("Part")
+            .with_name("Part")
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let sub_res = rig_model_for_animation(
+        &mut doc,
+        mech,
+        &ModelRigOptions {
+            mode: ModelRigMode::SubModelsAsLimbs,
+            root: RootChoice::CreateRootPart,
+            pivot: JointPivotMode::Midpoint,
+            unanchor_moving_parts: true,
+            fix_duplicate_names: true,
+        },
+    )
+    .expect("SubModelsAsLimbs rig should succeed");
+    assert_eq!(sub_res.motor_count, 2, "one Motor6D per sub-model");
+    assert!(
+        rig::validate_rig(&doc, mech)
+            .iter()
+            .all(|i| i.severity != ValidationSeverity::Error)
+    );
+
+    // 3. WholeModel mode
+    let prop = doc.insert(ws, InstanceBuilder::new("Model").with_name("Crate"));
+    doc.insert(prop, InstanceBuilder::new("Part").with_name("BoxA"));
+    doc.insert(prop, InstanceBuilder::new("Part").with_name("BoxB"));
+    let whole_res = rig_model_for_animation(
+        &mut doc,
+        prop,
+        &ModelRigOptions {
+            mode: ModelRigMode::WholeModel,
+            ..Default::default()
+        },
+    )
+    .expect("WholeModel rig should succeed");
+    assert_eq!(whole_res.motor_count, 1);
+    assert!(rig::validate_rig(&doc, prop).is_empty());
+
+    // 4. Standalone Accessory gets wrapped into a Model rig cleanly
+    let solo_acc = doc.insert(ws, InstanceBuilder::new("Accessory").with_name("MagicHat"));
+    doc.insert(solo_acc, InstanceBuilder::new("Part").with_name("Handle"));
+    let acc_res = rig_model_for_animation(&mut doc, solo_acc, &ModelRigOptions::default())
+        .expect("standalone accessory rig should succeed");
+    assert_eq!(doc.class_of(acc_res.model_ref).as_deref(), Some("Model"));
+    assert!(rig::validate_rig(&doc, acc_res.model_ref).is_empty());
+}
+
+#[test]
+fn animate_accessory_preserves_pose_handles_duplicates_and_reverts() {
+    use crate::anim_editor::rig;
+    use crate::bee_animate::rig_setup::{
+        accessory_runtime_luau, animate_accessory, revert_accessory_to_weld, scan_rig_accessories,
+        AccessoryAnimStatus, JointPivotMode,
+    };
+    use rbx_dom_weak::types::Variant;
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_core::math::{cf_inv, cf_mul};
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+    let rig_model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Dummy"));
+    doc.insert(rig_model, InstanceBuilder::new("Humanoid").with_name("Humanoid"));
+    let hrp_cf = Xform { pos: Vec3::new(0.0, 3.0, 0.0), rot: Mat3::IDENTITY };
+    let head_cf = Xform { pos: Vec3::new(0.0, 5.0, 0.0), rot: Mat3::IDENTITY };
+    let hrp = doc.insert(
+        rig_model,
+        InstanceBuilder::new("Part")
+            .with_name("HumanoidRootPart")
+            .with_property("CFrame", Variant::CFrame(hrp_cf.to_cframe()))
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let head = doc.insert(
+        rig_model,
+        InstanceBuilder::new("Part")
+            .with_name("Head")
+            .with_property("CFrame", Variant::CFrame(head_cf.to_cframe())),
+    );
+    doc.insert(
+        head,
+        InstanceBuilder::new("Motor6D")
+            .with_name("Neck")
+            .with_property("Part0", Variant::Ref(hrp))
+            .with_property("Part1", Variant::Ref(head))
+            .with_property("C0", Variant::CFrame(Xform { pos: Vec3::new(0.0, 2.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()))
+            .with_property("C1", Variant::CFrame(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY }.to_cframe())),
+    );
+
+    // Helper: create an Accessory welded to Head using Roblox's Part0=Handle, Part1=Head AccessoryWeld!
+    let add_welded_acc = |doc: &mut Document, name: &str, weld_c0: Xform, weld_c1: Xform| -> (Ref, Ref, Xform) {
+        let acc = doc.insert(rig_model, InstanceBuilder::new("Accessory").with_name(name));
+        // Since Head = Handle * weld_c0 * weld_c1^-1  ==>  Handle = Head * weld_c1 * weld_c0^-1
+        let handle_cf = cf_mul(&cf_mul(&head_cf, &weld_c1), &cf_inv(&weld_c0));
+        let handle = doc.insert(
+            acc,
+            InstanceBuilder::new("Part")
+                .with_name("Handle")
+                .with_property("CFrame", Variant::CFrame(handle_cf.to_cframe())),
+        );
+        doc.insert(
+            handle,
+            InstanceBuilder::new("Weld")
+                .with_name("AccessoryWeld")
+                .with_property("Part0", Variant::Ref(handle))
+                .with_property("Part1", Variant::Ref(head))
+                .with_property("C0", Variant::CFrame(weld_c0.to_cframe()))
+                .with_property("C1", Variant::CFrame(weld_c1.to_cframe())),
+        );
+        (acc, handle, handle_cf)
+    };
+
+    let (hat, hat_handle, hat_cf) = add_welded_acc(
+        &mut doc,
+        "Fedora",
+        Xform { pos: Vec3::new(0.0, -0.4, 0.1), rot: Mat3::from_rotation_y(0.3) },
+        Xform { pos: Vec3::new(0.0, 0.6, 0.0), rot: Mat3::IDENTITY },
+    );
+    let (crown, crown_handle, crown_cf) = add_welded_acc(
+        &mut doc,
+        "Crown",
+        Xform { pos: Vec3::new(0.0, -0.2, 0.0), rot: Mat3::IDENTITY },
+        Xform { pos: Vec3::new(0.0, 1.1, 0.0), rot: Mat3::IDENTITY },
+    );
+
+    let scanned = scan_rig_accessories(&doc, rig_model);
+    assert_eq!(scanned.len(), 2);
+    assert!(matches!(scanned[0].status, AccessoryAnimStatus::Welded { .. }));
+    assert!(matches!(scanned[1].status, AccessoryAnimStatus::Welded { .. }));
+
+    // Animate first accessory -> keeps "Handle" name and preserves exact world pose!
+    let r1 = animate_accessory(&mut doc, rig_model, hat, None, JointPivotMode::AttachmentPoint)
+        .expect("animate Fedora");
+    assert_eq!(r1.part1_name, "Handle");
+    assert!(r1.renamed_from.is_none());
+
+    // Animate second accessory -> detects duplicate "Handle" and auto-renames cleanly!
+    let r2 = animate_accessory(&mut doc, rig_model, crown, None, JointPivotMode::AttachmentPoint)
+        .expect("animate Crown");
+    assert_ne!(r2.part1_name, "Handle");
+    assert!(r2.part1_name.contains("Crown"));
+    assert_eq!(r2.renamed_from.as_deref(), Some("Handle"));
+
+    // Both accessories must pass full rig validation and match their exact rest poses!
+    assert!(rig::validate_rig(&doc, rig_model).is_empty());
+    let cache = rig::build_rig_cache(&doc, rig_model);
+    for (part_name, expected) in [(&r1.part1_name, hat_cf), (&r2.part1_name, crown_cf)] {
+        let j = cache.joints_by_part.get(part_name).expect("accessory joint");
+        let solved = cf_mul(&cf_mul(&head_cf, &j.c0), &cf_inv(&j.c1));
+        assert!(
+            (solved.pos - expected.pos).length() < 1e-4,
+            "accessory {part_name} drifted: {:?} vs {:?}",
+            solved.pos,
+            expected.pos
+        );
+    }
+
+    // Runtime Luau helper includes both accessories
+    let scanned_after = scan_rig_accessories(&doc, rig_model);
+    let luau = accessory_runtime_luau(&scanned_after);
+    assert!(luau.contains("[\"Fedora\"] = \"Handle\""));
+    assert!(luau.contains("[\"Crown\"] = "));
+
+    // Revert Fedora back to AccessoryWeld -> removes Motor6D and restores Weld!
+    revert_accessory_to_weld(&mut doc, rig_model, hat).expect("revert Fedora");
+    let scanned_rev = scan_rig_accessories(&doc, rig_model);
+    let fed = scanned_rev.iter().find(|a| a.acc_ref == hat).unwrap();
+    assert!(matches!(fed.status, AccessoryAnimStatus::Welded { .. }));
+    assert!(doc.dom.get_by_ref(hat_handle).is_some());
+    assert!(doc.dom.get_by_ref(crown_handle).is_some());
+}
+
+#[test]
+fn attach_external_model_custom_joint_cycles_and_real_animator_playback() {
+    use crate::anim_editor::{rig, serialization};
+    use crate::bee_animate::rig_setup::{
+        attach_to_rig, create_custom_motor6d, reparent_motor6d, rig_model_for_animation,
+        set_motor_pivot, JointPivotMode, ModelRigMode, ModelRigOptions, RootChoice,
+    };
+    use rbx_dom_weak::types::Variant;
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+    use rustudio_engine::runtime::{RunMode, World};
+
+    let mut doc = Document::new_place();
+    let ws = doc.workspace().unwrap();
+
+    // Build a plain unrigged Door model and rig it in 1 call
+    let door = doc.insert(ws, InstanceBuilder::new("Model").with_name("Door"));
+    let panel = doc.insert(
+        door,
+        InstanceBuilder::new("Part")
+            .with_name("Panel")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(Xform { pos: Vec3::new(2.0, 4.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+            )
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let res = rig_model_for_animation(
+        &mut doc,
+        door,
+        &ModelRigOptions {
+            mode: ModelRigMode::AllParts,
+            root: RootChoice::CreateRootPart,
+            pivot: JointPivotMode::ChildCenter,
+            unanchor_moving_parts: true,
+            fix_duplicate_names: true,
+        },
+    )
+    .expect("rig Door");
+
+    // Attach an external multi-part HandleModel onto the Door's Panel!
+    let knob_model = doc.insert(ws, InstanceBuilder::new("Model").with_name("Knob"));
+    let knob_base = doc.insert(
+        knob_model,
+        InstanceBuilder::new("Part")
+            .with_name("KnobBase")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(Xform { pos: Vec3::new(3.0, 4.0, 0.5), rot: Mat3::IDENTITY }.to_cframe()),
+            )
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let _knob_cap = doc.insert(
+        knob_model,
+        InstanceBuilder::new("Part")
+            .with_name("KnobCap")
+            .with_property(
+                "CFrame",
+                Variant::CFrame(Xform { pos: Vec3::new(3.0, 4.0, 0.8), rot: Mat3::IDENTITY }.to_cframe()),
+            )
+            .with_property("Anchored", Variant::Bool(true)),
+    );
+    let att = attach_to_rig(
+        &mut doc,
+        door,
+        knob_model,
+        panel,
+        false,
+        JointPivotMode::ChildCenter,
+    )
+    .expect("attach Knob to Panel");
+    assert_eq!(att.part1_name, "KnobBase");
+    assert!(rig::validate_rig(&doc, door).is_empty());
+
+    // Cycle protection: cannot connect KnobBase -> RootPart or Panel -> Panel!
+    assert!(create_custom_motor6d(&mut doc, door, knob_base, res.root_part_ref, JointPivotMode::ChildCenter).is_err());
+    assert!(create_custom_motor6d(&mut doc, door, panel, panel, JointPivotMode::ChildCenter).is_err());
+
+    // Pivot change + reparent preserve exact world pose
+    set_motor_pivot(&mut doc, att.motor_ref, JointPivotMode::Midpoint).expect("midpoint pivot");
+    reparent_motor6d(&mut doc, door, att.motor_ref, res.root_part_ref, JointPivotMode::ChildCenter)
+        .expect("reparent to root");
+    assert!(rig::validate_rig(&doc, door).is_empty());
+
+    // Key an animation on the auto-rigged model, export to .rbxm, and run it in a real Luau Animator!
+    let rig_cache = rig::build_rig_cache(&doc, door);
+    let mut state = EditorState::default();
+    state.rig_cache = rig_cache.clone();
+    state.animation_data = Some(AnimationData::new_rig_animation("OpenDoor"));
+    let target_rot = Xform {
+        pos: Vec3::new(0.0, 0.5, 0.0),
+        rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2),
+    };
+    write_joint_cframe(&mut state, "Panel", 0, Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+    write_joint_cframe(&mut state, "Panel", 2400, target_rot);
+    let data = state.animation_data.clone().unwrap();
+    let rbxm = serialization::encode_clip_to_rbxm_bytes(&data, Some(&rig_cache))
+        .expect("encode auto-rigged model clip");
+
+    let ss = doc.find_child(doc.dom.root_ref(), "ServerStorage").unwrap();
+    let src_dom = Document::decode(&rbxm).unwrap();
+    let src_root = src_dom.root().children()[0];
+    let clip_ref = src_dom.clone_into_external(src_root, &mut doc.dom);
+    doc.dom.transfer_within(clip_ref, ss);
+    doc.dom.get_by_ref_mut(clip_ref).unwrap().name = "OpenDoorClip".into();
+
+    let script_src = r#"
+local door = workspace.Door
+local animator = door.AnimationController.Animator
+local clip = game:GetService("ServerStorage").OpenDoorClip
+local anim = Instance.new("Animation")
+anim.AnimationId = game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+local track = animator:LoadAnimation(anim)
+local motor = door.RootPart.PanelMotor
+track:Play(0, 1, 0)
+track.TimePosition = 1.0
+animator:StepAnimations(0)
+local p = motor.Transform.Position
+return string.format("%.4f,%.4f,%.4f", p.X, p.Y, p.Z)
+"#;
+    let rt = crate::studio_hooks::new_runtime().unwrap();
+    rt.enter(World::new(doc, RunMode::Edit));
+    rt.bind_globals().unwrap();
+    let chunk = rt
+        .lua
+        .load(script_src)
+        .set_name("=auto_rig_model_animator_playback")
+        .into_function()
+        .unwrap();
+    let th = rt.lua.create_thread(chunk).unwrap();
+    rustudio_engine::runtime::security::set(&th, rustudio_engine::runtime::security::PLUGIN_IDENT);
+    let pos_str: String = th.resume(()).expect("auto_rig_model_animator_playback failed");
+    let _ = rt.leave();
+    let coords: Vec<f32> = pos_str.split(',').map(|s| s.parse::<f32>().unwrap()).collect();
+    assert!(
+        (coords[1] - 0.5).abs() < 1e-2,
+        "Animator must drive auto-rigged Model's Motor6D.Transform.Y to 0.5, got {pos_str}"
+    );
+}

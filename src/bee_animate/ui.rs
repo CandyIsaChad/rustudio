@@ -39,6 +39,7 @@ pub enum ProToolTab {
     PropsCamera,
     PosesExport,
     Track,
+    Rig,
 }
 
 /// Extension UI state owned by `BeeAnimatePlugin` alongside its embedded `AnimationEditorPlugin`.
@@ -61,6 +62,7 @@ pub struct BeeExtrasState {
     pub pose_blend: f32,
     pub new_pose_name: String,
     pub export_status: Option<String>,
+    pub rig_ui: super::rig_ui::RigSetupUiState,
 }
 
 impl Default for BeeExtrasState {
@@ -84,6 +86,7 @@ impl Default for BeeExtrasState {
             pose_blend: 1.0,
             new_pose_name: "My Pose".to_string(),
             export_status: None,
+            rig_ui: super::rig_ui::RigSetupUiState::default(),
         }
     }
 }
@@ -612,15 +615,39 @@ pub fn show_extension_bar(
                     }
                     if ace_icon_btn(
                         ui,
+                        "link",
+                        extras.inspector_open && extras.pro_tab == ProToolTab::Rig,
+                        true,
+                        sz,
+                        "Rig & Accessories (Animate Accessories, Models & Custom Joints)",
+                    )
+                    .clicked()
+                    {
+                        if extras.inspector_open && extras.pro_tab == ProToolTab::Rig {
+                            extras.inspector_open = false;
+                        } else {
+                            extras.pro_tab = ProToolTab::Rig;
+                            extras.inspector_open = true;
+                        }
+                    }
+                    if ace_icon_btn(
+                        ui,
                         "stack-2",
-                        extras.inspector_open,
+                        extras.inspector_open && extras.pro_tab != ProToolTab::Rig,
                         has_clip,
                         sz,
                         "Retiming, Physics Bake, Props, Camera FX, Poses & Event Scripts",
                     )
                     .clicked()
                     {
-                        extras.inspector_open = !extras.inspector_open;
+                        if extras.inspector_open && extras.pro_tab != ProToolTab::Rig {
+                            extras.inspector_open = false;
+                        } else {
+                            if extras.pro_tab == ProToolTab::Rig {
+                                extras.pro_tab = ProToolTab::RetimePhysics;
+                            }
+                            extras.inspector_open = true;
+                        }
                     }
 
                     ace_vsep_w(ui, sep_w, sz);

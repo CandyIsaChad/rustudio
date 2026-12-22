@@ -672,6 +672,58 @@ impl AnimationEditorPlugin {
         }
     }
 
+    /// Rebuilds `RigCache` for the currently active rig in-place without
+    /// discarding the open `AnimationData`, playhead, or clip undo history.
+    /// Optionally adds/selects `focus_part` in the track list so its viewport
+    /// gizmo appears immediately.
+    pub fn refresh_rig_in_place(&mut self, doc: &mut Document, focus_part: Option<&str>) {
+        let Some(model) = self.state.rig_cache.root_ref else {
+            return;
+        };
+        if !doc.exists(model) {
+            return;
+        }
+        let cache = rig::build_rig_cache(doc, model);
+        let has_errors = cache
+            .validation_issues
+            .iter()
+            .any(|i| i.severity == ValidationSeverity::Error);
+        self.state.rig_cache = cache;
+        self.last_clip_list_tree_rev = Some(doc.tree_revision);
+        if has_errors {
+            self.state.selected_tracks.clear();
+            selection::rebuild_track_list(&mut self.state);
+            return;
+        }
+        if let Some(part) = focus_part {
+            if self.state.rig_cache.joints_by_part.contains_key(part) {
+                if self.state.animation_data.is_some() {
+                    let _ = ops::add_track(
+                        &mut self.state,
+                        "Root",
+                        part,
+                        crate::anim_editor::model::TrackType::CFrame,
+                    );
+                }
+                self.state.selected_tracks = vec![vec![part.to_string()]];
+            }
+        }
+        self.state.selected_tracks.retain(|path| {
+            path.first().is_some_and(|name| {
+                self.state.rig_cache.joints_by_part.contains_key(name)
+                    || self.state.rig_cache.bone_map.contains_key(name)
+                    || self
+                        .state
+                        .animation_data
+                        .as_ref()
+                        .and_then(|d| d.instances.get("Root"))
+                        .is_some_and(|r| r.tracks.contains_key(name))
+            })
+        });
+        selection::rebuild_track_list(&mut self.state);
+        self.step_rig(doc);
+    }
+
     fn reset_autosave_tracking(&mut self) {
         self.last_autosave_check_at = 0.0;
         self.last_seen_dirty_fp = 0;
