@@ -102,22 +102,90 @@ pub fn explorer_order(class: &str) -> i32 {
     if let Some(order) = class_meta().get(class).and_then(|m| m.explorer_order) {
         return order;
     }
+    fallback_explorer_order(class)
+}
+
+/// Offline / pre-download fallback matching Studio's ReflectionMetadata.xml
+/// `ExplorerOrder` for services and common Explorer classes.
+fn fallback_explorer_order(class: &str) -> i32 {
     match class {
-        "Workspace" => 1,
-        "Players" => 2,
-        "Lighting" => 3,
-        "MaterialService" => 4,
-        "NetworkClient" => 5,
-        "ReplicatedFirst" => 6,
-        "ReplicatedStorage" => 7,
-        "ServerScriptService" => 8,
-        "ServerStorage" => 9,
-        "StarterGui" => 10,
-        "StarterPack" => 11,
-        "StarterPlayer" => 12,
-        "Teams" => 13,
-        "SoundService" => 14,
-        "TextChatService" => 15,
+        "PackageLink" => 1,
+        "Workspace" | "Camera" | "Terrain" | "Sky" | "Atmosphere" | "Clouds" | "ViewportCamera" => 5,
+        "Folder" | "Actor" | "Sound" | "Wire" => 10,
+        "Players"
+        | "Clothing"
+        | "BackpackItem"
+        | "SoundGroup"
+        | "Highlight"
+        | "BloomEffect"
+        | "BlurEffect"
+        | "ColorCorrectionEffect"
+        | "DepthOfFieldEffect"
+        | "SunRaysEffect" => 20,
+        "Lighting"
+        | "MaterialService"
+        | "NetworkClient"
+        | "ReplicatedFirst"
+        | "ReplicatedStorage"
+        | "ServerScriptService"
+        | "ServerStorage"
+        | "StarterGui"
+        | "StarterPack"
+        | "StarterPlayer"
+        | "Script"
+        | "Accessory"
+        | "Hat"
+        | "Tool"
+        | "Humanoid"
+        | "SpawnLocation"
+        | "Seat"
+        | "VehicleSeat"
+        | "Attachment"
+        | "Bone"
+        | "WeldConstraint"
+        | "Constraint"
+        | "PointLight"
+        | "SpotLight"
+        | "SurfaceLight"
+        | "ParticleEmitter"
+        | "Beam"
+        | "Trail"
+        | "ClickDetector"
+        | "ProximityPrompt"
+        | "ForceField"
+        | "UICorner"
+        | "UIListLayout"
+        | "UIGridLayout"
+        | "UIPadding"
+        | "UIStroke"
+        | "IntValue"
+        | "StringValue"
+        | "BoolValue"
+        | "NumberValue"
+        | "ObjectValue" => 30,
+        "LocalScript" | "RemoteFunction" | "BindableFunction" | "Decal" | "Texture" | "SurfaceAppearance" => 40,
+        "ModuleScript" | "RemoteEvent" | "BindableEvent" | "AuroraScript" => 50,
+        "UnreliableRemoteEvent" => 51,
+        "Model" => 100,
+        "NegateOperation" => 104,
+        "MeshPart" | "UnionOperation" | "FaceControls" => 105,
+        "Part" => 110,
+        "TrussPart" | "WedgePart" | "CornerWedgePart" => 120,
+        "PlayerGui" | "PlayerScripts" | "StarterPlayerScripts" | "StarterCharacterScripts" => 130,
+        "Teams" | "ScreenGui" | "BillboardGui" | "SurfaceGui" => 140,
+        "Frame" | "ScrollingFrame" => 150,
+        "ImageButton" => 160,
+        "TextButton" | "TextBox" => 170,
+        "ImageLabel" => 180,
+        "TextLabel" => 190,
+        "Weld" | "Snap" | "Motor6D" | "CanvasGroup" => 200,
+        "Configuration" | "Animation" | "Animator" | "AnimationController" | "IKControl" => 220,
+        "SoundService" => 500,
+        "Chat" | "ChatService" => 510,
+        "TextChatService" => 511,
+        "VoiceChatService" => 520,
+        "LocalizationService" => 530,
+        "TestService" | "VRService" => 1000,
         _ => i32::MAX,
     }
 }
@@ -560,7 +628,33 @@ mod tests {
         let o = super::explorer_order;
         assert!(o("Workspace") < o("Players") && o("Players") < o("Lighting"));
         assert!(o("Camera") < o("Part"));
+        assert!(o("Camera") < o("Folder") && o("Folder") < o("Accessory"));
+        assert!(o("Accessory") < o("Model") && o("Model") < o("MeshPart") && o("MeshPart") < o("Part"));
         assert_eq!(super::class_meta()["ClickDetector"].category, "3D Interfaces");
+    }
+
+    #[test]
+    fn fallback_explorer_order_matches_studio_hierarchy() {
+        let f = super::fallback_explorer_order;
+        assert!(f("Workspace") < f("Players") && f("Players") < f("Lighting"));
+        assert!(f("Lighting") < f("Teams") && f("Teams") < f("SoundService"));
+        assert!(f("Camera") == f("Terrain"));
+        assert!(f("Camera") < f("Folder") && f("Folder") < f("Accessory"));
+        assert!(f("Accessory") < f("LocalScript") && f("LocalScript") < f("ModuleScript"));
+        assert!(f("ModuleScript") < f("Model") && f("Model") < f("MeshPart") && f("MeshPart") < f("Part"));
+        if !super::class_meta().is_empty() {
+            for class in [
+                "Workspace", "Players", "Lighting", "Teams", "SoundService", "TextChatService",
+                "Camera", "Terrain", "Folder", "Accessory", "Script", "LocalScript", "ModuleScript",
+                "Model", "MeshPart", "Part", "ScreenGui", "Frame", "TextLabel", "Highlight",
+            ] {
+                assert_eq!(
+                    Some(f(class)),
+                    super::class_meta().get(class).and_then(|m| m.explorer_order),
+                    "fallback_explorer_order({class}) drifted from ReflectionMetadata.xml"
+                );
+            }
+        }
     }
 
     /// Insert Object's Recommended group comes from Studio's own

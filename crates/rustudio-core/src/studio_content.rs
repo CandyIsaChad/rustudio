@@ -106,7 +106,8 @@ pub fn spawn_background_install_if_missing() {
         let need_vs = !has_view_selector(&root);
         let need_lp = !has_lua_package_assets(&root);
         let need_ui = !has_studio_ui_textures(&root);
-        if root == install_dir() && (need_vs || need_lp || need_ui) {
+        let need_rm = !has_reflection_metadata(&root);
+        if root == install_dir() && (need_vs || need_lp || need_ui || need_rm) {
             if BG_INSTALL_IN_FLIGHT.swap(true, Ordering::AcqRel) {
                 return;
             }
@@ -128,6 +129,11 @@ pub fn spawn_background_install_if_missing() {
                         if need_ui {
                             if let Err(e) = install_studio_ui_textures(&a, &version, &root) {
                                 post(true, format!("Couldn't download Studio's UI textures: {e}"));
+                            }
+                        }
+                        if need_rm {
+                            if let Err(e) = install_reflection_metadata(&a, &version, &root) {
+                                post(true, format!("Couldn't download Studio's ReflectionMetadata.xml: {e}"));
                             }
                         }
                         BG_INSTALL_IN_FLIGHT.store(false, Ordering::Release);
@@ -575,6 +581,25 @@ fn has_studio_ui_textures(root: &Path) -> bool {
         && root.join("StudioContent/textures/StudioToolbox/RoundedBackground.png").is_file()
 }
 
+fn has_reflection_metadata(root: &Path) -> bool {
+    SINGLE_FILES.iter().all(|(_, file)| root.join(file).is_file())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn install_reflection_metadata(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
+    for (pkg, file) in SINGLE_FILES {
+        if root.join(file).is_file() {
+            continue;
+        }
+        let url = format!("{CDN}/{version}-{pkg}");
+        let data = fetch_one(agent, &url, file)?;
+        write_file(root, file, &data)?;
+    }
+    has_reflection_metadata(root)
+        .then_some(())
+        .ok_or_else(|| "Studio packages are missing ReflectionMetadata.xml".into())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn install_studio_ui_textures(agent: &ureq::Agent, version: &str, root: &Path) -> Result<(), String> {
     for (pkg, sub) in [
@@ -628,6 +653,10 @@ pub fn install(progress: &dyn Fn(&str)) -> Result<String, String> {
         if !has_studio_ui_textures(&dest) {
             progress("downloading Studio UI textures");
             install_studio_ui_textures(&agent, &version, &dest)?;
+        }
+        if !has_reflection_metadata(&dest) {
+            progress("fetching ReflectionMetadata.xml");
+            install_reflection_metadata(&agent, &version, &dest)?;
         }
         progress("already installed");
         return Ok(version);
@@ -1175,5 +1204,16 @@ mod tests {
         srv.join().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn has_reflection_metadata_detects_missing_and_present() {
+        let dir = std::env::temp_dir().join(format!("rs-sc-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_reflection_metadata(&dir));
+        std::fs::write(dir.join("ReflectionMetadata.xml"), "<roblox/>").unwrap();
+        assert!(has_reflection_metadata(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

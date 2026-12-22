@@ -64,26 +64,37 @@ use crate::rig_type::RigType;
 
 const VFS_STUDIO_ROOT: &str = "/__studio_vfs__";
 
-/// The Studio install the default scripts are read from.
-pub fn studio_dir() -> Option<PathBuf> {
+/// All usable Studio install roots in priority order. Complete installs (those
+/// with `ReflectionMetadata.xml`) are ordered ahead of incomplete ones so a
+/// partial download (e.g. an interrupted Vinegar update) never shadows a
+/// complete Studio directory.
+pub fn studio_dirs() -> Vec<PathBuf> {
     if crate::studio_vfs::is_loaded() {
-        return Some(PathBuf::from(VFS_STUDIO_ROOT));
+        return vec![PathBuf::from(VFS_STUDIO_ROOT)];
     }
     let has = |p: &Path| p.join("ExtraContent/scripts/PlayerScripts").is_dir();
     if let Ok(p) = std::env::var("RUSTUDIO_STUDIO_DIR") {
         let p = PathBuf::from(p);
-        return has(&p).then_some(p);
+        return has(&p).then_some(p).into_iter().collect();
     }
-    // Vinegar's Studio (kept current by Vinegar): its newest version folder.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    // Vinegar's Studio (kept current by Vinegar): newest version folders first.
     if let Some(home) = std::env::var_os("HOME") {
         let versions = PathBuf::from(home).join(".var/app/org.vinegarhq.Vinegar/data/vinegar/versions");
         if let Ok(rd) = std::fs::read_dir(&versions) {
-            let newest = rd
+            let mut dirs: Vec<(Option<std::time::SystemTime>, PathBuf)> = rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| has(p))
-                .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            if let Some(p) = newest {
-                return Some(p);
+                .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).ok(), p))
+                .collect();
+            dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (_, p) in dirs {
+                push(p);
             }
         }
     }
@@ -91,22 +102,38 @@ pub fn studio_dir() -> Option<PathBuf> {
     if let Ok(target) = std::fs::canonicalize(crate::paths::data().join("rustudio/content")) {
         if let Some(root) = target.parent() {
             if has(root) {
-                return Some(root.to_path_buf());
+                push(root.to_path_buf());
             }
         }
     }
     // Roblox Studio installed on this Mac (RobloxStudio.app).
     if let Some(d) = crate::paths::installed_studio() {
-        return Some(d);
+        push(d);
     }
     // Studio's content downloaded by rustudio itself (studio_content.rs).
     if let Some(d) = crate::studio_content::installed() {
         if has(&d) {
-            return Some(d);
+            push(d);
         }
     }
     let bundled = crate::paths::data().join("rustudio/studio");
-    has(&bundled).then_some(bundled)
+    if has(&bundled) {
+        push(bundled);
+    }
+    prioritize_complete_studio_dirs(candidates)
+}
+
+fn prioritize_complete_studio_dirs(candidates: Vec<PathBuf>) -> Vec<PathBuf> {
+    let (mut complete, incomplete): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|p| p.join("ReflectionMetadata.xml").is_file());
+    complete.extend(incomplete);
+    complete
+}
+
+/// The Studio install the default scripts are read from.
+pub fn studio_dir() -> Option<PathBuf> {
+    studio_dirs().into_iter().next()
 }
 
 const PLAYER_SCRIPTS: &str = "ExtraContent/scripts/PlayerScripts";
@@ -2268,5 +2295,21 @@ mod tests {
             Variant::Bool(false),
         );
         assert!(insert_fallback_player_scripts(&mut disabled).is_empty());
+    }
+
+    #[test]
+    fn studio_dirs_prefers_complete_install_over_incomplete() {
+        let base = std::env::temp_dir().join(format!("rs-studio-dirs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let incomplete = base.join("incomplete");
+        let complete = base.join("complete");
+        std::fs::create_dir_all(&incomplete).unwrap();
+        std::fs::create_dir_all(&complete).unwrap();
+        std::fs::write(complete.join("ReflectionMetadata.xml"), "<roblox/>").unwrap();
+
+        let ordered = prioritize_complete_studio_dirs(vec![incomplete.clone(), complete.clone()]);
+        assert_eq!(ordered, vec![complete, incomplete]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
