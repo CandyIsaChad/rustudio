@@ -346,32 +346,42 @@ impl UiState {
     }
 }
 
+/// Maximum local files/folders kept in `recent.txt` for File > Recent and the
+/// Start Page's Recent Files section (enough to fill two wide rows + Show more).
+pub const MAX_RECENT_FILES: usize = 100;
+
 fn recent_file() -> PathBuf {
     let base = rustudio_core::paths::config();
     base.join("rustudio").join("recent.txt")
 }
 
-fn load_recent() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file())
-        .unwrap_or_default()
-        .lines()
+fn parse_recent_lines(text: &str) -> Vec<PathBuf> {
+    text.lines()
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
-        .take(10)
+        .take(MAX_RECENT_FILES)
         .collect()
 }
 
-/// Remembers an opened file or folder for File > Recent (newest first).
+fn load_recent() -> Vec<PathBuf> {
+    parse_recent_lines(&std::fs::read_to_string(recent_file()).unwrap_or_default())
+}
+
+fn insert_recent(recent: &mut Vec<PathBuf>, p: PathBuf) -> Option<PathBuf> {
+    recent.retain(|r| *r != p);
+    recent.insert(0, p);
+    (recent.len() > MAX_RECENT_FILES).then(|| recent.remove(MAX_RECENT_FILES))
+}
+
+/// Remembers an opened file or folder for File > Recent and the Start Page's
+/// Recent Files section (newest first).
 /// Test runs (RUSTUDIO_NO_RECENT; the harness sets it) don't.
 /// Returns the displaced entry so its cached preview can be discarded.
 pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
         return None;
     }
-    let p = p.to_path_buf();
-    ui.recent.retain(|r| *r != p);
-    ui.recent.insert(0, p);
-    let evicted = (ui.recent.len() > 10).then(|| ui.recent.remove(10));
+    let evicted = insert_recent(&mut ui.recent, p.to_path_buf());
     save_recent(ui);
     evicted
 }
@@ -822,5 +832,31 @@ mod tests {
         assert!(ui.sync_zoom_for_mode(false));
         assert!((ui.zoom - 0.72).abs() < 1e-5);
         assert!((ui.mobile_zoom - 1.16).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recent_files_keep_more_than_ten_up_to_cap() {
+        let mut recent = Vec::new();
+        for i in 0..MAX_RECENT_FILES {
+            assert_eq!(insert_recent(&mut recent, PathBuf::from(format!("/tmp/place_{i}.rbxl"))), None);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert!(MAX_RECENT_FILES > 25);
+        // Re-opening an existing file moves it to the front without eviction.
+        assert_eq!(insert_recent(&mut recent, PathBuf::from("/tmp/place_5.rbxl")), None);
+        assert_eq!(recent[0], PathBuf::from("/tmp/place_5.rbxl"));
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        // One more distinct file evicts the oldest entry (place_0.rbxl).
+        assert_eq!(
+            insert_recent(&mut recent, PathBuf::from("/tmp/place_extra.rbxl")),
+            Some(PathBuf::from("/tmp/place_0.rbxl"))
+        );
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+
+        let lines: String = (0..(MAX_RECENT_FILES + 5))
+            .map(|i| format!("/tmp/file_{i}.rbxl\n"))
+            .collect();
+        let parsed = parse_recent_lines(&lines);
+        assert_eq!(parsed.len(), MAX_RECENT_FILES);
     }
 }
