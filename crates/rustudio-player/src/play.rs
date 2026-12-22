@@ -6554,10 +6554,18 @@ impl Game {
         // StarterGui's LocalScripts start after the client's CharacterAdded
         // and the deferred work it queued). The client's PlayerGui was reset
         // when the Character change reached it (`reset_client_player_gui`).
-        let gui_copies = self.reset_player_gui(player, first);
-        self.replicate_now();
-        if let Some(cp) = cplayer {
-            self.start_client_gui(cp, &gui_copies);
+        // If a server CharacterAdded listener already replaced Player.Character
+        // synchronously, `character_write` already ran `__rs_spawn_player_gui`.
+        let replaced_during_spawn = matches!(
+            self.doc.prop(player, "Character"),
+            Some(Variant::Ref(cur)) if cur.is_some() && cur != m
+        );
+        if !replaced_during_spawn {
+            let gui_copies = self.reset_player_gui(player, first);
+            self.replicate_now();
+            if let Some(cp) = cplayer {
+                self.start_client_gui(cp, &gui_copies);
+            }
         }
         // Then the new character's (and its tools') LocalScripts: Studio Play's
         // client runs Added → the new GUI LocalScript → the new character
@@ -6569,6 +6577,252 @@ impl Game {
                 }
                 rt.dispatch();
             });
+        }
+        // A server CharacterAdded listener or StarterCharacterScript may have
+        // already replaced `Player.Character` synchronously during spawn.
+        self.sync_script_character_active();
+    }
+
+    fn reset_character_control_state(s: &mut PlaySession) {
+        s.game.forced_state = None;
+        s.game.jump = false;
+        s.game.move_target = None;
+        s.game.sit_on = None;
+        if let Some(peer) = s
+            .client
+            .as_mut()
+            .and_then(|c| c.world.as_mut())
+            .and_then(|w| w.play_peer.as_deref_mut())
+        {
+            peer.has_control = false;
+            peer.direction = Vec3::ZERO;
+            peer.humanoid = None;
+            peer.root_pose = None;
+            peer.linear_velocity_writes.clear();
+            peer.angular_velocity = None;
+            peer.movers.clear();
+            peer.root_anchored = None;
+            peer.collision_group = None;
+            peer.vehicle_input = None;
+        }
+    }
+
+    /// Adopts any `Player.Character` assigned directly by a server script (e.g.
+    /// `Players.CharacterAutoLoads = false` or an R6 character swap) into each
+    /// client slot's `Character` controller, and retires `s.character` when a
+    /// script clears or replaces `Player.Character`.
+    pub(super) fn sync_script_characters(&mut self) {
+        let Some((mode, client_count, active_before)) = self
+            .play
+            .as_ref()
+            .map(|s| (s.mode, s.client_count, s.active_client))
+        else {
+            return;
+        };
+        if mode != RunMode::Play || client_count == 0 {
+            return;
+        }
+        for idx in 0..client_count {
+            self.swap_client(idx);
+            self.sync_script_character_active();
+        }
+        if client_count > 1 {
+            self.swap_client(active_before);
+        }
+    }
+
+    fn sync_script_character_active(&mut self) {
+        let Some((player, current)) = self.play.as_ref().map(|s| {
+            (s.player, s.character.as_ref().map(|c| c.model))
+        }) else {
+            return;
+        };
+        if player.is_none() || !self.doc.exists(player) {
+            return;
+        }
+        let desired = match self.doc.prop(player, "Character") {
+            Some(Variant::Ref(m)) if m.is_some() && self.doc.exists(m) => Some(m),
+            _ => None,
+        };
+        if desired == current {
+            return;
+        }
+        if let Some(old_ch) = self.play.as_mut().and_then(|s| s.character.take()) {
+            self.drop_equipped();
+            let mut old_parts: Vec<Ref> = Vec::new();
+            if self.doc.exists(old_ch.model) {
+                old_parts.extend(
+                    self.doc
+                        .dom
+                        .descendants_of(old_ch.model)
+                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .map(|i| i.referent()),
+                );
+            }
+            if old_ch.rig.root.is_some() && !old_parts.contains(&old_ch.rig.root) {
+                old_parts.push(old_ch.rig.root);
+            }
+            for r in old_ch.rig.posed_parts() {
+                if !old_parts.contains(&r) {
+                    old_parts.push(r);
+                }
+            }
+            for &r in &old_ch.carried {
+                if !old_parts.contains(&r) {
+                    old_parts.push(r);
+                }
+            }
+            if let Some(s) = self.play.as_mut() {
+                s.physics.remove_humanoid(old_ch.model);
+                s.physics.skip.retain(|x| !old_parts.contains(x));
+                if !old_ch.dead {
+                    let live: Vec<Ref> = old_parts.into_iter().filter(|r| self.doc.exists(*r)).collect();
+                    if !live.is_empty() {
+                        s.physics.refresh(live);
+                    }
+                }
+                Self::reset_character_control_state(s);
+            }
+        }
+        let Some(m) = desired else {
+            return;
+        };
+        // Avoid two client slots owning the same model simultaneously.
+        if self
+            .play
+            .as_ref()
+            .is_some_and(|s| s.all_player_character_models().contains(&m))
+        {
+            return;
+        }
+        let humanoid = self
+            .doc
+            .dom
+            .get_by_ref(m)
+            .and_then(|i| {
+                i.children()
+                    .iter()
+                    .copied()
+                    .find(|c| self.doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
+            })
+            .unwrap_or_else(Ref::none);
+        if humanoid.is_none() {
+            return;
+        }
+        let rig = Rig::read(&self.doc, m);
+        if rig.root.is_none() {
+            return;
+        }
+        // If `npc_scan` already adopted this model before `Player.Character`
+        // pointed to it, release the NPC controller first.
+        if self.play.as_ref().is_some_and(|s| s.npcs.by_model.contains_key(&m)) {
+            self.npc_remove(m);
+        }
+        let rig_key = rig::joints_key(&self.doc, m);
+        let rig_type = match rustudio_render::scene::enum_u32(self.doc.prop(humanoid, "RigType")) {
+            Some(0) => RigType::R6,
+            Some(1) => RigType::R15,
+            _ => {
+                if self.doc.find_named(m, "UpperTorso").is_some() {
+                    RigType::R15
+                } else {
+                    RigType::R6
+                }
+            }
+        };
+        let root_lift =
+            rig::root_height(&self.doc, m)
+                - (mech::CHARACTER_HALF_HEIGHT + mech::CHARACTER_RADIUS + mech::CHARACTER_HOVER);
+        let root_xf = rustudio_render::scene::xform_of(&self.doc, rig.root)
+            .unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
+        let start = Vec3::new(root_xf.pos.x, body_y_for_root(root_xf.pos.y, root_lift), root_xf.pos.z);
+        let look = root_xf.rot * Vec3::NEG_Z;
+        let start_yaw = if look.x.abs() + look.z.abs() > 1e-4 {
+            (-look.x).atan2(-look.z)
+        } else {
+            0.0
+        };
+        let state_sim_gen = self
+            .play
+            .as_mut()
+            .map(|s| {
+                s.state_sim_gen = s.state_sim_gen.wrapping_add(1);
+                if let Some(peer) = s
+                    .client
+                    .as_mut()
+                    .and_then(|c| c.world.as_mut())
+                    .and_then(|w| w.play_peer.as_deref_mut())
+                {
+                    peer.state_sim_gen = s.state_sim_gen;
+                }
+                s.state_sim_gen
+            })
+            .unwrap_or(0);
+        let ch = Character {
+            model: m,
+            accessories_seen: usize::MAX,
+            floor_material: mech::MATERIAL_AIR,
+            client_floor_material: mech::MATERIAL_AIR,
+            humanoid,
+            rig,
+            rig_key,
+            rig_type,
+            body: CharBody {
+                pos: start,
+                vel_y: 0.0,
+                grounded: false,
+                air_time: f32::MAX,
+                ..Default::default()
+            },
+            root_lift,
+            yaw: start_yaw,
+            velocity: Vec3::ZERO,
+            dead: false,
+            touching: HashSet::new(),
+            touch_pairs: Default::default(),
+            seat_seen: HashSet::new(),
+            state: State::Freefall,
+            state_sim_gen,
+            jump_request: false,
+            landed_for: 0.0,
+            last_speed: -1.0,
+            last_root: Some(root_xf),
+            server_anchored: false,
+            server_anchor_fresh: false,
+            client_rejoined: HashSet::new(),
+            seat: None,
+            client_sit: false,
+            shape: hum_shape(&self.doc, m, root_lift),
+            hum_mode_left: false,
+            pitch: 0.0,
+            wall: None,
+            seat_cooldown: 0.0,
+            forced: None,
+            forced_for: 0.0,
+            last_move_speed: -1.0,
+            ladder: None,
+            ladder_wait: 0,
+            dynamic: Default::default(),
+            carried: HashSet::new(),
+        };
+        let mut parts: Vec<Ref> = self
+            .doc
+            .dom
+            .descendants_of(m)
+            .filter(|i| doc::is_a(&i.class, "BasePart"))
+            .map(|i| i.referent())
+            .collect();
+        for r in ch.rig.posed_parts() {
+            if !parts.contains(&r) {
+                parts.push(r);
+            }
+        }
+        if let Some(p) = self.play.as_mut() {
+            Self::reset_character_control_state(p);
+            p.physics.skip.extend(parts.iter().copied());
+            p.physics.refresh(parts);
+            p.character = Some(ch);
+            p.respawn_at = None;
         }
     }
 
@@ -8959,6 +9213,7 @@ impl Game {
         if let Some(v) = self.play.as_ref().map(|s| s.viewed_client) {
             self.swap_client(v);
         }
+        self.sync_script_characters();
 
         // 1. Server script changes from last frame reach physics.
         let sc = rustudio_core::bench::scope("p1_physics_sync");
@@ -9051,6 +9306,7 @@ impl Game {
             self.lua_pre_physics(mode, dt, 0);
         }
         // 2. Characters (one per alive client, all simulated in the shared world).
+        self.sync_script_characters();
         let sc = rustudio_core::bench::scope("p2_character");
         let mut hum_outs: Vec<(usize, hum_glue::HumFrameOut)> = Vec::new();
         if mode == RunMode::Play {
@@ -9514,6 +9770,9 @@ impl Game {
             })
             .unwrap_or_default();
         self.game_requests(Side::Server);
+        // Server scripts may have assigned or cleared Player.Character directly
+        // (e.g. CharacterAutoLoads = false, or an R6 character swap).
+        self.sync_script_characters();
         // Server scripts may have moved an equipped tool out of a character
         // (e.g. to Workspace or nil) without routing through Backpack.
         for idx in 0..client_count {

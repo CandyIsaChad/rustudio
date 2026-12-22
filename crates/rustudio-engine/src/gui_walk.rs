@@ -3769,16 +3769,18 @@ impl<M: AutoText> Sizer<'_, M> {
     /// label in an AutomaticSize X list frame with 290 px to grow into makes
     /// it 145 wide and is 72.5 there; AutomaticSize X, it stays 145.
     ///
-    /// On the cross axis, leaf items resolve Scale against `room`, while
-    /// non-leaf containers (`holds`) report their content extent rather than
-    /// resolving Scale.cross against `room.cross`.
+    /// Leaf items resolve Scale against `room`, while non-leaf containers
+    /// (`holds`) report their content extent on growing axes rather than
+    /// resolving Scale against `room` (preventing `Scale * room` feedback
+    /// loops when an AutomaticSize page sits inside a ScrollingFrame whose
+    /// CanvasSize tracks the page's AbsoluteSize, as in Roblox CoreGui's
+    /// `TouchHelpPage`).
     #[allow(clippy::too_many_arguments)]
-    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, vertical: bool, depth: usize) -> egui::Vec2 {
+    fn list_item_in_room(&mut self, k: Ref, inner: Rect, room: egui::Vec2, scale: f32, auto: u32, _vertical: bool, depth: usize) -> egui::Vec2 {
         let d = self.d;
         let holds = children(d, k).into_iter().any(|c| d.class_of(c).is_some_and(|x| doc::is_a(&x, "GuiObject")));
-        let cross_auto = if vertical { auto & 1 != 0 } else { auto & 2 != 0 };
-        let use_room_x = auto & 1 != 0 && room.x.is_finite() && (!vertical || !holds);
-        let use_room_y = auto & 2 != 0 && room.y.is_finite() && (vertical || !holds);
+        let use_room_x = auto & 1 != 0 && room.x.is_finite() && !holds;
+        let use_room_y = auto & 2 != 0 && room.y.is_finite() && !holds;
         let basis = egui::vec2(
             if use_room_x { room.x } else { inner.width() },
             if use_room_y { room.y } else { inner.height() },
@@ -3788,17 +3790,19 @@ impl<M: AutoText> Sizer<'_, M> {
             if auto & 2 != 0 && room.y.is_finite() { room.y.max(inner.height()) } else { inner.height() },
         );
         let mut s = self.own_size_in_auto(k, Rect::from_min_size(Pos2::ZERO, basis), scale, depth, 0, room_in).max(egui::Vec2::ZERO);
-        if holds && cross_auto && depth < 24 && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
+        if holds && auto != 0 && depth < 24 && d.class_of(k).as_deref() != Some("ScrollingFrame") && child_of_class(d, k, "UISizeConstraint").is_none() {
             let sz = udim2(d, k, "Size");
-            let cross_axis = if vertical { 1u32 } else { 2u32 };
-            let cross_sc = if vertical { sz[0] } else { sz[2] };
             let k_auto = enum_u32(eff_prop(d, k, "AutomaticSize")).unwrap_or(0);
-            if cross_sc != 0.0 && k_auto & cross_axis == 0 {
+            let gx = auto & 1 != 0 && sz[0] != 0.0 && k_auto & 1 == 0;
+            let gy = auto & 2 != 0 && sz[2] != 0.0 && k_auto & 2 == 0;
+            if gx || gy {
+                let axes = (gx as u32) | ((gy as u32) << 1);
                 let ui_scale = child_of_class(d, k, "UIScale").map_or(1.0, |sc| num(d, sc, "Scale", 1.0));
-                let c = self.content_size_in(k, s, scale, cross_axis, depth, room) * ui_scale;
-                if vertical {
+                let c = self.content_size_in(k, s, scale, axes, depth, room) * ui_scale;
+                if gx {
                     s.x = s.x.max(c.x);
-                } else {
+                }
+                if gy {
                     s.y = s.y.max(c.y);
                 }
             }
@@ -11816,6 +11820,129 @@ mod layout_tests {
             Arc::ptr_eq(&g1, &g2),
             "translating a gradient-tinted label must reuse cached Arc<Galley> (nodes={})",
             gui.text_fit.nodes.len(),
+
+    /// Touch Help tab regression: a nested `UIListLayout` container sized with
+    /// `Size.Y.Scale = 1` (`size-0-full` / `size-full`) inside an
+    /// `AutomaticSize.Y` page must measure its held content rather than
+    /// `Scale * room.y`. Otherwise `PageView.CanvasSize.Y = Page.AbsoluteSize.Y`
+    /// grows every frame by the ancestor padding + sibling rows, sending the
+    /// bottom controls flying off-screen.
+    #[test]
+    fn touch_help_nested_vertical_scale_container_does_not_inflate_auto_y() {
+        let mut heights = Vec::new();
+        for &parent_h in &[320.0f32, 800.0f32, 2000.0f32] {
+            let mut doc = Document::new_place();
+            let root = doc.dom.root_ref();
+            let inner_frame = doc.dom.insert(
+                root,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 625), UDim::new(0.0, parent_h as i32))),
+            );
+            doc.dom.insert(
+                inner_frame,
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingTop", UDim::new(0.0, 5)),
+            );
+            let help_page = doc.dom.insert(
+                inner_frame,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            let inner = doc.dom.insert(
+                help_page,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0))),
+            );
+            doc.dom.insert(
+                inner,
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingTop", UDim::new(0.0, 12))
+                    .with_property("PaddingBottom", UDim::new(0.0, 12)),
+            );
+            doc.dom.insert(
+                inner,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalFlex", Enum::from_u32(1)),
+            );
+            let top_row = doc.dom.insert(
+                inner,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            doc.dom.insert(
+                top_row,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(0)),
+            );
+            let mid_col = doc.dom.insert(
+                top_row,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1)),
+            );
+            doc.dom.insert(
+                mid_col,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1))
+                    .with_property("VerticalFlex", Enum::from_u32(1)),
+            );
+            let top_mid = doc.dom.insert(
+                mid_col,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 0), UDim::new(1.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(1)),
+            );
+            doc.dom.insert(
+                top_mid,
+                InstanceBuilder::new("UIListLayout")
+                    .with_property("FillDirection", Enum::from_u32(1)),
+            );
+            doc.dom.insert(
+                top_mid,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 90), UDim::new(0.0, 80))),
+            );
+            let bottom_row = doc.dom.insert(
+                inner,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(0.0, 0)))
+                    .with_property("AutomaticSize", Enum::from_u32(2)),
+            );
+            doc.dom.insert(
+                bottom_row,
+                InstanceBuilder::new("UIPadding")
+                    .with_property("PaddingTop", UDim::new(0.0, 24)),
+            );
+            doc.dom.insert(
+                bottom_row,
+                InstanceBuilder::new("Frame")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 25))),
+            );
+
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(625.0, parent_h));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(inner_frame, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+                let h = walk.boxes.iter().find(|(k, _)| *k == help_page).unwrap().1.size[1];
+                heights.push(h);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            (heights[0] - heights[1]).abs() < 0.5 && (heights[0] - heights[2]).abs() < 0.5,
+            "Help page height must not depend on parent/canvas height: {heights:?}"
+        );
+        assert!(
+            heights[0] < 200.0,
+            "Help page height should match content (~153 px), not parent_h: {heights:?}"
         );
     }
 

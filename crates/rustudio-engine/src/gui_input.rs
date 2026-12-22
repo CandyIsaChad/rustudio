@@ -6349,20 +6349,40 @@ impl Gui {
         if self.focus.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
+        // Read `i.raw.events` as well as `i.events`: during Play, `game_keys()`
+        // strips unmodified `Event::Key` entries from `i.events` so Studio
+        // shortcuts don't see them, leaving them in `i.raw.events` (just like
+        // `Gui::keyboard`).
         let (dir, enter, toggle_nav) = ctx.input(|i| {
             use egui::Key::*;
-            let d = if i.key_pressed(ArrowUp) {
+            let pressed = |k: egui::Key, allow_repeat: bool| {
+                i.raw.events.iter().chain(i.events.iter()).any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat,
+                            modifiers,
+                            ..
+                        } if *key == k
+                            && (allow_repeat || !*repeat)
+                            && modifiers.is_none()
+                    )
+                })
+            };
+            let d = if pressed(ArrowUp, true) {
                 Some((0.0, -1.0, "NextSelectionUp"))
-            } else if i.key_pressed(ArrowDown) {
+            } else if pressed(ArrowDown, true) {
                 Some((0.0, 1.0, "NextSelectionDown"))
-            } else if i.key_pressed(ArrowLeft) {
+            } else if pressed(ArrowLeft, true) {
                 Some((-1.0, 0.0, "NextSelectionLeft"))
-            } else if i.key_pressed(ArrowRight) {
+            } else if pressed(ArrowRight, true) {
                 Some((1.0, 0.0, "NextSelectionRight"))
             } else {
                 None
             };
-            (d, i.key_pressed(Enter), i.key_pressed(Backslash))
+            (d, pressed(Enter, false), pressed(Backslash, false))
         });
         if dir.is_none() && !enter && !toggle_nav {
             return;
@@ -11387,6 +11407,101 @@ mod image_waiter_tests {
         assert!(
             gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
             "Enter must activate SelectedCoreObject while core_menu_open is true: {:?}",
+            gui.events
+        );
+    }
+
+
+    #[test]
+    fn enter_activates_selected_core_button_while_core_menu_open_without_selection_cursor() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate_step(&doc, None, true, false, false);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Enter must activate SelectedCoreObject (e.g. Esc -> R -> Enter Respawn) while core menu is open: {:?}",
+            gui.events
+        );
+    }
+
+    #[test]
+    fn navigate_reads_enter_from_raw_events_after_game_keys_strips_events() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let gs = doc
+            .find_child(root, "GuiService")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("GuiService").with_name("GuiService")));
+        let cg = doc
+            .find_child(root, "CoreGui")
+            .unwrap_or_else(|| doc.dom.insert(root, InstanceBuilder::new("CoreGui").with_name("CoreGui")));
+        let respawn_btn = doc.dom.insert(cg, InstanceBuilder::new("ImageButton").with_name("ResetCharacterButton"));
+        doc.dom
+            .get_by_ref_mut(gs)
+            .unwrap()
+            .properties
+            .insert(rbx_dom_weak::ustr("SelectedCoreObject"), Variant::Ref(respawn_btn));
+
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        ctx.begin_pass(raw);
+        // Simulate `game_keys()` stripping unmodified Event::Key from `i.events`.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::Key { modifiers, .. } if modifiers.is_none()));
+        });
+
+        let mut gui = Gui::default();
+        let prev = {
+            let mut sh = super::share();
+            let old = (sh.core_menu_open, sh.selection_visible);
+            sh.core_menu_open = true;
+            sh.selection_visible = false;
+            old
+        };
+        gui.navigate(&ctx, &doc);
+        {
+            let mut sh = super::share();
+            sh.core_menu_open = prev.0;
+            sh.selection_visible = prev.1;
+        }
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        assert!(
+            gui.events.iter().any(|e| matches!(e, GuiEvent::Fire(r, "Activated", _) if *r == respawn_btn)),
+            "Gui::navigate must still see Enter from raw.events after game_keys strips i.events: {:?}",
             gui.events
         );
     }

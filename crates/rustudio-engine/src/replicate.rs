@@ -2536,7 +2536,8 @@ fn arrive(
         }
         return true;
     }
-    let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r));
+    let atomic = map.streaming.as_ref().is_some_and(|state| state.atomic(r))
+        || atomic_player_subtree(server, r);
     let parked = map.streaming.as_ref().is_some_and(|state| state.parked.contains_key(&r))
         || map.guest_stream.as_ref().is_some_and(|g| g.contains(r));
     let big = !whole && !atomic && !parked && server.dom.descendants_of(r).nth(PIECE).is_some();
@@ -2619,6 +2620,45 @@ fn arrive(
         map.lane_mut(lane).push_front(Pending { seq, at: Instant::now(), deliver_at: 0.0, kind: PendingKind::Attach { s: r, next: 0 } });
     }
     true
+}
+
+/// Player UI (`PlayerGui`), tools (`Backpack`/`StarterGear`/`Tool`), and a
+/// player's `Character` model must arrive whole rather than split mid-subtree
+/// across budgeted frames: client scripts (`WaitForChild("AppUI")`,
+/// `CharacterAdded`, `StarterCharacterScripts`) immediately index descendants
+/// as soon as the root enters `PlayerGui` or `Workspace`.
+fn atomic_player_subtree(server: &Document, r: Ref) -> bool {
+    let Some(inst) = server.dom.get_by_ref(r) else {
+        return false;
+    };
+    if rustudio_core::doc::is_a(&inst.class, "Tool")
+        || matches!(inst.class.as_str(), "PlayerGui" | "Backpack" | "StarterGear")
+    {
+        return true;
+    }
+    let mut cur = inst.parent();
+    while let Some(p) = server.dom.get_by_ref(cur) {
+        if matches!(p.class.as_str(), "PlayerGui" | "Backpack" | "StarterGear") {
+            return true;
+        }
+        cur = p.parent();
+    }
+    if inst.class == "Model" {
+        let root = server.dom.root_ref();
+        if let Some(players) = server.find_child(root, "Players") {
+            if let Some(pi) = server.dom.get_by_ref(players) {
+                let key = ustr("Character");
+                for &child in pi.children() {
+                    if let Some(p) = server.dom.get_by_ref(child) {
+                        if p.class == "Player" && p.properties.get(&key) == Some(&Variant::Ref(r)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether `r` in `dom` is a provably passive streamed subtree (BasePart with
@@ -4654,6 +4694,106 @@ mod tests {
             return 'ok ' .. #_G.seen").eval().unwrap();
         assert_eq!(order, "ok 2461");
         let _ = sn;
+    }
+
+    /// Large PlayerGui ScreenGuis (e.g. a 2,600-instance AppUI cloned on
+    /// `Player.Character = model`) and Player.Character models must arrive
+    /// whole even under a tight realtime budget so client `WaitForChild`
+    /// listeners never observe a half-replicated UI or rig.
+    #[test]
+    fn player_gui_and_character_subtrees_arrive_atomically_when_budgeted() {
+        let (s, c, mut map) = pair();
+        let player_ref = {
+            let mut w = s.world_mut().unwrap();
+            let d = w.dm();
+            let players = d.find_child(d.dom.root_ref(), "Players").unwrap();
+            let p = d.dom.insert(players, InstanceBuilder::new("Player").with_name("P1"));
+            let pg = d.dom.insert(p, InstanceBuilder::new("PlayerGui").with_name("PlayerGui"));
+            w.record(RepOp::Parent(p));
+            w.record(RepOp::Parent(pg));
+            p
+        };
+        map.for_player = Some(player_ref);
+        sync(&s, &c, &mut map, false);
+
+        s.lua
+            .load(
+                r#"
+                local p = game:GetService("Players").P1
+                local pg = p.PlayerGui
+                local app = Instance.new("ScreenGui")
+                app.Name = "AppUI"
+                local left = Instance.new("Frame")
+                left.Name = "Left"
+                for i = 1, 200 do
+                    local f = Instance.new("Frame")
+                    f.Name = "Item" .. i
+                    f.Parent = left
+                end
+                local scroll = Instance.new("ScrollingFrame")
+                scroll.Name = "Scroll"
+                scroll.Parent = left
+                left.Parent = app
+                local loadout = Instance.new("Frame")
+                loadout.Name = "Loadout"
+                loadout.Parent = app
+                app.Parent = pg
+
+                local ch = Instance.new("Model")
+                ch.Name = "P1"
+                for i = 1, 200 do
+                    local a = Instance.new("Attachment")
+                    a.Name = "Att" .. i
+                    a.Parent = ch
+                end
+                local tail = Instance.new("Part")
+                tail.Name = "TailPart"
+                tail.Parent = ch
+                ch.Parent = workspace
+                p.Character = ch
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let o = ops(&s);
+        let mut first = Some(o);
+        let (mut saw_app, mut saw_char) = (false, false);
+        for _ in 0..2_000 {
+            {
+                let w = s.world_mut().unwrap();
+                map.begin_frame(1.0 / 60.0);
+                map.frame_budget = Some(Duration::ZERO);
+                apply_budgeted(w.d(), &c, &mut map, first.take().unwrap_or_default());
+            }
+            c.dispatch();
+            let (app_present, app_complete, char_present, char_complete): (bool, bool, bool, bool) = c
+                .lua
+                .load(
+                    r#"
+                    local pg = game:GetService("Players").P1.PlayerGui
+                    local app = pg:FindFirstChild("AppUI")
+                    local app_ok = app ~= nil
+                        and app:FindFirstChild("Left") ~= nil
+                        and app.Left:FindFirstChild("Scroll") ~= nil
+                        and app:FindFirstChild("Loadout") ~= nil
+                    local ch = workspace:FindFirstChild("P1")
+                    local ch_ok = ch ~= nil and ch:FindFirstChild("TailPart") ~= nil
+                    return app ~= nil, app_ok, ch ~= nil, ch_ok
+                    "#,
+                )
+                .eval()
+                .unwrap();
+            assert!(!app_present || app_complete, "AppUI arrived half-built under budgeted replication");
+            assert!(!char_present || char_complete, "Player.Character arrived half-built under budgeted replication");
+            saw_app |= app_complete;
+            saw_char |= char_complete;
+            if saw_app && saw_char && map.backlog() == 0 {
+                break;
+            }
+        }
+        assert!(saw_app, "AppUI never arrived");
+        assert!(saw_char, "Player.Character never arrived");
     }
 
     #[test]

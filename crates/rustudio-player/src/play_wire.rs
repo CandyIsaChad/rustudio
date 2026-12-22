@@ -361,8 +361,9 @@ pub(super) enum Change {
     Remove(Ref),
     Park(Ref, u64),
     Departure(replicate::Departure),
-    /// A Sound event (Played, Paused, Resumed, Stopped) the server's method
-    /// fired: the guest's copy fires it too (`RepOp::Event`).
+    /// A replicated event (`Played`, `Paused`, `Resumed`, `Stopped`, or
+    /// `CharacterWrite`) recorded on the server: the guest's copy handles it
+    /// ahead of property writes in the same publication (`RepOp::Event`).
     Event(Ref, String),
     Terrain(
         Ref,
@@ -740,13 +741,16 @@ impl Publisher {
     }
 }
 
-/// The Sound events replication carries (`Change::Event`).
-const SOUND_EVENTS: [&str; 4] = ["Played", "Paused", "Resumed", "Stopped"];
+/// The replicated events carried across the Play wire (`Change::Event`):
+/// Sound transport events and a server script's `Player.Character` write
+/// marker (`Runtime::apply_sound_event`).
+const PLAY_EVENTS: [&str; 5] = ["Played", "Paused", "Resumed", "Stopped", "CharacterWrite"];
 
-/// Puts a publication's Sound events after the instances it makes or moves
-/// and before its property writes, so a guest's Sound fires Played before
-/// its Playing changes, as a local client's does (REE
-/// tools/parity/expected/loopback/sound_replication.txt).
+/// Puts a publication's replicated events after the instances it makes or moves
+/// and before its property writes, so a guest's Sound fires `Played` before
+/// its `Playing` changes and a `CharacterWrite` marker arrives ahead of the
+/// `Player.Character` property write, as a local client's does (REE
+/// tools/parity/expected/loopback/sound_replication.txt, character_write.txt).
 pub(super) fn insert_events(changes: &mut Vec<Change>, events: Vec<(Ref, &'static str)>) {
     if events.is_empty() {
         return;
@@ -1110,7 +1114,7 @@ pub(super) fn apply(d: &mut Document, changes: Vec<Change>, terrain: &mut Terrai
             }
             Change::Departure(event) => departures.push(event),
             Change::Event(id, name) => {
-                let Some(&event) = SOUND_EVENTS.iter().find(|e| **e == name) else {
+                let Some(&event) = PLAY_EVENTS.iter().find(|e| **e == name) else {
                     return Err("Invalid Play event".into());
                 };
                 if d.dom.get_by_ref(id).is_some() {
@@ -1231,6 +1235,35 @@ mod tests {
         );
         let bad = vec![Change::Event(old, "Destroying".into())];
         assert!(apply(&mut mirror, bad, &mut TerrainMirror::default()).is_err());
+    }
+
+    /// A server script's `Player.Character` write carries `CharacterWrite`
+    /// ahead of the `Character` property update so the guest fires
+    /// `CharacterRemoving`/`CharacterAdded` when the property arrives.
+    #[test]
+    fn character_write_event_crosses_the_wire_before_character_property_write() {
+        let mut host = scene();
+        let root = host.dom.root_ref();
+        let player = host.dom.insert(root, InstanceBuilder::new("Player"));
+        let old_char = host.dom.insert(root, InstanceBuilder::new("Model"));
+        host.set_prop_live(player, ustr("Character"), Variant::Ref(old_char));
+        let mut publisher = Publisher::default();
+        let mut mirror = copy(&mut host, &mut publisher);
+        let new_char = host.dom.insert(root, InstanceBuilder::new("Model"));
+        host.mark_tree(new_char);
+        host.set_prop_live(player, ustr("Character"), Variant::Ref(new_char));
+        let mut changes = publisher.changes(&mut host);
+        insert_events(&mut changes, vec![(player, "CharacterWrite")]);
+        let delta = apply(&mut mirror, decode(&encode(&changes).unwrap()).unwrap(), &mut TerrainMirror::default()).unwrap();
+        assert_eq!(
+            delta.ops,
+            [
+                RepOp::Parent(new_char),
+                RepOp::Event(player, "CharacterWrite"),
+                RepOp::Prop(player, "Character".into()),
+            ]
+        );
+        assert_eq!(mirror.prop(player, "Character"), Some(Variant::Ref(new_char)));
     }
 
     #[test]

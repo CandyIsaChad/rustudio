@@ -1647,4 +1647,40 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn enter_confirms_reset_and_leave_in_native_game_menu() {
+        let mut game = Game::new(None);
+        open_menu_on_help(&mut game);
+        {
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+        }
+        assert!(game.game_menu_keys(&[egui::Key::R]));
+        assert_eq!(game.play.as_ref().unwrap().game.menu.page, MenuPage::ConfirmReset);
+        assert!(game.game_menu_keys(&[egui::Key::Enter]));
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert!(!g.menu_open, "Enter on ConfirmReset should close menu");
+            assert!(g.reset_request, "Enter on ConfirmReset should request character reset");
+        }
+
+        {
+            let g = &mut game.play.as_mut().unwrap().game;
+            g.menu_open = true;
+            g.menu.page = MenuPage::People;
+            g.menu.back = None;
+            g.reset_request = false;
+            g.leave_request = false;
+        }
+        assert!(game.game_menu_keys(&[egui::Key::L]));
+        assert_eq!(game.play.as_ref().unwrap().game.menu.page, MenuPage::ConfirmLeave);
+        assert!(game.game_menu_keys(&[egui::Key::Enter]));
+        {
+            let g = &game.play.as_ref().unwrap().game;
+            assert!(!g.menu_open, "Enter on ConfirmLeave should close menu");
+            assert!(g.leave_request, "Enter on ConfirmLeave should request leave");
+        }
+    }
 }

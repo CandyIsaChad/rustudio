@@ -195,6 +195,7 @@ impl Game {
                     if !s.network_proxy() { s.predict_client_frame(frame, true); }
                 }
             }
+            self.sync_script_characters();
             let sc = rustudio_core::bench::scope("p2_character");
             let mut hum_outs: Vec<(usize, hum_glue::HumFrameOut)> = Vec::new();
             if mode == RunMode::Play {

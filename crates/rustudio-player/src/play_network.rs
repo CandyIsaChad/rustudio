@@ -1260,6 +1260,7 @@ impl Peer {
                 self.publisher.seed(doc);
                 proxy.attributes.clear();
                 proxy.authored_poses.clear();
+                proxy.sound_events.clear();
                 // (as on a single-frame join: what left before the snapshot is not in it)
                 let _ = s.map.take_departures();
                 self.join_stream = Some(ChunkedJoin::new(snapshot, player));
@@ -1344,7 +1345,10 @@ impl Peer {
             proxy.authored_poses.clear();
             c
         };
-        wire::insert_events(&mut changes, std::mem::take(&mut proxy.sound_events));
+        let events = std::mem::take(&mut proxy.sound_events);
+        if self.joined {
+            wire::insert_events(&mut changes, events);
+        }
         let departures = s.map.take_departures();
         if self.joined {
             changes.extend(departures.into_iter().map(wire::Change::Departure));
@@ -2253,6 +2257,9 @@ impl Guest {
             }
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
+                if let Some(mut w) = rt.world_mut() {
+                    w.character_writes.clear();
+                }
                 rt.settle_tool_arrivals();
             }
             let recv_now = Instant::now();
@@ -7988,5 +7995,265 @@ mod parallel_solo_parity_tests {
             "coalesced state_changes must be capped, got {}",
             pose.state_changes.len()
         );
+    }
+
+
+    /// A server script that swaps `Player.Character = newCharacter` (e.g.
+    /// forcing an R6 rig right while the player spawns) must cross the Play
+    /// wire without disconnecting the guest, firing `CharacterRemoving` and
+    /// `CharacterAdded` on the client and updating `LocalPlayer.Character`.
+    #[test]
+    fn parallel_solo_script_character_swap_replicates_without_disconnect() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_name("ForceR6Swap").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    Players.PlayerAdded:Connect(function(player)
+                        player.CharacterAdded:Connect(function(oldChar)
+                            if oldChar:GetAttribute("ForcedR6") then
+                                return
+                            end
+                            local newChar = Instance.new("Model")
+                            newChar.Name = player.Name
+                            newChar:SetAttribute("ForcedR6", true)
+                            local hrp = Instance.new("Part")
+                            hrp.Name = "HumanoidRootPart"
+                            hrp.Size = Vector3.new(2, 2, 1)
+                            hrp.CFrame = CFrame.new(0, 6, 0)
+                            hrp.Parent = newChar
+                            local torso = Instance.new("Part")
+                            torso.Name = "Torso"
+                            torso.Size = Vector3.new(2, 2, 1)
+                            torso.CFrame = CFrame.new(0, 6, 0)
+                            torso.Parent = newChar
+                            local hum = Instance.new("Humanoid")
+                            hum.RigType = Enum.HumanoidRigType.R6
+                            hum.Parent = newChar
+                            newChar.PrimaryPart = hrp
+                            newChar.Parent = workspace
+                            player.Character = newChar
+                            oldChar:Destroy()
+                        end)
+                    end)
+                    "#,
+                ),
+            );
+            let sps = doc
+                .find_child(doc.dom.root_ref(), "StarterPlayer")
+                .and_then(|sp| doc.find_child(sp, "StarterPlayerScripts"))
+                .unwrap();
+            doc.dom.insert(
+                sps,
+                InstanceBuilder::new("LocalScript").with_name("WatchSwap").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    local lp = Players.LocalPlayer
+                    _G.swap_log = {}
+                    lp.CharacterRemoving:Connect(function(c)
+                        table.insert(_G.swap_log, "removing:" .. tostring(c:GetAttribute("ForcedR6")))
+                    end)
+                    lp.CharacterAdded:Connect(function(c)
+                        table.insert(_G.swap_log, "added:" .. tostring(c:GetAttribute("ForcedR6")))
+                    end)
+                    "#,
+                ),
+            );
+        });
+        let kb = PlayKeyboard::unfocused();
+        for _ in 0..120 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.host,
+                Side::Server,
+                "tostring(game.Players:GetPlayers()[1].Character and game.Players:GetPlayers()[1].Character:GetAttribute('ForcedR6'))",
+            ),
+            "true",
+        );
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "tostring(game.Players.LocalPlayer.Character and game.Players.LocalPlayer.Character:GetAttribute('ForcedR6'))",
+            ),
+            "true",
+        );
+        let log = LocalSoloPair::eval(&mut pair.guest_game, Side::Client, "table.concat(_G.swap_log or {}, ',')") ;
+        assert!(
+            log.contains("added:true"),
+            "expected guest CharacterAdded for swapped character, got log: {log}",
+        );
+        assert_eq!(
+            LocalSoloPair::eval(
+                &mut pair.guest_game,
+                Side::Client,
+                "tostring(workspace.CurrentCamera.CameraSubject == game.Players.LocalPlayer.Character:FindFirstChildOfClass('Humanoid'))",
+            ),
+            "true",
+        );
+        // The host must adopt the script-assigned character into its Humanoid
+        // controller so client movement actually drives it.
+        let before = pair.host_root_pos();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local h = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                game:GetService("RunService").RenderStepped:Connect(function()
+                    h:Move(Vector3.new(0, 0, -1), false)
+                end)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..45 {
+            pair.step(&kb);
+        }
+        let after = pair.host_root_pos();
+        let moved = Vec3::new(after.x - before.x, 0.0, after.z - before.z).length();
+        assert!(
+            moved > 3.0,
+            "swapped character did not walk on host: before={before:?} after={after:?} moved={moved:.2}"
+        );
+    }
+
+    /// With `Players.CharacterAutoLoads = false`, a character built via
+    /// `Players:CreateHumanoidModelFromDescription` and assigned via
+    /// `player.Character = model` (even parented under a Workspace folder like
+    /// `Workspace.Characters`) must be adopted as the player's character
+    /// instead of being left unowned / stolen by NPC simulation, and respond
+    /// to client movement and jumping.
+    #[test]
+    fn parallel_solo_character_auto_loads_false_script_character_walks() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let players = doc.find_child(doc.dom.root_ref(), "Players").unwrap();
+            doc.dom
+                .get_by_ref_mut(players)
+                .unwrap()
+                .properties
+                .insert(ustr("CharacterAutoLoads"), Variant::Bool(false));
+            let sss = doc.find_child(doc.dom.root_ref(), "ServerScriptService").unwrap();
+            doc.dom.insert(
+                sss,
+                InstanceBuilder::new("Script").with_name("ManualR6Spawn").with_property(
+                    "Source",
+                    r#"
+                    local Players = game:GetService("Players")
+                    local folder = Instance.new("Folder")
+                    folder.Name = "Characters"
+                    folder.Parent = workspace
+                    Players.PlayerAdded:Connect(function(player)
+                        local desc = Instance.new("HumanoidDescription")
+                        local model = Players:CreateHumanoidModelFromDescription(desc, Enum.HumanoidRigType.R6)
+                        model.Name = player.Name
+                        model:PivotTo(CFrame.new(0, 5, 0))
+                        model.Parent = folder
+                        player.Character = model
+                    end)
+                    "#,
+                ),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+        let before = pair.host_root_pos();
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                local h = game.Players.LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                game:GetService("RunService").RenderStepped:Connect(function()
+                    h:Move(Vector3.new(1, 0, 0), false)
+                end)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..45 {
+            pair.step(&kb);
+        }
+        let after = pair.host_root_pos();
+        let moved_x = after.x - before.x;
+        assert!(
+            moved_x > 3.0,
+            "manual CharacterAutoLoads=false character failed to walk: before={before:?} after={after:?}"
+        );
+    }
+
+    /// A server script that writes `Player.Character` on the join tick (before
+    /// the first publish) must not pollute the remote join snapshot with
+    /// `Change::Event` and trigger `"Invalid join data"`.
+    #[test]
+    fn remote_join_with_same_tick_character_write_succeeds() {
+        let dt = 1.0 / 60.0;
+        let mut host = Game::new(None);
+        host.fixed_dt = Some(dt);
+        host.keep_game_settings = false;
+        let players = host.doc.find_child(host.doc.dom.root_ref(), "Players").unwrap();
+        host.doc
+            .dom
+            .get_by_ref_mut(players)
+            .unwrap()
+            .properties
+            .insert(ustr("CharacterAutoLoads"), Variant::Bool(false));
+        let sss = host.doc.find_child(host.doc.dom.root_ref(), "ServerScriptService").unwrap();
+        host.doc.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("ImmediateChar").with_property(
+                "Source",
+                r#"
+                local Players = game:GetService("Players")
+                Players.PlayerAdded:Connect(function(player)
+                    local m = Instance.new("Model")
+                    m.Name = player.Name
+                    m:SetAttribute("CustomSpawn", true)
+                    local hrp = Instance.new("Part")
+                    hrp.Name = "HumanoidRootPart"
+                    hrp.Anchored = true
+                    hrp.Parent = m
+                    Instance.new("Humanoid").Parent = m
+                    m.Parent = workspace
+                    player.Character = m
+                end)
+                "#,
+            ),
+        );
+
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr, invite) = (listener.addr(), listener.invite());
+        let mut server = Network::Host(listener, Vec::new());
+        let Network::Guest(mut guest) = Network::connect(addr, &invite).unwrap() else { unreachable!() };
+        let mut guest_game = Game::new(None);
+        guest_game.fixed_dt = Some(dt);
+        guest_game.keep_game_settings = false;
+        let ctx = egui::Context::default();
+        let kb = PlayKeyboard::unfocused();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut joined = false;
+        while std::time::Instant::now() < deadline {
+            server.tick(&mut host, &mut (), &ctx, dt, false).unwrap();
+            guest
+                .tick_with_keyboard(&mut guest_game, &mut (), &kb, dt, true)
+                .expect("remote guest tick should not disconnect");
+            if guest_game.play.is_some()
+                && LocalSoloPair::eval(
+                    &mut guest_game,
+                    Side::Client,
+                    "tostring(game.Players.LocalPlayer.Character and game.Players.LocalPlayer.Character:GetAttribute('CustomSpawn'))",
+                ) == "true"
+            {
+                joined = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(joined, "remote guest never received initial scripted Player.Character");
     }
 }
