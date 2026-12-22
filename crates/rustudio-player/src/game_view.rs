@@ -1646,8 +1646,9 @@ impl Game {
             self.lighting.lightgrid_dirty = true;
         }
         // (a material layer put off by the renderer's per-frame budget: the
-        // parts waiting on it try again)
-        let regen = regen || self.renderer.as_mut().is_some_and(|r| r.take_material_deferred());
+        // parts waiting on it try again; tracked per DrawCache so ViewportFrame
+        // draw sync never clears a deferral recorded by the main scene)
+        let regen = regen || self.draw_cache.material_deferred;
         if !changes.full
             && changes.changed.is_empty()
             && changes.removed.is_empty()
@@ -1683,6 +1684,8 @@ impl Game {
         let (Some(renderer), Some(rs)) = (renderer.as_mut(), render_state.as_ref()) else {
             return;
         };
+        draw_cache.material_deferred = false;
+        let _ = renderer.take_material_deferred();
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let dir = doc_dir.as_deref();
         let use2022 = scene::use_2022_materials(&self.doc);
@@ -3333,6 +3336,9 @@ impl Game {
             all.extend(extra);
             renderer.set_item(r, all);
         }
+        if renderer.take_material_deferred() {
+            draw_cache.material_deferred = true;
+        }
         for r in refresh_skin_deps {
             scene.refresh_skin_deps(&self.doc, r);
         }
@@ -3849,13 +3855,13 @@ impl Game {
     /// The terrain shader's per-material parameters (textures, tiling,
     /// blending, MaterialColors recolour): rebuilt after a terrain change and
     /// while texture packs are still arriving.
-    fn sync_terrain_params(&mut self) {
+    fn sync_terrain_params(&mut self) -> bool {
         let generation = rustudio_core::terrain_mat::palette_generation(&self.doc, rustudio_render::matpack::generation());
         if !self.terrain_params_dirty && generation == self.terrain_params_gen {
-            return;
+            return false;
         }
         let Some((_, terrain, _)) = self.terrain_drawn.as_ref() else {
-            return;
+            return false;
         };
         let terrain = *terrain;
         let colors = self
@@ -3866,8 +3872,9 @@ impl Game {
         let use2022 = scene::use_2022_materials(&self.doc);
         let (Some(renderer), Some(rs)) = (self.renderer.as_mut(), self.render_state.as_ref())
         else {
-            return;
+            return false;
         };
+        let _ = renderer.take_material_deferred();
         let (device, queue) = (rs.device.clone(), rs.queue.clone());
         let mut params = vec![[0.0f32; 4]; rustudio_render::render::TERRAIN_PALETTE * 4];
         let mut waiting = false;
@@ -3938,6 +3945,7 @@ impl Game {
         renderer.set_terrain_params(&queue, &params);
         self.terrain_params_dirty = waiting;
         self.terrain_params_gen = generation;
+        renderer.take_material_deferred()
     }
 
     /// The coarse terrain levels' changed chunks, meshed (`Game::terrain_lod`).
@@ -3984,9 +3992,13 @@ impl Game {
         }
         let terrain_more = self.sync_terrain_stream();
         self.sync_terrain_lod();
-        self.sync_terrain_params();
+        let terrain_mat_more = self.sync_terrain_params();
         let grass_more = self.sync_terrain_grass();
-        if terrain_more || grass_more {
+        let draw_more = self.draw_cache.material_deferred
+            || self.vf_draw_cache.material_deferred
+            || !self.draw_cache.deferred_set.is_empty()
+            || !self.vf_draw_cache.deferred_set.is_empty();
+        if terrain_more || terrain_mat_more || grass_more || draw_more {
             ctx.request_repaint();
         }
         // Decoration sways in Edit mode too, even when input is idle.
@@ -6088,6 +6100,9 @@ pub struct DrawCache {
     /// or removed since) and dropped as they come up.
     deferred: Vec<(Vec3, Ref)>,
     deferred_set: std::collections::HashSet<Ref>,
+    /// True when `MATERIAL_LAYERS_PER_FRAME` deferred at least one material
+    /// upload for a part in this cache, so waiting parts retry next frame.
+    pub(crate) material_deferred: bool,
     /// Per part: (loaded mesh, textured, decals, clothed) for the self-test.
     flags: std::collections::HashMap<Ref, [u32; 4]>,
     /// Parts drawn as one instance a restyle can patch: the factor from the
@@ -6103,6 +6118,12 @@ pub struct DrawCache {
 }
 
 impl DrawCache {
+    /// True when parts in this cache still have deferred draw or material
+    /// upload work queued for a subsequent frame.
+    pub fn has_deferred(&self) -> bool {
+        self.material_deferred || !self.deferred_set.is_empty()
+    }
+
     /// Releases all GPU skinned-mesh slots owned by parts tracked in this cache.
     pub fn forget_skin_slots(&mut self, renderer: &mut rustudio_render::render::Renderer) {
         for r in self.skin.keys().copied() {
@@ -10147,4 +10168,156 @@ mod decal_tests {
         game.stop_play(&mut ());
     }
 
+
+
+    #[test]
+    fn deferred_materials_finish_loading_across_frames_without_playtest() {
+        let instance = egui_wgpu::wgpu::Instance::default();
+        let Some(adapter) = rustudio_render::gpu_caps::block_on(
+            instance.request_adapter(&egui_wgpu::wgpu::RequestAdapterOptions::default()),
+        )
+        .ok() else {
+            return;
+        };
+        let limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
+        let desc = egui_wgpu::wgpu::DeviceDescriptor {
+            required_limits: limits,
+            required_features: adapter.features()
+                & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+            ..Default::default()
+        };
+        let Ok((device, queue)) =
+            rustudio_render::gpu_caps::block_on(adapter.request_device(&desc))
+        else {
+            return;
+        };
+        let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&adapter, &device);
+        let renderer = rustudio_render::render::Renderer::with_caps(&device, &queue, &caps);
+        let rs = egui_wgpu::RenderState {
+            adapter,
+            available_adapters: Vec::new(),
+            instance,
+            device: device.clone(),
+            queue,
+            target_format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            renderer: std::sync::Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
+                &device,
+                egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                Default::default(),
+            ))),
+            surface_config: egui_wgpu::SurfaceConfig::LOW_LATENCY,
+        };
+
+        let mut doc = rustudio_core::doc::Document::new_place();
+        let root = doc.dom.root_ref();
+        let ms = doc.find_child(root, "MaterialService").unwrap_or_else(|| {
+            doc.dom.insert(root, rbx_dom_weak::InstanceBuilder::new("MaterialService"))
+        });
+        doc.dom.get_by_ref_mut(ms).unwrap().properties.insert(
+            rbx_dom_weak::ustr("Use2022MaterialsXml"),
+            Variant::Bool(false),
+        );
+        let ws = doc.workspace().expect("Workspace");
+        // Three distinct baseplate/part materials, more than MATERIAL_LAYERS_PER_FRAME.
+        let materials = [848u32, 528u32, 816u32]; // Brick, WoodPlanks, Concrete
+        let mut parts = Vec::new();
+        for (idx, &mat) in materials.iter().enumerate() {
+            let entry = rustudio_render::matpack::entry(mat, false).expect("material entry");
+            rustudio_render::matpack::seed_ready_pack_for_test(entry.pack, entry.color);
+            if entry.detail != 0 {
+                rustudio_render::matpack::seed_ready_pack_for_test(entry.detail, 0xffff_ffff);
+            }
+            let r = doc.dom.insert(
+                ws,
+                rbx_dom_weak::InstanceBuilder::new("Part")
+                    .with_name(format!("MatPart{idx}"))
+                    .with_property("Material", rbx_dom_weak::types::Enum::from_u32(mat))
+                    .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+                    .with_property(
+                        "CFrame",
+                        rbx_dom_weak::types::CFrame::new(
+                            rbx_dom_weak::types::Vector3::new(idx as f32 * 8.0, 2.0, 0.0),
+                            rbx_dom_weak::types::Matrix3::identity(),
+                        ),
+                    ),
+            );
+            parts.push(r);
+        }
+
+        let mut game = Game::new(Some(rs));
+        game.doc = doc;
+        game.renderer = Some(Box::new(renderer));
+        // Pin material_gen to current generation so no asset_gen bump helps later frames.
+        game.poll_assets();
+        let ctx = egui::Context::default();
+        let started = rustudio_core::time::Instant::now();
+
+        let run_edit_frame = |game: &mut Game, t: f64| -> bool {
+            game.frame_no += 1;
+            let raw = egui::RawInput {
+                focused: true,
+                time: Some(t),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 240.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    game.scene.sync(&mut game.doc);
+                    game.sync_view_draws(ui.ctx());
+                    let painter = ui.painter_at(rect);
+                    game.draw_world(ui.ctx(), &painter, rect, Vec::new(), started, 1.0 / 60.0);
+                });
+            });
+            out.textures_delta.clear();
+            out.viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| v.repaint_delay.is_zero())
+        };
+
+        // Frame 1: uploads at most MATERIAL_LAYERS_PER_FRAME packs and must keep
+        // material_deferred set on the main draw_cache (not cleared by vf_scene)
+        // and request a follow-up repaint.
+        let repainted_frame1 = run_edit_frame(&mut game, 1.0);
+        assert!(
+            game.draw_cache.material_deferred,
+            "main scene must retain material_deferred after vf_scene sync on frame 1"
+        );
+        assert!(
+            repainted_frame1,
+            "sync_view_draws must request a repaint while material layers are deferred"
+        );
+
+        // Subsequent idle Edit frames (no playtest, no asset_gen changes) must
+        // finish uploading all remaining material layers.
+        for step in 2..=12 {
+            run_edit_frame(&mut game, 1.0 + step as f64 * 0.016);
+            if !game.draw_cache.has_deferred() && game.draw_cache.waiting.is_empty() {
+                break;
+            }
+        }
+
+        assert!(
+            !game.draw_cache.has_deferred(),
+            "all deferred material layers should have finished uploading"
+        );
+        assert!(
+            game.draw_cache.waiting.is_empty(),
+            "no parts should remain waiting for material layers, still waiting: {:?}",
+            game.draw_cache.waiting
+        );
+        let renderer = game.renderer.as_ref().unwrap();
+        for (idx, r) in parts.iter().enumerate() {
+            let draw = renderer
+                .item_draws(*r)
+                .and_then(|d| d.first())
+                .copied()
+                .expect("part draw");
+            assert!(
+                draw.mat_layer >= 0,
+                "part {idx} ({r:?}) never received its material layer (mat_layer={})",
+                draw.mat_layer
+            );
+        }
+    }
 }

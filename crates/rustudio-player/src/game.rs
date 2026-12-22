@@ -868,6 +868,13 @@ impl Game {
         }
     }
 
+    /// True while material packs are still queued/decoding on background
+    /// workers or a newly finished pack generation has not been polled yet.
+    pub fn materials_busy(&self) -> bool {
+        rustudio_render::matpack::busy()
+            || rustudio_render::matpack::generation() != self.material_gen
+    }
+
     pub fn play_step(&self, dt: f32) -> f32 {
         #[allow(unused_mut)]
         let mut step = self.fixed_dt.unwrap_or_else(|| crate::run_harness::frame_grid(dt));

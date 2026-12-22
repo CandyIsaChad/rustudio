@@ -2252,9 +2252,11 @@ impl Editor {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
@@ -2306,9 +2308,11 @@ impl Editor {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;

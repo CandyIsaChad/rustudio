@@ -209,9 +209,11 @@ impl crate::app::Editor {
                     && self.game.viewport_rect.is_positive()
                     && !self.place_loading()
                     && self.game.draw_cache.waiting.is_empty()
+                    && !self.game.draw_cache.has_deferred()
                     && rustudio_core::assets::content_queue_size() == 0
                     && !self.game.assets.busy()
-                    && !self.game.textures.decoding();
+                    && !self.game.textures.decoding()
+                    && !self.game.materials_busy();
                 if std::env::var_os("RUSTUDIO_CONTROL_DEBUG").is_some() {
                     eprintln!(
                         "[control] {:.2}s frame {} moved {} view {} loading {} waiting {} queue {} assets {} decoding {}",

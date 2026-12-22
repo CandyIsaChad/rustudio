@@ -24,7 +24,7 @@
 //! copies at noise-picked offsets).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// One material's row of a Studio material table. `detail` is the detail
@@ -497,10 +497,13 @@ struct Store {
     wake: Condvar,
     /// Bumped whenever a pack finishes (or fails), so draws are rebuilt.
     generation: AtomicU64,
+    /// Queued or actively building pack jobs across worker threads / web queue.
+    inflight: AtomicUsize,
 }
 
 impl Store {
     fn enqueue(&self, pack: u64, color: u32, keep: bool) {
+        self.inflight.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_arch = "wasm32")]
         {
             use std::cell::RefCell;
@@ -547,7 +550,8 @@ impl Store {
                             }
                         }
                         drop(states);
-                        s.generation.fetch_add(1, Ordering::Relaxed);
+                        s.generation.fetch_add(1, Ordering::Release);
+                        s.inflight.fetch_sub(1, Ordering::Release);
                         // Yield one frame between material packs so decoding +
                         // uploading stays smooth and never spikes WASM memory.
                         rustudio_core::studio_vfs::sleep_ms(16).await;
@@ -696,7 +700,8 @@ fn store() -> &'static Store {
                         }
                     }
                     drop(states);
-                    s.generation.fetch_add(1, Ordering::Relaxed);
+                    s.generation.fetch_add(1, Ordering::Release);
+                    s.inflight.fetch_sub(1, Ordering::Release);
                 })
                 .ok();
         }
@@ -707,6 +712,7 @@ fn store() -> &'static Store {
             rebuilding: Mutex::new(Default::default()),
             wake: Condvar::new(),
             generation: AtomicU64::new(0),
+            inflight: AtomicUsize::new(0),
         }
     })
 }
@@ -815,7 +821,7 @@ pub fn retry_surface_appearance_pack(pack: u64) -> bool {
     }
     drop(states);
     if remove || cleared_refusal {
-        s.generation.fetch_add(1, Ordering::Relaxed);
+        s.generation.fetch_add(1, Ordering::Release);
         return true;
     }
     false
@@ -870,7 +876,7 @@ pub fn init_from_env() {
 /// captured offline (offline Studio can't download packs), so they switch them off.
 pub fn set_enabled(on: bool) {
     if PACKS_OFF.swap(!on, Ordering::Relaxed) == on {
-        store().generation.fetch_add(1, Ordering::Relaxed);
+        store().generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -879,9 +885,36 @@ pub fn enabled() -> bool {
     !PACKS_OFF.load(Ordering::Relaxed)
 }
 
+/// True while any material pack is queued or being decoded on background workers.
+pub fn busy() -> bool {
+    store().inflight.load(Ordering::Acquire) > 0
+}
+
 /// Changes whenever a pack finished loading or failed.
 pub fn generation() -> u64 {
-    store().generation.load(Ordering::Relaxed)
+    store().generation.load(Ordering::Acquire)
+}
+
+/// Inserts a synthetic ready pack with level-0 pixels into the global store
+/// so offline unit tests can exercise GPU material upload budgeting without
+/// hitting the network.
+#[doc(hidden)]
+pub fn seed_ready_pack_for_test(pack: u64, color: u32) {
+    let texels = (LAYER_SIZE * LAYER_SIZE) as usize;
+    let pixels = Pixels {
+        size: LAYER_SIZE,
+        size_y: LAYER_SIZE,
+        source_maps: None,
+        albedo: vec![180u8; texels * 4],
+        surface: vec![128u8; texels * 4],
+        height: vec![128u8; texels],
+        emission_tint: vec![0u8; texels * 2],
+        _held: Held::new(),
+    };
+    let maps = Arc::new(Maps::new(pack, [true, true, true, false, false], color, pixels));
+    let s = store();
+    s.states.lock().expect("material states").insert(pack, State::Ready(maps));
+    s.generation.fetch_add(1, Ordering::Release);
 }
 
 /// Blocks until a pack is ready or failed (tests).

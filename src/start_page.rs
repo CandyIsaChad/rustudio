@@ -770,9 +770,11 @@ impl Editor {
                 && self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !settled {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return;
