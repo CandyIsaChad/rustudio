@@ -80,12 +80,58 @@ public final class RustudioAppDelegate: NSObject, UIApplicationDelegate {
     }
 
     public func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        let config = UISceneConfiguration(
+            name: "Default Configuration",
+            sessionRole: connectingSceneSession.role
+        )
+        config.delegateClass = RustudioSceneDelegate.self
+        return config
+    }
+
+    public func application(
         _ app: UIApplication,
         open url: URL,
         options: [UIApplication.OpenURLOptionsKey: Any] = [:]
     ) -> Bool {
         RustudioIosBridge.shared.clearLaunchURL()
         return RustudioIosBridge.shared.handleIncomingOpenURL(url)
+    }
+}
+
+/// Single-scene `UIWindowSceneDelegate` required by iOS/iPadOS 27+ when linked
+/// against SDK 27+ (otherwise UIKit aborts in
+/// `_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`).
+/// Vendored `winit` attaches its `WinitUIWindow` to the connected `UIWindowScene`
+/// and assigns `self.window`.
+@objc(RustudioSceneDelegate)
+public final class RustudioSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    @objc public var window: UIWindow?
+
+    public func scene(
+        _ scene: UIScene,
+        willConnectTo session: UISceneSession,
+        options connectionOptions: UIScene.ConnectionOptions
+    ) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        RustudioIosBridge.shared.attachWindowScene(windowScene, delegate: self)
+        for ctx in connectionOptions.urlContexts {
+            RustudioIosBridge.shared.noteLaunchURL(ctx.url)
+        }
+    }
+
+    public func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for ctx in URLContexts {
+            RustudioIosBridge.shared.clearLaunchURL()
+            _ = RustudioIosBridge.shared.handleIncomingOpenURL(ctx.url)
+        }
+    }
+
+    public func sceneDidBecomeActive(_ scene: UIScene) {
+        RustudioIosBridge.shared.onSceneDidBecomeActive()
     }
 }
 
@@ -1337,9 +1383,10 @@ private final class RustudioIosBridge: NSObject {
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     func install() {
-        // Keep `RustudioAppDelegate` linked and registered with the ObjC runtime
-        // before `winit` calls `UIApplicationMain`.
+        // Keep `RustudioAppDelegate` and `RustudioSceneDelegate` linked and
+        // registered with the ObjC runtime before `winit` calls `UIApplicationMain`.
         _ = RustudioAppDelegate.self
+        _ = RustudioSceneDelegate.self
         installUncaughtExceptionHandlerIfNeeded()
         // Create `Documents/` and `Documents/Logs/` immediately before touching
         // UIKit, Audio, or GameController so Files.app and early crash reports
@@ -1580,10 +1627,7 @@ private final class RustudioIosBridge: NSObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.configureTextInputTraitsIfNeeded()
-            self?.installInputHooksIfNeeded()
-            self?.flushPendingLaunchURLIfNeeded()
-            self?.scanInbox()
+            self?.onSceneDidBecomeActive()
         }
 
         nc.addObserver(
@@ -2611,6 +2655,24 @@ private final class RustudioIosBridge: NSObject {
                 pendingOpenPaths.append(dest.path)
                 lock.unlock()
             }
+        }
+    }
+
+    func onSceneDidBecomeActive() {
+        configureTextInputTraitsIfNeeded()
+        installInputHooksIfNeeded()
+        flushPendingLaunchURLIfNeeded()
+        scanInbox()
+        notifyThermalState()
+    }
+
+    func attachWindowScene(_ windowScene: UIWindowScene, delegate: RustudioSceneDelegate) {
+        // If winit already created a window before `willConnectTo`, bind it to
+        // the newly connected scene so it renders instead of staying invisible.
+        if delegate.window == nil,
+           let existing = windowScene.windows.first(where: { NSStringFromClass(type(of: $0)) == "WinitUIWindow" }) {
+            delegate.window = existing
+            existing.makeKeyAndVisible()
         }
     }
 
