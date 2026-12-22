@@ -13018,6 +13018,13 @@ impl Editor {
                                             enter_custom = true;
                                             close = true;
                                         }
+                                        if crate::viewport_fullscreen::supported() {
+                                            ui.add_space(4.0);
+                                            if menu_tile(ui, inner_w, 34.0, "maximize", "Viewport Fullscreen") {
+                                                action = Some("full_screen");
+                                                close = true;
+                                            }
+                                        }
 
                                         ui.add_space(4.0);
                                         section_hdr(ui, "ORIENTATION");
