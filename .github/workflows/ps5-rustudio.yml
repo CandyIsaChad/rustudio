@@ -79,7 +79,6 @@ jobs:
           export CXX_x86_64_ps5_freebsd="$GITHUB_WORKSPACE/tools/ps5/ps5-cxx.sh"
           export AR_x86_64_ps5_freebsd="$(command -v llvm-ar)"
           export RANLIB_x86_64_ps5_freebsd="$(command -v llvm-ranlib)"
-          export CXXSTDLIB_x86_64_ps5_freebsd=""
           export RUSTUDIO_GIT_SHA="$(git rev-parse --short HEAD)"
 
           cargo +nightly build \
