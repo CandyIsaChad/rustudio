@@ -14060,7 +14060,7 @@ impl Runtime {
         // Builds without luau-jit must not enqueue scripts for native compilation.
         let native_on = !cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
             && !std::env::var_os("RUSTUDIO_NO_NATIVE").is_some_and(|v| v != "0");
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         if !native_on {
             lua.enable_jit(false);
         }
@@ -19985,9 +19985,9 @@ fn native_drain(lua: &Lua) {
     let t0 = Instant::now();
     q.frames += 1;
     while let Some((f, bytes)) = q.items.pop() {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         lua.compile_native(&f);
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5))]
         let _ = &f;
         q.built += 1;
         q.bytes += bytes;
@@ -20051,7 +20051,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
     // (NativeQueue: a --!native script loads interpreted and is built in
     // the frames after)
     let defer = native && lua.app_data_ref::<NativeQueue>().is_some_and(|q| q.on);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
     if defer {
         lua.enable_jit(false);
     }
@@ -20120,7 +20120,7 @@ fn compile_script(lua: &Lua, r: Ref, vm: Option<&Table>) -> mlua::Result<Functio
         let _ = t.raw_set(source.as_str(), func.clone());
     }
     if defer {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         lua.enable_jit(true);
         if let (Ok(f), Some(mut q)) = (&f, lua.app_data_mut::<NativeQueue>()) {
             q.items.push((f.clone(), bytes));

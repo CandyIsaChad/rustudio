@@ -1051,7 +1051,7 @@ impl Audio {
         }
         #[cfg(ps5)]
         {
-            let _ = tx;
+            let _: (mpsc::Sender<Result<Mixer, String>>, mpsc::Receiver<Result<Mixer, String>>) = (tx, rx);
             return Output::Failed("PS5 audio output disabled".into());
         }
         #[cfg(not(any(target_os = "android", ps5)))]
