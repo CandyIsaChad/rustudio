@@ -13,7 +13,7 @@ pollster = "1"
 
 [patch.crates-io]
 egui = { path = "../../../vendor/egui" }
-egui-wgpu = { path = "../../../vendor/egui-wgpu", features = ["capture"] }
+egui-wgpu = { path = "../../../vendor/egui-wgpu" }
 epaint = { path = "../../../vendor/epaint" }
 wgpu-hal = { path = "../.deps/wgpu-hal" }
 
