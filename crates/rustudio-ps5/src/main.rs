@@ -2,7 +2,7 @@
 //!
 //! Runs the full `rustudio::app::RustudioApp` directly on `PS5_Vulkan` RADV (Vulkan 1.4)
 //! via `wgpu 30` + `egui-wgpu 0.36` (`VK_KHR_display` swapchain), with native USB KBM,
-//! DualSense fallback, WiFi/LAN `rustudio-kbm-bridge`, and LAN MCP server support.
+//! DualSense fallback, WiFi/LAN `rustudio-kbm-bridge`, LAN MCP server, and `ps5_dns.c` DNS.
 
 #![cfg_attr(ps5, no_main)]
 

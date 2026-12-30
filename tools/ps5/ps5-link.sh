@@ -43,6 +43,7 @@ inputs=("${parsed[@]:1}")
 cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$native/app_crt.cpp" -o "$work/obj/app_crt.o"
 cc -std=c++20 -O2 -fno-exceptions -fno-rtti -c "$native/app_cpp_runtime.cpp" -o "$work/obj/app_cpp_runtime.o"
 cc -std=c11 -O2 -fPIC -c "$here/ps5_rust_shims.c" -o "$work/obj/ps5_rust_shims.o"
+cc -std=gnu11 -O2 -fPIC -c "$here/ps5_dns.c" -o "$work/obj/ps5_dns.o"
 cc -std=gnu11 -O2 -fPIC -c "$here/ps5_early.c" -o "$work/obj/ps5_early.o"
 
 stub() {
@@ -59,9 +60,22 @@ stub libSceMouse "$here/stubs/libSceMouse_stub.c"
 source "$vk/tools/radv-link.sh"
 radv_link_recipe "$vk" "$sdk_root" "$archive" || exit 2
 
+# Replace libps5platform.a's stub getaddrinfo/freeaddrinfo (which always refuse
+# DNS lookups) with our real sceNet + RFC 1035 UDP DNS resolver in ps5_dns.c.
+filtered_radv_flags=()
+for flag in "${radv_link_flags[@]}"; do
+    case "$flag" in
+        --defsym=getaddrinfo=*|--defsym=freeaddrinfo=*) ;;
+        *) filtered_radv_flags+=("$flag") ;;
+    esac
+done
+radv_link_flags=("${filtered_radv_flags[@]}")
+
 radv_link_flags+=(--undefined-version
     "--wrap=ioctl"
     "--wrap=fcntl"
+    "--defsym=getaddrinfo=rustudio_getaddrinfo"
+    "--defsym=freeaddrinfo=rustudio_freeaddrinfo"
     "--defsym=stat@FBSD_1.0=rustudio_stat11"
     "--defsym=lstat@FBSD_1.0=rustudio_lstat11"
     "--defsym=fstat@FBSD_1.0=rustudio_fstat11"
@@ -76,6 +90,7 @@ shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr _
     fork chroot setsid symlink symlinkat readlink readlinkat mkstemp tmpfile gai_strerror
     setpgid link linkat fchdir chown lchown fchown fchownat posix_spawn posix_spawnp
     posix_fadvise procctl getloadavg sethostname setdomainname
+    rustudio_getaddrinfo rustudio_freeaddrinfo
     rustudio_stat11 rustudio_lstat11 rustudio_fstat11 rustudio_fstatat11 rustudio_readdir11
     rustudio_kevent11 rustudio_fstatfs11 rustudio_mknodat11)
 {
@@ -92,7 +107,7 @@ radv_link_flags+=(--version-script "$work/rust-shims-local.map")
     --version-script "$native/app-symbols.map" --exclude-libs=ALL \
     -e _start -o "$out" \
     "$work/obj/app_crt.o" "$work/obj/app_cpp_runtime.o" \
-    "$work/obj/ps5_rust_shims.o" "$work/obj/ps5_early.o" \
+    "$work/obj/ps5_rust_shims.o" "$work/obj/ps5_dns.o" "$work/obj/ps5_early.o" \
     --start-group "${inputs[@]}" --end-group \
     "$work/stubs/libSceAgc.so" "$work/stubs/libSceAgcDriver.so" "$work/stubs/libSceMouse.so" \
     "${radv_link_inputs[@]}" \
