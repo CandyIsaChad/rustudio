@@ -23,8 +23,10 @@ def upload_file(ftp: ftplib.FTP, local_path: Path, remote_path: str) -> None:
     with local_path.open("rb") as f:
         ftp.storbinary(f"STOR {tmp_path}", f, blocksize=262144)
     try:
-        ftp.delete(remote_path)
-    except ftplib.error_perm:
+        resp = ftp.sendcmd(f"DELE {remote_path}")
+        if not resp.startswith("2"):
+            pass
+    except ftplib.all_errors:
         pass
     ftp.rename(tmp_path, remote_path)
     print(f"  uploaded {remote_path} ({local_path.stat().st_size:,} bytes)")

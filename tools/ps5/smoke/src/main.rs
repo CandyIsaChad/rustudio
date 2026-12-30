@@ -169,6 +169,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut udp_buf = [0u8; 256];
 
     loop {
+        let trace = total_frames < 2;
+        if trace { log_line(&format!("[f{total_frames}] start")); }
         if let Some(ref s) = udp {
             while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
                 if n > 0 {
@@ -176,6 +178,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 }
             }
         }
+        if trace { log_line(&format!("[f{total_frames}] udp done")); }
 
         let mut left_down = prev_left;
         if mouse_handle >= 0 {
@@ -193,6 +196,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 }
             }
         }
+        if trace { log_line(&format!("[f{total_frames}] hid done")); }
 
         let mut events = vec![egui::Event::PointerMoved(cursor)];
         if left_down != prev_left {
@@ -246,18 +250,25 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             });
         });
 
+        if trace { log_line(&format!("[f{total_frames}] run_ui done, tessellating")); }
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
         for (id, deltas) in &full_output.textures_delta.set {
             for delta in deltas {
                 egui_renderer.update_texture(&device, &queue, *id, delta);
             }
         }
+        if trace { log_line(&format!("[f{total_frames}] textures updated, acquiring surface")); }
 
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => continue,
+            other => {
+                log_line(&format!("[f{total_frames}] get_current_texture non-ok: {other:?}"));
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         };
+        if trace { log_line(&format!("[f{total_frames}] surface acquired, encoding")); }
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -297,8 +308,11 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             egui_renderer.render(&mut pass, &paint_jobs, &screen_desc);
         }
 
+        if trace { log_line(&format!("[f{total_frames}] submitting")); }
         queue.submit(extra_cmds.into_iter().chain(core::iter::once(encoder.finish())));
+        if trace { log_line(&format!("[f{total_frames}] presenting")); }
         queue.present(frame);
+        if trace { log_line(&format!("[f{total_frames}] presented!")); }
 
         for id in &full_output.textures_delta.free {
             egui_renderer.free_texture(id);
