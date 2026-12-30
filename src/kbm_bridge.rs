@@ -475,7 +475,7 @@ pub fn send_screenshot_png(image: &egui::ColorImage) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sidecar_write_frame(stream: &mut TcpStream, msg_type: u8, payload: &[u8]) -> std::io::Result<()> {
+fn sidecar_write_frame(mut stream: &TcpStream, msg_type: u8, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     let mut header = [0u8; SIDECAR_HEADER_LEN];
     header[0..4].copy_from_slice(&SIDECAR_MAGIC);
@@ -489,7 +489,7 @@ fn sidecar_write_frame(stream: &mut TcpStream, msg_type: u8, payload: &[u8]) -> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn sidecar_read_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn sidecar_read_frame(mut stream: &TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     let mut header = [0u8; SIDECAR_HEADER_LEN];
     stream.read_exact(&mut header)?;
     if header[0..4] != SIDECAR_MAGIC {
@@ -514,16 +514,24 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
         Ok(l) => l,
         Err(e) => {
             log::warn!(target: "rustudio::kbm_bridge", "failed to bind TCP sidecar :{}: {e}", shared.sidecar_port);
+            #[cfg(ps5)]
+            eprintln!("[kbm-bridge] failed to bind TCP sidecar :{}: {e}", shared.sidecar_port);
             return;
         }
     };
     log::info!(target: "rustudio::kbm_bridge", "WiFi KBM sidecar listening on TCP 0.0.0.0:{}", shared.sidecar_port);
 
-    for incoming in listener.incoming() {
-        let Ok(stream) = incoming else {
-            continue;
+    loop {
+        let (stream, peer_sock) = match listener.accept() {
+            Ok(v) => v,
+            Err(e) => {
+                #[cfg(ps5)]
+                eprintln!("[kbm-bridge] sidecar accept error: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
         };
-        let Ok(SocketAddr::V4(peer)) = stream.peer_addr() else {
+        let SocketAddr::V4(peer) = peer_sock else {
             continue;
         };
         // Only accept sidecar connections from the active UDP peer IP (when known).
@@ -533,12 +541,17 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
             .is_ok_and(|rx| rx.peer_ip.is_none_or(|active| active == *peer.ip()));
         if !peer_allowed {
             log::warn!(target: "rustudio::kbm_bridge", "rejected TCP sidecar from unexpected peer {}", peer.ip());
+            #[cfg(ps5)]
+            eprintln!("[kbm-bridge] rejected TCP sidecar from unexpected peer {}", peer.ip());
             continue;
         }
         let _ = stream.set_nodelay(true);
-        let Ok(mut writer_stream) = stream.try_clone() else {
-            continue;
-        };
+        let _ = stream.set_read_timeout(None);
+        let stream = Arc::new(stream);
+        let writer_stream = Arc::clone(&stream);
+        #[cfg(ps5)]
+        eprintln!("[kbm-bridge] TCP sidecar connected from {}", peer);
+
         let (tx, rx) = mpsc::channel::<(u8, Vec<u8>)>();
         if let Ok(mut guard) = shared.sidecar_tx.lock() {
             *guard = Some(tx);
@@ -547,19 +560,19 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
             .name("kbm-bridge-sidecar-tx".into())
             .spawn(move || {
                 while let Ok((msg_type, payload)) = rx.recv() {
-                    if sidecar_write_frame(&mut writer_stream, msg_type, &payload).is_err() {
+                    if sidecar_write_frame(&writer_stream, msg_type, &payload).is_err() {
                         break;
                     }
                 }
             });
 
-        let mut reader_stream = stream;
-        let _ = reader_stream.set_read_timeout(None);
         loop {
-            match sidecar_read_frame(&mut reader_stream) {
+            match sidecar_read_frame(&stream) {
                 Ok((SIDE_CLIP_TEXT, payload)) => {
                     if let Ok(text) = String::from_utf8(payload) {
                         if !text.is_empty() {
+                            #[cfg(ps5)]
+                            eprintln!("[kbm-bridge] sidecar rx SIDE_CLIP_TEXT ({} bytes)", text.len());
                             if let Ok(mut last) = shared.last_synced_clip.lock() {
                                 *last = text.clone();
                             }
@@ -574,6 +587,8 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
                     if let Some((&shift_byte, rest)) = payload.split_first() {
                         if let Ok(text) = String::from_utf8(rest.to_vec()) {
                             if !text.is_empty() {
+                                #[cfg(ps5)]
+                                eprintln!("[kbm-bridge] sidecar rx SIDE_PASTE_TEXT ({} bytes)", text.len());
                                 if let Ok(mut last) = shared.last_synced_clip.lock() {
                                     *last = text.clone();
                                 }
@@ -605,7 +620,11 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
                     }
                 }
                 Ok(_) => {}
-                Err(_) => break,
+                Err(_e) => {
+                    #[cfg(ps5)]
+                    eprintln!("[kbm-bridge] sidecar disconnected: {_e}");
+                    break;
+                }
             }
         }
         if let Ok(mut guard) = shared.sidecar_tx.lock() {

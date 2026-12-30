@@ -61,6 +61,7 @@ radv_link_recipe "$vk" "$sdk_root" "$archive" || exit 2
 
 radv_link_flags+=(--undefined-version
     "--wrap=ioctl"
+    "--wrap=fcntl"
     "--defsym=stat@FBSD_1.0=rustudio_stat11"
     "--defsym=lstat@FBSD_1.0=rustudio_lstat11"
     "--defsym=fstat@FBSD_1.0=rustudio_fstat11"
@@ -70,7 +71,7 @@ radv_link_flags+=(--undefined-version
     "--defsym=fstatfs@FBSD_1.0=rustudio_fstatfs11"
     "--defsym=mknodat@FBSD_1.1=rustudio_mknodat11")
 
-shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr __wrap_ioctl
+shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr __wrap_ioctl __wrap_fcntl
     pipe2 dup3 accept4 ppoll faccessat recvmmsg getpeereid killpg mkfifo setgid
     fork chroot setsid symlink symlinkat readlink readlinkat mkstemp tmpfile gai_strerror
     setpgid link linkat fchdir chown lchown fchown fchownat posix_spawn posix_spawnp

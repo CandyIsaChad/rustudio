@@ -1,22 +1,28 @@
 /* libc functions Rust's std and crates name that no PS5 module provides. */
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 
 extern void arc4random_buf(void *buf, size_t nbytes);
 extern int pipe(int fds[2]);
+extern int dup(int oldd);
 extern int dup2(int oldd, int newd);
 extern int accept(int s, void *addr, void *len);
 extern int access(const char *path, int mode);
 extern int poll(void *fds, unsigned int nfds, int timeout);
 extern long recvmsg(int s, void *msg, int flags);
+extern int __real_fcntl(int fd, int cmd, ...);
 extern int fcntl(int fd, int cmd, ...);
 extern int setsockopt(int s, int level, int optname, const void *optval, unsigned int optlen);
 extern int __real_ioctl(int fd, unsigned long req, ...);
 extern int *__error(void);
 
+#define PS5_F_DUPFD 0
+#define PS5_F_GETFD 1
 #define PS5_F_SETFD 2
 #define PS5_F_GETFL 3
 #define PS5_F_SETFL 4
+#define PS5_F_DUPFD_CLOEXEC 17
 #define PS5_FD_CLOEXEC 1
 #define PS5_O_NONBLOCK 0x0004
 #define PS5_O_CLOEXEC 0x00100000
@@ -30,6 +36,31 @@ extern int *__error(void);
 #define PS5_MSG_WAITFORONE 0x80000
 #define PS5_EINVAL 22
 #define PS5_ENOSYS 78
+
+/* PS5 libkernel rejects fcntl(F_DUPFD_CLOEXEC / F_DUPFD) on sockets, breaking Rust try_clone(). */
+int __wrap_fcntl(int fd, int cmd, ...)
+{
+    if (cmd == PS5_F_GETFD || cmd == PS5_F_GETFL)
+        return __real_fcntl(fd, cmd);
+
+    va_list ap;
+    va_start(ap, cmd);
+    uintptr_t arg = va_arg(ap, uintptr_t);
+    va_end(ap);
+
+    int rc = __real_fcntl(fd, cmd, arg);
+    if (rc >= 0)
+        return rc;
+    if (cmd == PS5_F_DUPFD_CLOEXEC || cmd == PS5_F_DUPFD) {
+        int nfd = dup(fd);
+        if (nfd >= 0) {
+            if (cmd == PS5_F_DUPFD_CLOEXEC)
+                __real_fcntl(nfd, PS5_F_SETFD, (uintptr_t)PS5_FD_CLOEXEC);
+            return nfd;
+        }
+    }
+    return rc;
+}
 
 /* PS5 libkernel blocks ioctl(FIONBIO) with EPERM, breaking Rust std::net::set_nonblocking().
  * Fall back to fcntl(F_SETFL, O_NONBLOCK) and PS5 setsockopt(SO_NBIO). */
