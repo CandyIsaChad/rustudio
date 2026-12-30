@@ -65,13 +65,18 @@ radv_link_flags+=(--undefined-version
     "--defsym=lstat@FBSD_1.0=rustudio_lstat11"
     "--defsym=fstat@FBSD_1.0=rustudio_fstat11"
     "--defsym=fstatat@FBSD_1.1=rustudio_fstatat11"
-    "--defsym=readdir@FBSD_1.0=rustudio_readdir11")
+    "--defsym=readdir@FBSD_1.0=rustudio_readdir11"
+    "--defsym=kevent@FBSD_1.0=rustudio_kevent11"
+    "--defsym=fstatfs@FBSD_1.0=rustudio_fstatfs11"
+    "--defsym=mknodat@FBSD_1.1=rustudio_mknodat11")
 
 shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr __wrap_ioctl
-    pipe2 accept4 getpeereid killpg mkfifo setgid
-    fork chroot setsid symlink readlink mkstemp gai_strerror
+    pipe2 dup3 accept4 ppoll faccessat recvmmsg getpeereid killpg mkfifo setgid
+    fork chroot setsid symlink readlink readlinkat mkstemp tmpfile gai_strerror
     setpgid linkat chown lchown fchown posix_spawn posix_spawnp
-    rustudio_stat11 rustudio_lstat11 rustudio_fstat11 rustudio_fstatat11 rustudio_readdir11)
+    posix_fadvise procctl getloadavg sethostname setdomainname
+    rustudio_stat11 rustudio_lstat11 rustudio_fstat11 rustudio_fstatat11 rustudio_readdir11
+    rustudio_kevent11 rustudio_fstatfs11 rustudio_mknodat11)
 {
     printf '{\n    local:\n'
     for name in "${shims[@]}"; do printf '        %s;\n' "$name"; done
