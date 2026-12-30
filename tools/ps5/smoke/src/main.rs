@@ -148,11 +148,12 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     log_line(&format!("User={user_id} MouseHandle={mouse_handle}"));
 
     let udp = UdpSocket::bind("0.0.0.0:27411").ok();
+    let mut udp_nb = false;
     if let Some(ref s) = udp {
-        let _ = s.set_nonblocking(true);
+        udp_nb = s.set_nonblocking(true).is_ok();
     }
     let udp_ok = udp.is_some();
-    log_line(&format!("UDP 27411 bind={udp_ok}"));
+    log_line(&format!("UDP 27411 bind={udp_ok} nonblocking={udp_nb}"));
 
     notify(&format!("Rustudio PS5 Smoke OK: {}", info.name));
     set_stage("render-loop");
@@ -171,10 +172,12 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     loop {
         let trace = total_frames < 2;
         if trace { log_line(&format!("[f{total_frames}] start")); }
-        if let Some(ref s) = udp {
-            while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
-                if n > 0 {
-                    udp_packets += 1;
+        if udp_nb {
+            if let Some(ref s) = udp {
+                while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
+                    if n > 0 {
+                        udp_packets += 1;
+                    }
                 }
             }
         }

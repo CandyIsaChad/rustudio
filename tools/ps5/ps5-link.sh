@@ -60,13 +60,14 @@ source "$vk/tools/radv-link.sh"
 radv_link_recipe "$vk" "$sdk_root" "$archive" || exit 2
 
 radv_link_flags+=(--undefined-version
+    "--wrap=ioctl"
     "--defsym=stat@FBSD_1.0=rustudio_stat11"
     "--defsym=lstat@FBSD_1.0=rustudio_lstat11"
     "--defsym=fstat@FBSD_1.0=rustudio_fstat11"
     "--defsym=fstatat@FBSD_1.1=rustudio_fstatat11"
     "--defsym=readdir@FBSD_1.0=rustudio_readdir11")
 
-shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr
+shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr __wrap_ioctl
     pipe2 accept4 getpeereid killpg mkfifo setgid
     fork chroot setsid symlink readlink mkstemp gai_strerror
     setpgid linkat chown lchown fchown posix_spawn posix_spawnp

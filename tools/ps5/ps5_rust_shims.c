@@ -6,6 +6,8 @@ extern void arc4random_buf(void *buf, size_t nbytes);
 extern int pipe(int fds[2]);
 extern int accept(int s, void *addr, void *len);
 extern int fcntl(int fd, int cmd, ...);
+extern int setsockopt(int s, int level, int optname, const void *optval, unsigned int optlen);
+extern int __real_ioctl(int fd, unsigned long req, ...);
 extern int *__error(void);
 
 #define PS5_F_SETFD 2
@@ -16,7 +18,31 @@ extern int *__error(void);
 #define PS5_O_CLOEXEC 0x00100000
 #define PS5_SOCK_CLOEXEC 0x10000000
 #define PS5_SOCK_NONBLOCK 0x20000000
+#define PS5_FIONBIO 0x8004667eUL
+#define PS5_SOL_SOCKET 0xffff
+#define PS5_SO_NBIO 0x1200
 #define PS5_ENOSYS 78
+
+/* PS5 libkernel blocks ioctl(FIONBIO) with EPERM, breaking Rust std::net::set_nonblocking().
+ * Fall back to fcntl(F_SETFL, O_NONBLOCK) and PS5 setsockopt(SO_NBIO). */
+int __wrap_ioctl(int fd, unsigned long req, void *arg)
+{
+    int rc = __real_ioctl(fd, req, arg);
+    if (rc == 0)
+        return 0;
+    if (req == PS5_FIONBIO && arg != NULL) {
+        int nb = *(int *)arg ? 1 : 0;
+        int fl = fcntl(fd, PS5_F_GETFL, 0);
+        if (fl >= 0) {
+            int nfl = nb ? (fl | PS5_O_NONBLOCK) : (fl & ~PS5_O_NONBLOCK);
+            if (fcntl(fd, PS5_F_SETFL, nfl) == 0)
+                return 0;
+        }
+        if (setsockopt(fd, PS5_SOL_SOCKET, PS5_SO_NBIO, &nb, sizeof(nb)) == 0)
+            return 0;
+    }
+    return rc;
+}
 
 int getrandom(void *buf, size_t buflen, unsigned int flags)
 {
