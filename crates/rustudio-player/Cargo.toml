@@ -27,6 +27,9 @@ rustudio-account = { path = "../rustudio-account" }
 [target.'cfg(not(any(target_arch = "wasm32", ps5)))'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 
+[target.'cfg(ps5)'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "x11", "default_fonts", "links"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "1"
 serde = { version = "1", features = ["derive"] }

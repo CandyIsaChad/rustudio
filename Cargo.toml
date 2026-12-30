@@ -68,6 +68,7 @@ eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayl
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 
 [target.'cfg(ps5)'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "x11", "default_fonts", "links"] }
 rodio = { version = "0.23", default-features = false, features = ["vorbis", "mp3", "wav", "flac"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))'.dependencies]
