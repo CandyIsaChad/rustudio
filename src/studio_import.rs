@@ -1414,9 +1414,9 @@ impl crate::app::Editor {
         let mut close_clicked = false;
         let mut do_import = false;
         let mut rescan = false;
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         let mut browse_folder = false;
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         let mut browse_file = false;
         let mut new_selected = self.ui.studio_import.selected;
         let mut clear_custom = false;
@@ -1478,7 +1478,7 @@ impl crate::app::Editor {
                     }
                 });
 
-                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
                 {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -1608,7 +1608,7 @@ impl crate::app::Editor {
             self.ui.studio_import.rescan();
         }
 
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
         {
             if browse_folder {
                 if let Some(dir) = rfd::FileDialog::new()
