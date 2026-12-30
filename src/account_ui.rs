@@ -234,7 +234,8 @@ impl Editor {
                 ui.label(RichText::new("Add account").size(13.0).strong().color(theme::text()));
                 ui.add_space(8.0);
                 let field = ui.horizontal(|ui| {
-                    let paste_w = if touch { 52.0 } else { 0.0 };
+                    let show_paste = touch || cfg!(ps5);
+                    let paste_w = if show_paste { 52.0 } else { 0.0 };
                     let te = ui.add(
                         egui::TextEdit::singleline(&mut a.cookie_input)
                             .password(true)
@@ -242,7 +243,7 @@ impl Editor {
                             .margin(egui::vec2(8.0, 6.0))
                             .desired_width((ui.available_width() - paste_w - if paste_w > 0.0 { 6.0 } else { 0.0 }).max(120.0)),
                     );
-                    if touch {
+                    if show_paste {
                         if ui.add_sized([48.0, 26.0], egui::Button::new("Paste")).clicked() {
                             if let Some(clip) = crate::android_bridge::clipboard_get() {
                                 if !clip.trim().is_empty() {

@@ -199,16 +199,20 @@ int fork(void) { return unsupported(); }
 int chroot(const char *path) { (void)path; return unsupported(); }
 int setsid(void) { return unsupported(); }
 int symlink(const char *target, const char *path) { (void)target; (void)path; return unsupported(); }
+int symlinkat(const char *target, int fd, const char *path) { (void)target; (void)fd; (void)path; return unsupported(); }
 long readlink(const char *path, char *buf, size_t size) { (void)path; (void)buf; (void)size; return unsupported(); }
 long readlinkat(int fd, const char *path, char *buf, size_t size) { (void)fd; (void)path; (void)buf; (void)size; return unsupported(); }
 int mkstemp(char *template_) { (void)template_; return unsupported(); }
 void *tmpfile(void) { *__error() = PS5_ENOSYS; return NULL; }
 const char *gai_strerror(int code) { (void)code; return "name resolution error"; }
 int setpgid(int pid, int pgid) { (void)pid; (void)pgid; return unsupported(); }
+int link(const char *p1, const char *p2) { (void)p1; (void)p2; return unsupported(); }
 int linkat(int fd1, const char *p1, int fd2, const char *p2, int flag) { (void)fd1; (void)p1; (void)fd2; (void)p2; (void)flag; return unsupported(); }
+int fchdir(int fd) { (void)fd; return unsupported(); }
 int chown(const char *path, unsigned uid, unsigned gid) { (void)path; (void)uid; (void)gid; return unsupported(); }
 int lchown(const char *path, unsigned uid, unsigned gid) { (void)path; (void)uid; (void)gid; return unsupported(); }
 int fchown(int fd, unsigned uid, unsigned gid) { (void)fd; (void)uid; (void)gid; return unsupported(); }
+int fchownat(int fd, const char *path, unsigned uid, unsigned gid, int flag) { (void)fd; (void)path; (void)uid; (void)gid; (void)flag; return unsupported(); }
 int posix_fadvise(int fd, long offset, long len, int advice) { (void)fd; (void)offset; (void)len; (void)advice; return 0; }
 int procctl(int idtype, long id, int cmd, void *data) { (void)idtype; (void)id; (void)cmd; (void)data; return unsupported(); }
 int sethostname(const char *name, int namelen) { (void)name; (void)namelen; return unsupported(); }

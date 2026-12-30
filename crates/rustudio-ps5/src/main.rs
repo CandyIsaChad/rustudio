@@ -217,6 +217,15 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             app.ps5_frame(ui);
         });
 
+        for cmd in &full_output.platform_output.commands {
+            if let egui::OutputCommand::CopyText(text) = cmd {
+                if !text.is_empty() {
+                    rustudio::android_bridge::clipboard_set(text);
+                    rustudio::kbm_bridge::on_local_clipboard_copy(text);
+                }
+            }
+        }
+
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
 
         let frame = match surface.get_current_texture() {

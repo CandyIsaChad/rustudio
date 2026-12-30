@@ -131,7 +131,7 @@ pub fn is_desktop_kbm_mode() -> bool {
 /// Returns whether UIKit touch events should be dropped in favor of the PC KBM bridge.
 #[inline]
 pub fn suppress_touch() -> bool {
-    is_desktop_kbm_mode() && TOUCH_DISABLED.load(Ordering::Relaxed)
+    cfg!(target_os = "ios") && TOUCH_DISABLED.load(Ordering::Relaxed)
 }
 
 /// Returns whether the iOS on-screen soft keyboard should be suppressed.
@@ -565,6 +565,8 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
                             }
                             #[cfg(target_os = "ios")]
                             rustudio_core::ios_ffi::clipboard_set(&text);
+                            #[cfg(ps5)]
+                            crate::android_bridge::clipboard_set(&text);
                         }
                     }
                 }
@@ -577,6 +579,8 @@ fn sidecar_accept_loop(shared: Arc<BridgeShared>) {
                                 }
                                 #[cfg(target_os = "ios")]
                                 rustudio_core::ios_ffi::clipboard_set(&text);
+                                #[cfg(ps5)]
+                                crate::android_bridge::clipboard_set(&text);
                                 if let Ok(mut rx_st) = shared.rx.lock() {
                                     rx_st.enqueue(QueuedEvent::Paste {
                                         text,
@@ -1051,7 +1055,9 @@ fn push_key_transition(
             egui::Key::V => {
                 #[cfg(target_os = "ios")]
                 let clip = rustudio_core::ios_ffi::clipboard_get().unwrap_or_default();
-                #[cfg(not(target_os = "ios"))]
+                #[cfg(ps5)]
+                let clip = crate::android_bridge::clipboard_get().unwrap_or_default();
+                #[cfg(not(any(target_os = "ios", ps5)))]
                 let clip = String::new();
                 let norm = clip.replace("\r\n", "\n").replace('\r', "\n");
                 #[cfg(not(target_arch = "wasm32"))]

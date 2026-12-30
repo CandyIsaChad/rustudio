@@ -390,6 +390,22 @@ fn emit_hid_press(
     events: &mut Vec<egui::Event>,
 ) {
     if let Some(key) = hid_to_egui_key(usage) {
+        if !repeat && modifiers.command && !modifiers.alt {
+            match key {
+                egui::Key::C if !modifiers.shift => events.push(egui::Event::Copy),
+                egui::Key::X if !modifiers.shift => events.push(egui::Event::Cut),
+                egui::Key::V => {
+                    rustudio::os_clipboard::note_paste_key(modifiers.shift);
+                    if let Some(clip) = rustudio::android_bridge::clipboard_get() {
+                        let norm = clip.replace("\r\n", "\n").replace('\r', "\n");
+                        if !norm.is_empty() {
+                            events.push(egui::Event::Paste(norm));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         events.push(egui::Event::Key {
             key,
             physical_key: Some(key),

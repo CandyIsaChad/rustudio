@@ -72,8 +72,8 @@ radv_link_flags+=(--undefined-version
 
 shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr __wrap_ioctl
     pipe2 dup3 accept4 ppoll faccessat recvmmsg getpeereid killpg mkfifo setgid
-    fork chroot setsid symlink readlink readlinkat mkstemp tmpfile gai_strerror
-    setpgid linkat chown lchown fchown posix_spawn posix_spawnp
+    fork chroot setsid symlink symlinkat readlink readlinkat mkstemp tmpfile gai_strerror
+    setpgid link linkat fchdir chown lchown fchown fchownat posix_spawn posix_spawnp
     posix_fadvise procctl getloadavg sethostname setdomainname
     rustudio_stat11 rustudio_lstat11 rustudio_fstat11 rustudio_fstatat11 rustudio_readdir11
     rustudio_kevent11 rustudio_fstatfs11 rustudio_mknodat11)
