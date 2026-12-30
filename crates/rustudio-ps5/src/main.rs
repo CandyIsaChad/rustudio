@@ -157,7 +157,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
     set_stage("egui-init");
     let egui_ctx = egui::Context::default();
-    let renderer = Arc::new(parking_lot::RwLock::new(egui_wgpu::Renderer::new(
+    let renderer = Arc::new(egui::mutex::RwLock::new(egui_wgpu::Renderer::new(
         &device,
         target_format,
         egui_wgpu::RendererOptions::default(),
@@ -196,6 +196,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         let mut events = Vec::new();
         hid.poll(width as f32, height as f32, dt, &mut events);
 
+        if hid.has_native_activity {
+            events.push(egui::Event::ModifiersChanged(hid.modifiers));
+        }
+
         let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -203,7 +207,6 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             )),
             time: Some(start.elapsed().as_secs_f64()),
             focused: true,
-            modifiers: hid.modifiers,
             events,
             ..Default::default()
         };

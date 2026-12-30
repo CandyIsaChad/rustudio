@@ -17,4 +17,3 @@ egui = "0.36"
 egui-wgpu = { version = "0.36", features = ["capture"] }
 pollster = "1"
 log = "0.4"
-parking_lot = "0.12"
