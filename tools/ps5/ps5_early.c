@@ -21,12 +21,13 @@
 
 #define RUSTUDIO_DIR "/data/rustudio"
 #define RUSTUDIO_LOG RUSTUDIO_DIR "/rustudio.log"
-#define TITLE_ID "PPSA98777"
+#define TITLE_ID "PPSA98778"
 
 #define EBOOT_BASE 0x400000ULL
 #define EBOOT_END  0x20000000ULL
 
 int sceKernelSendNotificationRequest(int device, void *request, size_t size, int blocking);
+int sceKernelQueryMemoryProtection(void *addr, void **start, void **end, uint32_t *prot);
 int sceKernelLoadStartModule(const char *path, size_t argc, const void *argv, uint32_t flags,
                              void *opt, int *result);
 int sceKernelDlsym(int handle, const char *symbol, void **address);
@@ -45,6 +46,8 @@ int sceMouseClose(int handle);
 
 static const char *volatile g_stage = "start-up";
 static int g_log_fd = -1;
+static uint64_t g_eboot_base = 0x400000ULL;
+static uint64_t g_eboot_end = 0x20000000ULL;
 static char g_missing_names[4096] = " ";
 
 static void ps5_notify_raw(const char *message)
@@ -228,22 +231,22 @@ static void crash_handler(int sig, siginfo_t *info, void *context)
     uint64_t rip = ctx[0xe0 / 8], rsp = ctx[0xf8 / 8], rbp = ctx[0x88 / 8];
     snprintf(buf, sizeof(buf),
              "\n*** Rustudio crashed: sig=%d fault=%p stage=%s\n"
-             "*** rip=%#lx rsp=%#lx rbp=%#lx (eboot+%#lx)\n",
-             sig, info->si_addr, g_stage, (unsigned long)rip,
-             (unsigned long)rsp, (unsigned long)rbp, (unsigned long)(rip - EBOOT_BASE));
+             "*** base=%#lx rip=%#lx rsp=%#lx rbp=%#lx (eboot+%#lx)\n",
+             sig, info->si_addr, g_stage, (unsigned long)g_eboot_base, (unsigned long)rip,
+             (unsigned long)rsp, (unsigned long)rbp, (unsigned long)(rip - g_eboot_base));
     write_str(buf);
 
     char toast[200];
     snprintf(toast, sizeof(toast), "Rustudio crashed: sig %d @ eboot+%#lx (%s)",
-             sig, (unsigned long)(rip - EBOOT_BASE), g_stage);
+             sig, (unsigned long)(rip - g_eboot_base), g_stage);
     ps5_notify_raw(toast);
 
     if (rsp >= 0x100000 && (rsp & 7) == 0) {
         const uint64_t *sp = (const uint64_t *)rsp;
         for (int i = 0, found = 0; i < 256 && found < 24; i++) {
-            if (sp[i] >= EBOOT_BASE && sp[i] < EBOOT_END) {
+            if (sp[i] >= g_eboot_base && sp[i] < g_eboot_end) {
                 snprintf(buf, sizeof(buf), "***   stack[%d] eboot+%#lx\n",
-                         i, (unsigned long)(sp[i] - EBOOT_BASE));
+                         i, (unsigned long)(sp[i] - g_eboot_base));
                 write_str(buf);
                 found++;
             }
@@ -274,30 +277,66 @@ static void report_unresolved_imports(void)
         "/app0/imports.txt",
         "/data/homebrew/" TITLE_ID "/imports.txt",
     };
-    FILE *f = NULL;
-    for (size_t i = 0; !f && i < sizeof(paths) / sizeof(paths[0]); i++)
-        f = fopen(paths[i], "r");
-    if (!f) {
-        logf_("Rustudio PS5: can't read imports.txt (errno=%d)", errno);
+    int fd = -1;
+    for (size_t i = 0; fd < 0 && i < sizeof(paths) / sizeof(paths[0]); i++)
+        fd = open(paths[i], O_RDONLY);
+    if (fd < 0) {
+        logf_("Rustudio PS5: can't open imports.txt (errno=%d)", errno);
         return;
     }
-    char name[128], list[512] = "";
-    unsigned long offset;
+    static char filebuf[65536];
+    ssize_t total = 0;
+    while (total < (ssize_t)sizeof(filebuf) - 1) {
+        ssize_t n = read(fd, filebuf + total, sizeof(filebuf) - 1 - (size_t)total);
+        if (n <= 0)
+            break;
+        total += n;
+    }
+    close(fd);
+    filebuf[total] = '\0';
+
+    char list[512] = "";
     int checked = 0, missing = 0;
-    while (fscanf(f, "%lx %127s", &offset, name) == 2) {
+    char *p = filebuf;
+    while (*p) {
+        char *end = NULL;
+        unsigned long offset = strtoul(p, &end, 16);
+        if (end == p) {
+            while (*p && *p != '\n') p++;
+            if (*p == '\n') p++;
+            continue;
+        }
+        p = end;
+        while (*p == ' ' || *p == '\t') p++;
+        char *name_start = p;
+        while (*p && *p != '\n' && *p != '\r' && *p != ' ') p++;
+        size_t nlen = (size_t)(p - name_start);
+        while (*p && *p != '\n') p++;
+        if (*p == '\n') p++;
+        if (nlen == 0 || nlen >= 128)
+            continue;
+        char name[128];
+        memcpy(name, name_start, nlen);
+        name[nlen] = '\0';
+
+        void *q_start = NULL, *q_end = NULL;
+        uint32_t q_prot = 0;
+        uintptr_t addr = (uintptr_t)(g_eboot_base + offset);
+        if (sceKernelQueryMemoryProtection((void *)addr, &q_start, &q_end, &q_prot) != 0)
+            continue;
         checked++;
-        if (*(const uint64_t *)(EBOOT_BASE + offset) == 0) {
+        if (*(const uint64_t *)addr == 0) {
             logf_("Rustudio PS5: unresolved import: %s", name);
             size_t used = strlen(g_missing_names);
-            if (used + strlen(name) + 2 < sizeof(g_missing_names))
+            if (used + nlen + 2 < sizeof(g_missing_names))
                 snprintf(g_missing_names + used, sizeof(g_missing_names) - used, "%s ", name);
             if (missing++ < 12)
                 snprintf(list + strlen(list), sizeof(list) - strlen(list), "%s%s",
                          missing > 1 ? " " : "", name);
         }
     }
-    fclose(f);
-    logf_("Rustudio PS5: %d of %d imports unresolved", missing, checked);
+    logf_("Rustudio PS5: %d of %d imports unresolved (base=%#lx)",
+          missing, checked, (unsigned long)g_eboot_base);
     if (missing) {
         char toast[600];
         snprintf(toast, sizeof(toast), "Rustudio: %d unresolved imports: %s", missing, list);
@@ -319,6 +358,15 @@ static void rustudio_ps5_early_init(void)
         dup2(g_log_fd, STDERR_FILENO);
     }
 
+    void *t_start = NULL, *t_end = NULL;
+    uint32_t t_prot = 0;
+    if (sceKernelQueryMemoryProtection((void *)&rustudio_ps5_early_init, &t_start, &t_end, &t_prot) == 0 && t_start) {
+        g_eboot_base = (uint64_t)(uintptr_t)t_start;
+        g_eboot_end = g_eboot_base + 0x20000000ULL;
+    }
+
+    install_crash_handler();
+
     setenv("HOME", RUSTUDIO_DIR, 1);
     setenv("XDG_CONFIG_HOME", RUSTUDIO_DIR "/config", 1);
     setenv("XDG_DATA_HOME", RUSTUDIO_DIR "/data", 1);
@@ -329,10 +377,10 @@ static void rustudio_ps5_early_init(void)
     g_hid_preload_rc[0] = sceSysmoduleLoadModule(0x0106);
     g_hid_preload_rc[1] = sceSysmoduleLoadModule(0x00a9);
 
-    logf_("Rustudio PS5: early_init uid=%d log_fd=%d kb=%#x mouse=%#x",
-          (int)geteuid(), g_log_fd, (unsigned)g_hid_preload_rc[0], (unsigned)g_hid_preload_rc[1]);
+    logf_("Rustudio PS5: early_init uid=%d base=%#lx log_fd=%d kb=%#x mouse=%#x",
+          (int)geteuid(), (unsigned long)g_eboot_base, g_log_fd,
+          (unsigned)g_hid_preload_rc[0], (unsigned)g_hid_preload_rc[1]);
     report_unresolved_imports();
-    install_crash_handler();
     rustudio_ps5_stage("constructors");
 }
 

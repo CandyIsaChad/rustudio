@@ -12,7 +12,7 @@ fi
 elf=${1:?usage: package.sh <pie-elf> [out-dir]}
 out_root=${2:-$here/dist}
 work=${PS5_LINK_WORK:-$here/.work}
-title_id=PPSA98777
+title_id=PPSA98778
 app=$out_root/$title_id
 module_sdk=0x02000009
 companion_sdk=0x08050001
@@ -24,7 +24,7 @@ done
 
 mkdir -p "$app/sce_sys" "$app/sce_module"
 cp "$here/sce_sys/param.json" "$app/sce_sys/param.json"
-for asset in icon0.dds pic0.dds pic1.dds; do
+for asset in icon0.png; do
     if [[ -f $here/sce_sys/$asset ]]; then
         cp "$here/sce_sys/$asset" "$app/sce_sys/$asset"
     elif [[ -f $vk/sce_sys/$asset ]]; then

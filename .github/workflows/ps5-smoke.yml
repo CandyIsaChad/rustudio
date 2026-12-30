@@ -86,7 +86,7 @@ jobs:
             -Zjson-target-spec \
             --target "$GITHUB_WORKSPACE/tools/ps5/x86_64-ps5-freebsd.json"
 
-      - name: Package PPSA98777 FSELF title
+      - name: Package PPSA98778 FSELF title
         run: |
           export PS5_VULKAN="$HOME/ps5-dev/PS5_Vulkan"
           export PS5_LINK_WORK="$GITHUB_WORKSPACE/tools/ps5/.work"
@@ -96,5 +96,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-ps5-smoke-PPSA98777
-          path: tools/ps5/dist/PPSA98777.zip
+          name: rustudio-ps5-smoke-PPSA98778
+          path: tools/ps5/dist/PPSA98778.zip
