@@ -7,13 +7,13 @@ edition = "2021"
 
 [dependencies]
 egui = { path = "../../../vendor/egui" }
-egui-wgpu = { path = "../../../vendor/egui-wgpu" }
+egui-wgpu = { path = "../../../vendor/egui-wgpu", features = ["capture"] }
 epaint = { path = "../../../vendor/epaint" }
 pollster = "1"
 
 [patch.crates-io]
 egui = { path = "../../../vendor/egui" }
-egui-wgpu = { path = "../../../vendor/egui-wgpu" }
+egui-wgpu = { path = "../../../vendor/egui-wgpu", features = ["capture"] }
 epaint = { path = "../../../vendor/epaint" }
 wgpu-hal = { path = "../.deps/wgpu-hal" }
 

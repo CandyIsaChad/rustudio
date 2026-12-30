@@ -108,9 +108,11 @@ struct hid_api {
 
 static struct hid_api g_hid_apis[2] = {
     { "keyboard", 0x0106, "libSceKeyboard",
-      { "sceKeyboardInit", "sceKeyboardOpen", "sceKeyboardRead", "sceKeyboardClose" } },
+      { "sceKeyboardInit", "sceKeyboardOpen", "sceKeyboardRead", "sceKeyboardClose" },
+      NULL, NULL, NULL, NULL, 0 },
     { "mouse", 0x00a9, "libSceMouse",
-      { "sceMouseInit", "sceMouseOpen", "sceMouseRead", "sceMouseClose" } },
+      { "sceMouseInit", "sceMouseOpen", "sceMouseRead", "sceMouseClose" },
+      NULL, NULL, NULL, NULL, 0 },
 };
 static int g_hid_preload_rc[2];
 
