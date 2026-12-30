@@ -80,6 +80,7 @@ shims=(getrandom pthread_setname_np dl_iterate_phdr bcmp vkGetInstanceProcAddr _
 radv_link_flags+=(--version-script "$work/rust-shims-local.map")
 
 "$sdk_root/bin/prospero-lld" "${radv_linker_script[@]}" --error-limit=0 \
+    --allow-multiple-definition \
     --eh-frame-hdr --no-dynamic-linker \
     -z nodynamic-undefined-weak "${radv_link_flags[@]}" \
     --version-script "$native/app-symbols.map" --exclude-libs=ALL \
