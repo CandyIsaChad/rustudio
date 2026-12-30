@@ -1,0 +1,95 @@
+name: PS5 Smoke Test Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ps5-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-18 and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make rsync curl wget unzip zstd patch
+          for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-readelf lld ld.lld; do
+            if [ -x "/usr/bin/${tool}-18" ]; then
+              sudo ln -sfn "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+            fi
+          done
+          clang --version | head -n 1
+
+      - name: Set up PS5_Vulkan, PS5_PayloadSDK, and prebuilt RADV release archive
+        run: |
+          mkdir -p "$HOME/ps5-dev"
+          cd "$HOME/ps5-dev"
+          git clone https://github.com/mihawk-99/PS5_Vulkan.git
+          git -C PS5_Vulkan checkout 7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc
+          git clone https://github.com/mihawk-99/PS5_PayloadSDK.git
+          git -C PS5_PayloadSDK checkout 88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989
+
+          cd "$HOME/ps5-dev/PS5_Vulkan"
+          mkdir -p .deps/native/zlib
+          curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
+            https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          bash tools/setup-native-dependencies.sh
+          bash tools/rebuild-libc.sh
+
+          # Download prebuilt RADV release archive (matching SDK b83202be73e9...)
+          curl -fsSL -o /tmp/radv-ps5-release.tar.zst \
+            https://github.com/CandyIsaChad/tmodloader-ps5/releases/download/radv-ps5/radv-ps5-release.tar.zst
+          tar --zstd -C .deps/native -xf /tmp/radv-ps5-release.tar.zst
+          rm -f /tmp/radv-ps5-release.tar.zst
+          ls -lh .deps/native/radv-release/lib/libvulkan_radeon.ps5.a runtime/libc.prx build/runtime-shim/ps5-native-tool
+
+      - name: Install Rust nightly + rust-src and patch std FreeBSD 11 d_fileno
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          std_src="$(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs"
+          sed -i 's/d_ino: (\*entry_ptr)\.d_fileno,/d_ino: (*entry_ptr).d_fileno as u64,/' "$std_src"
+          grep -n 'd_fileno' "$std_src" | head -n 5
+
+      - name: Prepare patched wgpu-hal 30.0.1
+        run: |
+          mkdir -p tools/ps5/.deps/wgpu-hal
+          curl -fsSL "https://static.crates.io/crates/wgpu-hal/wgpu-hal-30.0.1.crate" | \
+            tar -xz --strip-components=1 -C tools/ps5/.deps/wgpu-hal
+          patch -d tools/ps5/.deps/wgpu-hal -p1 < tools/ps5/patches/wgpu-hal.patch
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/ps5/smoke -> target
+          key: ps5-smoke
+
+      - name: Build rustudio-ps5-smoke PIE ELF
+        run: |
+          chmod +x tools/ps5/ps5-link.sh tools/ps5/package.sh
+          mkdir -p tools/ps5/smoke/.cargo
+          cat > tools/ps5/smoke/.cargo/config.toml <<EOF
+          [target.x86_64-ps5-freebsd]
+          linker = "$GITHUB_WORKSPACE/tools/ps5/ps5-link.sh"
+          rustflags = ["-C", "panic=abort", "--cfg", "ps5", "--cfg", "libc_unstable_freebsd_version=\"11\""]
+          EOF
+          cd tools/ps5/smoke
+          export PS5_VULKAN="$HOME/ps5-dev/PS5_Vulkan"
+          export PS5_LINK_WORK="$GITHUB_WORKSPACE/tools/ps5/.work"
+          cargo +nightly build --release \
+            -Zbuild-std=std,panic_abort \
+            -Zjson-target-spec \
+            --target "$GITHUB_WORKSPACE/tools/ps5/x86_64-ps5-freebsd.json"
+
+      - name: Package PPSA98777 FSELF title
+        run: |
+          export PS5_VULKAN="$HOME/ps5-dev/PS5_Vulkan"
+          export PS5_LINK_WORK="$GITHUB_WORKSPACE/tools/ps5/.work"
+          bash tools/ps5/package.sh \
+            "$GITHUB_WORKSPACE/tools/ps5/smoke/target/x86_64-ps5-freebsd/release/rustudio-ps5-smoke" \
+            "$GITHUB_WORKSPACE/tools/ps5/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-ps5-smoke-PPSA98777
+          path: tools/ps5/dist/PPSA98777.zip

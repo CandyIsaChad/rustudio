@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "rustudio-ps5-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+egui = { path = "../../../vendor/egui" }
+egui-wgpu = { path = "../../../vendor/egui-wgpu" }
+epaint = { path = "../../../vendor/epaint" }
+pollster = "1"
+
+[patch.crates-io]
+egui = { path = "../../../vendor/egui" }
+egui-wgpu = { path = "../../../vendor/egui-wgpu" }
+epaint = { path = "../../../vendor/epaint" }
+wgpu-hal = { path = "../.deps/wgpu-hal" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+panic = "abort"

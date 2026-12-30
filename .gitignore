@@ -24,3 +24,10 @@ checks/**/waxley-data/
 
 /compress.sh
 /apply-patch.sh
+
+# PS5 homebrew build artifacts
+tools/ps5/.deps/
+tools/ps5/.work/
+tools/ps5/dist/
+tools/ps5/smoke/target/
+tools/ps5/smoke/.cargo/
