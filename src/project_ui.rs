@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use egui::{Align, Color32, CornerRadius, Layout, Margin, Pos2, RichText, Sense, Stroke, Vec2};
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 use rustudio_engine::{theme, ti};
 

@@ -1,11 +1,11 @@
 //! Map host controllers to stable Roblox gamepad slots during Play.
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 use gilrs::{Axis, Button, Gamepad, GamepadId, Gilrs};
 use glam::{Vec2, Vec3};
 use rustudio_engine::runtime::ext::GamepadDevice;
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 const BUTTONS: [(Button, &str); 16] = [
     (Button::South, "ButtonA"),
     (Button::East, "ButtonB"),
@@ -24,20 +24,20 @@ const BUTTONS: [(Button, &str); 16] = [
     (Button::DPadLeft, "DPadLeft"),
     (Button::DPadRight, "DPadRight"),
 ];
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 const STICKS: [(&str, Axis, Axis); 2] = [
     ("Thumbstick1", Axis::LeftStickX, Axis::LeftStickY),
     ("Thumbstick2", Axis::RightStickX, Axis::RightStickY),
 ];
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 struct Slot {
     id: GamepadId,
     state: State,
     keys: Vec<&'static str>,
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 #[derive(Default)]
 pub struct Gamepads {
     host: Option<Gilrs>,
@@ -51,13 +51,13 @@ pub struct Gamepads {
     moved: Option<(usize, usize)>,
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 #[derive(Default)]
 pub struct Gamepads {
     reserved: Option<usize>,
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 impl Gamepads {
     pub fn new() -> Self {
         Self::default()
@@ -78,7 +78,7 @@ impl Gamepads {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 #[derive(Clone, Copy, Default)]
 struct State {
     buttons: u32,
@@ -107,7 +107,7 @@ pub struct Frame {
     pub inputs: Vec<Input>,
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 impl Gamepads {
     pub fn new() -> Self {
         // (unit tests read no host pads: each Gilrs starts a hotplug thread
@@ -220,7 +220,7 @@ impl Gamepads {
 /// of its mapped axes (X, then Y). A d-pad reported as a hat (two axes) is
 /// there too, since gilrs's default filters turn the hat into the four
 /// DPad buttons.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 fn supported_keys(pad: Gamepad<'_>) -> Vec<&'static str> {
     let hat = |axis| pad.axis_code(axis).is_some();
     let mut stick_axes = [0usize; 2];
@@ -249,7 +249,7 @@ fn supported_keys(pad: Gamepad<'_>) -> Vec<&'static str> {
 
 /// Moves whatever holds Gamepad1 to the first free slot; returns where it
 /// went (None: Gamepad1 was free, or all eight are full).
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 fn vacate_first<T>(slots: &mut [Option<T>; 8]) -> Option<usize> {
     slots[0].as_ref()?;
     let to = slots.iter().skip(1).position(Option::is_none)? + 1;
@@ -258,12 +258,12 @@ fn vacate_first<T>(slots: &mut [Option<T>; 8]) -> Option<usize> {
 }
 
 /// The first slot a newly plugged-in host pad takes: never the simulated pad's.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 fn free_slot<T>(slots: &[Option<T>; 8], reserved: Option<usize>) -> Option<usize> {
     slots.iter().enumerate().position(|(i, s)| s.is_none() && reserved != Some(i))
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 impl State {
     /// The engine's view of a pad with `keys` in this state.
     fn device(&self, keys: &[&'static str]) -> GamepadDevice {
@@ -327,7 +327,7 @@ impl State {
     }
 }
 
-#[cfg(all(test, not(any(target_os = "ios", target_os = "android"))))]
+#[cfg(all(test, not(any(target_os = "ios", target_os = "android", ps5))))]
 mod tests {
     use super::*;
 

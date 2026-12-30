@@ -1,0 +1,106 @@
+name: PS5 Rustudio Full Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ps5-homebrew]
+    paths:
+      - 'Cargo.toml'
+      - 'src/**'
+      - 'crates/**'
+      - 'tools/ps5/**'
+      - '.github/workflows/ps5-rustudio.yml'
+
+jobs:
+  ps5-rustudio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-18 and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make rsync curl wget unzip zstd patch pkg-config
+          for tool in clang clang++ llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-readelf lld ld.lld; do
+            if [ -x "/usr/bin/${tool}-18" ]; then
+              sudo ln -sfn "/usr/bin/${tool}-18" "/usr/local/bin/${tool}"
+            fi
+          done
+          clang --version | head -n 1
+
+      - name: Set up PS5_Vulkan, PS5_PayloadSDK, and prebuilt RADV release archive
+        run: |
+          mkdir -p "$HOME/ps5-dev"
+          cd "$HOME/ps5-dev"
+          git clone https://github.com/mihawk-99/PS5_Vulkan.git
+          git -C PS5_Vulkan checkout 7f492b4c6f67a4e8c8c67a4272cfeef22abea9cc
+          git clone https://github.com/mihawk-99/PS5_PayloadSDK.git
+          git -C PS5_PayloadSDK checkout 88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989
+
+          cd "$HOME/ps5-dev/PS5_Vulkan"
+          mkdir -p .deps/native/zlib
+          curl -fsSL -o .deps/native/zlib/zlib-1.3.2.tar.gz \
+            https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
+          bash tools/setup-native-dependencies.sh
+          bash tools/rebuild-libc.sh
+
+          curl -fsSL -o /tmp/radv-ps5-release.tar.zst \
+            https://github.com/CandyIsaChad/tmodloader-ps5/releases/download/radv-ps5/radv-ps5-release.tar.zst
+          tar --zstd -C .deps/native -xf /tmp/radv-ps5-release.tar.zst
+          rm -f /tmp/radv-ps5-release.tar.zst
+          ls -lh .deps/native/radv-release/lib/libvulkan_radeon.ps5.a runtime/libc.prx build/runtime-shim/ps5-native-tool
+
+      - name: Install Rust nightly + rust-src and patch std FreeBSD 11 d_fileno
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          std_src="$(rustc +nightly --print sysroot)/lib/rustlib/src/rust/library/std/src/sys/fs/unix.rs"
+          sed -i 's/d_ino: (\*entry_ptr)\.d_fileno,/d_ino: (*entry_ptr).d_fileno as u64,/' "$std_src"
+
+      - name: Prepare patched wgpu-hal 30.0.1
+        run: |
+          mkdir -p tools/ps5/.deps/wgpu-hal
+          curl -fsSL "https://static.crates.io/crates/wgpu-hal/wgpu-hal-30.0.1.crate" | \
+            tar -xz --strip-components=1 -C tools/ps5/.deps/wgpu-hal
+          patch -d tools/ps5/.deps/wgpu-hal -p1 < tools/ps5/patches/wgpu-hal.patch
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ps5-rustudio-v1
+
+      - name: Build rustudio-ps5 PIE ELF
+        run: |
+          chmod +x tools/ps5/ps5-link.sh tools/ps5/package.sh tools/ps5/ps5-cc.sh tools/ps5/ps5-cxx.sh
+          export PS5_VULKAN="$HOME/ps5-dev/PS5_Vulkan"
+          export PS5_PAYLOAD_SDK="$PS5_VULKAN/.deps/native/ps5-payload-sdk"
+          export PS5_LINK_WORK="$GITHUB_WORKSPACE/tools/ps5/.work"
+          export CC_x86_64_ps5_freebsd="$GITHUB_WORKSPACE/tools/ps5/ps5-cc.sh"
+          export CXX_x86_64_ps5_freebsd="$GITHUB_WORKSPACE/tools/ps5/ps5-cxx.sh"
+          export AR_x86_64_ps5_freebsd="$(command -v llvm-ar)"
+          export RANLIB_x86_64_ps5_freebsd="$(command -v llvm-ranlib)"
+          export CXXSTDLIB_x86_64_ps5_freebsd=""
+          export RUSTUDIO_GIT_SHA="$(git rev-parse --short HEAD)"
+
+          cargo +nightly build \
+            -p rustudio-ps5 \
+            --release \
+            -Zbuild-std=std,panic_abort \
+            -Zjson-target-spec \
+            --target "$GITHUB_WORKSPACE/tools/ps5/x86_64-ps5-freebsd.json" \
+            --config "target.x86_64-ps5-freebsd.linker=\"$GITHUB_WORKSPACE/tools/ps5/ps5-link.sh\"" \
+            --config 'target.x86_64-ps5-freebsd.rustflags=["-C","panic=abort","--cfg","ps5","--cfg","libc_unstable_freebsd_version=\"11\""]' \
+            --config "patch.crates-io.wgpu-hal.path=\"$GITHUB_WORKSPACE/tools/ps5/.deps/wgpu-hal\""
+
+      - name: Package PPSA98778 FSELF title
+        run: |
+          export PS5_VULKAN="$HOME/ps5-dev/PS5_Vulkan"
+          export PS5_LINK_WORK="$GITHUB_WORKSPACE/tools/ps5/.work"
+          bash tools/ps5/package.sh \
+            "$GITHUB_WORKSPACE/target/x86_64-ps5-freebsd/release/rustudio-ps5" \
+            "$GITHUB_WORKSPACE/tools/ps5/dist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-ps5-PPSA98778
+          path: tools/ps5/dist/PPSA98778.zip

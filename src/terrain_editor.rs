@@ -16,7 +16,7 @@ use glam::Vec3;
 use rbx_dom_weak::types::{BinaryString, Ref, Variant};
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 use rbx_dom_weak::ustr;
 

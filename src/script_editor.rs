@@ -1817,7 +1817,7 @@ pub struct ScriptTabs {
 }
 
 fn vim_clipboard_text(explicit: bool) -> Option<String> {
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
     {
         let _ = explicit;
         let selection = crate::wayland_dnd::read_selection_text();
@@ -1836,7 +1836,7 @@ fn vim_clipboard_text(explicit: bool) -> Option<String> {
         }
         read_text_clipboard()
     }
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", ps5))]
     {
         let _ = explicit;
         read_text_clipboard()

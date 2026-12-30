@@ -1540,7 +1540,7 @@ impl Editor {
     /// Opens the OS file / photo picker to attach image(s) or text/code file(s)
     /// to the AI Assistant composer.
     pub fn assistant_pick_attachments(&mut self) {
-        #[cfg(any(target_os = "ios", target_os = "android"))]
+        #[cfg(any(target_os = "ios", target_os = "android", ps5))]
         use rustudio_core::ios_dialog as rfd;
 
         let d = rfd::AsyncFileDialog::new()

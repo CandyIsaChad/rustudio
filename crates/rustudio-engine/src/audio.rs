@@ -1049,7 +1049,12 @@ impl Audio {
                 Err(e) => Output::Failed(format!("cannot start audio thread: {e}")),
             };
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(ps5)]
+        {
+            let _ = tx;
+            return Output::Failed("PS5 audio output disabled".into());
+        }
+        #[cfg(not(any(target_os = "android", ps5)))]
         {
             let (hold_tx, hold_rx) = mpsc::channel::<()>();
             let spawned = std::thread::Builder::new()
@@ -2311,19 +2316,27 @@ fn graph_device() -> Option<&'static Arc<GraphDevice>> {
                     })
                     .is_ok()
             }
-            None => std::thread::Builder::new()
-                .name("rustudio-graph-audio".into())
-                .spawn(move || {
-                    if let Ok(mut sink) = rodio::DeviceSinkBuilder::open_default_sink() {
-                        sink.log_on_drop(false);
-                        sink.mixer().add(src);
-                        // The sink lives as long as the process.
-                        loop {
-                            std::thread::park();
+            None => {
+                #[cfg(ps5)]
+                {
+                    let _ = src;
+                    false
+                }
+                #[cfg(not(ps5))]
+                std::thread::Builder::new()
+                    .name("rustudio-graph-audio".into())
+                    .spawn(move || {
+                        if let Ok(mut sink) = rodio::DeviceSinkBuilder::open_default_sink() {
+                            sink.log_on_drop(false);
+                            sink.mixer().add(src);
+                            // The sink lives as long as the process.
+                            loop {
+                                std::thread::park();
+                            }
                         }
-                    }
-                })
-                .is_ok(),
+                    })
+                    .is_ok()
+            }
         };
         ok.then_some(dev)
     })

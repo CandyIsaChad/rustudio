@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::Receiver;
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 
 use egui::{Color32, RichText, Vec2};

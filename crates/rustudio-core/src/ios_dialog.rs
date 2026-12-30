@@ -12,6 +12,16 @@ use std::path::{Path, PathBuf};
 use crate::ios_ffi as ffi;
 #[cfg(target_os = "android")]
 use crate::android_ffi as ffi;
+#[cfg(ps5)]
+mod ffi {
+    use std::path::PathBuf;
+    pub fn file_dialog(_mode: i32, _title: &str, _file_name: &str, _exts: &str) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    pub fn alert(title: &str, body: &str) {
+        log::warn!(target: "rustudio::ps5", "Alert: {title}: {body}");
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FileHandle {

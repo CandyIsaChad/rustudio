@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android"]
+members = [".", "crates/rustudio-addons", "crates/rustudio-profiler-ui", "crates/rustudio-core", "crates/rustudio-physics", "crates/rustudio-render", "crates/rustudio-engine", "crates/rustudio-player", "crates/rustudio-account", "crates/rustudio-net", "crates/rustudio-web", "crates/rustudio-ios", "crates/rustudio-android", "crates/rustudio-ps5"]
 resolver = "2"
 
 [workspace.package]
@@ -55,25 +55,30 @@ rustudio-net = { path = "crates/rustudio-net" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libc = "0.2"
-eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
 winit = { version = "0.30", default-features = false }
 pollster = "1"
 mlua = { version = "0.12", features = ["luau"] }
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 notify = "8"
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes)
 ureq = "3"
 dirs = "6"
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", ps5)))'.dependencies]
+eframe = { version = "0.36", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "links"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+
+[target.'cfg(ps5)'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["vorbis", "mp3", "wav", "flac"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))'.dependencies]
 arboard = { version = "3.7", default-features = false }
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", ps5)))'.dependencies]
 # HttpService:CreateWebStreamClient (WebSocket type)
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
-# rustls-native-certs uses Unix certificate files on iOS, not the system trust store.
+[target.'cfg(any(target_os = "ios", ps5))'.dependencies]
+# rustls-native-certs uses Unix certificate files on iOS/PS5, not the system trust store.
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -135,14 +140,14 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSData", "NSArray"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent", "NSPasteboard"] }
 
-[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android", ps5)))'.dependencies]
 rfd = "0.15"
 
 [target.'cfg(target_os = "android")'.dependencies]
 eframe = { version = "0.36", default-features = false, features = ["wgpu", "android-native-activity", "default_fonts", "links"] }
 android-activity = { version = "0.6", features = ["native-activity"] }
 
-[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+[target.'cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5)))'.dependencies]
 # Custom-MIME OS clipboard for Roblox Studio interoperability (os_clipboard.rs).
 x11rb = { version = "0.13", default-features = false }
 wayland-client = "0.31"

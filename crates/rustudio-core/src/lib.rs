@@ -48,7 +48,7 @@ pub mod android_ffi;
 pub mod android_adpf;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 pub mod android_telemetry;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 pub mod ios_dialog;
 #[cfg(target_os = "android")]
 pub use ios_dialog as android_dialog;

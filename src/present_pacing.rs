@@ -26,29 +26,29 @@ pub fn install() {
 
 fn observe(stage: PresentStage, window: &winit::window::Window, render_state: &egui_wgpu::RenderState) {
     let frame = crate::present_trace::stage(&stage, render_state);
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     if matches!(stage, PresentStage::Present) {
         wayland::before_present(window, frame);
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     let _ = (window, frame);
 }
 
 /// The display's most recent vblank the compositor reported and its refresh
 /// period; None without Wayland presentation feedback.
 pub fn vblank() -> Option<(Instant, Duration)> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     return wayland::vblank();
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     None
 }
 
 /// The active display's refresh rate in millihertz from Wayland presentation
 /// feedback, if known.
 pub fn refresh_mhz() -> Option<u32> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     return wayland::refresh_mhz();
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     None
 }
 
@@ -56,17 +56,17 @@ pub fn refresh_mhz() -> Option<u32> {
 /// Unlimited or an explicit FPS cap above the display refresh rate on a
 /// Mailbox surface).
 pub fn set_bypass_frame_callback(bypass: bool) {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     wayland::set_bypass_frame_callback(bypass);
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     let _ = bypass;
 }
 
 /// Whether Wayland `wl_surface.frame` vblank throttling is currently bypassed.
 pub fn bypass_frame_callback() -> bool {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     return wayland::bypass_frame_callback();
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     false
 }
 
@@ -86,7 +86,7 @@ pub fn now_us() -> u64 {
 }
 
 /// `wp_presentation` feedback for each presented root frame.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 mod wayland {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
     use std::sync::{Mutex, OnceLock};

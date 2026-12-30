@@ -13,7 +13,7 @@
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver};
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 
 use egui::{

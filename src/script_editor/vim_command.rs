@@ -4,7 +4,7 @@ use rbx_dom_weak::types::{Ref, Variant};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 
 #[derive(Default)]

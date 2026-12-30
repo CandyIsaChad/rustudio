@@ -30,7 +30,7 @@ use rustudio_account::generation::{
     ModelGenOutput, ModelGenRequest, SuggestedSize, TextureGenOutput, TextureGenRequest,
 };
 use rustudio_core::doc;
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 use rustudio_core::time::Instant;
 use rustudio_engine::{theme, ti};

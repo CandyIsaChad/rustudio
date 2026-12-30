@@ -168,16 +168,23 @@ fn play_santa_and_bells() {
             }
             let _guard = Guard;
 
-            let Ok(source) = decode_santa_audio() else {
+            #[cfg(ps5)]
+            {
                 return;
-            };
-            let Ok(mut sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
-                return;
-            };
-            sink.log_on_drop(false);
-            let player = rodio::Player::connect_new(sink.mixer());
-            player.append(source);
-            player.sleep_until_end();
+            }
+            #[cfg(not(ps5))]
+            {
+                let Ok(source) = decode_santa_audio() else {
+                    return;
+                };
+                let Ok(mut sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+                    return;
+                };
+                sink.log_on_drop(false);
+                let player = rodio::Player::connect_new(sink.mixer());
+                player.append(source);
+                player.sleep_until_end();
+            }
         });
     if spawned.is_err() {
         AUDIO_PLAYING.store(false, Ordering::Release);

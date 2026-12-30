@@ -1,0 +1,20 @@
+[package]
+name = "rustudio-ps5"
+description = "PlayStation 5 homebrew entry point for rustudio (PS5_Vulkan RADV + wgpu + egui)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustudio-ps5"
+path = "src/main.rs"
+
+[target.'cfg(ps5)'.dependencies]
+rustudio = { path = "../.." }
+rustudio-core = { path = "../rustudio-core" }
+rustudio-render = { path = "../rustudio-render" }
+egui = "0.36"
+egui-wgpu = { version = "0.36", features = ["capture"] }
+pollster = "1"
+log = "0.4"
+parking_lot = "0.12"

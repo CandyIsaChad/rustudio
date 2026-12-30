@@ -3,7 +3,7 @@
 
 use crate::{Error, Result};
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 const SERVICE: &str = "rustudio";
 const API_KEY_USER: &str = "roblox-open-cloud-api-key";
 /// Left behind by OAuth sign-in before the cookie session; removed on sight.
@@ -28,14 +28,14 @@ pub(crate) enum LoadOutcome {
     Unavailable,
 }
 
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 const KEYRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Runs a Linux Secret Service (D-Bus) keyring operation with a bounded timeout.
 /// When `gnome-keyring-daemon` / Secret Service is locked or wedged, `zbus` calls
 /// can block for tens of seconds or indefinitely; timing out cleanly lets callers
 /// fall back to the local file or cookie file instead of hanging Play/CoreScripts.
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn run_keyring_bounded_with<T: Send + 'static>(
     timeout: std::time::Duration,
     hung_count: &'static std::sync::atomic::AtomicUsize,
@@ -90,7 +90,7 @@ fn run_keyring_bounded_with<T: Send + 'static>(
     }
 }
 
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn run_keyring_bounded<T: Send + 'static>(
     op: impl FnOnce() -> std::result::Result<T, keyring::Error> + Send + 'static,
 ) -> std::result::Result<T, keyring::Error> {
@@ -98,7 +98,7 @@ fn run_keyring_bounded<T: Send + 'static>(
     run_keyring_bounded_with(KEYRING_TIMEOUT, &HUNG_COUNT, op)
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 fn keyring_error_detail(e: &keyring::Error) -> String {
     match e {
         keyring::Error::NoDefaultStore => match keyring::Entry::store_status() {
@@ -115,17 +115,17 @@ fn keyring_error_detail(e: &keyring::Error) -> String {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_os = "ios", target_os = "android", ps5)))]
 fn raw_entry(user: &str) -> std::result::Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new(SERVICE, user)
 }
 
-#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android"))), target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android", ps5))), target_os = "macos", target_os = "windows"))]
 fn entry(user: &str) -> Result<keyring::Entry> {
     raw_entry(user).map_err(|e| Error(keyring_error_detail(&e)))
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn should_fallback(err: &keyring::Error) -> bool {
     matches!(
         err,
@@ -136,7 +136,7 @@ fn should_fallback(err: &keyring::Error) -> bool {
     )
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn local_secret_path(user: &str) -> std::path::PathBuf {
     let base = dirs::data_local_dir()
         .or_else(dirs::config_dir)
@@ -148,7 +148,7 @@ fn local_secret_path(user: &str) -> std::path::PathBuf {
     base.join("rustudio").join("secrets").join(safe)
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn local_load_from(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -170,7 +170,7 @@ fn local_load_from(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn local_save_to(path: &std::path::Path, secret: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -207,7 +207,7 @@ fn local_save_to(path: &std::path::Path, secret: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn local_delete_at(path: &std::path::Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -216,7 +216,7 @@ fn local_delete_at(path: &std::path::Path) -> Result<()> {
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn load_outcome_with_fallback(
     keyring_get: impl FnOnce() -> std::result::Result<Vec<u8>, keyring::Error>,
     keyring_set: impl FnOnce(&[u8]) -> std::result::Result<(), keyring::Error>,
@@ -244,7 +244,7 @@ fn load_outcome_with_fallback(
     }
 }
 
-#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn load_with_fallback(
     keyring_get: impl FnOnce() -> std::result::Result<Vec<u8>, keyring::Error>,
     keyring_set: impl FnOnce(&[u8]) -> std::result::Result<(), keyring::Error>,
@@ -257,7 +257,7 @@ fn load_with_fallback(
     })
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn save_with_fallback(
     secret: &[u8],
     keyring_set: impl FnOnce(&[u8]) -> std::result::Result<(), keyring::Error>,
@@ -280,7 +280,7 @@ fn save_with_fallback(
     }
 }
 
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 fn delete_with_fallback(
     keyring_delete: impl FnOnce() -> std::result::Result<(), keyring::Error>,
     local_delete: impl FnOnce() -> Result<()>,
@@ -295,7 +295,7 @@ fn delete_with_fallback(
     kr_res
 }
 
-#[cfg(all(any(target_os = "ios", target_os = "android"), not(test)))]
+#[cfg(all(any(target_os = "ios", target_os = "android", ps5), not(test)))]
 fn mobile_secret_path(user: &str) -> std::path::PathBuf {
     let base = std::env::var_os("HOME")
         .map(|h| {
@@ -316,7 +316,7 @@ fn mobile_secret_path(user: &str) -> std::path::PathBuf {
 
 /// The secret stored for `user` under service `rustudio`, if any. Raw
 /// bytes, so Windows (which stores a password as UTF-16) fits twice as much.
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     let path = local_secret_path(user);
     let user_get = user.to_owned();
@@ -332,7 +332,7 @@ pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     )
 }
 
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     let path = local_secret_path(user);
     let user_set = user.to_owned();
@@ -347,7 +347,7 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     )
 }
 
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 pub(crate) fn delete(user: &str) -> Result<()> {
     let path = local_secret_path(user);
     let user_del = user.to_owned();
@@ -382,7 +382,7 @@ pub(crate) fn delete(user: &str) -> Result<()> {
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), any(target_os = "ios", target_os = "android", ps5)))]
 pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     let p = mobile_secret_path(user);
     match std::fs::read(&p) {
@@ -392,7 +392,7 @@ pub(crate) fn load_outcome(user: &str) -> Result<LoadOutcome> {
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), any(target_os = "ios", target_os = "android", ps5)))]
 pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     use std::os::unix::fs::PermissionsExt;
     let p = mobile_secret_path(user);
@@ -404,7 +404,7 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<StorageBackend> {
     Ok(StorageBackend::Keyring)
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), any(target_os = "ios", target_os = "android", ps5)))]
 pub(crate) fn delete(user: &str) -> Result<()> {
     let p = mobile_secret_path(user);
     match std::fs::remove_file(&p) {
@@ -452,7 +452,7 @@ pub(crate) fn delete(user: &str) -> Result<()> {
 
 pub struct PublishKeyStore;
 
-#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(not(test), unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 impl PublishKeyStore {
     pub fn save(key: &str) -> Result<()> {
         let val = key.trim().to_owned();
@@ -482,7 +482,7 @@ impl PublishKeyStore {
     }
 }
 
-#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android"))), target_os = "macos", target_os = "windows"))]
+#[cfg(any(all(test, not(any(target_os = "ios", target_os = "android", ps5))), target_os = "macos", target_os = "windows"))]
 impl PublishKeyStore {
     fn entry(user: &str) -> Result<keyring::Entry> {
         entry(user)
@@ -517,7 +517,7 @@ impl PublishKeyStore {
     }
 }
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 impl PublishKeyStore {
     pub fn save(key: &str) -> Result<()> {
         let _ = save(API_KEY_USER, key.trim().as_bytes())?;
@@ -543,7 +543,7 @@ impl PublishKeyStore {
     }
 }
 
-#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[cfg(all(test, unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", ps5))))]
 mod tests {
     use super::*;
     use std::cell::RefCell;

@@ -43,24 +43,29 @@ skrifa = { version = "0.44", default-features = false, features = ["std", "autoh
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # services domain: HttpService (real HTTP), EncodingService (zstd, hashes).
 ureq = "3"
-# audio / audio_capture / audio_dsp.
-rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
 libc = "0.2"
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", ps5)))'.dependencies]
+# audio / audio_capture / audio_dsp.
+rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav", "flac"] }
+
+[target.'cfg(ps5)'.dependencies]
+rodio = { version = "0.23", default-features = false, features = ["vorbis", "mp3", "wav", "flac"] }
+
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))'.dependencies]
 # luau-jit: Luau's code generator for --!native scripts (vendor mlua: only
-# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off). Disabled on iOS/Android
-# to avoid W^X / SELinux execmem restrictions on mobile devices.
+# those, as Roblox; RUSTUDIO_NO_NATIVE=1 turns it off). Disabled on iOS/Android/PS5
+# to avoid W^X / SELinux execmem restrictions.
 mlua = { version = "0.12", features = ["luau", "luau-jit"] }
 
-[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "android", ps5))'.dependencies]
 mlua = { version = "0.12", features = ["luau"] }
 
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", ps5)))'.dependencies]
 # HttpService:CreateWebStreamClient (WebSocket type).
 tungstenite = { version = "0.30", features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(any(target_os = "ios", ps5))'.dependencies]
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

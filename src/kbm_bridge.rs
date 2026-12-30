@@ -125,7 +125,7 @@ pub fn local_lan_ip() -> Option<String> {
 /// Returns whether the iOS Desktop KBM bridge mode is enabled on this build.
 #[inline]
 pub fn is_desktop_kbm_mode() -> bool {
-    cfg!(target_os = "ios")
+    cfg!(any(target_os = "ios", ps5))
 }
 
 /// Returns whether UIKit touch events should be dropped in favor of the PC KBM bridge.
@@ -320,7 +320,11 @@ fn device_name() -> String {
         }
         return "iPadOS".into();
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(ps5)]
+    {
+        return "PlayStation 5".into();
+    }
+    #[cfg(not(any(target_os = "ios", ps5)))]
     {
         "Rustudio".into()
     }
@@ -328,7 +332,7 @@ fn device_name() -> String {
 
 /// Initializes desktop-style UI mode and starts the UDP listener on iOS.
 pub fn init_desktop_mode() {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", ps5))]
     {
         rustudio_core::rustudio_settings::set_touch_device(false);
         if !rustudio_core::rustudio_settings::has_mobile_ui_override() {

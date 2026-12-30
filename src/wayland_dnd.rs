@@ -15,11 +15,11 @@
 
 use std::path::PathBuf;
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 #[derive(Debug)]
 struct WaylandDroppedFile(PathBuf);
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 impl egui::DroppedFile for WaylandDroppedFile {
     fn path(&self) -> &std::path::Path {
         &self.0
@@ -104,19 +104,19 @@ fn hex_val(b: u8) -> Option<u8> {
 /// # Safety
 /// `display` must be a valid live `wl_display` pointer owned by winit for the
 /// lifetime of the process.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 pub unsafe fn init_wayland_display(display: *mut std::ffi::c_void) {
     imp::init(display);
 }
 
-#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
 pub unsafe fn init_wayland_display(_display: *mut std::ffi::c_void) {}
 
 /// Supplies the `egui::Context` used to wake the UI when a Wayland file drop completes.
 pub fn set_egui_ctx(ctx: egui::Context) {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     imp::set_ctx(ctx);
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     let _ = ctx;
 }
 
@@ -124,7 +124,7 @@ pub fn set_egui_ctx(ctx: egui::Context) {
 /// X11, Windows, and macOS.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn init_native_window(raw: eframe::egui_wgpu::wgpu::rwh::RawWindowHandle) {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     {
         use eframe::egui_wgpu::wgpu::rwh::RawWindowHandle;
         match raw {
@@ -162,7 +162,7 @@ pub fn init_web_canvas() {
 /// appends them to `raw.dropped_files`, also updating the pointer position to
 /// the Wayland drop coordinates.
 pub fn drain_into_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     {
         let (paths, raw_pos) = imp::take_dropped();
         if let Some((x, y)) = raw_pos {
@@ -175,7 +175,7 @@ pub fn drain_into_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
             raw.dropped_files.push(std::sync::Arc::new(WaylandDroppedFile(path)));
         }
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     {
         let _ = (ctx, raw);
     }
@@ -184,7 +184,7 @@ pub fn drain_into_raw_input(ctx: &egui::Context, raw: &mut egui::RawInput) {
 /// Returns the best cursor position (in egui logical points) for a file drop on
 /// the current platform (Wayland, X11, Windows, macOS, or Web).
 pub fn drop_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     {
         if let Some(p) = imp::take_last_drop_pos() {
             return Some(p);
@@ -222,11 +222,11 @@ pub fn drop_cursor_pos(ctx: &egui::Context) -> Option<egui::Pos2> {
 /// `m_vDevices[0]` so `smithay-clipboard` never receives `Selection` offers.
 /// Exposing text reads here keeps Ctrl+V paste working without giving up DnD.
 pub fn read_selection_text() -> Option<String> {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     {
         imp::read_selection_text()
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     {
         None
     }
@@ -237,11 +237,11 @@ pub fn read_selection_text() -> Option<String> {
 /// offer, meaning `smithay-clipboard` did not receive it and any `Event::Paste`
 /// produced by `egui-winit` came from `arboard`'s XWayland fallback.
 pub fn owns_primary_selection() -> bool {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     {
         crate::hypr::active() && imp::has_selection_offer()
     }
-    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5))))]
     {
         false
     }
@@ -251,7 +251,7 @@ pub fn owns_primary_selection() -> bool {
 // Linux X11 live pointer query on drop
 // ---------------------------------------------------------------------------
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 mod x11_cursor {
     use std::sync::atomic::{AtomicU32, Ordering};
     use x11rb::protocol::xproto::ConnectionExt as _;
@@ -452,7 +452,7 @@ mod web_cursor {
 // Linux Wayland native wl_data_device DnD listener
 // ---------------------------------------------------------------------------
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
 mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -991,7 +991,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     #[test]
     fn picks_preferred_wayland_text_mime_and_normalizes_line_endings() {
         let s = |v: &[&str]| v.iter().map(|m| m.to_string()).collect::<Vec<_>>();
@@ -1023,7 +1023,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), not(ps5)))]
     #[test]
     fn read_fd_with_timeout_reads_pipe_and_respects_byte_limit() {
         use std::io::Write;

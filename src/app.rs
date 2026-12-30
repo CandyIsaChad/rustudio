@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use rustudio_core::time::{Duration, Instant};
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 
 use egui::RichText;
@@ -783,6 +783,71 @@ impl RustudioApp {
         app.ed.plugin_bar.icons.set_repaint_context(cc.egui_ctx.clone());
         rustudio_core::load_trace::mark("app created");
         app
+    }
+
+    #[cfg(ps5)]
+    pub fn new_ps5(
+        egui_ctx: &egui::Context,
+        wgpu_render_state: egui_wgpu::RenderState,
+        open: Option<std::path::PathBuf>,
+        demo: bool,
+    ) -> Self {
+        crate::kbm_bridge::init_desktop_mode();
+        let harness = Harness {
+            run: RunHarness::default(),
+            selftest: None,
+            ui_shots: None,
+            open_roblox: None,
+            team_create: None,
+            team_create_read_only: false,
+            roblox_picker: None,
+            roblox_settings: false,
+            ui_due: Vec::new(),
+            overlays: false,
+            plugin_files: Vec::new(),
+            installed_plugins: Vec::new(),
+            plugin_dirs: Vec::new(),
+            no_plugins: false,
+            plugins_started: false,
+            addon_dirs: Vec::new(),
+            with_addons: false,
+            no_addons: false,
+            device: None,
+            start_play_multi: None,
+        };
+        let mut app = Self::new_in(egui_ctx, Some(wgpu_render_state), None, open, harness, demo);
+        app.ed.plugins.set_repaint_context(egui_ctx.clone());
+        app.ed.plugin_store.set_repaint_context(egui_ctx.clone());
+        app.ed.plugin_bar.icons.set_repaint_context(egui_ctx.clone());
+        crate::kbm_bridge::register_context(egui_ctx);
+        app.egui_ctx = Some(egui_ctx.clone());
+        app
+    }
+
+    #[cfg(ps5)]
+    pub fn ps5_raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        <Self as eframe::App>::raw_input_hook(self, ctx, raw);
+    }
+
+    #[cfg(ps5)]
+    pub fn ps5_frame(&mut self, ui: &mut egui::Ui) {
+        rustudio_render::gpu_health::check();
+        rustudio_render::pipeline_cache::save(false);
+        if let Some(message) = rustudio_render::gpu_health::take_uncaptured() {
+            self.ed.warn(message);
+        }
+        self.last_ui_frame = Some(Instant::now());
+        if self.egui_ctx.is_none() {
+            let ctx_clone = ui.ctx().clone();
+            crate::kbm_bridge::register_context(&ctx_clone);
+            self.egui_ctx = Some(ctx_clone);
+        }
+        self.frame(ui);
+    }
+
+    #[cfg(ps5)]
+    pub fn ps5_on_exit(&mut self) {
+        <Self as eframe::App>::on_exit(self);
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -5053,7 +5118,7 @@ impl TabViewer for Viewer<'_> {
     // the main DockArea so floating panels never get a duplicate OS title bar
     // and can be dragged right back onto any panel as a tab.
     fn pop_out_docks_back(&self, tab: &Tab) -> bool {
-        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
             self.window.is_some() || self.ed.ui.floating_tabs.contains(tab)
         } else {
             self.window.is_some()
@@ -5072,7 +5137,7 @@ impl TabViewer for Viewer<'_> {
 
     fn on_pop_out(&mut self, tab: &mut Tab) {
         use crate::panels::DockMove;
-        let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+        let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
             if self.window.is_some() {
                 DockMove::DockBack(*tab)
             } else if self.ed.ui.floating_tabs.contains(tab) {
@@ -5093,7 +5158,7 @@ impl TabViewer for Viewer<'_> {
         if *tab == Tab::Viewport {
             return;
         }
-        let single_vp = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android"));
+        let single_vp = cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5));
         let alone = self.window.is_some()
             && self.ed.ui.popped.iter().find(|(k, _)| Some(k.as_str()) == self.window).is_some_and(|(_, t)| t.len() == 1);
         let floating = self.window.is_none() && self.ed.ui.floating_tabs.contains(tab);
@@ -5309,7 +5374,7 @@ impl RustudioApp {
         // the DockArea's own tab bar. Migrate any persisted/restored `popped`
         // windows into native floating DockArea surfaces and clear `Home::Window`
         // entries so saved layouts never resurrect duplicate title bars.
-        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
             let had_window_homes = self
                 .panels
                 .homes
@@ -5468,7 +5533,7 @@ impl RustudioApp {
         });
         // (Tabs dragged out of the main dock stay floating inside it.)
         for mv in std::mem::take(&mut self.ed.ui.dock_moves) {
-            let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+            let mv = if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
                 match mv {
                     crate::panels::DockMove::PopOut(t) => crate::panels::DockMove::Float(t),
                     other => other,
@@ -5566,12 +5631,12 @@ fn last_copy_text_command(commands: &[egui::OutputCommand]) -> Option<&str> {
 /// stores `ctx.copy_text(...)` in an in-memory string. Mirror every queued
 /// `OutputCommand::CopyText` to the native OS pasteboard so Desktop UI copy
 /// buttons and keyboard copy shortcuts work on iOS and Android too.
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 fn flush_mobile_clipboard_commands(ctx: &egui::Context) {
     let copied = ctx.output(|o| last_copy_text_command(&o.commands).map(str::to_owned));
     if let Some(text) = copied {
         crate::android_bridge::clipboard_set(&text);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", ps5))]
         crate::kbm_bridge::on_local_clipboard_copy(&text);
     }
 }
@@ -5604,7 +5669,7 @@ fn finish_mobile_ime_and_clipboard(ctx: &egui::Context) {
     // `o.ime` here prevents `egui-winit` from calling `winit`'s `set_ime_allowed`
     // with zero debounce or `should_interrupt_composition` hide/show flickers.
     ctx.output_mut(|o| o.ime = None);
-    #[cfg(any(target_os = "ios", target_os = "android"))]
+    #[cfg(any(target_os = "ios", target_os = "android", ps5))]
     flush_mobile_clipboard_commands(ctx);
 }
 
@@ -5774,6 +5839,8 @@ impl eframe::App for RustudioApp {
         }
         #[cfg(target_os = "android")]
         drain_android_ime_events(raw);
+        #[cfg(ps5)]
+        let _ps5_kbm_paste = crate::kbm_bridge::drain_into_raw_input(ctx, raw);
         #[cfg(target_os = "ios")]
         let ios_paste_hydrated = {
             let native_paste = drain_ios_input_events(ctx, raw);
@@ -7372,7 +7439,7 @@ impl RustudioApp {
                     } else if tab == Tab::Profiler {
                         // (the mockup's size, smaller on a small screen)
                         let size = egui::vec2(1440.0, 900.0).min(ctx.content_rect().size() * 0.92);
-                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
                             let sz = size.min((dock_rect.size() - egui::vec2(12.0, 12.0)).max(egui::vec2(180.0, 140.0)));
                             let at = dock_rect.center() - sz / 2.0;
                             let surface = self.dock.add_window(vec![tab]);
@@ -7383,7 +7450,7 @@ impl RustudioApp {
                             self.panels.pop_out(tab, [size.x, size.y], None);
                         }
                     } else if crate::panels::placement(tab.key()).floats {
-                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android")) {
+                        if cfg!(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)) {
                             let sz = egui::vec2(420.0, 520.0).min((dock_rect.size() - egui::vec2(12.0, 12.0)).max(egui::vec2(180.0, 140.0)));
                             let at = dock_rect.center() - sz / 2.0;
                             let surface = self.dock.add_window(vec![tab]);

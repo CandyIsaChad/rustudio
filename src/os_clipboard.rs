@@ -56,7 +56,7 @@ pub fn take_pending_paste_key() -> Option<bool> {
 /// lifetime of the process (as winit's root display does).
 #[allow(unused_variables)]
 pub unsafe fn init_wayland_display(display_ptr: *mut std::ffi::c_void) {
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5)))]
     linux::init_wayland_display(display_ptr);
 }
 
@@ -91,7 +91,7 @@ pub fn invalidate_probe_cache() {
 // Linux (Wayland data-control / core wl_data_device + X11 via x11rb)
 // =============================================================================
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5)))]
 mod linux {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicPtr, Ordering};
@@ -1407,7 +1407,7 @@ mod linux {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5)))]
 use linux as imp;
 
 // =============================================================================
@@ -1642,7 +1642,7 @@ use mac as imp;
 #[cfg(not(any(
     windows,
     target_os = "macos",
-    all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"))
+    all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5))
 )))]
 mod imp {
     pub(super) fn set_roblox_instances(_bytes: &[u8]) -> bool {
@@ -1685,7 +1685,7 @@ mod tests {
     /// never overwrites the developer's clipboard).
     #[test]
     #[ignore]
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios"), not(ps5)))]
     fn live_os_clipboard_roundtrip() {
         let mut doc = rustudio_core::doc::Document::new_place();
         let ws = doc.workspace().unwrap();

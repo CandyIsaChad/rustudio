@@ -2,11 +2,6 @@ name: PS5 Smoke Test Build
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ps5-homebrew]
-    paths:
-      - 'tools/ps5/**'
-      - '.github/workflows/ps5-smoke.yml'
 
 jobs:
   ps5-smoke:

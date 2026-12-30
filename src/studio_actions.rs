@@ -6,7 +6,7 @@
 use egui::{Color32, Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
-#[cfg(any(target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "ios", target_os = "android", ps5))]
 use rustudio_core::ios_dialog as rfd;
 
 use crate::app::{Editor, PendingAction, Tab, Tool};
