@@ -86,6 +86,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: Some(&surface),
         force_fallback_adapter: false,
+        apply_limit_buckets: false,
     }))
     .expect("request Vulkan adapter on PS5");
 
@@ -118,19 +119,13 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
     let width: u32 = 1920;
     let height: u32 = 1080;
-    surface.configure(
-        &device,
-        &wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width,
-            height,
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-        },
-    );
+    let mut config = surface
+        .get_default_config(&adapter, width, height)
+        .expect("default surface config");
+    config.format = format;
+    config.present_mode = wgpu::PresentMode::Fifo;
+    config.desired_maximum_frame_latency = 2;
+    surface.configure(&device, &config);
 
     set_stage("egui-init");
     let egui_ctx = egui::Context::default();
@@ -222,7 +217,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
         let t = start.elapsed().as_secs_f32();
         let full_output = egui_ctx.run_ui(raw_input, |ui| {
-            egui::CentralPanel::default().show_inside(ui, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 ui.heading("Rustudio PS5 — Native RADV Vulkan 1.4 + wgpu 30 + egui 0.36");
                 ui.separator();
                 ui.label(format!("GPU: {gpu_name}"));
@@ -252,8 +247,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         });
 
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        for (id, delta) in &full_output.textures_delta.set {
-            egui_renderer.update_texture(&device, &queue, *id, delta);
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                egui_renderer.update_texture(&device, &queue, *id, delta);
+            }
         }
 
         let frame = match surface.get_current_texture() {
@@ -301,7 +298,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         }
 
         queue.submit(extra_cmds.into_iter().chain(core::iter::once(encoder.finish())));
-        frame.present();
+        queue.present(frame);
 
         for id in &full_output.textures_delta.free {
             egui_renderer.free_texture(id);
