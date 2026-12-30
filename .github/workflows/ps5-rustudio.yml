@@ -89,7 +89,7 @@ jobs:
             -Zjson-target-spec \
             --target "$GITHUB_WORKSPACE/tools/ps5/x86_64-ps5-freebsd.json" \
             --config "target.x86_64-ps5-freebsd.linker=\"$GITHUB_WORKSPACE/tools/ps5/ps5-link.sh\"" \
-            --config 'target.x86_64-ps5-freebsd.rustflags=["-C","panic=abort","--cfg","ps5","--cfg","libc_unstable_freebsd_version=\"11\""]' \
+            --config 'target.x86_64-ps5-freebsd.rustflags=["-C","panic=abort","--cfg","ps5","--check-cfg=cfg(ps5)","--cfg","libc_unstable_freebsd_version=\"11\""]' \
             --config "patch.crates-io.wgpu-hal.path=\"$GITHUB_WORKSPACE/tools/ps5/.deps/wgpu-hal\""
 
       - name: Package PPSA98778 FSELF title

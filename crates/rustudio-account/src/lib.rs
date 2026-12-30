@@ -110,7 +110,7 @@ impl_from!(
 );
 #[cfg(not(target_arch = "wasm32"))]
 impl_from!(ureq::Error);
-#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android", ps5)))]
 impl_from!(keyring::Error);
 
 pub type Result<T> = std::result::Result<T, Error>;
