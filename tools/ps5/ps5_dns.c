@@ -332,7 +332,7 @@ static int query_udp_dns_server(const char *server_ip, const char *host, struct 
 {
     uint8_t req[512];
     static uint16_t txid_seq = 0x4210;
-    uint16_t txid = ++txid_seq;
+    uint16_t txid = __atomic_add_fetch(&txid_seq, 1, __ATOMIC_RELAXED);
 
     memset(req, 0, 12);
     req[0] = (uint8_t)(txid >> 8);

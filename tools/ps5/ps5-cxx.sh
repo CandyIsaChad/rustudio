@@ -24,6 +24,7 @@ exec "$clangxx_bin" \
     -fno-plt \
     -femulated-tls \
     -fexceptions \
+    -DLUA_USE_LONGJMP=1 \
     -fPIC \
     -march=znver2 \
     "${args[@]}"
